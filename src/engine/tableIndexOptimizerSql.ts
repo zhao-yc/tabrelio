@@ -1,18 +1,34 @@
 import { parseTableColumnDefinition, tableDefinitionTokens } from './tableColumnDefinition';
-import { editableIndexDefinition, readTableIndexDefinition } from './tableIndexDefinition';
+import { editableIndexDefinition, readIndexVisibilityComment, readTableIndexDefinition } from './tableIndexDefinition';
 import { identifier, qualified, SqlScriptScanner } from './sql';
 import { sameStructureFragment } from './structureDefinition';
 import type { IndexStructureRead } from './tableIndexRead';
 import type { IndexDefinition, IndexOperationAccess } from '../shared/tableIndexPatches';
 import type { TableIndexOptimizerFacts } from './tableIndexOptimizerRead';
+import { hasVerifiedMacMode2InnoDbCatalog } from './tableForeignKeyNamespaceEvidence';
 import { indexOptimizerMessages as text } from '../shared/tableIndexOptimizer';
 
 export interface OptimizerIndexDefinition { indexRef: string; name: string; visible: boolean; definition: Readonly<IndexDefinition>; rawWithoutVisibility: string; }
 export interface TableIndexOptimizerPlan { indexRef: string; name: string; visible: boolean; sql: string; }
 
-/** 精确版本门独立于旧索引重建能力；不能以有IS_VISIBLE目录列推断DDL已获验证。 */
-export function indexOptimizerVersionSupported(dialect: 'mysql' | 'mariadb', version: string): boolean {
+function legacyOptimizerVersion(dialect: 'mysql' | 'mariadb', version: string): boolean {
   return (dialect === 'mysql' ? /^(?:8\.0\.46|8\.4\.11)(?:$|-)/ : /^(?:10\.11\.19|11\.4\.13)(?:$|-)/).test(version) && !(dialect === 'mysql' && /mariadb/i.test(version));
+}
+
+/** 精确版本只作候选，原生名称映射还须独立核对服务器构建及名称模式。 */
+export function indexOptimizerVersionSupported(dialect: 'mysql' | 'mariadb', version: string): boolean {
+  return legacyOptimizerVersion(dialect, version) || (dialect === 'mysql' ? version === '8.4.13' : version === '11.4.14-MariaDB');
+}
+
+/** 两个已核验的 macOS 构建以小写 ASCII 库表名保存物理对象，SQL 目标仍使用实际目录拼写。 */
+export function indexOptimizerNativeName(server: Pick<TableIndexOptimizerFacts['physical'], 'dialect' | 'version' | 'os' | 'lowerNames'>,
+  database: string, table: string): string | undefined {
+  if (hasVerifiedMacMode2InnoDbCatalog({ dialect: server.dialect, serverVersion: server.version, compileOs: server.os, lowerCaseTableNames: server.lowerNames })) {
+    if ([database, table].every(name => /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name))) return `${database.toLowerCase()}/${table.toLowerCase()}`;
+    return;
+  }
+  if (server.lowerNames === 0 && legacyOptimizerVersion(server.dialect, server.version) &&
+      (server.os.toLowerCase() === 'linux' || server.dialect === 'mariadb' && server.os === 'debian-linux-gnu')) return `${database}/${table}`;
 }
 
 /** 仅识别完整已知的原生选项，保留长度和全部其它字符；通用解析器仍将旧隐藏键视为opaque。 */
@@ -30,10 +46,7 @@ export function optimizerIndexDefinitions(read: IndexStructureRead): Map<string,
       if (read.context.dialect === 'mysql' && ['VISIBLE', 'INVISIBLE'].includes(word)) value = word === 'VISIBLE';
       if (read.context.dialect === 'mariadb' && word === 'IGNORED') value = false;
       if (read.context.dialect === 'mariadb' && word === 'NOT' && tokens[cursor + 1]?.kind === 'word' && tokens[cursor + 1].value.toUpperCase() === 'IGNORED') { value = true; end = tokens[++cursor].end; }
-      if (token.kind === 'executable') {
-        const option = read.context.dialect === 'mysql' ? /^\/\*!80000\s+(VISIBLE|INVISIBLE)\s*\*\/$/i.exec(token.value) : /^\/\*M!100600\s+(IGNORED|NOT\s+IGNORED)\s*\*\/$/i.exec(token.value);
-        if (option) value = read.context.dialect === 'mysql' ? option[1].toUpperCase() === 'VISIBLE' : /^NOT\s/i.test(option[1]);
-      }
+      if (token.kind === 'executable') value = readIndexVisibilityComment(read.context.dialect, token.value);
       if (value === undefined) continue;
       if (++declarations > 1) throw Error('索引优化器属性重复或矛盾');
       state = value; removals.push({ start: index.range.start + token.start, end: index.range.start + end });
@@ -57,7 +70,9 @@ export function optimizerIndexDefinitions(read: IndexStructureRead): Map<string,
 /** 恢复和禁用分别裁决，不将“已隐藏”自身误认为无法恢复的未知定义。 */
 function assertOptimizerTarget(read: IndexStructureRead, facts: TableIndexOptimizerFacts, ref: string, visible: boolean): OptimizerIndexDefinition {
   if (!indexOptimizerVersionSupported(read.context.dialect, read.serverVersion)) throw Error(text.unsupported);
-  if (facts.physical.identity !== read.identity || facts.physical.dialect !== read.context.dialect || facts.physical.version !== read.serverVersion || facts.physical.nativeName !== read.options?.database + '/' + read.model.definition.table) throw Error(text.changed);
+  const nativeName = read.options && indexOptimizerNativeName(facts.physical, read.options.database, read.model.definition.table);
+  if (!nativeName || facts.physical.identity !== read.identity || facts.physical.dialect !== read.context.dialect ||
+      facts.physical.version !== read.serverVersion || facts.physical.nativeName !== nativeName) throw Error(text.changed);
   const index = facts.indexes.find(value => value.indexRef === ref), old = read.model.indexes.get(ref);
   if (!read.options || !index || !old || typeof old.visible !== 'boolean' || old.visible !== index.visible) throw Error(text.readonly);
   if (index.definition.kind === 'primary' || facts.physical.clusteredIndexName === index.name) throw Error(text.primary);

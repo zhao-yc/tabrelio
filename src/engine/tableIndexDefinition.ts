@@ -7,6 +7,12 @@ function word(token: TableDefinitionToken | undefined): string { return token?.k
 function symbol(token: TableDefinitionToken | undefined, value: string): boolean { return token?.kind === 'symbol' && token.value === value; }
 function isName(token: TableDefinitionToken | undefined): token is TableDefinitionToken { return Boolean(token && (token.kind === 'word' || token.kind === 'identifier')); }
 
+/** 只识别服务器为索引优化器状态生成的完整版本注释。 */
+export function readIndexVisibilityComment(dialect: TableColumnDefinitionDocument['context']['dialect'], value: string): boolean | undefined {
+  const option = dialect === 'mysql' ? /^\/\*!80000\s+(VISIBLE|INVISIBLE)\s*\*\/$/i.exec(value) : /^\/\*M!100600\s+(IGNORED|NOT\s+IGNORED)\s*\*\/$/i.exec(value);
+  if (option) return dialect === 'mysql' ? option[1].toUpperCase() === 'VISIBLE' : /^NOT\s/i.test(option[1]);
+}
+
 /** 只切顶层 key part，函数内部逗号、字符串和引用名都留在各自原片段中。 */
 function readParts(tokens: TableDefinitionToken[], start: number, source: string): { parts: ParsedIndexPart[]; end: number } {
   let depth = 1, from = start + 1;

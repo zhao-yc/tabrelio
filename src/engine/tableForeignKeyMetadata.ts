@@ -1,4 +1,6 @@
 import { readTableForeignKeyDefinition, type ForeignKeyActionProof, type ParsedForeignKey, type TableForeignKeyDefinitionRead } from './tableForeignKeyDefinition';
+import { tableDefinitionTokens } from './tableColumnDefinition';
+import { readIndexVisibilityComment, readTableIndexDefinition } from './tableIndexDefinition';
 import type { ForeignKeyAction } from '../shared/tableForeignKeyPatches';
 import type { DefinitionRange, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { foreignKeyNamespaceRelationKey, type ForeignKeyNamespaceEvidence } from './tableForeignKeyNamespaceEvidence';
@@ -88,7 +90,13 @@ export function proveOutgoingForeignKeysFromNamespace(document: TableColumnDefin
   const keys = namespace.entries.filter(key => identity(key.child) === childKey);
   const proof = new Map(keys.map(key => [key.name, { parentTarget: key.parent, onUpdate: key.onUpdate, onDelete: key.onDelete,
     matchesParent: (database: string, table: string) => identity({ database, table }) === identity(key.parent) } satisfies ForeignKeyActionProof]));
-  const source = readTableForeignKeyDefinition(document, target.database, '', [], proof);
+  // 仅跳过索引键列表之后的已知可见性注释；其它可执行片段仍须参与外键来源核对。
+  const visibilityRanges = readTableIndexDefinition(document).indexes.filter(index => index.parts.length !== 0).flatMap(index =>
+    index.attributes.filter(attribute => attribute.kind === 'opaque').flatMap(attribute =>
+      tableDefinitionTokens(attribute.rawSql, document.context).flatMap(token =>
+        token.kind === 'executable' && readIndexVisibilityComment(document.context.dialect, token.value) !== undefined
+          ? [{ start: attribute.range.start + token.start, end: attribute.range.start + token.end }] : [])));
+  const source = readTableForeignKeyDefinition(document, target.database, '', visibilityRanges, proof);
   if (!source.complete || source.foreignKeys.length !== keys.length || keys.some(key => {
     const actual = source.foreignKeys.find(value => value.name === key.name);
     return !actual || JSON.stringify(actual.childColumnNames) !== JSON.stringify(key.childColumns) ||

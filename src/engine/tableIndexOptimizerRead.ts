@@ -6,11 +6,11 @@ import { structureTaskQuery, readStructureDefinition, assertStructureDefinitionU
 import type { IndexStructureRead } from './tableIndexRead';
 import { crossCheckIndexStatistics, deriveStatisticsCapabilities } from './tableIndexMetadata';
 import { readTableDefaultEncodingAlter } from './tableDefaultEncodingPrivileges';
-import { indexOptimizerVersionSupported, optimizerIndexDefinitions, type OptimizerIndexDefinition } from './tableIndexOptimizerSql';
+import { indexOptimizerNativeName, indexOptimizerVersionSupported, optimizerIndexDefinitions, type OptimizerIndexDefinition } from './tableIndexOptimizerSql';
 
 export interface OptimizerNativeIndex { name: string; id: string; type: number; fields: number; }
 export interface TableIndexOptimizerFacts {
-  physical: { tableId: string; nativeName: string; clusteredIndexName: string; dialect: 'mysql' | 'mariadb'; version: string; os: string; lowerNames: 0; identity: string };
+  physical: { tableId: string; nativeName: string; clusteredIndexName: string; dialect: 'mysql' | 'mariadb'; version: string; os: string; lowerNames: 0 | 2; identity: string };
   nativeIndexes: OptimizerNativeIndex[]; indexes: OptimizerIndexDefinition[]; digest: string; bytes: number;
 }
 export type TableIndexOptimizerReadResult = { kind: 'ready'; value: TableIndexOptimizerFacts } | { kind: 'unavailable'; reason: string };
@@ -57,11 +57,16 @@ export async function readTableIndexOptimizerFacts(context: StructureTaskContext
     if (!read.options || context.managed.status.version !== read.serverVersion || context.managed.status.dialect !== read.context.dialect) throw Error(text.unavailable);
     const query = async (sql: string, keys: readonly string[], maximum: number) => { const result = await structureTaskQuery<unknown>(context, sql); active(context); return directory(result.rows, keys, maximum); };
     const server = await query('SELECT VERSION() AS version, @@version_compile_os AS os, @@lower_case_table_names AS lowerNames LIMIT 2', ['version', 'os', 'lowerNames'], 2);
-    if (server.length !== 1 || server[0].version !== read.serverVersion || ![0, '0'].includes(server[0].lowerNames as number) || typeof server[0].os !== 'string' || !(server[0].os.toLowerCase() === 'linux' || read.context.dialect === 'mariadb' && server[0].os === 'debian-linux-gnu')) throw Error('索引优化器真实版本或名称映射未证明');
+    const { version, os, lowerNames } = server[0] ?? {};
+    if (server.length !== 1 || version !== read.serverVersion || typeof os !== 'string' || ![0, '0', 2, '2'].includes(lowerNames as number | string))
+      throw Error('索引优化器真实版本或名称映射未证明');
+    const identity = { dialect: read.context.dialect, version, os, lowerNames: (Number(lowerNames) === 2 ? 2 : 0) as 0 | 2 };
+    const nativeName = indexOptimizerNativeName(identity, target.database, target.table);
+    if (!nativeName) throw Error('索引优化器真实版本或名称映射未证明');
     const where = `CAST(TABLE_SCHEMA AS BINARY)=CAST(${literal(target.database)} AS BINARY) AND CAST(TABLE_NAME AS BINARY)=CAST(${literal(target.table)} AS BINARY)`;
     const tables = await query(`SELECT TABLE_SCHEMA AS databaseName, TABLE_NAME AS tableName, TABLE_TYPE AS kind, ENGINE AS engine FROM information_schema.TABLES WHERE ${where} LIMIT 2`, ['databaseName', 'tableName', 'kind', 'engine'], 2);
     if (tables.length !== 1 || tables[0].databaseName !== target.database || tables[0].tableName !== target.table || tables[0].kind !== 'BASE TABLE' || tables[0].engine !== 'InnoDB') throw Error('索引优化器目标不是唯一InnoDB基本表');
-    const tableCatalog = read.context.dialect === 'mysql' ? 'INNODB_TABLES' : 'INNODB_SYS_TABLES', indexCatalog = read.context.dialect === 'mysql' ? 'INNODB_INDEXES' : 'INNODB_SYS_INDEXES', nativeName = target.database + '/' + target.table;
+    const tableCatalog = read.context.dialect === 'mysql' ? 'INNODB_TABLES' : 'INNODB_SYS_TABLES', indexCatalog = read.context.dialect === 'mysql' ? 'INNODB_INDEXES' : 'INNODB_SYS_INDEXES';
     const physical = async () => {
       const rows = await query(`SELECT CAST(TABLE_ID AS CHAR) AS id, NAME AS name FROM information_schema.${tableCatalog} WHERE CAST(NAME AS BINARY)=CAST(${literal(nativeName)} AS BINARY) LIMIT 2`, ['id', 'name'], 2);
       if (rows.length !== 1 || rows[0].name !== nativeName) throw Error('索引优化器原生表名称不能唯一映射');
@@ -97,12 +102,14 @@ export async function readTableIndexOptimizerFacts(context: StructureTaskContext
       if (actual.length !== 1 || ![0, 1, 2, 3].includes(actual[0].type) || ((actual[0].type & 2) === 2) !== (definition.definition.kind !== 'ordinary') || actual[0].fields < definition.definition.keyParts.length) throw Error('索引优化器普通/唯一角色与原生目录矛盾');
       indexes.push(definition);
     }
-    if (!await readTableDefaultEncodingAlter(context, target, read.context)) throw Error('索引优化器直接ALTER权限未证明');
+    // 已证明 mode 2 映射时，SHOW GRANTS 中的小写授权范围与实际库表拼写指向同一对象。
+    if (!await readTableDefaultEncodingAlter(context, target, read.context, identity.lowerNames === 2)) throw Error('索引优化器直接ALTER权限未证明');
     const final = await readStructureDefinition(context, target, false); assertStructureDefinitionUnchanged({ ...read, originalMode: read.normalizedMode }, final);
     if (JSON.stringify(read.columnExtras) !== JSON.stringify(final.columnExtras) || tableId !== await physical() || JSON.stringify(nativeRows) !== JSON.stringify(await query(nativeSql, ['name', 'id', 'type', 'fields'], 257))) throw Error('索引优化器准备期间实际表或索引实体变化');
     const evidence = [tableId, nativeName, clustered[0].name, nativeIndexes, rows, indexes, read.catalogDigest, read.dependencyDigest], bytes = Buffer.byteLength(JSON.stringify(evidence)) + 8192;
     if (bytes > 8 * 1024 * 1024) throw Error('索引优化器完整事实超过8MiB');
-    active(context); return { kind: 'ready', value: { physical: { tableId, nativeName, clusteredIndexName: clustered[0].name, dialect: read.context.dialect, version: read.serverVersion, os: server[0].os, lowerNames: 0, identity: read.identity }, nativeIndexes, indexes, digest: createHash('sha256').update(JSON.stringify(evidence)).digest('hex'), bytes } };
+    active(context); return { kind: 'ready', value: { physical: { ...identity, tableId, nativeName, clusteredIndexName: clustered[0].name,
+      identity: read.identity }, nativeIndexes, indexes, digest: createHash('sha256').update(JSON.stringify(evidence)).digest('hex'), bytes } };
   } catch { active(context); return { kind: 'unavailable', reason: text.unavailable }; }
 }
 /** 原生实体与所有真实目录必须同时保持，不以同名或相同SHOW代替身份。 */

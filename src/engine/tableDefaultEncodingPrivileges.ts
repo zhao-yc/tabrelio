@@ -4,7 +4,10 @@ import type { TableDefaultEncodingTarget } from '../shared/tableDefaultEncoding'
 import type { TableDefinitionContext } from '../shared/tableColumnPatches';
 
 /** 只证明直接全局/精确库/精确表ALTER；不展开角色、通配库名、部分撤销或陌生语法。 */
-export function proveTableDefaultEncodingAlter(grants: readonly string[], target: Pick<TableDefaultEncodingTarget, 'database' | 'table'>, context: TableDefinitionContext): boolean {
+export function proveTableDefaultEncodingAlter(grants: readonly string[], target: Pick<TableDefaultEncodingTarget, 'database' | 'table'>,
+  context: TableDefinitionContext, matchAsciiAliases = false): boolean {
+  const matchesName = (name: string | undefined, expected: string) => name === expected || (matchAsciiAliases && name !== undefined &&
+    [name, expected].every(value => /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(value)) && name.toLowerCase() === expected.toLowerCase());
   let allowed = false;
   for (const grant of grants) {
     const tokens = tableDefinitionTokens(grant, context), word = (index: number) => tokens[index]?.kind === 'word' ? tokens[index].value.toUpperCase() : '';
@@ -20,7 +23,7 @@ export function proveTableDefaultEncodingAlter(grants: readonly string[], target
     const wildcard = (index: number) => scope[index].kind === 'symbol' && scope[index].value === '*';
     const database = name(0), table = name(2);
     // 被引用的`*`是名称，不能偷换成全局/库范围通配授权。
-    const matches = wildcard(0) && wildcard(2) || database === target.database && wildcard(2) || database === target.database && table === target.table;
+    const matches = wildcard(0) && wildcard(2) || matchesName(database, target.database) && (wildcard(2) || matchesName(table, target.table));
     if (!matches) continue;
     const parts: string[][] = [[]]; let depth = 0;
     for (const token of tokens.slice(1, on)) {
@@ -33,7 +36,8 @@ export function proveTableDefaultEncodingAlter(grants: readonly string[], target
   return allowed;
 }
 /** SHOW GRANTS可能含认证片段，仅在内存判断前缀；不缓存、哈希、返回或记录原授权文本。 */
-export async function readTableDefaultEncodingAlter(context: StructureTaskContext, target: TableDefaultEncodingTarget, mode: TableDefinitionContext): Promise<boolean> {
+export async function readTableDefaultEncodingAlter(context: StructureTaskContext, target: TableDefaultEncodingTarget,
+  mode: TableDefinitionContext, matchAsciiAliases = false): Promise<boolean> {
   const rows = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
   if (!Array.isArray(rows) || rows.length > 256) return false;
   const grants: string[] = []; let bytes = 0;
@@ -41,5 +45,5 @@ export async function readTableDefaultEncodingAlter(context: StructureTaskContex
     const values = Object.values(row); if (values.length !== 1 || typeof values[0] !== 'string' || values[0].length > 65536) return false;
     bytes += Buffer.byteLength(values[0]); if (bytes > 512 * 1024) return false; grants.push(values[0]);
   }
-  try { return proveTableDefaultEncodingAlter(grants, target, mode); } catch { return false; }
+  try { return proveTableDefaultEncodingAlter(grants, target, mode, matchAsciiAliases); } catch { return false; }
 }

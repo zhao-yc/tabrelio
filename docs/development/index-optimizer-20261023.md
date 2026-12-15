@@ -29,3 +29,11 @@
 准确347ab3a6的Windows正式源码窗口已完成隐藏／恢复，原SHOW、全部STATISTICS和全部原行保持，原App正常退出、精确清理通过，2434份来源输入保持。完整命令、原PID、失败、末尾空行专项及未验范围见[验收记录](../../tests/integration/acceptance-index-optimizer-347ab3a6-20261023.md)。源码通过不等于新安装或macOS实库通过。
 
 MySQL 5.7 不支持该原生能力；安装包、macOS、限权、实际元数据锁取消、断线和大表行为分别验收。完整 O01 工作包继续保持“部分”，暂不发布。
+
+## macOS 原生实例
+
+索引优化器状态支持 `lower_case_table_names=2` 的 MySQL 8.4.13 `macos15` 和 MariaDB 11.4.14 `osx10.23` 构建。SQL 使用实际目录中的库表名，原生目录使用已核验的 ASCII 小写名称。物理表编号、索引编号和聚簇角色在预览、执行前和执行后均核对。直接 ALTER 权限按同一对象的 ASCII 别名核对，读取原生目录需 `PROCESS` 权限。[MySQL 原生索引目录](https://dev.mysql.com/doc/refman/8.4/en/information-schema-innodb-indexes-table.html) · [MariaDB 原生索引目录](https://mariadb.com/docs/server/reference/system-tables/information-schema/information-schema-tables/information-schema-innodb-tables/information-schema-innodb_sys_indexes-table)
+
+外键依赖核对识别索引上的已知可见性版本注释。切换前后仍核对相同的外键、字段顺序和动作。显式主键和实际隐式聚簇索引的保护由原生索引角色决定。
+
+2026-12-15 使用 macOS arm64 源码 Electron，在两套 macOS 原生库及 Server-200 隔离 MySQL 8.4.11、MariaDB 11.4.13 上通过 4 项优化器实库回归。窗口对混合大小写的库表和索引完成隐藏与恢复，实际查询计划反映索引可用性。通过正式 IPC 核对物理编号、显式和隐式聚簇角色、唯一和外键约束，以及变更表结构后拒绝旧预览。另通过 2 项原生 BTREE 索引回归、1174 项定向单测、严格类型检查和生产构建。Windows 与本轮安装包待验。[实库用例](../../tests/e2e/index-optimizer-mode2-native.spec.ts)

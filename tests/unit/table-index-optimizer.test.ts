@@ -7,7 +7,7 @@ import type { TrustedIndexColumn } from '../../src/shared/tableIndexPatches';
 import { validateIndexPatches } from '../../src/shared/tableIndexPatches';
 import { validateCommand } from '../../src/shared/validation';
 import { planTableIndexPatches } from '../../src/engine/tableIndexPatchSql';
-import { indexOptimizerVersionSupported, optimizerIndexDefinitions, planTableIndexOptimizer, tableIndexOptimizerAccess, verifyTableIndexOptimizer } from '../../src/engine/tableIndexOptimizerSql';
+import { indexOptimizerNativeName, indexOptimizerVersionSupported, optimizerIndexDefinitions, planTableIndexOptimizer, tableIndexOptimizerAccess, verifyTableIndexOptimizer } from '../../src/engine/tableIndexOptimizerSql';
 import type { TableIndexOptimizerFacts } from '../../src/engine/tableIndexOptimizerRead';
 
 const source = "CREATE TABLE `t` (`id` int NOT NULL,`a` int NOT NULL,`b` int DEFAULT NULL,PRIMARY KEY (`id`),KEY `ia` (`a`,`b`) COMMENT '保留') ENGINE=InnoDB ROW_FORMAT=DYNAMIC COMMENT='原表尾'";
@@ -43,6 +43,14 @@ describe('索引优化器独立合同、词法与原生计划', () => {
   });
   it('5.7和相似未知版本明确只读', () => {
     for (const version of ['5.7.44', '8.0.45', '8.4.12', '9.0.0']) { const value = fixture(source, 'mysql', version); expect(indexOptimizerVersionSupported('mysql', version)).toBe(false); expect(() => planTableIndexOptimizer(value.read, value.facts, 'i:ia', false, 'db')).toThrow('版本'); }
+  });
+  it.each([['mysql', '8.4.13', 'macos15'], ['mariadb', '11.4.14-MariaDB', 'osx10.23']] as const)('%s %s 仅用已证原生小写映射读取物理对象', (dialect, version, os) => {
+    const physical = { dialect, version, os, lowerNames: 2 as const };
+    expect(indexOptimizerVersionSupported(dialect, version)).toBe(true);
+    expect(indexOptimizerNativeName(physical, 'CaseDb', 'ProbeTable')).toBe('casedb/probetable');
+    expect(indexOptimizerNativeName({ ...physical, os: 'Linux', lowerNames: 0 }, 'CaseDb', 'ProbeTable')).toBeUndefined();
+    expect(indexOptimizerNativeName({ ...physical, lowerNames: 0 }, 'CaseDb', 'ProbeTable')).toBeUndefined();
+    expect(indexOptimizerNativeName(physical, 'CaseDb', '数据表')).toBeUndefined();
   });
   it('实际clustered唯一键拒绝，但无PK第二唯一、nullable第一唯一、soleFK和自增支持不套DROP限制', () => {
     const value = fixture(source.replace('PRIMARY KEY (`id`),', 'UNIQUE KEY `u_first` (`id`),UNIQUE KEY `u_second` (`a`),'), 'mysql', '8.4.11', 'u_first');

@@ -4,7 +4,8 @@ import { resolve } from 'node:path';
 import manifest from '../fixtures/table-foreign-key-patches/manifest.json';
 import { parseTableColumnDefinition } from '../../src/engine/tableColumnDefinition';
 import { readTableForeignKeyDefinition } from '../../src/engine/tableForeignKeyDefinition';
-import { crossCheckForeignKeyCatalog, proveTableForeignKeyActions } from '../../src/engine/tableForeignKeyMetadata';
+import { crossCheckForeignKeyCatalog, proveOutgoingForeignKeysFromNamespace, proveTableForeignKeyActions } from '../../src/engine/tableForeignKeyMetadata';
+import type { ForeignKeyNamespaceEvidence } from '../../src/engine/tableForeignKeyNamespaceEvidence';
 
 type Row = Record<string, unknown>;
 /** 夹具不保留真实库名；在白名单元数据上下文内装配与生产 SELECT 一致的限定身份字段。 */
@@ -21,6 +22,16 @@ function sample(fixture = manifest.entries.find(entry => entry.id === 'mysql-8.4
 type Sample = ReturnType<typeof sample>;
 
 describe('外键源定义与真实逻辑目录交叉证明', () => {
+  it('已知索引可见性注释不遮蔽外键证明，未知可执行注释仍拒绝', () => {
+    const target = { database: 'CaseDb', table: 'ChildTable' };
+    const namespace: Extract<ForeignKeyNamespaceEvidence, { kind: 'complete' }> = { kind: 'complete',
+      facts: { dialect: 'mysql', serverVersion: '8.4.13', compileOs: 'macos15', lowerCaseTableNames: 2 },
+      entries: [], digest: 'synthetic', bytes: 10 };
+    const source = (visibility: string) => parseTableColumnDefinition(`CREATE TABLE ChildTable (id INT PRIMARY KEY, x INT, KEY ix (x) ${visibility}) ENGINE=InnoDB`,
+      { dialect: 'mysql', mode: { ansiQuotes: false, noBackslashEscapes: false } });
+    expect(proveOutgoingForeignKeysFromNamespace(source('/*!80000 INVISIBLE */'), target, namespace).source.complete).toBe(true);
+    expect(() => proveOutgoingForeignKeysFromNamespace(source('/*!99999 INVISIBLE */'), target, namespace)).toThrow('未完整对应');
+  });
   it.each(manifest.entries)('五版本实际结构保持动作和有序映射：$id', fixture => {
     const input = sample(fixture), actual = crossCheckForeignKeyCatalog(input.source, input.target, input.rcRows, input.kcuRows);
     expect(actual).toHaveLength(input.source.foreignKeys.length);
