@@ -128,7 +128,8 @@ export class MysqlDataTransferTasks {
     this.prune();
     if (!owner || this.running || this.previews.size >= 8) throw Error('数据传输任务繁忙或预览已达上限');
     const reviewingTarget = replacing || primaryMode;
-    const reviewingRows = reviewingTarget || !!request.sourceFilters?.length || !!request.tableContents;
+    // 整表复制和追加也保存待写入记录的摘要。仅补建结构时无需读取表数据。
+    const reviewingRows = modes.some(mode => mode !== 'schema');
     const snapshotKey = reviewingRows ? randomBytes(32) : undefined;
     this.running = true;
     try {
@@ -269,7 +270,7 @@ export class MysqlDataTransferTasks {
         ...(request.parentMappings ? { parentMappings: request.parentMappings } : {}),
         ...(existing.some(Boolean) ? { mappings: existing.flatMap(item => item ? [item.mapping] : []) } : {}),
         ...(mergePreview.length ? { merge: mergePreview } : {}),
-        ...(sourceSnapshot && (filteredTables.size || request.tableContents) && !incompleteBindings ? {
+        ...(sourceSnapshot && !incompleteBindings ? {
           sourceSelection: destinations.flatMap((table, i) => {
             const summary = sourceSnapshot.rows[i];
             return summary ? [{ ...writeLabel(request, contents, definitions[i].name, table.name), rows: summary.records,
@@ -432,7 +433,7 @@ export class MysqlDataTransferTasks {
         if (JSON.stringify(source.viewSource) !== JSON.stringify(plan.viewSource)) throw Error('来源视图或其依赖已变化，请重新预览');
         if (JSON.stringify(source.triggers) !== JSON.stringify(plan.triggers)) throw Error('来源触发器已变化或依赖表定义已变化，请重新预览');
         if (sourceSnapshot && JSON.stringify(staged) !== JSON.stringify(sourceSnapshot.rows))
-          throw Error(request.sourceFilters?.length ? '来源待传输记录已变化，请重新预览筛选范围' : '来源数据已变化，请重新预览' + existingAction);
+          throw Error(request.sourceFilters?.length ? '来源待传输记录已变化，请重新预览筛选范围' : '来源数据已变化，请重新预览');
         await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
         if (locksBeforeStructure) {
           // 触发器/定义核对和锁定原行都在实际写入事务中，MDL 保持至事务末尾。

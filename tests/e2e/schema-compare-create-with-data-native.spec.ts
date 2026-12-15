@@ -27,12 +27,16 @@ test('结构比较递归补选缺表、视图和触发器依赖，保留异名�
   let target: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     target = await connect(targetPort, targetDb);
+    // 统一触发器保存的库排序规则，避免同批跨系列排序规则用例留下的库默认值影响本例。
+    await source.query('ALTER DATABASE ?? DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin', [sourceDb]);
+    await target.query('ALTER DATABASE ?? DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin', [targetDb]);
     await source.query('CREATE TABLE owners_live (id INT PRIMARY KEY) ENGINE=InnoDB');
     await source.query('INSERT INTO owners_live VALUES (7),(99)');
     await source.query('CREATE TABLE orders_missing (id INT PRIMARY KEY, owner_id INT NOT NULL, payload VARBINARY(8), ' +
       'CONSTRAINT fk_orders_owner FOREIGN KEY (owner_id) REFERENCES owners_live(id)) ENGINE=InnoDB');
     await source.query("INSERT INTO orders_missing VALUES (1,7,X'00FF'),(2,99,X'20')");
     await source.query('CREATE TABLE orders_audit (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await source.query('INSERT INTO orders_audit VALUES (42)');
     await source.query('CREATE TABLE audit_totals (id INT PRIMARY KEY) ENGINE=InnoDB');
     await source.query('CREATE TRIGGER capture_order AFTER INSERT ON orders_missing FOR EACH ROW INSERT INTO orders_audit VALUES (NEW.id)');
     await source.query('CREATE TRIGGER count_audit AFTER INSERT ON orders_audit FOR EACH ROW INSERT INTO audit_totals VALUES (NEW.id)');
@@ -143,8 +147,10 @@ test('结构比较递归补选缺表、视图和触发器依赖，保留异名�
     const confirm = dialog.getByRole('textbox', { name: transfer.targetHint, exact: true });
     const acknowledge = dialog.getByRole('checkbox', { name: transfer.viewAcknowledge, exact: true });
     const apply = dialog.getByRole('button', { name: transfer.apply, exact: true });
-    await expect(dialog.getByRole('combobox')).toHaveCount(1);
+    await expect(dialog.getByLabel('源端 连接', { exact: true })).toHaveCount(0);
+    await expect(dialog.getByLabel('目标端 连接', { exact: true })).toHaveCount(0);
     await expect(mode).toHaveValue('schema');
+    await expect(dialog.getByLabel(transfer.tableModeFor('orders_missing'), { exact: true })).toHaveValue('');
     await expect(dialog.getByRole('checkbox', { name: transfer.includeTriggers, exact: true })).toBeChecked();
     await expect(dialog.getByLabel(transfer.parentTargetLabel(transfer.triggerTargetTable, sourceDb + '.audit_totals'), { exact: true }))
       .toHaveValue('audit_totals_archive');
@@ -170,6 +176,9 @@ test('结构比较递归补选缺表、视图和触发器依赖，保留异名�
     await mode.selectOption('all');
     await expect(confirm).toHaveCount(0);
     await expect(apply).toBeDisabled();
+    const auditMode = dialog.getByLabel(transfer.tableModeFor('orders_audit'), { exact: true });
+    await expect(auditMode.getByRole('option')).toHaveCount(3);
+    await auditMode.selectOption('schema');
 
     const filters = dialog.locator('details').filter({ has: page.getByText(transfer.sourceFilters, { exact: true }) });
     await filters.locator('summary').click();
@@ -179,7 +188,9 @@ test('结构比较递归补选缺表、视图和触发器依赖，保留异名�
     await filters.getByLabel(zh.table.text011, { exact: true }).fill('1');
     await filters.getByRole('button', { name: zh.table.text013, exact: true }).click();
     await preview.click();
-    await expect(dialog.getByRole('region', { name: transfer.sourceSelection, exact: true })).toContainText(transfer.sourceRowCount(transfer.tablePair('orders_missing', 'orders_archive'), 1));
+    const sourceScope = dialog.getByRole('region', { name: transfer.sourceSelection, exact: true });
+    await expect(sourceScope).toContainText(transfer.sourceRowCount(transfer.tablePair('orders_missing', 'orders_archive'), 1));
+    await expect(sourceScope).not.toContainText('orders_audit');
     await expect(confirm).toHaveValue('');
     await expect(acknowledge).not.toBeChecked();
     expect((await target.query("SHOW TABLES LIKE 'orders_archive'"))[0]).toEqual([]);
@@ -211,6 +222,7 @@ test('结构比较递归补选缺表、视图和触发器依赖，保留异名�
     expect((await target.query('SELECT id FROM owners_live'))[0]).toEqual([{ id: 99 }]);
     expect((await target.query('SELECT id FROM owners_archive'))[0]).toEqual([{ id: 7 }]);
     expect((await source.query('SELECT id FROM orders_missing ORDER BY id'))[0]).toEqual([{ id: 1 }, { id: 2 }]);
+    expect((await source.query('SELECT id FROM orders_audit'))[0]).toEqual([{ id: 42 }]);
     expect((await target.query('SELECT id FROM orders_audit_archive'))[0]).toEqual([]);
     expect((await target.query('SELECT id FROM audit_totals_archive'))[0]).toEqual([]);
     await target.query("INSERT INTO orders_archive VALUES (3,7,X'22')");

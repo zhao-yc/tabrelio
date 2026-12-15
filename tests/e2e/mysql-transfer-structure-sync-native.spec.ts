@@ -190,10 +190,9 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await dialog.getByRole('checkbox', { name: 'transfer_oversize', exact: true }).check();
     await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('all');
     await review.click();
-    await confirm.fill(database);
-    await dialog.getByRole('checkbox', { name: transfer.acknowledge, exact: true }).check();
-    await apply.click();
     await expect(dialog.getByRole('alert')).toContainText('超过本次数据传输的行数或字节上限');
+    await expect(confirm).toHaveCount(0);
+    await expect(apply).toBeDisabled();
     expect((await observer.query("SHOW TABLES LIKE 'transfer_oversize'"))[0]).toEqual([]);
     await dialog.getByRole('button', { name: transfer.close, exact: true }).click();
 
@@ -294,8 +293,10 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await category.selectOption('targetOnly');
     await expect(catalogue.getByText('catalogue_target_only', { exact: true })).toBeVisible();
     await category.selectOption('conflicts');
-    await expect(catalogue.getByText('catalogue_blocked', { exact: true })).toBeVisible();
-    await expect(catalogue.getByRole('checkbox')).toHaveCount(0);
+    await catalogue.getByRole('checkbox', { name: 'catalogue_blocked', exact: true }).check();
+    await expect(catalogue.getByRole('alert')).toHaveText(batchText.creationTargetUnavailable('catalogue_blocked'));
+    await expect(catalogue.getByRole('button', { name: batchText.create, exact: true })).toBeDisabled();
+    await catalogue.getByRole('button', { name: batchText.removeCreation('catalogue_blocked'), exact: true }).click();
     await category.selectOption('sourceOnly');
     await expect(catalogue.getByRole('checkbox', { name: 'catalogue_blocked' })).toHaveCount(0);
     await catalogue.getByRole('checkbox', { name: 'catalogue_late' }).check();
@@ -307,8 +308,8 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     const createButton = creation.getByRole('button', { name: transfer.apply, exact: true });
     const createPreview = async () => {
       await catalogue.getByRole('button', { name: batchText.create, exact: true }).click();
-      await expect(creation.getByRole('combobox')).toHaveCount(1);
       await expect(creation.getByRole('combobox', { name: transfer.mode, exact: true })).toHaveValue('schema');
+      await expect(creation.getByLabel(transfer.tableModeFor('catalogue_missing'), { exact: true })).toHaveValue('');
       await creation.getByRole('button', { name: transfer.preview, exact: true }).click();
       await expect(creationConfirm).toBeVisible();
       await creation.getByRole('checkbox', { name: transfer.acknowledge, exact: true }).check();
@@ -328,6 +329,8 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await expect(runBatch).toBeDisabled();
     await readCatalogues();
     await readDifferences();
+    await expect(catalogue.getByRole('alert')).toHaveText(batchText.creationTargetUnavailable('catalogue_late'));
+    await catalogue.getByRole('button', { name: batchText.removeCreation('catalogue_late'), exact: true }).click();
     await catalogue.getByRole('checkbox', { name: 'catalogue_missing' }).check();
     await createPreview();
     await createButton.click();

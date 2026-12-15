@@ -75,7 +75,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [filterEditors, setFilterEditors] = useState<Partial<Record<FilterSide, { table: string; columns: string[] }>>>({});
   const synchronizeViews = initialStructure?.synchronizeViews === true;
   const defaultMode = synchronizeViews ? 'syncViews' : content;
-  const currentContents = initialStructure ? [] : tableContents.filter(item => tables.includes(item.table));
+  const currentContents = tableContents.filter(item => tables.includes(item.table));
   const overrides = currentContents.length > 0;
   const contents = mysqlDataTransferTableContents({ tables, content: defaultMode, tableContents: currentContents });
   const creations = tables.filter(table => createsMysqlDataTransferTable(contents.get(table)));
@@ -476,18 +476,26 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     setSourceFilters([]); setTargetFilters([]); setFilterEditors({});
   }
   /** 重新选择写入方式后，已经失效的替换条件不再沿用。 */
-  function changeTableContent(next: string) {
-    if (!currentTable || active.current) return;
+  function changeTableContent(table: string, next: string) {
+    if (!tables.includes(table) || synchronizeViews || active.current) return;
     const choice = createsMysqlDataTransferTable(next) || isMysqlDataTransferExistingTableMode(next) ? next : undefined;
+    if (initialStructure && choice && !createsMysqlDataTransferTable(choice)) return;
     invalidate(); setFieldEditor(null); setExternalParents(null);
     setTableContents(items => {
-      const kept = items.filter(item => item.table !== currentTable);
-      return choice ? [...kept, { table: currentTable, content: choice }] : kept;
+      const kept = items.filter(item => item.table !== table);
+      return choice ? [...kept, { table, content: choice }] : kept;
     });
-    if ((choice ?? content) !== contents.get(currentTable)) {
-      setTargetFilters(items => items.filter(item => item.table !== currentTable));
-      setFilterEditors(items => items.target?.table === currentTable ? { ...items, target: undefined } : items);
+    if ((choice ?? content) !== contents.get(table)) {
+      setTargetFilters(items => items.filter(item => item.table !== table));
+      setFilterEditors(items => items.target?.table === table ? { ...items, target: undefined } : items);
     }
+  }
+  function tableModeField(table: string, modes: readonly MysqlDataTransferTableContent['content'][]) {
+    return <Field label={text.tableMode}><select aria-label={text.tableModeFor(table)} disabled={busy}
+      value={currentContents.find(item => item.table === table)?.content ?? ''} onChange={event => changeTableContent(table, event.target.value)}>
+      <option value="">{text.inheritMode(content === 'syncViews' ? text.structure : modeLabel(content))}</option>
+      {modes.map(mode => <option key={mode} value={mode}>{modeLabel(mode)}</option>)}
+    </select></Field>;
   }
   function endpoint(label: string, value: MysqlDataTransferEndpoint, update: (value: MysqlDataTransferEndpoint) => void) {
     return <fieldset disabled={busy}><legend>{label}</legend>
@@ -535,10 +543,10 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     ...preview.tables.filter(item => item.kind !== 'view' && (mixedCreation ? isMysqlDataTransferExistingTableMode(item.content) : existingTableMode)),
   ].filter(item => item.sql) : [];
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
-    <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
+    <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
       {existingTableMode && <p>{text.existingVersionLimits}</p>}
-      <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure && defaultMode === 'schema' ? text.structureConsequences : mixedCreation ? text.mixedCreationConsequences : overrides && existingTableMode ? text.mixedConsequences : append ? text.appendConsequences : primaryMode ? text[`${primaryMode}Consequences`] :
+      <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure && !dataTables.length ? text.structureConsequences : mixedCreation ? text.mixedCreationConsequences : overrides && existingTableMode ? text.mixedConsequences : append ? text.appendConsequences : primaryMode ? text[`${primaryMode}Consequences`] :
         rangeReplace ? text.replaceRangeConsequences : replace ? text.replaceConsequences : text.consequences}</p>
       {viewsWithWrites && <p>{text.viewWriteConsequences}</p>}</UsageHelp><ErrorBox message={error}/>
     {initialStructure ? <>
@@ -550,8 +558,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
           <option value="schema">{text.structure}</option><option value="all">{text.all}</option>
         </select>
       </Field>}
-      <fieldset><legend>{synchronizeViews ? text.viewSelection : text.structure}</legend><ul>{tables.map(name => <li key={name}>
-        {targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</li>)}
+      <fieldset><legend>{synchronizeViews ? text.viewSelection : text.tableMapping}</legend><ul>{tables.map(name => <li key={name} className="inline-field">
+        <span>{targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</span>
+        {!synchronizeViews && tableModeField(name, ['schema', 'all'])}</li>)}
         {views.map(name => <li key={name}>{text.view} {targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</li>)}</ul></fieldset>
       {filterOption && rowFilterFields('source')}
     </> : <>
@@ -634,11 +643,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         </select></Field>
         <Field label={text.targetTable}><input value={targetName} placeholder={currentTable} list={targetOptions}
           onChange={event => changeTargetName(event.target.value)}/></Field>
-        {tables.includes(currentTable) && <Field label={text.tableMode}><select aria-label={text.tableModeFor(currentTable)}
-          value={currentContents.find(item => item.table === currentTable)?.content ?? ''} onChange={event => changeTableContent(event.target.value)}>
-          <option value="">{text.inheritMode(content === 'syncViews' ? text.structure : modeLabel(content))}</option>
-          {mysqlDataTransferTableModes.map(mode => <option key={mode} value={mode}>{modeLabel(mode)}</option>)}
-        </select></Field>}
+        {tables.includes(currentTable) && tableModeField(currentTable, mysqlDataTransferTableModes)}
         {currentTableWrites && <button type="button" onClick={loadTargetTables}>{text.loadTargets}</button>}
         <datalist id={targetOptions}>{targetCatalogue.map(name => <option key={name} value={name}/>)}</datalist>
       </div>

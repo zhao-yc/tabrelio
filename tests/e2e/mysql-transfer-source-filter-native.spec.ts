@@ -43,6 +43,29 @@ test('按精确条件传输部分新表记录、向已有表追加及替换', as
       return result;
     }, [profile(ports[0], sourceDb, '筛选传输来源'), profile(ports[1], targetDb, '筛选传输目标')]);
     await page.reload();
+    const endpoints = { source: { connectionId: ids[0], database: sourceDb }, target: { connectionId: ids[1], database: targetDb } };
+    const previewTransfer = (request: Omit<MysqlDataTransferPreviewInput, 'taskId'>) =>
+      page.evaluate(input => window.dbark.invoke('mysql.dataTransfer.preview', { ...input, taskId: crypto.randomUUID() }), request);
+    const applyTransfer = (previewId: string) => page.evaluate(input => window.dbark.invoke('mysql.dataTransfer.apply', {
+      ...input, taskId: crypto.randomUUID(), confirmation: input.target.database, acknowledge: true,
+    }), { ...endpoints, previewId });
+    const whole = await previewTransfer({ ...endpoints, content: 'all', tables: ['full_copy'],
+      tableNames: [{ source: 'full_copy', target: 'whole_preview' }] });
+    expect(whole.sourceSelection).toEqual([{ name: 'whole_preview', sourceName: 'full_copy', rows: 1, filtered: false }]);
+    await source.query('UPDATE full_copy SET id=72 WHERE id=71');
+    await expect(applyTransfer(whole.previewId)).rejects.toThrow('来源数据已变化，请重新预览');
+    expect((await target.query("SHOW TABLES LIKE 'whole_preview'"))[0]).toEqual([]);
+    await source.query('UPDATE full_copy SET id=71 WHERE id=72');
+
+    const appendFull = await previewTransfer({ ...endpoints, content: 'append', tables: ['incoming_src'],
+      tableNames: [{ source: 'incoming_src', target: 'incoming_out' }],
+      mappings: [{ table: 'incoming_src', fields: [{ source: 'id', target: 'id' }, { source: 'note', target: 'note' }, { source: 'gate', target: null }] }],
+    });
+    expect(appendFull.sourceSelection?.[0]).toMatchObject({ rows: 3, filtered: false });
+    await source.query("UPDATE incoming_src SET note='继续跳过' WHERE id=2");
+    await expect(applyTransfer(appendFull.previewId)).rejects.toThrow('来源数据已变化，请重新预览');
+    expect((await target.query('SELECT * FROM incoming_out'))[0]).toEqual([{ id: 9, note: '原有' }]);
+
     await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: mysqlDataTransferTitle, exact: true })).click();
     const dialog = page.getByRole('dialog', { name: mysqlDataTransferTitle, exact: true });
     await dialog.getByLabel('源端 连接', { exact: true }).selectOption(ids[0]);
@@ -81,6 +104,7 @@ test('按精确条件传输部分新表记录、向已有表追加及替换', as
     expect((await target.query("SHOW TABLES LIKE 'filtered_copy'"))[0]).toEqual([]);
     expect((await target.query("SHOW TABLES LIKE 'full_copy'"))[0]).toEqual([]);
     await ready();
+    await source.query("UPDATE filtered_copy SET payload=REPEAT('y',600000) WHERE id=9007199254740992");
     await apply.click();
     await expect(completed()).toBeVisible();
     expect((await target.query('SELECT id,HEX(payload) AS payload FROM filtered_copy'))[0]).toEqual([{ id: highId, payload: '02FF' }]);
