@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { readSchemaCompareCatalogue, readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from '../../src/engine/schemaCompare';
-import { applySchemaSynchronization, schemaSynchronizationSql } from '../../src/engine/schemaCompareApply';
+import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSynchronizationSql } from '../../src/engine/schemaCompareApply';
 import { buildSchemaComparePreview } from '../../src/engine/schemaComparePreview';
 import { compareSchemaSnapshots } from '../../src/engine/schemaCompareProjection';
 import { schemaCapacityWarningsVerified } from '../../src/engine/schemaCompareCapacity';
@@ -20,6 +20,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
   const connection = new EventEmitter();
   const catalogue: { rows: unknown[] } = { rows: [] };
   const nativeStorage: { rows: unknown[] } = { rows: [] };
+  const outgoing: { rules: unknown[]; parts: unknown[] } = { rules: [], parts: [] };
   Object.assign(connection, { threadId: 42, query(sql: string, callback: (error: Error | null, rows?: unknown, fields?: unknown[]) => void) {
     sent.push(sql);
     const respond = () => {
@@ -39,6 +40,8 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
       else if (sql.startsWith('SELECT NAME AS name FROM information_schema.INNODB_')) rows = nativeStorage.rows;
       else if (sql.includes('FROM information_schema.TABLES')) rows = [{ charset: 'utf8mb4', collation: 'utf8mb4_bin' }];
       else if (sql.includes('FROM information_schema.COLUMNS')) rows = [{ name: 'id', nullable: 'NO', extra: '', charset: null, collation: null }];
+      else if (sql.includes('FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE BINARY CONSTRAINT_SCHEMA')) rows = outgoing.rules;
+      else if (sql.includes('FROM information_schema.KEY_COLUMN_USAGE WHERE BINARY CONSTRAINT_SCHEMA')) rows = outgoing.parts;
       else if (sql.startsWith('SELECT @@version_compile_os')) {
         rows = [{ compileOs: 'Linux', lowerCaseTableNames: 0 }];
         fields = ['compileOs', 'lowerCaseTableNames'].map(name => ({ name }));
@@ -66,7 +69,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
   } });
   const context = { managed: { connection, broken: false, signal: controller.signal, status: { dialect, version } },
     checkCancelled() { if (state.cancelled) throw new Error('比较已取消'); }, report: vi.fn(), commandStarted() { state.commands++; return () => { state.commands--; }; } } as unknown as StructureTaskContext;
-  return { context, state, sent, connection, controller, catalogue, nativeStorage, writes };
+  return { context, state, sent, connection, controller, catalogue, nativeStorage, outgoing, writes };
 }
 
 describe('比较专用结构读取', () => {
@@ -158,6 +161,31 @@ describe('比较专用结构读取', () => {
       status: ddlEffective ? 'verified' : 'unverified', changed: ddlEffective ? 1 : 0, warningCount: 0,
     });
     expect(submitted).toHaveBeenCalledOnce();
+  });
+  it('外键动作必须与两套目录一致，证明丢失或动作变化时停止已预览的删除', async () => {
+    const subject = harness('mysql', '8.4.13');
+    subject.state.mode = 'STRICT_TRANS_TABLES';
+    const source = await readSchemaComparisonTarget(subject.context, target);
+    subject.state.definition = createSql.replace(') ENGINE', ', CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `parent` (`id`)) ENGINE');
+    const identity = { CONSTRAINT_SCHEMA: target.database, TABLE_NAME: target.table, CONSTRAINT_NAME: 'fk' };
+    const rule = { ...identity, UNIQUE_CONSTRAINT_SCHEMA: target.database, REFERENCED_TABLE_NAME: 'parent',
+      UNIQUE_CONSTRAINT_NAME: 'PRIMARY', MATCH_OPTION: 'NONE', UPDATE_RULE: 'NO ACTION', DELETE_RULE: 'NO ACTION' };
+    const part = { ...identity, TABLE_SCHEMA: target.database, COLUMN_NAME: 'id', REFERENCED_COLUMN_NAME: 'id',
+      REFERENCED_TABLE_SCHEMA: target.database, REFERENCED_TABLE_NAME: 'parent', ORDINAL_POSITION: 1, POSITION_IN_UNIQUE_CONSTRAINT: 1 };
+    subject.outgoing.rules = [rule];
+    const incomplete = await readSchemaComparisonTarget(subject.context, target);
+    expect(compareSchemaSnapshots(source, incomplete).rows.find(row => row.name === 'fk')?.status).toBe('unknown');
+    subject.outgoing.parts = [part];
+    const before = await readSchemaComparisonTarget(subject.context, target);
+    const report = { ...compareSchemaSnapshots(source, before), snapshotId: 'snapshot', expiresAt: '' };
+    const preview = buildSchemaComparePreview(source, before, report, [{ category: 'foreignKeys', name: 'fk' }]);
+    expect(preview.statements).toMatchObject([{ category: 'foreignKeys', name: 'fk', destructive: true }]);
+    subject.outgoing.rules = [{ ...rule, UPDATE_RULE: 'CASCADE' }];
+    await expect(checkSchemaSynchronizationTarget(subject.context, source, before, preview)).rejects.toThrow('目标表外键目录已变化');
+    subject.outgoing.rules = [rule];
+    subject.outgoing.parts = [];
+    await expect(checkSchemaSynchronizationTarget(subject.context, source, before, preview)).rejects.toThrow('源定义与外键目录数量不一致');
+    expect(subject.sent.some(sql => sql.startsWith('ALTER TABLE'))).toBe(false);
   });
   it.each([false, true])('同名外键失败时保留最后一份有效定义（恢复原名时失败 %s）', async failOnRestore => {
     const h = harness(), table = { ...target, database: 'db' };

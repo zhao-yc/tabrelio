@@ -1,8 +1,8 @@
 import type { SchemaCompareBatchPlan, SchemaComparePreview } from '../shared/schemaCompare';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
-import type { SchemaComparisonSnapshot } from './schemaCompare';
+import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot } from './schemaCompare';
 import { structureDocumentOf } from './structureDefinition';
-import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
+import { supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCompareIndexes';
 import { addsSchemaForeignKey, schemaForeignKeyPairForSource, schemaForeignKeyParentForTarget, schemaForeignKeyRelationKey } from './schemaCompareForeignKeys';
 
@@ -27,7 +27,7 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
   for (const [index, { source, target, preview }] of entries.entries()) {
     const additions = preview.statements.filter(addsSchemaForeignKey);
     if (!additions.length) continue;
-    const keys = readTableForeignKeyDefinition(structureDocumentOf(source), source.target.database, source.serverVersion).foreignKeys;
+    const keys = readSchemaCompareForeignKeys(source).foreignKeys;
     for (const { name } of additions) {
       const key = keys.find(item => item.name === name);
       const parentTarget = schemaForeignKeyParentForTarget(source, target, key?.parentTarget);

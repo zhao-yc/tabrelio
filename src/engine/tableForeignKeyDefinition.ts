@@ -17,6 +17,11 @@ export interface ForeignKeyActionProof {
   parentTarget: { database: string; table: string }; onUpdate: ForeignKeyAction; onDelete: ForeignKeyAction;
 }
 
+/** 原定义已识别父表但缺少动作时，可用实际目录补证。其它原片段仍由完整性检查约束。 */
+export function needsForeignKeyActionCatalog(read: TableForeignKeyDefinitionRead): boolean {
+  return !read.complete && read.foreignKeys.some(key => key.name && key.parentTarget && (!key.onUpdate || !key.onDelete));
+}
+
 /** 仅认可可解释的完整 BTREE 父键，严格模式要求完整唯一键。 */
 export function supportsForeignKeyParentIndex(index: ParsedIndex, columns: readonly string[], strict: boolean): boolean {
   if (index.method !== 'BTREE' || index.opaqueReasons.length || !['primary', 'unique', 'ordinary'].includes(index.kind)) return false;

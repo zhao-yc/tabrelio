@@ -1,9 +1,9 @@
 import type { SchemaComparePreview } from '../shared/schemaCompare';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import type { TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
-import type { SchemaComparisonSnapshot } from './schemaCompare';
+import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot } from './schemaCompare';
 import { readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
-import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
+import { supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { schemaGeneratedDependents, schemaGeneratedValueChanges } from './schemaCompareGenerated';
@@ -49,7 +49,7 @@ export async function assertSchemaIndexAndColumnDependencies(context: StructureT
     outgoing = evidence.entries.filter(key => isTarget(key.child) && !removedKeys.has(key.name));
   } else {
     // 增加索引时复核目标表的原有外键子键，避免服务器静默移除外键自动创建的辅助索引。
-    const definition = readTableForeignKeyDefinition(doc, target.target.database, target.serverVersion);
+    const definition = readSchemaCompareForeignKeys(target, doc);
     if (!definition.complete) throw Error('无法核对目标表的出向外键依赖，未发送 ALTER');
     outgoing = definition.foreignKeys.flatMap(key => key.name && !removedKeys.has(key.name) ?
       [{ name: key.name, childColumns: key.childColumnNames }] : []);

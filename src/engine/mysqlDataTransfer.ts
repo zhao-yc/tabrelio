@@ -19,9 +19,8 @@ import { assertStructureDefinitionUnchanged, readStructureDefinition, structureD
 import { readTableAutoIncrementNativeCounter } from './tableAutoIncrementCapabilities';
 import { tableCheckVersionCapabilities } from './tableCheckDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
-import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex, type ForeignKeyActionProof } from './tableForeignKeyDefinition';
-import { proveTableForeignKeyActions } from './tableForeignKeyMetadata';
-import { readOutgoingForeignKeyRows } from './tableForeignKeyRead';
+import { needsForeignKeyActionCatalog, readTableForeignKeyDefinition, supportsForeignKeyParentIndex, type ForeignKeyActionProof } from './tableForeignKeyDefinition';
+import { readProvenOutgoingForeignKeys } from './tableForeignKeyRead';
 import { consumeQueryFrames } from './queryStreamProtocol';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding } from './schemaCompareTableOptions';
@@ -140,12 +139,10 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   const tableChecks = new Set(verified.filter(({ parsed }) => parsed.location === 'table').map(({ parsed }) => parsed.range.start));
   const proof = lockedForeignKeys ? await readTransferForeignKeyActions(context, endpoint.database, name) : undefined;
   let foreign = readTableForeignKeyDefinition(doc, endpoint.database, read.serverVersion, checkRanges, proof);
-  const needsCatalog = lockedForeignKeys ? proof === undefined :
-    !foreign.complete && foreign.foreignKeys.some(key => key.name && key.parentTarget && (!key.onUpdate || !key.onDelete));
+  const needsCatalog = lockedForeignKeys ? proof === undefined : needsForeignKeyActionCatalog(foreign);
   if (needsCatalog) {
     // 缺省动作或父表缺失时复核完整规则和字段目录，再将本次证明与原定义绑定。
-    const { rc, kcu } = await readOutgoingForeignKeyRows(context, read.target, undefined, 'exact');
-    foreign = proveTableForeignKeyActions(doc, read.target, checkRanges, rc, kcu);
+    foreign = await readProvenOutgoingForeignKeys(context, read.target, doc, checkRanges);
     assertStructureDefinitionUnchanged({ ...read, originalMode: read.normalizedMode }, await readStructureDefinition(context, read.target, false));
   }
   const classified = new Set([...tableChecks, ...indexes.indexes.map(item => item.range.start),

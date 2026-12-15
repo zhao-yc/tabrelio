@@ -1,6 +1,6 @@
 import type { ResultSetHeader } from 'mysql2';
 import { isSchemaPrimaryKeyChange, needsSchemaCapacityValueCheck, schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareApplyResult, type SchemaComparePreview, type SchemaCompareResult } from '../shared/schemaCompare';
-import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
+import { readSchemaCompareForeignKeys, readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaCompareAlterOptions, schemaCompareNeedsCheckedCopy, schemaCompareSupportsColumnChange } from './schemaComparePreview';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
 import { usesPortableSchemaDefinitions } from './schemaComparePortable';
@@ -12,7 +12,7 @@ import { assertSchemaCapacityIndexes, assertSchemaColumnValues, schemaCapacityWa
 import { comparisonRowKey } from './schemaCompareNamespace';
 import { assertSchemaIndexAndColumnDependencies } from './schemaCompareIndexes';
 import { assertSchemaColumnDropTriggers, isSchemaColumnDrop } from './schemaCompareColumnDrops';
-import { addsSchemaForeignKey, assertPairedSchemaForeignKeyParents, assertSchemaForeignKeySwaps, readSchemaCompareForeignKeys, schemaForeignKeyFinalSql, schemaForeignKeyLockTables } from './schemaCompareForeignKeys';
+import { addsSchemaForeignKey, assertPairedSchemaForeignKeyParents, assertSchemaForeignKeySwaps, schemaForeignKeyFinalSql, schemaForeignKeyLockTables } from './schemaCompareForeignKeys';
 import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
 import { readTableCommentBudget } from './tableCommentRead';
 import { validateTableComment } from '../shared/tableComment';
@@ -123,8 +123,12 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
   const columnCollation = preview.statements.some(statement => statement.columnCollation);
   const generated = preview.statements.some(statement => statement.generatedColumn) || columnCollation && !!target.generatedColumns?.length;
   const storage = preview.statements.find(isSchemaRowFormat);
-  const current = await readSchemaComparisonTarget(context, target.target, { generated, storage: !!storage });
+  const current = await readSchemaComparisonTarget(context, target.target, {
+    generated, storage: !!storage, requireForeignKeyCatalog: !!target.provenForeignKeys,
+  });
   assertStructureDefinitionUnchanged(target, current);
+  if (target.provenForeignKeys && JSON.stringify(target.provenForeignKeys) !== JSON.stringify(current.provenForeignKeys))
+    throw Error('目标表外键目录已变化，请重新比较；未发送 ALTER');
   if (generated && (!current.generatedColumns || JSON.stringify(current.generatedColumns) !== JSON.stringify(target.generatedColumns)))
     throw Error('目标生成列目录已变化，未发送结构同步');
   if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
@@ -311,7 +315,9 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   }
   try {
     if (keepDataChecks) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
-    const after = await readSchemaComparisonTarget(context, target.target, { generated: verifyGenerated, storage: changesStorage }), report = compareSchemaSnapshots(source, after);
+    const after = await readSchemaComparisonTarget(context, target.target, {
+      generated: verifyGenerated, storage: changesStorage, requireForeignKeyCatalog: !!target.provenForeignKeys,
+    }), report = compareSchemaSnapshots(source, after);
     const removesForeignKey = (statement: SchemaComparePreview['statements'][number]) =>
       statement.category === 'foreignKeys' && statement.destructive && !statement.foreignKeyReplacement;
     const remainingForeignKeys = preview.statements.some(removesForeignKey) ? readSchemaCompareForeignKeys(after) : undefined;

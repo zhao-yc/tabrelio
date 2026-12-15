@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { schemaCompareLimits, type SchemaComparePreview } from '../shared/schemaCompare';
-import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
+import { readSchemaCompareForeignKeys, readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
 import { identifier, qualified } from './sql';
-import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
-import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex, type ParsedForeignKey } from './tableForeignKeyDefinition';
+import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import { supportsForeignKeyParentIndex, type ParsedForeignKey } from './tableForeignKeyDefinition';
 import { usesPortableSchemaDefinitions } from './schemaComparePortable';
 import { parseTableColumnDefinition, tableDefinitionTokens } from './tableColumnDefinition';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
@@ -26,9 +26,6 @@ export function schemaForeignKeyFinalSql(prefix: string, statements: readonly St
   const clauses = statements.flatMap(statement => statement.foreignKeyReplacement ? [statement.foreignKeyReplacement.finalClause] : []);
   if (clauses.length) return prefix + [...clauses, 'ALGORITHM=COPY', 'LOCK=SHARED'].join(',\n  ') + ';';
 }
-
-export const readSchemaCompareForeignKeys = (snapshot: SchemaComparisonSnapshot) =>
-  readTableForeignKeyDefinition(structureDocumentOf(snapshot), snapshot.target.database, snapshot.serverVersion);
 
 export function schemaForeignKeyTableNameKey(snapshot: SchemaComparisonSnapshot, name: string) {
   return snapshot.namespace?.identifierCase ? name.toLowerCase() : name;
@@ -124,7 +121,7 @@ const semantics = (key: ParsedForeignKey, target: SchemaComparisonSnapshot, port
 /** 原名已释放、临时名的真实引用和动作全部一致后，才可发送第二条 ALTER。 */
 export async function assertSchemaForeignKeySwaps(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, statements: readonly Statement[]): Promise<void> {
-  const actual = await readSchemaComparisonTarget(context, target.target);
+  const actual = await readSchemaComparisonTarget(context, target.target, { requireForeignKeyCatalog: !!target.provenForeignKeys });
   const current = readSchemaCompareForeignKeys(actual), expected = readSchemaCompareForeignKeys(source);
   const portableDefinitions = usesPortableSchemaDefinitions(source, target) || !!source.parentPairs?.length;
   const swaps = statements.filter(statement => statement.foreignKeyReplacement);

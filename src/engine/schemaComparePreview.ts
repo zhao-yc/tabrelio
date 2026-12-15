@@ -2,9 +2,8 @@ import { isSchemaPrimaryKeyChange, needsSchemaCapacityValueCheck, schemaCompareD
 import { assertTableStructureExportable, columnRestateAccess } from '../shared/tableColumnPatches';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { structureDocumentOf } from './structureDefinition';
-import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
+import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot } from './schemaCompare';
 import { identifier, qualified, SqlScriptScanner } from './sql';
-import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { compareNamespaceConflicts, comparisonRowKey } from './schemaCompareNamespace';
 import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCompareIndexes';
 import { planTableComment, readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
@@ -53,8 +52,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
   const portableDefinitions = usesPortableSchemaDefinitions(source, target);
   const sourceIndexes = readSchemaCompareIndexes(sourceDoc), targetIndexes = readSchemaCompareIndexes(targetDoc);
-  const sourceKeys = readTableForeignKeyDefinition(sourceDoc, source.target.database, source.serverVersion);
-  const targetKeys = readTableForeignKeyDefinition(targetDoc, target.target.database, target.serverVersion);
+  const sourceKeys = readSchemaCompareForeignKeys(source, sourceDoc);
+  const targetKeys = readSchemaCompareForeignKeys(target, targetDoc);
   const statements: SchemaComparePreview['statements'] = [], blocked: SchemaComparePreview['blocked'] = [];
   const alter = `ALTER TABLE ${qualified(target.target.database, target.target.table)} `;
   const global: string[] = [];

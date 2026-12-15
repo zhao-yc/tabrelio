@@ -2,9 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readIndexStructure, indexReferenceNames, type IndexReferenceNames, type IndexStructureRead } from './tableIndexRead';
 import { readStructureDefinition, structureDocumentOf, structureTaskQuery, assertStructureDefinitionUnchanged, type StructureTaskContext } from './structureDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
-import { crossCheckForeignKeyCatalog, type ForeignKeyCatalogEntry } from './tableForeignKeyMetadata';
+import { crossCheckForeignKeyCatalog, proveTableForeignKeyActions, type ForeignKeyCatalogEntry } from './tableForeignKeyMetadata';
 import { defaultForeignKeyAction, type ForeignKeyPlanSnapshot, type ForeignKeyPlanOptions, type ForeignKeyTableSnapshot, type TrustedForeignKey } from '../shared/tableForeignKeyPatches';
-import type { TableColumnPatchTarget } from '../shared/tableColumnPatches';
+import type { DefinitionRange, TableColumnDefinitionDocument, TableColumnPatchTarget } from '../shared/tableColumnPatches';
 
 type Target = { database: string; table: string };
 type Row = Record<string, unknown>;
@@ -77,6 +77,13 @@ export async function readOutgoingForeignKeyRows(context: StructureTaskContext, 
   const bytes = Buffer.byteLength(JSON.stringify([rc, kcu]));
   if (bytes > 4 * 1024 * 1024) throw new Error('外键逻辑目录超过 4 MiB');
   return { rc, kcu, bytes };
+}
+
+/** 从同一子表的规则和字段目录补证，调用方在读取后复核原定义或继续持有原元数据锁。 */
+export async function readProvenOutgoingForeignKeys(context: StructureTaskContext, target: Target,
+  document: TableColumnDefinitionDocument, verifiedChecks: readonly DefinitionRange[] = []) {
+  const { rc, kcu } = await readOutgoingForeignKeyRows(context, target, undefined, 'exact');
+  return proveTableForeignKeyActions(document, target, verifiedChecks, rc, kcu);
 }
 /** 语义摘要仅将列/索引引用投影回真实名称，避免随机 opaque refs 污染重读比较。 */
 function dependencySemantics(read: IndexStructureRead): unknown {

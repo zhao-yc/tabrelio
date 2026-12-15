@@ -3,11 +3,10 @@ import type { TaskEvent } from '../shared/contracts';
 import type { StructureSyncProgress } from '../shared/structureSyncReceipt';
 import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareInput, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
-import type { SchemaComparisonSnapshot, SchemaEncodingSource } from './schemaCompare';
+import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot, type SchemaEncodingSource } from './schemaCompare';
 import { buildSchemaComparePreview } from './schemaComparePreview';
 import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSynchronizationSql } from './schemaCompareApply';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
-import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
 import { addsSchemaForeignKey, schemaForeignKeyRelationKey, schemaForeignKeyTableNameKey } from './schemaCompareForeignKeys';
 import { schemaCollationChoices, schemaTableOptionsSignature } from './schemaCompareTableOptions';
@@ -67,7 +66,7 @@ export class SchemaCompareTasks {
       const sourceRead = await read(input.source);
       const source = input.parentPairs ? { ...sourceRead, parentPairs: input.parentPairs } : sourceRead;
       this.emit({ taskId: input.taskId, status: 'running', progress: 50, message: '只读比较结构：读取目标表' });
-      const foreignKeyCandidates = readTableForeignKeyDefinition(structureDocumentOf(source), input.source.database, source.serverVersion)
+      const foreignKeyCandidates = readSchemaCompareForeignKeys(source)
         .foreignKeys.flatMap(key => key.name && !key.opaqueReasons.length ? [key.name] : []);
       const target = await read(input.target, foreignKeyCandidates, source); check();
       if (source.parentPairs && (new Set(source.parentPairs.map(pair => schemaForeignKeyTableNameKey(source, pair.source))).size !== source.parentPairs.length ||

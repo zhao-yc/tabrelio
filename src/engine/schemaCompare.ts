@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { schemaCompareLimits, schemaCompareScopeSchema, schemaCompareTargetSchema, type SchemaCompareCatalogueObject, type SchemaCompareTablePair, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { readStructureDefinition, assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureDefinitionRead, type StructureTaskContext } from './structureDefinition';
 import { compareForeignKeyNames, readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
-import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
+import { needsForeignKeyActionCatalog, readTableForeignKeyDefinition, type TableForeignKeyDefinitionRead } from './tableForeignKeyDefinition';
+import { readProvenOutgoingForeignKeys } from './tableForeignKeyRead';
+import type { TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { foreignKeyNamespaceLimits, type ForeignKeyNameAvailability } from './tableForeignKeyNamespaceEvidence';
 import { readVerifiedGeneratedColumns, type VerifiedGeneratedColumn } from './tableGeneratedColumnCatalog';
 import { readSchemaRowStorage, type SchemaRowStorage } from './schemaCompareRowFormat';
@@ -20,6 +22,8 @@ export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   namespace?: { serverIdentity: string; identifierCase: 0 | 1 | 2 };
   /** 只缓存候选名称的判定，完整目录和其它表的名称留在读取会话内。 */
   foreignKeyAvailability?: Record<string, ForeignKeyNameAvailability>;
+  /** 仅在实际规则和有序列目录均与原定义一致时保留，以供预览和执行回读共用。 */
+  provenForeignKeys?: TableForeignKeyDefinitionRead;
   generatedColumns?: VerifiedGeneratedColumn[];
   rowStorage?: SchemaRowStorage;
   /** 只缓存本次结构比较所需源字符集的目标排序规则。 */
@@ -28,6 +32,11 @@ export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   triggers?: SchemaCompareTriggerCatalogue;
 }
 export type SchemaEncodingSource = Pick<SchemaComparisonSnapshot, 'context' | 'serverVersion' | 'tableEncoding' | 'encodings'>;
+
+export function readSchemaCompareForeignKeys(snapshot: SchemaComparisonSnapshot, document?: TableColumnDefinitionDocument): TableForeignKeyDefinitionRead {
+  return snapshot.provenForeignKeys ?? readTableForeignKeyDefinition(document ?? structureDocumentOf(snapshot),
+    snapshot.target.database, snapshot.serverVersion);
+}
 
 /** 包含视图及其它引擎对象占用的名称。空库与账号不可见的库分别处理。 */
 export async function readSchemaCompareCatalogue(context: StructureTaskContext, input: unknown): Promise<SchemaCompareCatalogueObject[]> {
@@ -61,8 +70,9 @@ export async function readSchemaForeignKeyAvailability(context: StructureTaskCon
 
 /** 调用方必须提供私有结构短会话；所有 SET 仅规范该短会话，不能借用查询标签会话。 */
 export async function readSchemaComparisonTarget(context: StructureTaskContext, input: SchemaCompareTarget,
-  { foreignKeyCandidates = [], generated = false, storage = false, triggers = false, encodingSource }:
-    { foreignKeyCandidates?: readonly string[]; generated?: boolean; storage?: boolean; triggers?: boolean; encodingSource?: SchemaEncodingSource } = {}): Promise<SchemaComparisonSnapshot> {
+  { foreignKeyCandidates = [], generated = false, storage = false, triggers = false, requireForeignKeyCatalog = false, encodingSource }:
+    { foreignKeyCandidates?: readonly string[]; generated?: boolean; storage?: boolean; triggers?: boolean; requireForeignKeyCatalog?: boolean;
+      encodingSource?: SchemaEncodingSource } = {}): Promise<SchemaComparisonSnapshot> {
   const target = schemaCompareTargetSchema.parse(input);
   context.checkCancelled();
   if (!['mysql', 'mariadb'].includes(context.managed.status.dialect)) throw new Error('首阶段结构比较仅支持 MySQL 和 MariaDB');
@@ -79,6 +89,16 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
   }
   const read = await readStructureDefinition(context, target, true), document = structureDocumentOf(read);
   if (document.items.length > schemaCompareLimits.objects) throw new Error('结构对象数量超过比较上限');
+  const syntaxKeys = readTableForeignKeyDefinition(document, target.database, read.serverVersion);
+  let provenForeignKeys: TableForeignKeyDefinitionRead | undefined;
+  if (requireForeignKeyCatalog || needsForeignKeyActionCatalog(syntaxKeys)) {
+    try { provenForeignKeys = await readProvenOutgoingForeignKeys(context, target, document); }
+    catch (reason) {
+      // 只读比较仍可显示未证实的差异。执行前后须重新取得此前依赖的目录证据。
+      context.checkCancelled();
+      if (requireForeignKeyCatalog || context.managed.broken || context.managed.signal?.aborted) throw reason;
+    }
+  }
   const rowStorage = storage ? await readSchemaRowStorage(context, target) : undefined;
   let generatedColumns: VerifiedGeneratedColumn[] | undefined;
   if (generated) {
@@ -131,13 +151,14 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
   if (!facts || ![0, 1, 2, '0', '1', '2'].includes(facts.identifierCase as number | string) || Number(facts.connectionId) !== context.managed.connection.threadId || typeof facts.hostname !== 'string' || !facts.hostname || !Number.isSafeInteger(Number(facts.port)) || Number(facts.port) < 1 || Number(facts.port) > 65535 || !Number.isSafeInteger(Number(facts.serverId)) || Number(facts.serverId) < 0 || read.context.dialect === 'mysql' && (typeof facts.uuid !== 'string' || !facts.uuid)) throw new Error('无法确认结构比较的服务器与命名空间身份');
   const serverIdentity = createHash('sha256').update(JSON.stringify(read.context.dialect === 'mysql' ? { dialect: 'mysql', uuid: facts.uuid } : { dialect: 'mariadb', hostname: facts.hostname, port: Number(facts.port), serverId: Number(facts.serverId) })).digest('hex');
   const existingKeys = foreignKeyCandidates.length
-    ? new Set(readTableForeignKeyDefinition(document, target.database, read.serverVersion).foreignKeys.map(key => key.name))
+    ? new Set((provenForeignKeys ?? syntaxKeys).foreignKeys.map(key => key.name))
     : undefined;
   const foreignKeyAvailability = existingKeys
     ? await readSchemaForeignKeyAvailability(context, target.database, foreignKeyCandidates.filter(name => !existingKeys.has(name)))
     : undefined;
   context.checkCancelled();
   return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 }, foreignKeyAvailability, generatedColumns,
+    ...(provenForeignKeys ? { provenForeignKeys } : {}),
     ...(rowStorage ? { rowStorage } : {}), ...(defaultCollations ? { defaultCollations } : {}),
     ...(columnCollations ? { columnCollations } : {}), ...(triggerCatalogue ? { triggers: triggerCatalogue } : {}) };
 }

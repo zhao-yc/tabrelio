@@ -4,8 +4,7 @@ import { hasUnprovenBinaryDefault, type TableDefinitionContext } from '../shared
 import { structureDocumentOf, type StructureColumnEncoding } from './structureDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
-import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
-import type { SchemaComparisonSnapshot } from './schemaCompare';
+import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot } from './schemaCompare';
 import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
 import { stringLiteral } from './sql';
 import { assertTableCheckExpression, readTableCheckDefinition } from './tableCheckDefinition';
@@ -33,7 +32,7 @@ function project(snapshot: SchemaComparisonSnapshot, portableDefinitions = false
   destination?: SchemaComparisonSnapshot, compareForeignKeySemantics = portableDefinitions): Projection {
   const document = structureDocumentOf(snapshot), context = document.context;
   if (document.table !== snapshot.target.table || document.database !== undefined && document.database !== snapshot.target.database) throw new Error('比较快照目标与原定义不一致');
-  const indexes = readSchemaCompareIndexes(document), foreignKeys = readTableForeignKeyDefinition(document, snapshot.target.database, snapshot.serverVersion);
+  const indexes = readSchemaCompareIndexes(document), foreignKeys = readSchemaCompareForeignKeys(snapshot, document);
   const encoding = new Map(snapshot.encodings.map(value => [value.name, value]));
   const items: Projection['items'] = { columns: [], indexes: [], foreignKeys: [], checks: [], unclassified: [], tableOptions: [] };
   const comment = readTableCommentTail(document.tail.raw, context);
