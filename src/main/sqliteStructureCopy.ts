@@ -8,42 +8,47 @@ import { quoteSqliteIdentifier, type SqliteTableBrowseControl } from './sqliteTa
 import { prepareSqliteCopyGroup, verifySqliteTableCopy } from './sqliteTableCopy';
 import { assertSqliteCreateFile } from './sqliteTableCreate';
 import { prepareSqliteTransferViews, verifySqliteTransferView } from './sqliteTableTransferViews';
+import { readSqliteSchemaRows } from './sqliteSchemaExport';
 
 export interface SqliteStructureCopyRequest { draft: SqliteStructureCopy; profile: SqliteConnectionProfile; }
 export interface SqliteStructureCopySnapshot extends SqliteStructureCopyRequest {
   identity: SqliteFileIdentity;
+  rebuildWriter: boolean;
   plan: Awaited<ReturnType<typeof prepareStructureCopyPlan>>;
 }
 interface StructureObject { type: 'table' | 'view' | 'index' | 'trigger'; name: string; table: string; sql: string | null; }
 const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
-/** 新表和索引先就位，再补建视图，最后安装可能引用视图的触发器。 */
-async function prepareStructureCopyPlan(driver: SqliteDriverSession, draft: SqliteStructureCopy, control: SqliteTableBrowseControl) {
-  const plan = await prepareSqliteCopyGroup(driver, draft, control, true);
-  if (!('views' in draft)) return { ...plan, views: [] };
+/** 先建表、索引并复制数据，再补建视图和安装触发器，避免初次复制触发业务逻辑。 */
+async function prepareStructureCopyPlan(driver: SqliteDriverSession, draft: SqliteStructureCopy, control: SqliteTableBrowseControl, rebuildWriter: boolean) {
+  // 重建写入连接会关闭外键动作，所有新表的外键由最终回读检查。
+  const plan = await prepareSqliteCopyGroup(driver, draft, control, { deferParents: true, foreignKeysDisabled: rebuildWriter });
+  const { compiled } = plan;
+  const triggers = compiled.storedSql.filter(item => item.type === 'trigger');
+  const firstView = compiled.sql.length - triggers.length;
+  if (!('views' in draft)) return { ...plan, firstView, triggers, views: [] };
   const { views, sourceKey } = await prepareSqliteTransferViews(driver, draft, control);
-  const { firstInsert, compiled } = plan;
-  const sql = [...compiled.sql.slice(0, firstInsert), ...views.map(view => view.sql), ...compiled.sql.slice(firstInsert)];
+  const sql = [...compiled.sql.slice(0, firstView), ...views.map(view => view.sql), ...compiled.sql.slice(firstView)];
   if (sql.length > sqliteTableCopyBatchStatements) throw Error('SQLite 补建定义超过批次预览预算');
-  return { ...plan, views, compiled: { ...compiled, sql }, sourceKey: JSON.stringify([plan.sourceKey, sourceKey]) };
+  return { ...plan, firstView, triggers, views, compiled: { ...compiled, sql }, sourceKey: JSON.stringify([plan.sourceKey, sourceKey]) };
 }
 
-export function sqliteStructureCopyFacts(copy?: SqliteStructureCopySnapshot): Pick<SqliteColumnsFact, 'createdTables' | 'createdViews' | 'createdStatements'> {
+export function sqliteStructureCopyFacts(copy?: SqliteStructureCopySnapshot): Pick<SqliteColumnsFact, 'createdTables' | 'createdViews' | 'createdStatements' | 'copyCreatedTableData'> {
   return copy ? { ...sqliteStructureCopyObjects(copy.draft), createdStatements: copy.plan.compiled.sql.length } : {};
 }
 
 /** 每条新视图和触发器只获准执行预览中已核对的创建动作。 */
 export function sqliteStructureCopyGuard(copy: SqliteStructureCopySnapshot, index: number): SqliteCreateGuard | undefined {
-  const { views, firstInsert, compiled } = copy.plan;
-  const view = views[index - firstInsert];
+  const { views, firstView, triggers } = copy.plan;
+  const view = views[index - firstView];
   if (view) return { kind: 'view', name: view.name, allowedRelations: [] };
-  const object = compiled.storedSql[index < firstInsert ? index : index - views.length];
-  if (object?.type === 'trigger') return { kind: 'trigger', name: object.name, allowedRelations: [object.table] };
+  const trigger = triggers[index - firstView - views.length];
+  if (trigger) return { kind: 'trigger', name: trigger.name, allowedRelations: [trigger.table] };
 }
 
 /** 在原目标快照内核对名称和只读来源。联合修改可能在写事务中补齐原来缺失的父键。 */
 export async function prepareSqliteStructureCopy(driver: SqliteDriverSession, request: SqliteStructureCopyRequest,
-  objects: readonly StructureObject[], control: SqliteTableBrowseControl): Promise<SqliteStructureCopySnapshot> {
+  objects: readonly StructureObject[], control: SqliteTableBrowseControl, rebuildWriter = false): Promise<SqliteStructureCopySnapshot> {
   const identity = driver.copySourceIdentity;
   if (!identity || request.draft.sourceConnectionId !== request.profile.id) throw Error('SQLite补建缺少已确认的只读来源');
   const occupied = new Set(objects.filter(object => object.type === 'table' || object.type === 'view').map(object => fold(object.name)));
@@ -51,24 +56,25 @@ export async function prepareSqliteStructureCopy(driver: SqliteDriverSession, re
     throw Error('SQLite待补建的目标表或视图名已被占用，请重新读取目录');
   const attachment = { profile: structuredClone(request.profile), identity };
   await assertSqliteCreateFile(attachment, control);
-  const draft = structuredClone(request.draft), plan = await prepareStructureCopyPlan(driver, draft, control);
-  return { ...attachment, draft, plan };
+  const draft = structuredClone(request.draft), plan = await prepareStructureCopyPlan(driver, draft, control, rebuildWriter);
+  return { ...attachment, draft, plan, rebuildWriter };
 }
 
-/** 写锁下重读来源定义及身份，并与一次性预览比较，不读取或复制来源记录。 */
+/** 写锁下重读来源定义、身份及已预览的筛选行数，使用同一来源快照复制。 */
 export async function recheckSqliteStructureCopy(driver: SqliteDriverSession, copy: SqliteStructureCopySnapshot, control: SqliteTableBrowseControl) {
   if (JSON.stringify(driver.copySourceIdentity) !== JSON.stringify(copy.identity)) throw Error('SQLite补建来源文件身份已变化');
   await assertSqliteCreateFile(copy, control);
-  const current = await prepareStructureCopyPlan(driver, copy.draft, control);
+  if (copy.rebuildWriter !== driver.isRebuildWriter) throw Error('SQLite补建写入连接与预览不符');
+  const current = await prepareStructureCopyPlan(driver, copy.draft, control, copy.rebuildWriter);
   if (current.sourceKey !== copy.plan.sourceKey || JSON.stringify(current.compiled) !== JSON.stringify(copy.plan.compiled))
-    throw Error('SQLite补建的来源目录已变化，请重新预览');
+    throw Error('SQLite补建的来源目录或筛选行数已变化，请重新预览');
 }
 
-export class SqliteStructureViewVerificationError extends Error {}
+export class SqliteStructureCopyVerificationError extends Error {}
 
-/** 新表须保持为空，视图须通过原生编译。目录后验只忽略已核实的新对象与自动索引。 */
+/** 核对新表的行数、写入回执和外键。目录后验只忽略已核实的新对象与自动索引。 */
 export async function verifySqliteStructureCreatedObjects<T extends StructureObject>(driver: SqliteDriverSession,
-  copy: SqliteStructureCopySnapshot, objects: readonly T[], control: SqliteTableBrowseControl): Promise<T[]> {
+  copy: SqliteStructureCopySnapshot, objects: readonly T[], changes: ReadonlyMap<number, string>, control: SqliteTableBrowseControl): Promise<T[]> {
   const tables = copy.plan.tables.map(({ draft }) => draft);
   const names = new Set(tables.map(table => table.name));
   const created = objects.filter(object => names.has(object.table));
@@ -82,18 +88,22 @@ export async function verifySqliteStructureCreatedObjects<T extends StructureObj
   }
   if ([...remaining.values()].some(object => object.type !== 'index' || object.sql !== null || !object.name.startsWith('sqlite_autoindex_')))
     throw Error('SQLite补建出现未预览的目录对象');
-  for (const table of tables) {
-    await verifySqliteTableCopy(driver, table, undefined, control);
-    const explained = await driver.execute('EXPLAIN INSERT INTO main.' + quoteSqliteIdentifier(table.name) + ' DEFAULT VALUES', { parameters: [], maxRows: 1 });
+  for (const { draft, insertAt, predicate } of copy.plan.tables) {
+    await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control, predicate);
+    const table = quoteSqliteIdentifier(draft.name);
+    const explained = await driver.execute('EXPLAIN INSERT INTO main.' + table + ' DEFAULT VALUES', { parameters: [], maxRows: 1 });
     control.check();
     if (explained.statements.length !== 1 || explained.transaction !== true) throw Error('SQLite补建表外键编译未确认');
+    if (insertAt !== undefined && (await readSqliteSchemaRows(driver,
+      "SELECT 1 FROM pragma_foreign_key_check(?, 'main') LIMIT 1", [draft.name], 1, control)).length)
+      throw new SqliteStructureCopyVerificationError(`SQLite 补建表「${draft.name}」的记录违反外键约束。`);
   }
   const views = new Set(copy.plan.views.map(view => view.name));
   for (const view of copy.plan.views) {
     try { await verifySqliteTransferView(driver, view, control); }
     catch {
       control.check();
-      throw new SqliteStructureViewVerificationError(`SQLite 视图「${view.name}」的依赖、定义或输出列核对失败。`);
+      throw new SqliteStructureCopyVerificationError(`SQLite 视图「${view.name}」的依赖、定义或输出列核对失败。`);
     }
   }
   return objects.filter(object => !names.has(object.table) && (object.type !== 'view' || !views.has(object.name)));

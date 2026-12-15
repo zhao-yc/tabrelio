@@ -15,7 +15,7 @@ interface Ports {
 interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteColumnsTarget; expires: number; revoked: boolean; attachment?: Source; cancelled?(): boolean; }
 interface Catalogue extends Source { id: string; }
 interface Preview extends Source {
-  id: string; catalogueIds: string[]; tables?: string[]; createdTables?: string[]; createdViews?: string[]; createdStatements?: number; indexes?: SqliteColumnsFact['indexes']; triggers?: SqliteColumnsFact['triggers'];
+  id: string; catalogueIds: string[]; tables?: string[]; createdTables?: string[]; createdViews?: string[]; createdStatements?: number; copyCreatedTableData?: true; indexes?: SqliteColumnsFact['indexes']; triggers?: SqliteColumnsFact['triggers'];
   requiredAcknowledgements?: SqliteColumnsPreviewOutput['requiredAcknowledgements']; statements: number; confirmation: string;
 }
 interface Operation { owner: ColumnsInvocation; catalogues?: Catalogue[]; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
@@ -162,6 +162,7 @@ export class SqliteColumnsMain {
       const existingSql = output.createdStatements ? [...output.sql.slice(0, beforeCreate), ...output.sql.slice(beforeCreate + output.createdStatements)] : output.sql;
       if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || JSON.stringify(output.tables) !== JSON.stringify(plan.tables) ||
         JSON.stringify(output.createdTables) !== JSON.stringify(created?.createdTables) ||
+        output.copyCreatedTableData !== created?.copyCreatedTableData ||
         JSON.stringify(output.createdViews) !== JSON.stringify(created?.createdViews) || digest(existingSql) !== digest(plan.sql) ||
         output.added !== plan.added || output.removed !== plan.removed || output.renamed !== plan.renamed || output.nullabilityChanged !== plan.nullabilityChanged || JSON.stringify(output.indexes) !== JSON.stringify(plan.indexes) ||
         JSON.stringify(output.triggers) !== JSON.stringify(plan.triggers) || JSON.stringify(output.requiredAcknowledgements) !== JSON.stringify(plan.requiredAcknowledgements) ||
@@ -185,6 +186,7 @@ export class SqliteColumnsMain {
       JSON.stringify(fact.tables) !== JSON.stringify(source.tables) || JSON.stringify(fact.indexes) !== JSON.stringify(source.indexes) ||
       JSON.stringify(fact.createdTables) !== JSON.stringify(source.createdTables) ||
       JSON.stringify(fact.createdViews) !== JSON.stringify(source.createdViews) || fact.createdStatements !== source.createdStatements ||
+      fact.copyCreatedTableData !== source.copyCreatedTableData ||
       JSON.stringify(fact.triggers) !== JSON.stringify(source.triggers) || fact.requestedStatements !== source.statements) throw Error('SQLite字段回执不属于原操作');
     if (current.sqliteColumns) assertSqliteColumnsFactTransition(current.sqliteColumns, fact);
     const next: TaskRecord = { ...current, sqliteColumns: fact, message: sqliteColumnsFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
@@ -197,7 +199,8 @@ export class SqliteColumnsMain {
     const operation = this.operation(owner, input.taskId, () => this.valid(source, true)), operationId = randomUUID(); this.previews.delete(source.id); let result: SqliteColumnsOutcome | undefined;
     try {
       this.start(input.taskId, 'sqlite.columns.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.tables ? { tables: source.tables } : {}), ...(source.indexes ? { indexes: source.indexes } : {}),
-        ...(source.createdStatements ? { createdTables: source.createdTables, createdViews: source.createdViews, createdStatements: source.createdStatements } : {}),
+        ...(source.createdStatements ? { createdTables: source.createdTables, createdViews: source.createdViews,
+          createdStatements: source.createdStatements, copyCreatedTableData: source.copyCreatedTableData } : {}),
         ...(source.triggers ? { triggers: source.triggers } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
       if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error('请核对预览中的准确确认文字；原字段预览已消费，DDL尚未发送');
       assertSqliteColumnsAcknowledgements(source.requiredAcknowledgements, input.acknowledgements);

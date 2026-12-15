@@ -2030,7 +2030,7 @@ test('SQLite 从结构比较补建缺表并复制数据，按表配对核对依�
   }
 });
 
-test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建均原子提交', async ({}, info) => {
+test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和重建均原子提交', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '联合结构来源.sqlite');
@@ -2038,14 +2038,24 @@ test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建
   const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
   try {
     source.exec(`CREATE TABLE orders(id INTEGER PRIMARY KEY, memo TEXT DEFAULT '同步');
+      INSERT INTO orders(id) VALUES(7);
       CREATE VIEW order_summary AS SELECT id, memo FROM orders;
+      CREATE TABLE order_notes(id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), payload BLOB);
+      INSERT INTO order_notes VALUES(9007199254740993,7,X'00FF'),(9,7,NULL);
+      CREATE TABLE order_note_log(id INTEGER);
+      CREATE TRIGGER order_note_added AFTER INSERT ON order_notes BEGIN
+        INSERT INTO order_note_log VALUES(new.id);
+      END;
       CREATE TABLE totals(id INTEGER PRIMARY KEY, amount INTEGER DEFAULT 12);
-      CREATE TABLE labels(id INTEGER PRIMARY KEY, label TEXT);
+      INSERT INTO totals(id) VALUES(1);
+      CREATE TABLE labels(id INTEGER PRIMARY KEY REFERENCES totals(id), label TEXT);
+      INSERT INTO labels VALUES(1,'来自源表');
       CREATE VIEW total_summary AS SELECT t.amount, l.label FROM totals t JOIN labels l ON t.id=l.id;
       CREATE TABLE skew(value TEXT);
       CREATE VIEW wrong_shape AS SELECT * FROM skew;`);
     target.exec(`CREATE TABLE orders_target(id INTEGER PRIMARY KEY);
       INSERT INTO orders_target VALUES(7);
+      CREATE TABLE order_note_log(id INTEGER);
       CREATE TABLE totals(id INTEGER PRIMARY KEY, amount INTEGER DEFAULT 6);
       INSERT INTO totals VALUES(1,5);
       CREATE VIEW stable_total AS SELECT amount FROM totals;
@@ -2064,8 +2074,8 @@ test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建
     const pair = (name: string) => dialog.getByRole('button', { name: batch.pair(name), exact: true });
     const table = (name: string) => dialog.getByRole('checkbox', { name: batch.select(name), exact: true });
     const view = (name: string) => dialog.getByRole('checkbox', { name: batch.selectView(name), exact: true });
-    const preview = dialog.getByRole('button', { name: batch.previewMixedObjects, exact: true });
-    const apply = dialog.getByRole('button', { name: batch.applyMixedObjects, exact: true });
+    const preview = dialog.getByRole('button', { name: batch.previewMixedData, exact: true });
+    const apply = dialog.getByRole('button', { name: batch.applyMixedData, exact: true });
     const confirmation = dialog.getByLabel(batch.mixedConfirmation, { exact: true });
     const sql = dialog.locator('pre');
     const status = dialog.getByRole('status');
@@ -2084,12 +2094,18 @@ test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建
     await dialog.getByLabel(batch.targetChoice, { exact: true }).selectOption('orders_target');
     await table('orders').check();
     await chooseColumn('orders', 'memo');
+    await table('order_notes').check();
+    await dialog.getByRole('checkbox', { name: batch.includeMissingTriggers, exact: true }).check();
     await dialog.getByText(batch.missingViews, { exact: true }).click();
     await view('order_summary').check();
     await view('wrong_shape').check();
     const original = inspect();
     await preview.click();
     await expect(sql).toContainText('FROM "orders_target" AS "orders"');
+    await expect(sql).toContainText('INSERT OR ABORT INTO main."order_notes"');
+    const nativeSql = await sql.innerText();
+    expect(nativeSql.indexOf('INSERT OR ABORT INTO main."order_notes"')).toBeLessThan(nativeSql.indexOf('CREATE VIEW main."order_summary"'));
+    expect(nativeSql.indexOf('CREATE VIEW main."order_summary"')).toBeLessThan(nativeSql.indexOf('CREATE TRIGGER "order_note_added"'));
     expect(inspect()).toEqual(original);
     await commit();
     await expect(status.filter({ hasText: 'wrong_shape' })).toContainText('已确认整批回滚');
@@ -2103,11 +2119,13 @@ test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建
     await expect(status.filter({ hasText: 'SQLite结构同步事务已确认提交。' })).toBeVisible();
     const columnFact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.columns.apply')?.sqliteColumns);
-    expect(columnFact).toMatchObject({ createdViews: ['order_summary'], createdStatements: 1, completedStatements: 2, commitAcknowledged: true });
+    expect(columnFact).toMatchObject({ createdTables: ['order_notes'], createdViews: ['order_summary'], copyCreatedTableData: true,
+      createdStatements: 5, completedStatements: 6, commitAcknowledged: true });
     expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.columns.apply')?.structureSyncReceipt)).toMatchObject({
       outcome: 'verified', tables: [
         { table: 'orders_target', stage: 'verified', source: { table: 'orders' } },
+        { table: 'order_notes', stage: 'verified', create: true },
         { table: 'order_summary', stage: 'verified', kind: 'view', create: true },
       ],
     });
@@ -2124,12 +2142,26 @@ test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建
     const beforeRebuild = inspect();
     await preview.click();
     await expect(sql).toContainText('CREATE TABLE main."labels"');
+    await expect(sql).toContainText('INSERT OR ABORT INTO main."labels"');
     await expect(sql).toContainText('CREATE VIEW main."total_summary"');
     await commit();
     await expect(status.filter({ hasText: 'wrong_shape' })).toContainText('已确认整批回滚');
     expect(inspect()).toEqual(beforeRebuild);
 
     await view('wrong_shape').uncheck();
+    const moveTotal = (id: number) => {
+      const db = new DatabaseSync(targetPath);
+      try { db.prepare('UPDATE totals SET id=?').run(id); }
+      finally { db.close(); }
+    };
+    moveTotal(8);
+    const invalidParent = inspect();
+    await preview.click();
+    await commit();
+    await expect(status.filter({ hasText: '补建表「labels」的记录违反外键约束' })).toContainText(rebuild.rolledBack);
+    expect(inspect()).toEqual(invalidParent);
+    moveTotal(1);
+
     await preview.click();
     await expect(dialog.getByText(batch.createViewName('total_summary'), { exact: true })).toBeVisible();
     await commit();
@@ -2137,14 +2169,18 @@ test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建
     const rebuildFact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.tableRebuild.apply')?.sqliteTableRebuild);
     expect(rebuildFact).toMatchObject({ createdTables: ['labels'], createdViews: ['total_summary'],
-      createdStatements: 2, verifiedRows: '1', commitAcknowledged: true });
+      createdStatements: 3, copyCreatedTableData: true, verifiedRows: '1', commitAcknowledged: true });
     const saved = new DatabaseSync(targetPath);
     try {
       expect(saved.prepare('SELECT * FROM order_summary').all()).toEqual([{ id: 7, memo: '同步' }]);
       expect(saved.prepare('SELECT * FROM stable_total').all()).toEqual([{ amount: 5 }]);
-      expect(saved.prepare('SELECT * FROM labels').all()).toEqual([]);
-      saved.exec("INSERT INTO labels VALUES(1,'保留'); INSERT INTO totals(id) VALUES(2)");
-      expect(saved.prepare('SELECT * FROM total_summary').all()).toEqual([{ amount: 5, label: '保留' }]);
+      expect(saved.prepare('SELECT * FROM total_summary').all()).toEqual([{ amount: 5, label: '来自源表' }]);
+      expect(saved.prepare('SELECT CAST(id AS TEXT) AS id, typeof(payload) AS kind, hex(payload) AS bytes FROM order_notes ORDER BY id').all())
+        .toEqual([{ id: '9', kind: 'null', bytes: '' }, { id: '9007199254740993', kind: 'blob', bytes: '00FF' }]);
+      expect(saved.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(saved.prepare('SELECT * FROM order_note_log').all()).toEqual([]);
+      saved.exec('INSERT INTO order_notes VALUES(12,7,NULL); INSERT INTO totals(id) VALUES(2)');
+      expect(saved.prepare('SELECT * FROM order_note_log').all()).toEqual([{ id: 12 }]);
       expect(saved.prepare('SELECT amount FROM totals WHERE id=2').get()?.amount).toBe(12);
     } finally { saved.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);

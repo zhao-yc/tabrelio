@@ -13,13 +13,16 @@ function database(run: (db: DatabaseSync) => void): void { const db = new Databa
 function inspection(): SqliteColumnsInspectOutput { return { catalogueId: 'catalogue', target, columns: [{ cid: 0, name: 'id', declaredType: 'INTEGER', notNull: false, defaultSql: null, primaryKey: 1, hidden: 0 }, { cid: 1, name: 'note', declaredType: 'TEXT', notNull: true, defaultSql: "'原文'", primaryKey: 0, hidden: 0 }, { cid: 2, name: 'generated', declaredType: 'TEXT', notNull: false, defaultSql: null, primaryKey: 0, hidden: 3 }], tableSql: 'CREATE TABLE subject(id INTEGER PRIMARY KEY,note TEXT NOT NULL)', relatedObjects: [{ type: 'table', name: target.table, table: target.table, sql: 'CREATE TABLE subject(id,note)' }, { type: 'index', name: 'sqlite_autoindex_subject_1', table: target.table, sql: null }, { type: 'view', name: '依赖视图', table: '依赖视图', sql: 'CREATE VIEW v AS SELECT note FROM subject' }], strict: false, withoutRowid: false, capabilities: { alterNullability: false }, readOnly: false, expiresAt: '2030-01-01T00:00:00Z' }; }
 
 describe('SQLite普通表原生字段管理合同', () => {
-  it('联合补建可搭配仅索引的已有表动作，只接受结构及不同目标名', () => {
+  it('联合补建可搭配仅索引的已有表动作，只向跨文件补建的新表复制数据', () => {
     const create = { sourceConnectionId: 'source', source: 'child', name: 'new_child', mode: 'structure' };
     const indexActions = [{ kind: 'drop' as const, name: 'old_index' }];
     const input = { catalogueId: 'catalogue', taskId: 'preview', actions: [], indexActions };
     expect(validateCommand('sqlite.columns.preview', { ...input, create })).toEqual({ ...input, create });
     expect(() => validateCommand('sqlite.columns.preview', input)).toThrow();
-    expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, mode: 'data' } })).toThrow();
+    const copy = { ...input, create: { ...create, mode: 'data' } };
+    expect(validateCommand('sqlite.columns.preview', copy)).toEqual(copy);
+    expect(() => validateCommand('sqlite.columns.preview', { ...copy, create: { ...copy.create, mode: 'append' } })).toThrow();
+    expect(() => validateCommand('sqlite.columns.preview', { ...copy, create: { ...copy.create, sourceConnectionId: undefined } })).toThrow();
     expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, filePath: '/foreign.sqlite' } })).toThrow();
     const selected = [{ target, actions: [], indexActions }];
     expect(buildSqliteColumnsGroupPlan(selected, undefined, ['new_child']).sql).toEqual(['DROP INDEX main."old_index"']);
@@ -31,6 +34,7 @@ describe('SQLite普通表原生字段管理合同', () => {
     const create = { sourceConnectionId: 'source', mode: 'structure', tables: [], views };
     const input = { catalogueId: 'catalogue', taskId: 'preview', actions: [{ kind: 'add', column: column() }], create };
     expect(validateCommand('sqlite.columns.preview', input)).toEqual(input);
+    expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, mode: 'data' } })).toThrow();
     expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, includeTriggers: true } })).toThrow();
     expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, tables: [{ source: 'child', name: 'NEW_SUMMARY' }] } })).toThrow();
     const overLimit = Array.from({ length: 16 }, (_, index) => ({ source: `view_${index}`, name: `view_${index}` }));
@@ -39,6 +43,7 @@ describe('SQLite普通表原生字段管理合同', () => {
       confirmation: 'main', expiresAt: '2030-01-01T00:00:00Z', createdViews: ['new_summary'], createdStatements: 1,
       sql: ['ALTER TABLE subject ADD COLUMN memo TEXT', 'CREATE VIEW new_summary AS SELECT memo FROM subject'] };
     expect(sqliteColumnsPreviewOutputSchema.parse(plan)).toEqual(plan);
+    expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...plan, copyCreatedTableData: true }).success).toBe(false);
     expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...plan, createdViews: [target.table] }).success).toBe(false);
     expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...plan, confirmation: 'main.' + target.table }).success).toBe(false);
   });

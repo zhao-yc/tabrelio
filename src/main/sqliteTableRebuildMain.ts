@@ -15,7 +15,8 @@ interface Ports {
 }
 interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableRebuildTarget; expires: number; revoked: boolean; attachment?: Source; cancelled?(): boolean; }
 interface Catalogue extends Source { id: string; inspection: SqliteTableRebuildInspectOutput; bytes: number; }
-interface Preview extends Source, Pick<SqliteTableRebuildPreviewOutput, 'tables' | 'triggers' | 'requiredAcknowledgements' | 'createdTables' | 'createdViews' | 'createdStatements' | 'removedColumns'> {
+interface Preview extends Source, Pick<SqliteTableRebuildPreviewOutput, 'tables' | 'triggers' | 'requiredAcknowledgements' |
+  'createdTables' | 'createdViews' | 'createdStatements' | 'copyCreatedTableData' | 'removedColumns'> {
   id: string; catalogueIds: string[]; statements: number; confirmation: string;
 }
 interface Operation { owner: ColumnsInvocation; catalogues?: Catalogue[]; cancelled: boolean; cancellation: { value: boolean }; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
@@ -166,12 +167,12 @@ export class SqliteTableRebuildMain {
       const received = await this.ports.request('sqlite.tableRebuild.preview', { ...input, rebuildNames, ...(additionalNames.length ? { additionalNames } : {}), assertCurrent: operation.check }), id = (received as { previewId?: unknown } | undefined)?.previewId;
       if (typeof id === 'string' && id.length > 0 && id.length <= 200) receivedId = id;
       const output = sqliteTableRebuildPreviewOutputSchema.parse(received); operation.check();
-      const { catalogueId, previewId, target, expiresAt, createdTables, createdViews, createdStatements, sql, ...actualPlan } = output;
+      const { catalogueId, previewId, target, expiresAt, createdTables, createdViews, createdStatements, copyCreatedTableData, sql, ...actualPlan } = output;
       const expires = Date.parse(expiresAt), startCreate = plan.sql.length - (triggerPlan?.stored.length ?? 0);
       const existingSql = createdStatements ? [...sql.slice(0, startCreate), ...sql.slice(startCreate + createdStatements)] : sql;
       const planDigest = (value: object) => digest(Object.entries(value).sort(([left], [right]) => left.localeCompare(right)));
       if (catalogueId !== source.id || !sameTarget(target, source.target) || digest(createdTables ?? []) !== digest(created?.createdTables ?? []) ||
-        digest(createdViews ?? []) !== digest(created?.createdViews ?? []) ||
+        digest(createdViews ?? []) !== digest(created?.createdViews ?? []) || copyCreatedTableData !== created?.copyCreatedTableData ||
         planDigest({ ...actualPlan, sql: existingSql }) !== planDigest(plan) ||
         !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 ||
         this.previews.has(previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
@@ -193,7 +194,8 @@ export class SqliteTableRebuildMain {
       fact.requestedStatements !== source.statements || digest(fact.tables ?? []) !== digest(source.tables ?? []) ||
       digest(fact.triggers ?? []) !== digest(source.triggers ?? []) || digest(fact.createdTables ?? []) !== digest(source.createdTables ?? []) ||
       digest(fact.createdViews ?? []) !== digest(source.createdViews ?? []) ||
-      fact.createdStatements !== source.createdStatements || fact.removedColumns !== source.removedColumns) throw Error('SQLite表重建回执不属于原操作');
+      fact.createdStatements !== source.createdStatements || fact.copyCreatedTableData !== source.copyCreatedTableData ||
+      fact.removedColumns !== source.removedColumns) throw Error('SQLite表重建回执不属于原操作');
     if (current.sqliteTableRebuild) assertSqliteTableRebuildFactTransition(current.sqliteTableRebuild, fact);
     const next: TaskRecord = { ...current, sqliteTableRebuild: fact, message: sqliteTableRebuildFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
     this.ports.replace(next); if (current.sqliteTableRebuild?.phase !== 'writing' || fact.phase !== 'writing') this.ports.save(next);
@@ -206,7 +208,9 @@ export class SqliteTableRebuildMain {
     try {
       this.start(input.taskId, 'sqlite.tableRebuild.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.tables ? { tables: source.tables } : {}), ...(source.triggers ? { triggers: source.triggers } : {}),
         ...(source.removedColumns ? { removedColumns: source.removedColumns } : {}),
-        ...(source.createdStatements ? { createdTables: source.createdTables, createdViews: source.createdViews, createdStatements: source.createdStatements } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, sourceRows: '0', copiedRows: '0', verifiedRows: '0', commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
+        ...(source.createdStatements ? { createdTables: source.createdTables, createdViews: source.createdViews,
+          createdStatements: source.createdStatements, copyCreatedTableData: source.copyCreatedTableData } : {}),
+        phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, sourceRows: '0', copiedRows: '0', verifiedRows: '0', commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
       if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly);
       if (input.confirmation !== source.confirmation) throw Error('请输入预览中的准确确认文字，原重建预览已消费，DDL尚未发送');
       if (source.requiredAcknowledgements) {

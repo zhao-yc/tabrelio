@@ -11,7 +11,7 @@ import type { SqliteIndexesAction } from '../shared/sqliteIndexes';
 import { assertSqliteStructureTriggerOwners, sqliteSynchronizedTriggerDefinition, type SqliteTriggerSyncAction } from '../shared/sqliteObjects';
 import { assertSqliteCreateFile, assertSqliteCreateNamesAvailable } from './sqliteTableCreate';
 import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, sqliteStructureCopyFacts, sqliteStructureCopyGuard,
-  SqliteStructureViewVerificationError, verifySqliteStructureCreatedObjects,
+  SqliteStructureCopyVerificationError, verifySqliteStructureCreatedObjects,
   type SqliteStructureCopySnapshot as CopySnapshot } from './sqliteStructureCopy';
 import { verifySqliteCopyParents } from './sqliteTableCopyParents';
 import { expectedSqliteColumnRenameForeignKeys } from './sqliteColumnRenameFacts';
@@ -243,12 +243,14 @@ export function sqliteColumnsNotSent(claim: SqliteColumnsClaim, input: SqliteCol
   return { operationId: input.operationId, target: { ...fact.target }, outcome: 'not-sent', fact, definitionVerified: false, message: text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
 }
 
-/** 全部原DDL在一个独立写事务内，FK前后及完整目录后验成功才发送唯一COMMIT。 */
+/** 在一个写事务中修改结构并补建对象，核对复制行数、目录和外键后才发送 COMMIT。 */
 export async function applySqliteColumns(driver: SqliteDriverSession, claim: SqliteColumnsClaim, input: SqliteColumnsApplyRequest, control: SqliteColumnsControl): Promise<SqliteColumnsOutcome> {
   const snapshot = claim.catalogue, { tables, indexes, triggers, storedTriggers = [] } = claim.compiled, copy = claim.copy;
   const sql = structureSql(claim.compiled, copy), created = sqliteStructureCopyFacts(copy);
   const allCreatedTriggers = [...(copy?.plan.compiled.storedSql.filter(item => item.type === 'trigger') ?? []), ...storedTriggers];
   const startCreate = claim.compiled.sql.length - storedTriggers.length;
+  const copyChanges = new Map<number, string>();
+  const copyInserts = new Set(copy?.plan.tables.map(table => table.insertAt));
   let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false, rollbackMessage: string = text.rolledBack;
   const fact = (phase: SqliteColumnsFact['phase']): SqliteColumnsFact => ({ operationId: input.operationId, target: { ...snapshot.target }, ...(tables ? { tables: [...tables] } : {}),
     ...created,
@@ -275,12 +277,15 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
         if (copy.draft.parentTables) await verifySqliteCopyParents(driver, copy.plan.tables.map(({ draft }) => draft.source), copy.draft.parentTables, control);
       }
       const trigger = allCreatedTriggers[index - (sql.length - allCreatedTriggers.length)];
+      const copyIndex = index - startCreate;
       const createGuard = trigger ? { kind: 'trigger' as const, name: trigger.name, allowedRelations: [trigger.table] }
-        : copy && sqliteStructureCopyGuard(copy, index - startCreate);
+        : copy && sqliteStructureCopyGuard(copy, copyIndex);
       try {
-        const result = await driver.execute(statement, { parameters: [], ...(createGuard ? { createGuard } : {}) });
+        const result = await driver.execute(statement, { parameters: copy?.plan.compiled.parameters[copyIndex] ?? [],
+          ...(createGuard ? { createGuard } : {}) });
         if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== 0) throw Error('SQLite原结构DDL缺少完整回执');
         completedStatements++;
+        if (copyInserts.has(copyIndex)) copyChanges.set(copyIndex, result.statements[0].changes);
       } catch (reason) {
         if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated) completedStatements++;
         control.check();
@@ -291,7 +296,7 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     }
     const after = await readFileFacts(driver, control);
     const createdNames = new Set(created.createdTables);
-    let existingObjects = copy ? await verifySqliteStructureCreatedObjects(driver, copy, after.objects, control) : after.objects;
+    let existingObjects = copy ? await verifySqliteStructureCreatedObjects(driver, copy, after.objects, copyChanges, control) : after.objects;
     // 第一个 AUTOINCREMENT 表由 SQLite 原生创建标准序列表；已有序列表仍参与目录核对。
     if (copy && !before.objects.some(object => object.type === 'table' && object.name === 'sqlite_sequence'))
       existingObjects = existingObjects.filter(object => object.type !== 'table' || object.name !== 'sqlite_sequence' ||
@@ -345,7 +350,7 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     if (sent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 原COMMIT ACK不能被末回包/通知失败抹去。 */ } }
     else if (reason instanceof ColumnForeignKeyFailure) rollbackMessage = 'SQLite字段修改未通过外键保护，原整批事务已确认回滚。';
     else if (reason instanceof ColumnTriggerSyncFailure) rollbackMessage = text.triggerRollback;
-    else if (reason instanceof SqliteStructureViewVerificationError) rollbackMessage = reason.message + text.rolledBack;
+    else if (reason instanceof SqliteStructureCopyVerificationError) rollbackMessage = reason.message + text.rolledBack;
     else if (claim.confirmDrop && (reason instanceof ColumnDropDependencyFailure || reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_1'))
       rollbackMessage = '删除字段会使视图输出或依赖对象无法保持，原整批事务已确认回滚。';
     else if (reason instanceof SqliteDriverError && /^SQLITE_NATIVE_\d+$/.test(reason.code) && Number(reason.code.slice('SQLITE_NATIVE_'.length)) % 256 === 19)

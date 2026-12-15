@@ -107,12 +107,12 @@ async function prepareSqliteCopyTriggers(driver: SqliteDriverSession, tables: re
 
 /** 先建表和索引，再传递原生行，最后安装触发器，避免历史数据触发目标端业务逻辑。 */
 export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input: SqliteTableCopyDraft | SqliteCopyBatch,
-  control: SqliteTableBrowseControl, deferParents = false) {
+  control: SqliteTableBrowseControl, options: { deferParents?: boolean; foreignKeysDisabled?: boolean } = {}) {
   const batch = 'tables' in input;
   const drafts: SqliteCopyDraft[] = batch ? input.tables.map(pair => ({ ...pair, sourceConnectionId: input.sourceConnectionId, mode: pair.mode ?? input.mode })) : [input];
   const bindings = batch || input.parentTables ? new Map(drafts.map(({ source, name }) => [fold(source), name])) : undefined;
   for (const pair of input.parentTables ?? []) bindings!.set(fold(pair.source), pair.target);
-  const deferForeignKeys = batch && drafts.some(draft => draft.mode === 'data');
+  const deferForeignKeys = !options.foreignKeysDisabled && batch && drafts.some(draft => draft.mode === 'data');
   const sql: string[] = deferForeignKeys ? ['PRAGMA defer_foreign_keys = ON'] : [];
   const storedSql: ({ type: 'table' | 'index'; name: string; sql: string; table?: string })[] = [];
   const inserts: string[] = [], fingerprints: [SqliteCopyDraft['mode'], string][] = [];
@@ -139,7 +139,7 @@ export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input:
     if (insertAt !== undefined && predicate?.parameters.length) parameters[insertAt] = predicate.parameters;
     return { draft: drafts[index], predicate, sourceRows, insertAt };
   });
-  const parents = input.parentTables && !deferParents ? await verifySqliteCopyParents(driver, drafts.map(draft => draft.source), input.parentTables, control) : [];
+  const parents = input.parentTables && !options.deferParents ? await verifySqliteCopyParents(driver, drafts.map(draft => draft.source), input.parentTables, control) : [];
   return { compiled: { sql, storedSql: definitions, parameters }, sourceKey: createHash('sha256').update(JSON.stringify([fingerprints, parents, triggers])).digest('hex'),
     parents, tables, firstInsert, deferForeignKeys };
 }

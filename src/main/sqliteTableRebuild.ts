@@ -9,7 +9,7 @@ import { assertSqliteObjectPlanAcknowledgements, sqliteSynchronizedTriggerDefini
 import { verifySqliteStructureIndexes } from './sqliteIndexes';
 import { assertSqliteCreateFile, assertSqliteCreateNamesAvailable } from './sqliteTableCreate';
 import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, sqliteStructureCopyFacts, sqliteStructureCopyGuard,
-  SqliteStructureViewVerificationError, verifySqliteStructureCreatedObjects,
+  SqliteStructureCopyVerificationError, verifySqliteStructureCreatedObjects,
   type SqliteStructureCopyRequest, type SqliteStructureCopySnapshot } from './sqliteStructureCopy';
 import { readSqliteTransferParent, verifySqliteCopyParents } from './sqliteTableCopyParents';
 import { sqliteColumnsConfirmation, sqliteStructureCopyNames } from '../shared/sqliteColumns';
@@ -195,7 +195,7 @@ export async function verifySqliteTableRebuild(driver: SqliteDriverSession, inpu
       await assertFile(snapshot, control);
     }
     if (indexes) await verifySqliteStructureIndexes(driver, indexes, control);
-    return creation && await prepareSqliteStructureCopy(driver, creation, snapshots[0].facts.objects, control);
+    return creation && await prepareSqliteStructureCopy(driver, creation, snapshots[0].facts.objects, control, true);
   });
 }
 
@@ -599,6 +599,7 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
   const changedIndexTables = new Set([...keyTables, ...plans.filter(plan => plan.compiled?.changedCollations).map(plan => fold(plan.catalogue.target.table))]);
   let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false;
   let sourceRows = '0', copiedRows = '0', verifiedRows = '0', diagnostic = '';
+  const copyChanges = new Map<number, string>();
   const fact = (phase: SqliteTableRebuildFact['phase']): SqliteTableRebuildFact => ({ operationId: input.operationId, ...scope, phase, completedStatements, sourceRows, copiedRows, verifiedRows, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
   const record = (phase: SqliteTableRebuildFact['phase']) => { const value: unknown = input.recordRebuildFact(fact(phase)); if (value && typeof (value as { then?: unknown }).then === 'function') throw Error('SQLite重建事实必须同步持久化'); };
   const check = () => { input.assertCurrent(); control.check(); };
@@ -608,6 +609,7 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
       const result = await driver.execute(sql, options);
       if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== 0) throw Error('SQLite重建固定语句缺少真实完整回执');
       completedStatements++;
+      return result.statements[0].changes;
     } catch (reason) {
       if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated) completedStatements++;
       throw reason;
@@ -741,10 +743,12 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
     if (indexPlan) await verifyRebuildIndexes(driver, indexPlan, original, changedIndexTables, finalControl);
     if (copy) {
       const { compiled, tables } = copy.plan;
+      const insertAt = new Set(tables.map(table => table.insertAt));
       await assertSqliteCreateNamesAvailable(driver, compiled, finalControl, copy.plan.views);
       for (const [index, sql] of compiled.sql.entries()) {
         const createGuard = sqliteStructureCopyGuard(copy, index);
-        await execute(sql, { parameters: [], ...(createGuard ? { createGuard } : {}) });
+        const changes = await execute(sql, { parameters: compiled.parameters[index] ?? [], ...(createGuard ? { createGuard } : {}) });
+        if (insertAt.has(index)) copyChanges.set(index, changes);
         record('writing');
       }
       // 重建writer临时关闭FK动作。显式核对新表、已有表与自引用中每个实际父键。
@@ -761,7 +765,7 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
       const final = await readFacts(driver, claim.catalogue.target.table, finalControl, true);
       let existingObjects = final.objects;
       if (copy) {
-        existingObjects = await verifySqliteStructureCreatedObjects(driver, copy, final.objects, finalControl);
+        existingObjects = await verifySqliteStructureCreatedObjects(driver, copy, final.objects, copyChanges, finalControl);
         await assertSqliteCreateFile(copy, finalControl);
       }
       if (originalViews && originalViews !== await sqliteViewShapeKey(driver, existingObjects, finalControl))
@@ -784,7 +788,7 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
     verified = true; await assertFile(claim.catalogue, control); record('commit-pending'); check(); control.beginCommit(); sent = true; await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {
     if (reason instanceof RebuildTriggerVerificationError || reason instanceof RebuildColumnDropError || reason instanceof RebuildColumnRenameError ||
-      reason instanceof SqliteStructureViewVerificationError) diagnostic = reason.message;
+      reason instanceof SqliteStructureCopyVerificationError) diagnostic = reason.message;
     if (reason instanceof ForeignKeyVerificationError && (claim.indexPlan || claim.columnDrops || copy || changedIndexTables.size || plans.some(plan => plan.foreignKeyEdits))) diagnostic = reason.message;
     if (sent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 真实COMMIT statementEnd不能因末回包丢失被抹去。 */ } }
   }

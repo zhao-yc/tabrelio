@@ -906,15 +906,17 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
 
   /** 每种同步取得一次性事务预览，取消或切换会释放整批能力。 */
   async function run(kind: 'directory' | 'swap' | 'compare' | 'dependencies' | 'preview' | 'preview-data' | 'preview-indexes' |
-    'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-triggers' | 'apply') {
+    'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-mixed-data' | 'preview-triggers' | 'apply') {
+    const mixed = kind === 'preview-mixed' || kind === 'preview-mixed-data';
+    const withData = kind === 'preview-data' || kind === 'preview-mixed-data';
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
       kind === 'swap' && swapBlocked ||
       kind === 'compare' && !comparable.length || kind === 'dependencies' && !canFindDependencies || kind === 'preview' && !canCreate ||
-      kind === 'preview-data' && !canCopyMissingData ||
+      withData && !canCopyMissingData ||
       kind === 'preview-indexes' && (!indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly) ||
       kind === 'preview-columns' && !canPreviewColumns ||
       kind === 'preview-combined' && !canPreviewCombined ||
-      kind === 'preview-mixed' && !canPreviewMixed ||
+      mixed && !canPreviewMixed ||
       kind === 'preview-triggers' && !canPreviewTriggers ||
       kind === 'apply' && (!reviewed || reviewed !== ownedPreview.current || !acknowledged || confirmation !== reviewed.data.confirmation)) return;
     const job: Job = { scope, cancelled: false };
@@ -1010,7 +1012,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           if (selection.removed) setReceipt(text.removedSelections(selection.removed));
           setMeasured({ revision, scope, counts });
         }
-      } else if (kind === 'preview' || kind === 'preview-data' || kind === 'preview-mixed') {
+      } else if (kind === 'preview' || kind === 'preview-data' || mixed) {
         clearPlan();
         const tables = missing.map(row => ({ source: row.source, name: row.createName }));
         // 只提交本批实际依赖的已有表配对。执行器在独立快照中重新核对这些引用。
@@ -1030,19 +1032,17 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           }
         }
         if (parents.size > sqliteTableCopyParentLimit) throw Error(text.maximumParents(sqliteTableCopyParentLimit));
-        const base = { sourceConnectionId: source, mode: 'structure' as const,
+        const base = { sourceConnectionId: source, mode: withData ? 'data' as const : 'structure' as const,
           ...(tables.length && includeMissingTriggers ? { includeTriggers: true as const } : {}),
           ...(parents.size ? { parentTables: [...parents.values()] } : {}) };
         const copy = views.length ? { ...base, tables, views }
           : tables.length === 1 ? { ...base, ...tables[0] } : { ...base, tables };
-        if (kind === 'preview-mixed') {
+        if (mixed) {
           const groups = selectedChanges.filter(group => hasColumnSelection(group) || group.indexes.length || group.triggers.length);
           if (needsRebuild) await publish({ createdPairs: tables, ...await previewSelectedRebuild(groups, nextTask, copy, parentTables) });
           else await publish({ kind: 'columns', createdPairs: tables, ...await previewCombinedStructure(groups, nextTask, copy, parentTables) });
         } else {
-          const withData = kind === 'preview-data';
-          const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(),
-            copy: withData ? { ...copy, mode: 'data' } : copy });
+          const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(), copy });
           await publish({ kind: 'create', data: output, pairs: tables, ...(withData ? { withData: true } : {}) });
         }
       } else if (kind === 'preview-indexes') {
@@ -1195,9 +1195,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const createdViews = reviewed?.kind === 'create' ? reviewed.data.views :
     reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.createdViews : undefined;
   const copyingMissingData = reviewed?.kind === 'create' && reviewed.withData;
+  const copyingMixedData = (reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild') && reviewed.data.copyCreatedTableData;
   const reviewText = (reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild') && reviewed.createdPairs
-    ? { confirmation: text.mixedConfirmation, apply: createdViews ? text.applyMixedObjects : text.applyMixed,
-      hint: createdViews ? text.mixedObjectsTarget : text.mixedTarget } :
+    ? { confirmation: text.mixedConfirmation, apply: copyingMixedData ? text.applyMixedData : createdViews ? text.applyMixedObjects : text.applyMixed,
+      hint: copyingMixedData ? text.mixedDataTarget : createdViews ? text.mixedObjectsTarget : text.mixedTarget } :
     combinedTriggers ? { confirmation: text.structureConfirmation, apply: text.applyStructure, hint: text.structureTarget } :
     combined ? { confirmation: text.combinedConfirmation, apply: text.applyCombined, hint: text.combinedTarget } : {
     create: copyingMissingData ? { confirmation: text.copyConfirmation, apply: text.applyData, hint: text.copyMissingHint } :
@@ -1259,6 +1260,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           onClick={() => void run('preview-data')}>{text.previewData}</button>}
         {(missing.length > 0 || views.length > 0) && <button disabled={locked || !canPreviewMixed} onClick={() => void run('preview-mixed')}>
           {views.length ? text.previewMixedObjects : text.previewMixed}</button>}
+        {missing.length > 0 && kinds > 0 && <button disabled={locked || !canPreviewMixed} onClick={() => void run('preview-mixed-data')}>
+          {text.previewMixedData}</button>}
         <button disabled={locked || !indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-indexes')}>{text.previewIndexes}</button>
         <button disabled={locked || !canPreviewColumns} onClick={() => void run('preview-columns')}>{text.previewColumns}</button>
         <button disabled={locked || !canPreviewCombined} onClick={() => void run('preview-combined')}>{triggerCount > 0 ? text.previewStructure : text.previewCombined}</button>
