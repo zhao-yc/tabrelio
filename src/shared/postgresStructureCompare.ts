@@ -23,9 +23,17 @@ const distinct = ({ source, target }: z.infer<typeof pair>) => source.connection
   source.database !== target.database || source.table !== target.table;
 const distinctMessage = '请选择不同的 PostgreSQL 结构比较目标';
 export const postgresStructureSelectionLimit = 128;
+const postgresStructureColumnPairSchema = z.object({ source: postgresNewIdentifier,
+  target: z.string().min(1).max(512).refine(value => !value.includes('\0')) }).strict().refine(pair => pair.source !== pair.target);
+const columnPairs = z.array(postgresStructureColumnPairSchema).min(1).max(postgresStructureSelectionLimit).refine(pairs =>
+  new Set(pairs.map(pair => pair.source)).size === pairs.length && new Set(pairs.map(pair => pair.target)).size === pairs.length,
+'结构同步含重复的异名字段配对');
+export type PostgresStructureColumnPair = z.infer<typeof postgresStructureColumnPairSchema>;
+export const postgresStructureColumnDifferenceId = (name: string) => JSON.stringify(['column', name]);
 const selection = {
   comparison: z.string().regex(/^[a-f0-9]{64}$/),
   selected: z.array(z.string().min(1).max(1200)).min(1).max(postgresStructureSelectionLimit).refine(items => new Set(items).size === items.length),
+  columnPairs: columnPairs.optional(),
 };
 export const postgresStructureCompareSchema = pair.extend({
   createTablePairs: z.array(tablePair.refine(validCreationPair)).min(1).max(postgresStructureBatchCreateLimit).refine(distinctTables).optional(),
@@ -110,6 +118,7 @@ export interface PostgresStructureComparison {
   stamp: string;
   differences: PostgresStructureDifference[];
   partitionPolicyScope?: true;
+  canRenameColumns?: true;
 }
 export interface PostgresStructureGenerationEdit {
   name: string;
@@ -135,6 +144,9 @@ export interface PostgresStructureBatchPreview {
 }
 
 export const postgresStructureCompareZh = {
+  renameColumns: '配对异名字段', renameSourceColumn: '来源独有字段', renameTargetColumn: '目标已有字段',
+  addColumnPair: '添加字段配对', removeColumnPair: (name: string) => `移除字段配对 ${name}`,
+  renameDescription: '将目标字段改为来源名称，保留目标数据及字段属性。改名后重新比较，核对剩余字段差异。',
   title: 'PostgreSQL 结构比较与同步', source: '来源', target: '目标',
   direction: '同步方向为来源到目标。比较字段、约束、索引、触发器、策略和分区。',
   partitionPolicyScope: '行级策略按访问时指定的表生效。直接读写子分区时，使用该分区自己的行级安全设置。',

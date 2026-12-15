@@ -39,6 +39,11 @@ type ColumnState = {
   defaultExpression: string | null; generation: Column['generation']; generationExpression: string | null;
 };
 
+/** 同步和字段编辑共用原位重命名语句，由调用方核对表身份和新旧列。 */
+export function postgresRenameColumnSql(table: string, from: string, name: string): string {
+  return 'ALTER TABLE ONLY ' + table + ' RENAME COLUMN ' + postgresIdentifier(from) + ' TO ' + postgresIdentifier(name);
+}
+
 /** 将白名单类型转成目录 format_type 返回的拼写，用于校验事务中的实际结果。 */
 function catalogType(type: string) {
   if (type.startsWith('varchar')) return type.replace('varchar', 'character varying');
@@ -100,7 +105,7 @@ export function postgresColumnPlan(source: PostgresStructureResult, input: Postg
     const identifier = postgresIdentifier(change.from);
     if (change.kind === 'rename') {
       if (columns.has(change.name)) throw Error('字段名称已存在：' + change.name);
-      statements.push(alter + ' RENAME COLUMN ' + identifier + ' TO ' + postgresIdentifier(change.name));
+      statements.push(postgresRenameColumnSql(table, change.from, change.name));
       columns.delete(change.from);
       columns.set(change.name, column);
       column.result.name = change.name;

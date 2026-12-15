@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { postgresStructureCompareZh as text, postgresStructureSelectionLimit, type PostgresStructureCompareInput,
+import { postgresStructureColumnDifferenceId, postgresStructureCompareZh as text, postgresStructureSelectionLimit,
+  type PostgresStructureColumnPair, type PostgresStructureCompareInput,
   type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
+import { postgresNewIdentifier } from '../../shared/postgresCreateTable';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresStructureBatchZh as batchText } from '../locales/postgresStructureBatch.zh-CN';
 import { postgresViewCompareZh as viewText } from '../locales/postgresViewCompare.zh-CN';
@@ -40,14 +42,16 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   onBatch?(sides: Sides): void;
   onViews?(sides: Sides): void;
   onUncertain?(): void;
-  onStage?(comparison: string, selected: string[], copyPartitions?: string[]): void;
-  staged?: { comparison: string; selected: string[]; copyPartitions?: string[] };
+  onStage?(comparison: string, selected: string[], copyPartitions?: string[], columnPairs?: PostgresStructureColumnPair[]): void;
+  staged?: { comparison: string; selected: string[]; copyPartitions?: string[]; columnPairs?: PostgresStructureColumnPair[] };
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
   const [source, setSource] = useState<Endpoint>(sides?.source ?? initial), [target, setTarget] = useState<Endpoint>(sides?.target ?? initial);
   const [report, setReport] = useState<PostgresStructureComparison>();
   const [selected, setSelected] = useState<string[]>([]);
   const [copyPartitions, setCopyPartitions] = useState<string[]>([]);
+  const [columnPairs, setColumnPairs] = useState<PostgresStructureColumnPair[]>([]);
+  const [renameSource, setRenameSource] = useState(''), [renameTarget, setRenameTarget] = useState('');
   const [preview, setPreview] = useState<PostgresStructureSyncPreview>();
   const [confirmation, setConfirmation] = useState('');
   const [running, setRunning] = useState<'read' | 'preview' | 'apply'>();
@@ -58,13 +62,27 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
   const ready = !!source.table && !!target.table;
   const disabled = busy || unknown;
+  const renaming = columnPairs.length > 0;
+  const chosen = renaming ? columnPairs.map(pair => postgresStructureColumnDifferenceId(pair.source)) : selected;
+  const partitionCopies = renaming ? [] : copyPartitions;
+  const unmatched = report?.canRenameColumns ? report.differences.filter(row => row.category === 'column') : [];
+  const renameSources = unmatched.filter(row => row.source !== undefined && row.target === undefined &&
+    postgresNewIdentifier.safeParse(row.name).success && !columnPairs.some(pair => pair.source === row.name));
+  const renameTargets = unmatched.filter(row => row.target !== undefined && row.source === undefined &&
+    !columnPairs.some(pair => pair.target === row.name));
+  const sourceColumn = renameSources.find(row => row.name === renameSource)?.name ?? renameSources[0]?.name ?? '';
+  const targetColumn = renameTargets.find(row => row.name === renameTarget)?.name ?? renameTargets[0]?.name ?? '';
 
   function clearPreview() {
     setPreview(undefined); setConfirmation(''); setMessage(''); setError('');
   }
   function changeEndpoint(set: (value: Endpoint) => void, value: Endpoint) {
     if (active.current || unknown) return;
-    set(value); setReport(undefined); setSelected([]); setCopyPartitions([]); clearPreview();
+    set(value); setReport(undefined); setSelected([]); setCopyPartitions([]); setColumnPairs([]); clearPreview();
+  }
+  function changeColumnPairs(next: PostgresStructureColumnPair[]) {
+    if (active.current || unknown) return;
+    clearPreview(); setColumnPairs(next); setRenameSource(''); setRenameTarget('');
   }
   function pick(id: string, enabled: boolean) {
     if (active.current || unknown || (enabled && selected.length >= postgresStructureSelectionLimit)) return;
@@ -78,27 +96,28 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     setCopyPartitions(current => enabled ? [...new Set([...current, id])] : current.filter(key => key !== id));
   }
   async function run(operation: 'read' | 'preview' | 'apply') {
-    if (active.current || unknown || !ready || (operation !== 'read' && (!report || !selected.length || copyPartitions.length > 0)) ||
+    if (active.current || unknown || !ready || (operation !== 'read' && (!report || !chosen.length || partitionCopies.length > 0)) ||
         (operation === 'apply' && (!preview || preview.confirmation !== confirmation))) return;
     const taskId = uid();
     active.current = taskId;
     setRunning(operation); clearPreview();
     const pair = { source, target, taskId, tablePairs: sides?.tablePairs };
-    const input = { ...pair, comparison: report?.stamp ?? '', selected };
+    const input = { ...pair, comparison: report?.stamp ?? '', selected: chosen, ...(renaming ? { columnPairs } : {}) };
     try {
       if (operation === 'read') {
-        setReport(undefined); setSelected([]); setCopyPartitions([]);
+        setReport(undefined); setSelected([]); setCopyPartitions([]); setColumnPairs([]);
         const result = await invoke('postgres.structureCompare.read', { ...pair, ...(sides?.createTablePairs ? { createTablePairs: sides.createTablePairs } : {}) });
         setReport(result);
         if (staged?.comparison === result.stamp) {
-          setSelected(staged.selected);
+          setSelected(staged.columnPairs?.length ? [] : staged.selected);
           setCopyPartitions(staged.copyPartitions ?? []);
+          setColumnPairs(staged.columnPairs ?? []);
         }
       } else if (operation === 'preview') setPreview(await invoke('postgres.structureCompare.preview', input));
       else {
         const outcome = await invoke('postgres.structureCompare.apply', { ...input, token: preview!.token, confirmation });
         if (outcome.outcome === 'committed') {
-          setMessage(outcome.message); setReport(undefined); setSelected([]);
+          setMessage(outcome.message); setReport(undefined); setSelected([]); setColumnPairs([]);
           onRefresh(target.connectionId);
         } else {
           setUnknown(outcome.outcome === 'unknown'); setError(outcome.message);
@@ -136,7 +155,24 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
           change={value => changeEndpoint(setTarget, value)}/>
       </div>}
       {report && <StructureCompareReportExport key={report.stamp} disabled={disabled} capture={() => capturePostgresStructureReport(source, target, connections, report)}/>}
-      {report && <PostgresTableStructureDifferences key={'differences-' + report.stamp} differences={report.differences} selected={selected} disabled={disabled} pick={pick}
+      {(renaming || renameSources.length > 0 && renameTargets.length > 0) && <fieldset disabled={disabled}>
+        <legend>{text.renameColumns}</legend>
+        <p>{text.renameDescription}</p>
+        {!!columnPairs.length && <ul>{columnPairs.map(pair => <li key={pair.source}>{pair.target} → {pair.source}{' '}
+          <button type="button" aria-label={text.removeColumnPair(pair.source)}
+            onClick={() => changeColumnPairs(columnPairs.filter(item => item !== pair))}>{batchText.removePlan}</button></li>)}</ul>}
+        {!!renameSources.length && !!renameTargets.length && <div className="form-grid">
+          <Field label={text.renameSourceColumn}><select aria-label={text.renameSourceColumn} value={sourceColumn} onChange={event => setRenameSource(event.target.value)}>
+            {renameSources.map(row => <option key={row.name} value={row.name}>{row.name}</option>)}
+          </select></Field>
+          <Field label={text.renameTargetColumn}><select aria-label={text.renameTargetColumn} value={targetColumn} onChange={event => setRenameTarget(event.target.value)}>
+            {renameTargets.map(row => <option key={row.name} value={row.name}>{row.name}</option>)}
+          </select></Field>
+          <button type="button" disabled={columnPairs.length >= postgresStructureSelectionLimit}
+            onClick={() => changeColumnPairs([...columnPairs, { source: sourceColumn, target: targetColumn }])}>{text.addColumnPair}</button>
+        </div>}
+      </fieldset>}
+      {report && !renaming && <PostgresTableStructureDifferences key={'differences-' + report.stamp} differences={report.differences} selected={selected} disabled={disabled} pick={pick}
         partitionPolicyScope={report.partitionPolicyScope}
         partitionCopies={onStage && { selected: copyPartitions, pick: pickPartitionCopy }}/>}
       {preview && <fieldset>
@@ -165,9 +201,9 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
       {onViews && <button disabled={disabled} onClick={() => onViews({ source, target })}>{viewText.open}</button>}
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !ready} onClick={() => void run('read')}>{text.run}</button>
-      <button disabled={disabled || !report || !selected.length || copyPartitions.length > 0} onClick={() => void run('preview')}>{text.preview}</button>
-      {onStage && <button disabled={disabled || !report || !selected.length} onClick={() => {
-        if (!active.current && report) onStage(report.stamp, selected, copyPartitions.length ? copyPartitions : undefined);
+      <button disabled={disabled || !report || !chosen.length || partitionCopies.length > 0} onClick={() => void run('preview')}>{text.preview}</button>
+      {onStage && <button disabled={disabled || !report || !chosen.length} onClick={() => {
+        if (!active.current && report) onStage(report.stamp, chosen, partitionCopies.length ? partitionCopies : undefined, renaming ? columnPairs : undefined);
       }}>{batchText.stage}</button>}
       <button className="primary" disabled={disabled || !preview || confirmation !== preview.confirmation} onClick={() => void run('apply')}>{text.apply}</button>
     </footer>

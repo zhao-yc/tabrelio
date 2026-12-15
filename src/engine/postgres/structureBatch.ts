@@ -24,7 +24,8 @@ const small = { rows: 2, bytes: 8192 };
 const reference = ({ facts }: Snapshots['left']) => ({ schema: facts.output.schema, name: facts.output.name });
 
 /** 候选键来自两端目录。保留未选目标键，只加入用户明确选中的来源键。 */
-async function projectedKeys(source: PostgresConnection, target: PostgresConnection, snapshot: Snapshots, selected: readonly string[]) {
+async function projectedKeys(source: PostgresConnection, target: PostgresConnection, snapshot: Snapshots, selected: readonly string[],
+  columnPairs: PostgresStructureBatchPreviewInput['tables'][number]['columnPairs']) {
   const { left, right } = snapshot;
   const [before, origin] = await Promise.all([
     readPostgresForeignTarget(target, reference(right)), readPostgresForeignTarget(source, reference(left), true),
@@ -40,7 +41,9 @@ async function projectedKeys(source: PostgresConnection, target: PostgresConnect
       return active.has(selection) === copied ? [key.columns.map(column => column.name)] : [];
     });
   };
-  return { oid: right.facts.oid, keys: [...keys(right, before, false), ...keys(left, origin, true)] };
+  const names = new Map(columnPairs?.map(({ target, source }) => [target, source]));
+  return { oid: right.facts.oid, keys: [...keys(right, before, false).map(fields => fields.map(name => names.get(name) ?? name)),
+    ...keys(left, origin, true)] };
 }
 
 /** 所有目标表共用一个写事务，先持有整批锁并复核目录，再跨表按 DDL 阶段排序。 */
@@ -91,11 +94,11 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const bindings = new Map([...existingBindings, ...pairedPartitions.pending]);
   const allPairs = Array.from(bindings, ([source, target]) => ({ source, target }));
   if (tables.some(table => bindings.get(table.source) !== table.target)) throw Error('所选表与多表清单配对不一致');
-  const snapshots = new Map<string, { snapshot: Snapshots; selected: string[] }>();
+  const snapshots = new Map<string, { snapshot: Snapshots; selected: string[]; columnPairs: PostgresStructureBatchPreviewInput['tables'][number]['columnPairs'] }>();
   for (const table of tables) {
     const snapshot = await readPostgresStructureSnapshots(source, target, table.source, table.target, check, bindings, { pending: pairedPartitions.pending });
     if (snapshot.report.stamp !== table.comparison) throw Error(postgresStructureCompareZh.stale + '：' + table.target);
-    snapshots.set(table.target, { snapshot, selected: table.selected });
+    snapshots.set(table.target, { snapshot, selected: table.selected, columnPairs: table.columnPairs });
   }
   // 按目标 OID 追踪父表变更。各派生字段和触发器由所属父级计划负责回读。
   const selectedByOid = new Map(Array.from(snapshots.values(), ({ snapshot, selected }) => {
@@ -220,7 +223,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
       if (newSource && newSource.name !== sourceName) throw Error('待建目标名称与未配对的外键父表冲突 ' + name);
       const cached = projected.get(name);
       if (cached) return cached;
-      const keys = entry ? await projectedKeys(source, target, entry.snapshot, entry.selected) : await newKeys(newSource!);
+      const keys = entry ? await projectedKeys(source, target, entry.snapshot, entry.selected, entry.columnPairs) : await newKeys(newSource!);
       projected.set(name, keys);
       return keys;
     },
@@ -272,7 +275,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const attachedIndexes = new Map([...selectedByOid.keys()].map(oid => [oid, new Set<string>()]));
   for (const [name, item] of snapshots) {
     const oid = item.snapshot.right.facts.oid;
-    const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents, additions.get(name),
+    const plan = await preparePostgresStructureSync(source, target, { ...item.snapshot, columnPairs: item.columnPairs }, item.selected, check, parents, additions.get(name),
       { fields: inheritedFields.get(oid), fieldTypes: inheritedTypes.get(oid), checks: inheritedChecks.get(oid),
         partitionAttributes, triggers: inheritedTriggers.get(oid), attachedIndexes: attachedIndexes.get(oid),
         addsDescendants: item.snapshot.right.triggerTree?.some(part => attachmentParents.has(part.oid)),

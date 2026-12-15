@@ -820,13 +820,13 @@ export class PostgresEngine {
   private async compareStructure(raw: Input, operation: 'read' | 'preview' | 'apply'):
     Promise<PostgresStructureComparison | PostgresStructureSyncPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
     const request = { source: raw.source, target: raw.target, taskId: raw.taskId, tablePairs: raw.tablePairs };
-    const selected = { ...request, comparison: raw.comparison, selected: raw.selected };
+    const selected = { ...request, comparison: raw.comparison, selected: raw.selected, columnPairs: raw.columnPairs };
     const writing = operation === 'apply';
     const sync = writing ? postgresStructureSyncApplySchema.parse({ ...selected, token: raw.token, confirmation: raw.confirmation })
       : operation === 'preview' ? postgresStructureSyncPreviewSchema.parse(selected) : undefined;
     const draft = sync ?? postgresStructureCompareSchema.parse({ ...request, createTablePairs: raw.createTablePairs });
     const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 结构同步');
-    const pair = JSON.stringify([draft.source, draft.target, draft.tablePairs, sync?.comparison, sync?.selected]);
+    const pair = JSON.stringify([draft.source, draft.target, draft.tablePairs, sync?.comparison, sync?.selected, sync?.columnPairs]);
     const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
         previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
@@ -840,7 +840,7 @@ export class PostgresEngine {
         return snapshots.report;
       }
       if (snapshots.report.stamp !== sync.comparison) throw Error(postgresStructureCompareZh.stale);
-      const plan = await preparePostgresStructureSync(source, target, snapshots, sync.selected, check);
+      const plan = await preparePostgresStructureSync(source, target, { ...snapshots, columnPairs: sync.columnPairs }, sync.selected, check);
       if (writing) {
         if (previous!.stamp !== plan.stamp) throw Error(postgresStructureCompareZh.stale);
         return remember(await applyPostgresStructureSync(source, target, plan, sync.selected.length, check, committing));

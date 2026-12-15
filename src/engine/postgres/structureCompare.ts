@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
+import { postgresRenameColumnSql } from '../../shared/postgresColumnEdit';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresTableOutcome } from '../../shared/postgresTable';
-import { postgresStructureCompareZh, type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureDifference,
+import { postgresStructureColumnDifferenceId, postgresStructureCompareZh, type PostgresStructureColumnPair,
+  type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureDifference,
   type PostgresStructureDifferenceCategory, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
 import { startPostgresDdl } from './createTable';
@@ -571,6 +573,7 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
   const partitionPolicyScope = (target.facts.output.kind === 'p' || !!target.facts.output.partitionBound) &&
     differences.some(item => isRowSecurity(item.category));
   return { stamp: digest([source.stamp, target.stamp, [...drops]]), differences,
+    ...(target.facts.output.editStamp ? { canRenameColumns: true as const } : {}),
     ...(partitionPolicyScope ? { partitionPolicyScope: true as const } : {}) };
 }
 
@@ -679,13 +682,45 @@ export function preparePostgresStructurePartitionSync(source: PostgresConnection
 
 /** 目标投影只改变所选差异，未选定义也在提交前核对。解除依赖、字段变更、键与外键按顺序执行。 */
 export async function preparePostgresStructureSync(sourceConnection: PostgresConnection, target: PostgresConnection,
-  pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
+  pair: Awaited<ReturnType<typeof readPostgresStructurePair>> & { columnPairs?: readonly PostgresStructureColumnPair[] },
   selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents, plannedPartitions?: PostgresPartitionAdditionPlan,
   inherited: { fields?: ReadonlySet<string>; triggers?: ReadonlySet<string>; coordinated?: ReadonlySet<string>;
     cloneEdits?: ReadonlyMap<string, ReadonlyMap<string, PostgresPartitionTriggerOverride>>;
     fieldTypes?: ReadonlyMap<string, string>; checks?: ReadonlySet<string>; attachedIndexes?: ReadonlySet<string>;
     addsDescendants?: boolean; partitionAttributes?: ReadonlyMap<string, PostgresPartitionAttributeEdits> } = {}) {
   const { left, right, drops, report } = pair;
+  if (pair.columnPairs?.length) {
+    const pairs = pair.columnPairs;
+    const selectedNames = new Set(selected);
+    if (!right.facts.output.editStamp || pairs.length !== selectedNames.size ||
+        pairs.some(({ source, target }) => !selectedNames.has(postgresStructureColumnDifferenceId(source)) ||
+          !left.columns.has(source) || right.columns.has(source) || !right.columns.has(target) || left.columns.has(target)))
+      throw Error('异名字段配对已失效，或当前表同时选中了其它结构差异，请重新比较');
+    // 原生改名保留 attnum 和依赖对象。本表改名完成后再比较基于新名称的属性差异。
+    const names = new Map(pairs.map(({ source, target }) => [target, source]));
+    const statements = pairs.map(pair => postgresRenameColumnSql(right.sql, pair.target, pair.source));
+    const columnIdentity = (column: Column, name = column.name) => [name, column.position, column.type,
+      column.nullable, column.collation, column.comment, column.identity, column.generation, column.defaultExpression !== null];
+    const expected = right.facts.output.columns.map(column => columnIdentity(column, names.get(column.name)));
+    const ids = (facts: Facts) => [facts.indexIds, facts.checkIds, facts.keyIds, facts.foreignIds].map(values => [...values].sort());
+    return { statements, steps: statements.map(sql => ({ sql, phase: phase.baseColumn })),
+      stamp: digest([report.stamp, pairs, statements]), generationEdits: [], columnDrops: [], enumPlans: [], checkedColumns: [],
+      serialRelations: [], partitionRelations: [], attachedIndexNames: [],
+      async execute(index: number) {
+        check();
+        if ((await target.query(statements[index], undefined, small(), undefined, 'extended')).postgresCommand !== 'ALTER')
+          throw Error('目标字段重命名未获确认');
+        check();
+      },
+      async verify() {
+        const final = await readPostgresStructureFacts(target, right.sql);
+        if (final.oid !== right.facts.oid || final.output.kind !== right.facts.output.kind ||
+            digest(final.output.columns.map(column => columnIdentity(column))) !== digest(expected) || digest(ids(final)) !== digest(ids(right.facts)))
+          throw Error('目标字段位置、属性或依赖身份与重命名预览不一致');
+        check();
+      },
+    };
+  }
   const inheritedFields = inherited.fields ?? new Set<string>();
   const diffs = new Map(report.differences.map(item => [item.id, item]));
   const entries = selected.map(key => {

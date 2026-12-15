@@ -130,7 +130,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   onDirtyChange(value: boolean): void;
   onRefresh(id: string): void;
   renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[]; createTablePairs?: PostgresStructureTablePair[] }, back: () => void, invalidate: () => void,
-    stage: (comparison: string, selected: string[], copyPartitions?: string[]) => void,
+    stage: (comparison: string, selected: string[], copyPartitions?: string[], columnPairs?: Staged['columnPairs']) => void,
     staged?: Staged): ReactNode;
 }) {
   const [sides, setSides] = useState(initial);
@@ -200,6 +200,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         .map(row => ({ key: row.id, targetOnly: row.source === undefined }));
       const plan = staged.find(plan => plan.source === item.pair.source && plan.target === item.pair.target && plan.comparison === stamp) ??
         { source: item.pair.source, target: item.pair.target, comparison: stamp, selected: [] };
+      if (plan.columnPairs?.length) return [];
       return choices.length ? [{ kind: 'table', plan, choices }] : [];
     }
     if (item.kind !== 'view' || result.kind !== 'view' || bulkCategory !== 'all' && bulkCategory !== 'view') return [];
@@ -555,6 +556,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   function pickTableDifference(pair: ComparePair, report: PostgresStructureComparison, id: string, checked: boolean) {
     if (active.current || unknown || !report.differences.some(item => item.id === id && !item.blocked)) return;
     const previous = staged.find(item => item.source === pair.source);
+    if (previous?.columnPairs?.length) return;
     const current = previous?.comparison === report.stamp ? previous : undefined;
     const selected = current?.selected ?? [];
     if (checked && (selected.length >= postgresStructureSelectionLimit || !previous && workCount >= batchPairLimit)) return;
@@ -567,7 +569,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   function pickPartitionCopy(sourceName: string, report: PostgresStructureComparison, id: string, checked: boolean) {
     if (active.current || unknown || !report.differences.some(item => item.id === id && item.copyPartition)) return;
     setStaged(current => current.map(plan => {
-      if (plan.source !== sourceName || plan.comparison !== report.stamp || !plan.selected.includes(id)) return plan;
+      if (plan.source !== sourceName || plan.columnPairs?.length || plan.comparison !== report.stamp || !plan.selected.includes(id)) return plan;
       const copies = new Set(plan.copyPartitions);
       if (checked) copies.add(id); else copies.delete(id);
       return updateTableSelection({ ...plan, copyPartitions: [...copies] }, plan.selected);
@@ -674,8 +676,9 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     initialPair={viewEditor.pair} staged={viewEditor.staged} onRemember={keepViewPair}
     onStage={view => keepViewPair({ source: view.source, target: view.target, create: view.create }, view)}
     onBack={() => setViewEditor(undefined)} onClose={() => setViewEditor(undefined)}/>;
-  if (review) return renderPair({ ...review, tablePairs: projectedPairs, ...(createTablePairs ? { createTablePairs } : {}) }, () => setReview(undefined), invalidate, (comparison, selected, copyPartitions) => {
-    const value = { source: review.source.table, target: review.target.table, comparison, selected, ...(copyPartitions ? { copyPartitions } : {}) };
+  if (review) return renderPair({ ...review, tablePairs: projectedPairs, ...(createTablePairs ? { createTablePairs } : {}) }, () => setReview(undefined), invalidate, (comparison, selected, copyPartitions, columnPairs) => {
+    const value = { source: review.source.table, target: review.target.table, comparison, selected,
+      ...(copyPartitions ? { copyPartitions } : {}), ...(columnPairs ? { columnPairs } : {}) };
     setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
     forgetResult('table', value.source, comparison);
     setNotice(text.staged); setReview(undefined); clearPreview();
@@ -787,6 +790,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           const disabled = busy || unknown;
           if (result.kind === 'table') {
             const selected = staged.find(plan => plan.source === pair.source && plan.comparison === result.report.stamp);
+            if (selected?.columnPairs?.length) return <p key={key}>{label} · {postgresStructureCompareZh.renameColumns}</p>;
             return <ComparedObjectDetails key={key} label={label}>
               <PostgresTableStructureDifferences key={result.report.stamp} differences={result.report.differences} selected={selected?.selected ?? []}
                 partitionPolicyScope={result.report.partitionPolicyScope}
@@ -810,6 +814,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       {workCount > 0 && <fieldset>
         <legend>{text.batchTitle}</legend>
         <ul>{staged.map(table => <li key={table.source}>{table.target} · {text.stagedCount(table.selected.length)}
+          {table.columnPairs?.map(pair => <span key={pair.source}> · {pair.target} → {pair.source}</span>)}
           {table.copyPartitions?.length ? ' · ' + text.plannedPartitionCopies(table.copyPartitions.length) : ''}{' '}
           <button disabled={busy} onClick={() => removeStage(table.source)}>{text.removePlan}</button></li>)}
           {createTables.map(table => <li key={table.source}>{table.source} → {table.target} · {table.withData
