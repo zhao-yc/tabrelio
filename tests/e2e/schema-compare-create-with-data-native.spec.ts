@@ -49,6 +49,10 @@ test('结构比较递归补选缺表、视图和触发器依赖，保留异名�
     await target.query('CREATE TABLE audit_totals (id INT PRIMARY KEY) ENGINE=InnoDB');
     await target.query('INSERT INTO audit_totals VALUES (99)');
     await target.query('CREATE VIEW orders_missing AS SELECT 123 AS id');
+    for (const name of ['bulk_probe_first', 'bulk_probe_second']) {
+      await source.query(`CREATE VIEW ${name} AS SELECT 1 AS id`);
+      await target.query(`CREATE VIEW ${name} AS SELECT 1 AS id`);
+    }
 
     const profile = (port: number, database: string, dialect: 'mysql' | 'mariadb', name: string): NetworkConnectionProfile => ({
       id: '', dialect, name, group: '', color: '#123456', host: '127.0.0.1', port, database, user: sourceDb, password, rememberPassword: false,
@@ -77,8 +81,25 @@ test('结构比较递归补选缺表、视图和触发器依赖，保留异名�
     await catalogue.getByRole('checkbox', { name: 'owners_report · 视图', exact: true }).check();
     await catalogue.getByRole('button', { name: batchText.pairView('owners_report'), exact: true }).click();
     await catalogue.getByLabel(batchText.viewTarget('owners_report'), { exact: true }).selectOption('owners_report_archive');
+    const filter = catalogue.getByLabel(batchText.filterDifferences, { exact: true });
+    await filter.fill('bulk_probe_');
+    await catalogue.getByRole('button', { name: batchText.pairFilteredViews, exact: true }).click();
+    for (const name of ['bulk_probe_first', 'bulk_probe_second']) {
+      await expect(catalogue.getByRole('checkbox', { name: name + ' · 视图', exact: true })).toBeChecked();
+      await expect(catalogue.getByRole('button', { name: batchText.pairView(name), exact: true })).toHaveText(name);
+    }
+    await catalogue.getByRole('button', { name: batchText.clearFilteredObjects, exact: true }).click();
+    await filter.fill('');
+    await expect(catalogue.getByRole('button', { name: batchText.pairView('owners_report'), exact: true })).toHaveText('owners_report_archive');
     await catalogue.getByLabel(batchText.catalogueCategory).selectOption('sourceOnly');
-    await catalogue.getByRole('checkbox', { name: 'orders_feed · 视图', exact: true }).check();
+    await filter.fill('orders_');
+    await catalogue.getByRole('button', { name: batchText.selectFilteredCreations, exact: true }).click();
+    for (const name of ['orders_audit', 'orders_report', 'orders_feed'])
+      await expect(catalogue.getByLabel(batchText.creationTarget(name), { exact: true })).toHaveValue(name);
+    await expect(catalogue.getByLabel(batchText.creationTarget('orders_missing'), { exact: true })).toHaveCount(0);
+    for (const name of ['orders_audit', 'orders_report'])
+      await catalogue.getByRole('button', { name: batchText.removeCreation(name), exact: true }).click();
+    await filter.fill('');
     const includeTriggers = catalogue.getByRole('checkbox', { name: transfer.includeTriggers, exact: true });
     await includeTriggers.check();
     await catalogue.getByRole('button', { name: batchText.includeDependencies, exact: true }).click();

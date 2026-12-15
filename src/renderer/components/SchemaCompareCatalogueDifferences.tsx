@@ -59,6 +59,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
   const [page, setPage] = useState(0);
   const [uncheckedTargets, setUncheckedTargets] = useState(() => new Map<string, string>());
   const [editingView, setEditingView] = useState('');
+  const [bulkError, setBulkError] = useState('');
   const [left, right] = catalogue;
   const views = new Set(left.filter(object => object.view).map(object => object.name));
   const targetViews = right.filter(object => object.view && mysqlBackupTableName.safeParse(object.name).success).map(object => object.name);
@@ -72,6 +73,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
   const selected = comparing ? viewPairs.map(pair => pair.source) : creations.map(item => item.source);
   const pending = new Set(creations.map(item => item.source.toLowerCase()));
   const pairedViews = new Set(viewPairs.map(item => item.source.toLowerCase()));
+  const reservedViewTargets = new Set([...viewPairs, ...creations].map(item => item.target.toLowerCase()));
   const selectedViews = creations.filter(item => item.kind === 'view').length;
   const selectedNames = new Set(selected.map(name => name.toLowerCase()));
   const chosenTargets = new Map(viewPairs.map(pair => [pair.source, pair.target]));
@@ -82,6 +84,41 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
   const current = Math.min(page, pageCount - 1);
   const limit = mysqlDataTransferLimits.tables;
   const creationError = mysqlStructureCreationIssue(catalogue, creations);
+  const selectionEnabled = category !== 'targetOnly';
+  const selectedInFilter = new Set(matching.filter(name => comparing || candidates.has(name)));
+  const canBulkAdd = (name: string) => {
+    const key = name.toLowerCase();
+    return !selectedNames.has(key) && (comparing ? targets.has(name) && !pending.has(key) && !reservedViewTargets.has(key)
+      : candidates.has(name) && !pairedViews.has(key) && mysqlBackupTableName.safeParse(name).success);
+  };
+
+  /** 筛选范围独立于当前页。先计算整批预算和名称占用，再一次更新清单。 */
+  function addFiltered() {
+    if (disabled || !selectionEnabled) return;
+    const names = matching.filter(canBulkAdd);
+    if (!names.length) return;
+    if (new Set(names.map(name => name.toLowerCase())).size !== names.length) { setBulkError(text.ambiguousBulkNames); return; }
+    const newViews = names.filter(name => views.has(name)).length;
+    if (selected.length + names.length > limit || viewPairs.length + selectedViews + newViews > limit ||
+        pairs.length + creations.length - selectedViews + names.length - newViews > batchPairLimit) {
+      setBulkError(text.creationLimit); return;
+    }
+    if (comparing) onViewPairsChange([...viewPairs, ...names.map(source => ({ source, target: source }))]);
+    else onCreationsChange([...creations, ...names.map((source): SchemaCompareCreation => ({ source, target: source,
+      kind: views.has(source) ? 'view' : 'table' }))]);
+    setBulkError('');
+  }
+
+  function clearFiltered() {
+    if (disabled || !selectionEnabled) return;
+    if (comparing) {
+      setUncheckedTargets(previous => new Map([...previous, ...viewPairs.filter(pair => selectedInFilter.has(pair.source))
+        .map(pair => [pair.source, pair.target] as const)]));
+      onViewPairsChange(viewPairs.filter(pair => !selectedInFilter.has(pair.source)));
+      if (selectedInFilter.has(editingView)) setEditingView('');
+    } else onCreationsChange(creations.filter(item => !selectedInFilter.has(item.source)));
+    setBulkError('');
+  }
 
   return <details className="schema-compare-catalogue-differences">
     <summary>{text.catalogueDifferences} · {text.sourceOnly(source.missing.length)} · {text.targetOnly(target.missing.length)} · {text.conflicts(names.conflicts.length)}</summary>
@@ -89,12 +126,17 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
       <p>{text.catalogueScope}</p>
       <div className="schema-compare-pair-form">
         <Field label={text.catalogueCategory}><select aria-label={text.catalogueCategory} value={category} onChange={event => {
-          setCategory(event.target.value as Category); setPage(0); setEditingView('');
+          setCategory(event.target.value as Category); setPage(0); setEditingView(''); setBulkError('');
         }}>{categories.map(value => <option key={value} value={value}>{text[value](names[value].length)}</option>)}</select></Field>
         <Field label={text.filterDifferences}><input type="search" aria-label={text.filterDifferences} value={filter} onChange={event => {
-          setFilter(event.target.value); setPage(0);
+          setFilter(event.target.value); setPage(0); setBulkError('');
         }}/></Field>
       </div>
+      {selectionEnabled && <div className="schema-compare-pair-actions">
+        <button type="button" disabled={!matching.some(canBulkAdd)} onClick={addFiltered}>{comparing ? text.pairFilteredViews : text.selectFilteredCreations}</button>
+        <button type="button" disabled={!selected.some(name => selectedInFilter.has(name))} onClick={clearFiltered}>{text.clearFilteredObjects}</button>
+      </div>}
+      {bulkError && <p role="alert">{bulkError}</p>}
       {!matching.length ? <p>{text.noDifferences}</p> : <ul>{matching.slice(current * pageSize, (current + 1) * pageSize).map(name => {
         const checked = selected.includes(name), supported = mysqlBackupTableName.safeParse(name).success;
         const targetView = comparing ? chosenTargets.get(name) ?? '' : '';
@@ -107,6 +149,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
           <input type="checkbox" checked={checked} disabled={!supported || !checked && (selected.length >= limit || selectedNames.has(name.toLowerCase()) || reserved)}
             onChange={event => {
               const next = event.target.checked;
+              setBulkError('');
               if (comparing && next) {
                 const remembered = uncheckedTargets.get(name);
                 onViewPairsChange([...viewPairs, { source: name, target: remembered || (targets.has(name) ? name : '') }]);
@@ -144,7 +187,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
           <Field label={text.creationTarget(item.source)}><input aria-label={text.creationTarget(item.source)} value={item.target}
             onChange={event => onCreationsChange(creations.map(other => other === item ? { ...other, target: event.target.value } : other))}/></Field>
           <button type="button" aria-label={text.removeCreation(item.source)}
-            onClick={() => onCreationsChange(creations.filter(other => other !== item))}>{text.remove}</button>
+            onClick={() => { setBulkError(''); onCreationsChange(creations.filter(other => other !== item)); }}>{text.remove}</button>
         </div>)}
         {creationError && <p role="alert">{creationError}</p>}
       </fieldset>}
