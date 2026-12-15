@@ -28,3 +28,16 @@ export const postgresTableImportZh = {
   stale: '原表页已变化，请刷新后重新选择文件。',
   unknown: '未收到原导入回执。请刷新并核对数据库后再继续。',
 } as const;
+export const sqlitePostgresImportZh = {
+  title: '从 SQLite 表传输数据',
+  source: 'SQLite 来源连接',
+  table: 'SQLite 来源表',
+  filter: '筛选 SQLite 来源记录',
+  loading: '正在读取 SQLite 表目录…',
+  noTables: '该 SQLite 连接没有可传输的普通表。',
+  preview: '读取来源并预览',
+  reading: '正在读取 SQLite 来源快照…',
+  cancelled: '已取消读取 SQLite 来源。',
+  note: '保留 SQLite 原始存储类型。按目标表的字段类型核对转换，确认后才写入 PostgreSQL。',
+  sample: '显示前 5 条记录和前 12 列。确认后会重新核对来源和目标。',
+} as const;

@@ -80,7 +80,7 @@ import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCatalogueSchema, postgresStructureCompareSchema, postgresStructureDependenciesSchema,
   postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
 import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema } from './postgresStructure';
-import { postgresBackupCatalogueSchema, postgresBackupSetSchema, postgresTableExportChooseSchema, postgresTableExportSchema, postgresTableImportCheckSchema, postgresTableImportChooseSchema, postgresTableImportSchema, postgresTablePageSchema, postgresTableCollectSchema, postgresTablePreviewSchema, postgresTableApplySchema, postgresTableReleaseSchema, postgresTableReferenceSchema, postgresRelatedTableSchema, postgresTableValuesSchema, postgresTableStatisticsSchema } from './postgresTable';
+import { postgresBackupCatalogueSchema, postgresBackupSetSchema, postgresSqliteImportPreviewSchema, postgresTableExportChooseSchema, postgresTableExportSchema, postgresTableImportCheckSchema, postgresTableImportChooseSchema, postgresTableImportSchema, postgresTablePageSchema, postgresTableCollectSchema, postgresTablePreviewSchema, postgresTableApplySchema, postgresTableReleaseSchema, postgresTableReferenceSchema, postgresRelatedTableSchema, postgresTableValuesSchema, postgresTableStatisticsSchema } from './postgresTable';
 import { postgresRecordMatchPreviewSchema, postgresTableReleaseCommandSchema } from './postgresTable';
 import { postgresTableCalendarSchema, postgresTableHistogramSchema } from './postgresTable';
 import { postgresFilteredUpdateSchema } from './postgresTable';
@@ -468,6 +468,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.sqlFile.target': postgresSqlFileChooseSchema,
   'postgres.sqlFile.inspect': postgresSqlFileInspectionSchema, 'postgres.sqlFile.cancelInspection': postgresSqlFileInspectionCancelSchema,
   'postgres.table.importChoose': postgresTableImportChooseSchema, 'postgres.table.importCheck': postgresTableImportCheckSchema, 'postgres.table.import': postgresTableImportSchema,
+  'postgres.table.importSqlitePreview': postgresSqliteImportPreviewSchema,
   'postgres.table.page': postgresTablePageSchema,
   'postgres.table.collect': postgresTableCollectSchema,
   'postgres.table.draft.save': postgresTablePreviewSchema,

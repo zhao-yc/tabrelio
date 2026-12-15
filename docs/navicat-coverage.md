@@ -130,6 +130,8 @@ MySQL 和 MariaDB 可在统一入口从暂存记录新建 InnoDB 表。独占临
 
 PostgreSQL 普通表和本地分区表可与 MySQL 或 MariaDB 已有 InnoDB 表双向批量追加。支持字段映射、来源筛选、来源快照复核、外键顺序以及同一事务回读与回滚。MySQL 或 MariaDB 的无符号大整数可追加到 PostgreSQL `numeric`，TIMESTAMP 可追加到带时区时间戳。M01 继续为部分覆盖。[跨引擎批量传输](user-guide.md)
 
+SQLite 普通表可按整表或筛选范围向已有 PostgreSQL 表直接传输，支持字段映射、追加和按可用匹配键补入、更新或合并。确认后重新核对原生存储值和来源摘要，目标事务回读实际写入值。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/sqlite-postgres-table-import-native.spec.ts)
+
 MySQL／MariaDB 向已有 PostgreSQL 表批量传输时，每张表可选追加、按主键或非空唯一键合并、仅更新或仅补入。预览按表核对匹配范围，写入时复核源数据和目标行版本，并回读实际写入值。M01 继续为部分覆盖。[跨引擎按键传输](user-guide.md)
 
 PostgreSQL 向已有 MySQL／MariaDB 表批量传输时，也可逐表混用追加、按键合并、仅更新和仅补入。匹配与判重使用目标唯一键的类型及排序规则，更新保留目标原键和表内其他记录。M01 继续为部分覆盖。[跨引擎按键传输](user-guide.md)

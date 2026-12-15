@@ -29,6 +29,7 @@ import { ResultsGrid, type GridFindTarget } from './ResultsGrid';
 import { PostgresTableExportDialog } from './PostgresTableExportDialog';
 import { postgresTableExportZh } from '../locales/postgresTableExport.zh-CN';
 import { PostgresTableImportDialog } from './PostgresTableImportDialog';
+import { PostgresSqliteImportDialog } from './PostgresSqliteImportDialog';
 import { PostgresTableFilterPanel } from './PostgresTableFilterPanel';
 import type { ColumnFilterRequest } from './TableFilterPanel';
 import { PostgresInlineCellEditor, type PostgresInlineCellValue } from './PostgresInlineCellEditor';
@@ -78,7 +79,7 @@ import { TableLayoutController, type SqliteLayoutView, type TableLayoutScope } f
 import { moveTableColumn, setTableColumnWidths, setTableHeaderColumnVisibility, freezeTableColumn, setTableFrozenThrough, setTableRowHeight } from '../tableColumnPreferences';
 import { postgresTablePresetConfiguration, postgresTablePresetOptions, type TablePresetConfiguration } from '../../shared/tablePresets';
 import { validateTableSort } from '../tableSort';
-import { postgresTableImportZh } from '../locales/postgresTableImport.zh-CN';
+import { postgresTableImportZh, sqlitePostgresImportZh } from '../locales/postgresTableImport.zh-CN';
 import { postgresColumnStatisticsZh } from '../locales/postgresColumnStatistics.zh-CN';
 import type { PostgresColumnReadSource } from '../postgresColumnRead';
 import { PostgresColumnStatisticsDialog } from './PostgresColumnStatisticsDialog';
@@ -224,6 +225,8 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
   const [collectedDialog, setCollectedDialog] = useState<{ result: ResultExportData; scope: 'collected' | 'rectangle' }>();
   const [exportPage, setExportPage] = useState<PostgresTablePage>();
   const [importPage, setImportPage] = useState<PostgresTablePage>();
+  const [importFromSqlite, setImportFromSqlite] = useState(false);
+  const ImportDialog = importFromSqlite ? PostgresSqliteImportDialog : PostgresTableImportDialog;
   const [row, setRow] = useState<number | null>(null);
   const [recordView, setRecordView] = useState(false);
   const [recordInputDirty, setRecordInputDirty] = useState(false);
@@ -1912,7 +1915,10 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
       <button disabled={frozenPage || requiresRefresh || !page?.exportToken}
         onClick={() => setExportPage(page)}>{postgresTableExportZh.open}</button>
       <button disabled={frozenPage || requiresRefresh || !page?.exportToken || !page.canImport}
-        onClick={() => setImportPage(page)}>{postgresTableImportZh.open}</button>
+        onClick={() => { setImportFromSqlite(false); setImportPage(page); }}>{postgresTableImportZh.open}</button>
+      {connectionCatalog.some(connection => connection.dialect === 'sqlite') &&
+        <button disabled={frozenPage || requiresRefresh || !page?.exportToken || !page.canImport}
+          onClick={() => { setImportFromSqlite(true); setImportPage(page); }}>{sqlitePostgresImportZh.title}</button>}
       <button disabled={busy} title={objectQueryShortcutLabel(text.query)} aria-keyshortcuts={objectQueryKeyShortcuts()}
         onClick={() => openTableObjectQuery(tab, connectionVersion)}>{text.query}</button>
       <button disabled={!canGenerateQuery} onClick={() => openQueryTemplate()}>{sqlTemplateText.entry}</button>
@@ -2303,7 +2309,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
           beforeApply={presetIsCurrent} onApply={applyPreset}/>
       </div>
     </Modal>}
-    {importPage && <PostgresTableImportDialog target={target} page={importPage}
+    {importPage && <ImportDialog target={target} page={importPage}
       isCurrent={() => !!lifetime.current && !!importPage.exportToken && issued.current === importPage.exportToken &&
         !recordDirty.current} onClose={() => setImportPage(undefined)}
       onOutcome={(outcome, committed) => {

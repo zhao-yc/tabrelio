@@ -19,6 +19,7 @@ import { postgresCalendarUnitSchema } from './postgresTableCalendar';
 import { postgresIdentifier, postgresRelationName } from './postgresSql';
 import { dataFileFormats, dataMarkupText, dataExportExtension } from './dataMarkupExport';
 import { postgresTableLimits } from './postgresTableLimits';
+import { sqliteTableBrowseLimits, sqliteTableFilterSchema } from './sqliteTableBrowse';
 import { referenceCandidateSortSchema } from './referenceCandidateSort';
 import { valueDistributionRemainder, type ValueDistribution } from './valueDistribution';
 
@@ -341,11 +342,18 @@ export type PostgresRecordMatchPreviewInput = z.infer<typeof postgresRecordMatch
 export type PostgresTableReleaseCommandInput = z.infer<typeof postgresTableReleaseCommandSchema>;
 export const postgresRecordMatchConfirmation = (target: { database: string; table: string }) => `${target.database}.${target.table}`;
 const importTarget = target.extend({ pageToken: token, taskId: identity, fileToken: token, conflict: postgresImportConflict.optional() });
+export const sqlitePostgresSourceSchema = z.object({
+  connectionId: identity, table: z.string().min(1).max(1024).refine(name => !name.includes('\0')),
+  mode: z.enum(['and', 'or']), filters: z.array(sqliteTableFilterSchema).max(sqliteTableBrowseLimits.filters),
+}).strict();
+export type SqlitePostgresSource = z.infer<typeof sqlitePostgresSourceSchema>;
+export const postgresSqliteImportPreviewSchema = target.extend({ pageToken: token, taskId: identity, source: sqlitePostgresSourceSchema }).strict();
+export type PostgresSqliteImportPreviewInput = z.infer<typeof postgresSqliteImportPreviewSchema>;
 export const postgresTableImportCheckSchema = target.extend({ pageToken: token, taskId: token, fileToken: token }).strict();
 export type PostgresTableImportCheckInput = z.infer<typeof postgresTableImportCheckSchema>;
 export const postgresTableImportSchema = z.union([
   importTarget.extend({ columns: z.array(column).min(1).max(1022).refine(value => new Set(value).size === value.length, '导入目标列不能重复') }).strict(),
-  importTarget.extend({ format: z.enum(recordImportFormats), columns: z.array(column.nullable()).min(1).max(1022).refine(value => {
+  importTarget.extend({ format: z.enum([...recordImportFormats, 'sqlite']), columns: z.array(column.nullable()).min(1).max(1022).refine(value => {
     const mapped = value.filter(key => key !== null);
     return mapped.length > 0 && new Set(mapped).size === mapped.length;
   }, '至少映射一列，导入目标列不能重复') }).strict(),

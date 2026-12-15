@@ -1,9 +1,10 @@
 import type { PostgresCopySource } from './copyImportFile';
 import type { PostgresRecordImportSource } from './recordImportFile';
+import type { PostgresSqliteImportSource } from './sqliteImportSnapshot';
 
 export type PostgresImportFile = PostgresCopySource | PostgresRecordImportSource;
 export interface PostgresImportBatch { header: string[]; files: PostgresImportFile[] }
-export type PostgresImportSource = PostgresImportFile | PostgresImportBatch;
+export type PostgresImportSource = PostgresImportFile | PostgresImportBatch | PostgresSqliteImportSource;
 
 /** 返回当前文件各列在共用目录中的位置。有空名或重复名的原生 CSV 必须保持列序。 */
 export function postgresImportColumnOrder(header: readonly string[], current: readonly string[]): number[] | undefined {

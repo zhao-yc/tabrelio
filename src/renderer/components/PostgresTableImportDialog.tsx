@@ -11,7 +11,7 @@ import { txtImportDefaults, txtImportOptionsSchema, txtImportZh, type TxtImportO
 import { TxtImportFields } from './TxtImportFields';
 import { isPostgresImportUpdateColumn, isPostgresSqlExportColumn, type PostgresImportConflict, type PostgresTableImportChoice, type PostgresTablePage, type PostgresTableTarget } from '../../shared/postgresTable';
 import { errorMessage, invoke } from '../lib';
-import { postgresTableImportZh as text } from '../locales/postgresTableImport.zh-CN';
+import { postgresTableImportZh as text, sqlitePostgresImportZh as sqliteText } from '../locales/postgresTableImport.zh-CN';
 import { fileImportConflictZh as conflictText } from '../locales/fileImportConflict.zh-CN';
 import { csvImportHeaderZh } from '../locales/csvImportHeader.zh-CN';
 import { xmlImportOptionsSchema, xmlImportZh, type RecordImportFormat, type XmlImportOptions } from '../../shared/xmlImport';
@@ -34,7 +34,7 @@ function supportsPreset(configuration: StoredImportPresetConfiguration): configu
 /** 显示原文件的样本和列映射，只在用户确认后申请一次性导入。 */
 export function PostgresTableImportDialog({ target, page, initialSource, isCurrent, onClose, onOutcome }: {
   target: PostgresTableTarget; page: PostgresTablePage; isCurrent(): boolean; onClose(): void;
-  initialSource?: { file: PostgresTableImportChoice; mapping: Record<string, string>; format: RecordImportFormat; xmlOptions?: XmlImportOptions };
+  initialSource?: { file: PostgresTableImportChoice; mapping: Record<string, string>; format: RecordImportFormat; xmlOptions?: XmlImportOptions; sqliteSnapshot?: true };
   onOutcome(message: string, committed: boolean): void;
 }) {
   const [format, setFormat] = useState<RecordImportFormat>(initialSource?.format ?? 'csv');
@@ -248,7 +248,7 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
     setTaskId(id); setError('');
     let message: string, committed = false;
     try {
-      const selection = records ? { format, columns: mapping.map(key => key || null) } : { columns: mapping };
+      const selection = records ? { format: initialSource?.sqliteSnapshot ? 'sqlite' as const : format, columns: mapping.map(key => key || null) } : { columns: mapping };
       const conflict = mode === 'insert' || !key ? undefined : { mode, keyId: key.id };
       const outcome = await invoke('postgres.table.import', { ...target, pageToken: page.exportToken, fileToken: file.token, taskId: id, ...selection,
         ...(conflict ? { conflict } : {}) });
@@ -275,11 +275,11 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
     disabled={locked || nativeCsv} onChange={event => { setEncoding(event.target.value as typeof encoding); editSource(); }}>
     <option value="utf8">UTF-8</option><option value="utf16le">UTF-16 LE</option><option value="gb18030">GB18030</option>
   </select></Field>;
-  return <Modal title={text.title} onClose={() => { if (!occupied.current && !presetOperation.current) onClose(); }}>
+  return <Modal title={initialSource?.sqliteSnapshot ? sqliteText.title : text.title} onClose={() => { if (!occupied.current && !presetOperation.current) onClose(); }}>
     <div className="modal-content pg-table-export">
       <p><strong>{target.table}</strong> · {target.database}</p>
-      <p>{mode === 'insert' ? text.note : text.conflictNote}</p>
-      {(!['txt', 'xlsx'].includes(format) || initialSource) && <p>{format === 'xml' ? xmlOptions.documentResult === undefined ? xmlImportZh.hint : xmlImportZh.documentHint : format === 'json' ? text.jsonNote : format === 'txt' ? txtImportZh.hint : format === 'xlsx' ? excelImportZh.hint : initialSource ? newTableText.postgresCsv : recordCsv ? text.tabrelioCsvNote : text.nullNote}</p>}
+      {!initialSource?.sqliteSnapshot && <p>{mode === 'insert' ? text.note : text.conflictNote}</p>}
+      {(!['txt', 'xlsx'].includes(format) || initialSource) && <p>{initialSource?.sqliteSnapshot ? sqliteText.note : format === 'xml' ? xmlOptions.documentResult === undefined ? xmlImportZh.hint : xmlImportZh.documentHint : format === 'json' ? text.jsonNote : format === 'txt' ? txtImportZh.hint : format === 'xlsx' ? excelImportZh.hint : initialSource ? newTableText.postgresCsv : recordCsv ? text.tabrelioCsvNote : text.nullNote}</p>}
       {!initialSource && <><Field label={text.format}><select aria-label={text.format} value={format} disabled={locked} onChange={event => {
         setFormat(event.target.value as typeof format); setWorkbook(null); setWorkbooks(undefined); setSheetIds({}); setExcelOptions(excelImportDefaults); editSource();
       }}><option value="csv">CSV</option><option value="json">JSON</option><option value="txt">{txtImportZh.format}</option><option value="xlsx">{excelImportZh.format}</option><option value="xml">XML</option></select></Field>
@@ -348,7 +348,7 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
       {pendingPreset && <button type="button" disabled={locked} onClick={editSource}>{presetsText.cancelApply}</button>}
       {choosing && <Spinner text={text.reading}/>}
       {file && <>
-        <p>{text.file} · {file.name} · {file.bytes.toLocaleString('zh-CN')} {text.bytes}{file.records !== undefined && <> · {format === 'xml' && xmlOptions.documentResult !== undefined ? xmlImportZh.documentRecords(file.records) : text.records(file.records)}</>}</p>
+        <p>{initialSource?.sqliteSnapshot ? sqliteText.table : text.file} · {file.name} · {file.bytes.toLocaleString('zh-CN')} {text.bytes}{file.records !== undefined && <> · {format === 'xml' && xmlOptions.documentResult !== undefined ? xmlImportZh.documentRecords(file.records) : text.records(file.records)}</>}</p>
         {canCheck && <button type="button" disabled={locked} onClick={() => void checkSource()}>{text.check}</button>}
         {checkStatus === 'checked' && <p role="status">{text.checked}</p>}
         {checkStatus === 'cancelled' && <p role="status">{text.checkCancelled}</p>}
@@ -376,7 +376,7 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
             </label>)}
           </div>
         </fieldset>
-        {!initialSource && !!file.conflictKeys?.length && <div className="pg-table-controls">
+        {(!initialSource || initialSource.sqliteSnapshot) && !!file.conflictKeys?.length && <div className="pg-table-controls">
           <Field label={conflictText.mode}><select aria-label={conflictText.mode} value={mode} disabled={locked} onChange={event => {
             setMode(event.target.value as typeof mode); setKeyId('');
           }}><option value="insert">{conflictText.insert}</option><option value="skip-existing">{conflictText.skipExisting}</option>
@@ -388,7 +388,7 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
         </div>}
         {mode !== 'insert' && conflictError && <p className="warning-text">{conflictError}</p>}
         <section aria-label={text.sample}>
-          <p>{file.sampleLimited ? (records || file.files || checkStatus === 'checked') ? text.recordSampleLimited : text.sampleLimited : file.sample.length ? text.sampleLimit : text.sampleEmpty}</p>
+          <p>{initialSource?.sqliteSnapshot ? sqliteText.sample : file.sampleLimited ? (records || file.files || checkStatus === 'checked') ? text.recordSampleLimited : text.sampleLimited : file.sample.length ? text.sampleLimit : text.sampleEmpty}</p>
           {file.sample.length > 0 && <div className="pg-copy-import-sample">
             <table className="design-table" aria-label={text.sample}>
               <thead><tr>{previewHeaders.map((name, i) => <th scope="col" key={i}>{name || text.unnamed}</th>)}</tr></thead>
