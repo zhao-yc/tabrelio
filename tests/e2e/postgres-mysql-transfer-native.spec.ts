@@ -44,6 +44,11 @@ test('跨引擎批量追加，核对筛选、分区、字段映射、快照变�
       FOREIGN KEY (parent_id) REFERENCES parent_in(id)) ENGINE=InnoDB`);
     await target.query("INSERT INTO parent_in VALUES (10,0,'2001-01-01')");
     await target.query('INSERT INTO child_in (id,parent_id) VALUES (120,10)');
+    await source.query(`CREATE SCHEMA bulk_shadow; CREATE TABLE bulk_shadow.bulk_ambiguous(id int);
+      CREATE TABLE public.bulk_ambiguous(id int); CREATE TABLE public.bulk_alpha(id int PRIMARY KEY);
+      CREATE TABLE public.bulk_beta(id int PRIMARY KEY); INSERT INTO public.bulk_alpha VALUES(31); INSERT INTO public.bulk_beta VALUES(42)`);
+    for (const name of ['bulk_ambiguous', 'bulk_alpha', 'bulk_beta'])
+      await target.query('CREATE TABLE ?? (id INT PRIMARY KEY) ENGINE=InnoDB', [name]);
     const profiles: ConnectionProfile[] = [
       { ...login, database: name, port: sourcePort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
       { ...login, database: targetName, port: targetPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
@@ -60,6 +65,26 @@ test('跨引擎批量追加，核对筛选、分区、字段映射、快照变�
     await dialog.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption(ids[1]);
     await dialog.getByLabel(text.source + endpoint.database, { exact: true }).selectOption(name);
     await dialog.getByLabel(text.target + endpoint.database, { exact: true }).selectOption(targetName);
+    await dialog.getByRole('button', { name: text.suggestPairs, exact: true }).click();
+    const suggested = dialog.getByRole('group', { name: text.suggestedPairs, exact: true });
+    const suggestionError = dialog.getByRole('alert');
+    await expect(suggested.or(suggestionError).first()).toBeVisible();
+    expect(await suggestionError.allTextContents()).toEqual([]);
+    const filterCandidates = suggested.getByRole('searchbox', { name: text.filterPairs, exact: true });
+    await filterCandidates.fill('"public"."bulk_');
+    await expect(suggested.getByRole('checkbox')).toHaveCount(2);
+    await expect(suggested.getByText('bulk_ambiguous')).toHaveCount(0);
+    await filterCandidates.fill('"public"."bulk_alpha"');
+    await suggested.getByRole('button', { name: text.selectMatchingPairs, exact: true }).click();
+    await filterCandidates.fill('"public"."bulk_beta"');
+    await suggested.getByRole('button', { name: text.selectMatchingPairs, exact: true }).click();
+    await suggested.getByRole('button', { name: text.addSuggestedPairs(2), exact: true }).click();
+    await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(dialog.getByRole('region', { name: text.previewTitle })).toContainText(text.totalRows(2));
+    await dialog.getByRole('button', { name: text.apply, exact: true }).click();
+    await expect(dialog.getByRole('status')).toContainText(text.committed);
+    expect((await target.query('SELECT id FROM bulk_alpha UNION ALL SELECT id FROM bulk_beta ORDER BY id'))[0]).toEqual([{ id: 31 }, { id: 42 }]);
+    for (const name of ['bulk_alpha', 'bulk_beta']) await dialog.getByRole('button', { name: text.remove + ' ' + name, exact: true }).click();
     for (const [from, to] of [['child_out', 'child_in'], ['parent_out', 'parent_in']]) {
       const sourceTable = dialog.getByLabel(text.source + endpoint.table, { exact: true });
       await sourceTable.selectOption('"public"."' + from + '"');

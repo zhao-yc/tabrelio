@@ -16,6 +16,10 @@ export const crossEngineTransferProfilesZh = {
 
 export const postgresMysqlTransferZh = {
   source: 'PostgreSQL 来源', target: 'MySQL／MariaDB 目标', add: '添加表配对', slots: '已选表配对',
+  suggestPairs: '按同名批量配对', suggestedPairs: '同名表候选', filterPairs: '搜索候选表', noSuggestedPairs: '当前范围内没有可加入的同名配对。',
+  previousPairs: '上一页候选', nextPairs: '下一页候选', pairPage: (page: number, total: number) => `第 ${page} / ${total} 页`,
+  selectMatchingPairs: '勾选筛选结果', clearSuggestedPairs: '清空勾选', addSuggestedPairs: (count: number) => `添加已选配对（${count}）`,
+  dismissSuggestedPairs: '收起候选', availablePairSlots: (count: number) => `本批还可添加 ${count} 对表。`,
   mysqlSource: 'MySQL／MariaDB 来源', postgresTarget: 'PostgreSQL 目标', direction: '传输方向',
   targetMode: '目标写入方式', append: '追加到已有表', create: '新建表并复制数据', createStructure: '仅新建表结构',
   merge: '按键合并到已有表', update: '仅更新匹配行', insertMissing: '仅新增未匹配行', key: '目标匹配键', primary: '使用目标主键',

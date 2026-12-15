@@ -1,0 +1,27 @@
+import { expect, it } from 'vitest';
+import { suggestCrossEnginePairs } from '../../src/renderer/crossEngineTransferPairs';
+import type { PostgresStructureCatalogueObject } from '../../src/shared/postgresStructureCompare';
+import type { SchemaCompareCatalogueObject } from '../../src/shared/schemaCompare';
+
+const pg = (schema: string, name: string): PostgresStructureCatalogueObject => ({ name: `"${schema}"."${name}"`, kind: 'table' });
+const mysql = (name: string): SchemaCompareCatalogueObject => ({ name, innoDB: true, baseTable: true });
+
+it('双向只建议短名唯一的已有表，跳过分区子表和已配置的配对', () => {
+  const left = [pg('sales', 'orders'), pg('public', 'audit'), pg('legacy', 'audit'), pg('public', 'items'),
+    { ...pg('public', 'flags'), partition: true as const }];
+  const right = ['orders', 'audit', 'flags', 'items'].map(mysql);
+  expect(suggestCrossEnginePairs(left, right, { reverse: false, creating: false, schema: '',
+    current: [{ source: '"public"."items"', target: 'custom_items' }] })).toEqual([{ source: '"sales"."orders"', target: 'orders' }]);
+  expect(suggestCrossEnginePairs(left, right, { reverse: true, creating: false, schema: '',
+    current: [{ source: 'manual_items', target: '"public"."items"' }] })).toEqual([{ source: 'orders', target: '"sales"."orders"' }]);
+});
+
+it('新建目标时按目标方言识别占用，保持指定的 PostgreSQL schema', () => {
+  const left = [pg('public', 'new_table'), pg('public', 'taken'), pg('public', 'ambiguous'), pg('legacy', 'ambiguous')];
+  expect(suggestCrossEnginePairs(left, [{ name: 'TAKEN', innoDB: false, baseTable: false, view: true }], {
+    reverse: false, creating: true, schema: '', current: [],
+  })).toEqual([{ source: '"public"."new_table"', target: 'new_table' }]);
+  expect(suggestCrossEnginePairs([{ ...pg('归档 区', 'taken'), kind: 'occupied' }], ['taken', 'new_table'].map(mysql), {
+    reverse: true, creating: true, schema: '归档 区', current: [],
+  })).toEqual([{ source: 'new_table', target: '"归档 区"."new_table"' }]);
+});

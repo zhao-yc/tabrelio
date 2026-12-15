@@ -41,6 +41,10 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await source.query('CREATE TABLE mk_seed (id INT PRIMARY KEY) ENGINE=InnoDB');
     await source.query('INSERT INTO mk_seed VALUES (2)');
     await target.query('CREATE TABLE public.mk_existing (id int PRIMARY KEY); INSERT INTO public.mk_existing VALUES (1)');
+    for (const name of ['mk_bulk_alpha', 'mk_bulk_beta', 'mk_bulk_taken'])
+      await source.query('CREATE TABLE ?? (id INT PRIMARY KEY) ENGINE=InnoDB', [name]);
+    await source.query('INSERT INTO mk_bulk_alpha VALUES (18)');
+    await target.query('CREATE SEQUENCE public.mk_bulk_taken');
     const profiles: ConnectionProfile[] = [
       { ...login, database: mysqlDb, port: mysqlPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
       { ...login, database: name, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
@@ -58,6 +62,24 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await dialog.getByLabel(text.postgresTarget + endpoint.connection, { exact: true }).selectOption(ids[1]);
     await dialog.getByLabel(text.mysqlSource + endpoint.database, { exact: true }).selectOption(mysqlDb);
     await dialog.getByLabel(text.postgresTarget + endpoint.database, { exact: true }).selectOption(name);
+    await dialog.getByLabel(text.targetMode, { exact: true }).selectOption('create-structure');
+    await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+    await dialog.getByRole('button', { name: text.suggestPairs, exact: true }).click();
+    const suggested = dialog.getByRole('group', { name: text.suggestedPairs, exact: true });
+    await suggested.getByRole('searchbox', { name: text.filterPairs, exact: true }).fill('mk_bulk_');
+    await expect(suggested.getByRole('checkbox')).toHaveCount(2);
+    await expect(suggested.getByText('mk_bulk_taken')).toHaveCount(0);
+    await suggested.getByRole('button', { name: text.selectMatchingPairs, exact: true }).click();
+    await suggested.getByRole('button', { name: text.addSuggestedPairs(2), exact: true }).click();
+    await dialog.getByRole('button', { name: text.previewTransfer, exact: true }).click();
+    await expect(dialog.getByRole('region', { name: text.previewTransfer })).toContainText('mk_bulk_beta');
+    await dialog.getByRole('button', { name: text.applyTransfer, exact: true }).click();
+    await expect(dialog.getByRole('status')).toContainText(text.created(2, 0));
+    expect((await target.query(`SELECT relname, relkind::text FROM pg_class WHERE relname LIKE 'mk_bulk_%' AND relkind IN ('r','S') ORDER BY relname`)).rows)
+      .toEqual([{ relname: 'mk_bulk_alpha', relkind: 'r' }, { relname: 'mk_bulk_beta', relkind: 'r' }, { relname: 'mk_bulk_taken', relkind: 'S' }]);
+    expect((await target.query('SELECT id FROM public.mk_bulk_alpha UNION ALL SELECT id FROM public.mk_bulk_beta')).rows).toEqual([]);
+    for (const name of ['mk_bulk_alpha', 'mk_bulk_beta'])
+      await dialog.getByRole('button', { name: text.remove + ' "public"."' + name + '"', exact: true }).click();
     const add = async (from: string, to: string, mode: 'append' | 'create' | 'create-structure') => {
       await dialog.getByLabel(text.targetMode, { exact: true }).selectOption(mode);
       await dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption(from);
