@@ -213,7 +213,8 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
 
 /** 用执行连接复核完整目标定义，提交后从同一服务器回读所选结构。 */
 export async function applySchemaSynchronization(context: StructureTaskContext, source: SchemaComparisonSnapshot,
-  target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
+  target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void,
+  onVerified?: (snapshot: SchemaComparisonSnapshot) => void): Promise<SchemaCompareApplyResult> {
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   const table = qualified(target.target.database, target.target.table);
   const finalSql = schemaForeignKeyFinalSql('ALTER TABLE ' + table + ' ', preview.statements);
@@ -225,7 +226,7 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   const locksColumnOrder = usesPortableSchemaDefinitions(source, target) && preview.statements.some(statement => statement.movesColumn);
   if (!finalSql && !checksLockedValues && !locksColumnOrder && !preview.statements.some(statement =>
     isSchemaColumnDrop(statement) || statement.renameColumnFrom || statement.generatedColumn || statement.columnCollation || isSchemaRowFormat(statement)))
-    return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
+    return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check, onVerified);
   if (finalSql && !sql.endsWith('\n' + finalSql)) throw Error('两阶段预览已经失效，未发送 ALTER');
   const first = finalSql ? sql.slice(0, -finalSql.length - 1) : sql;
   // 删列、行格式及跨版本或跨系列移位前锁定目标，避免重核后依赖或待重述的列定义变化。
@@ -234,7 +235,7 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   await structureTaskQuery(context, 'LOCK TABLES ' + (locksParents ?
     schemaForeignKeyLockTables(source, target, preview.statements) : table + ' WRITE'));
   try {
-    return await executeSchemaSynchronization(context, source, target, preview, first, finalSql, submitting, check);
+    return await executeSchemaSynchronization(context, source, target, preview, first, finalSql, submitting, check, onVerified);
   } finally {
     await structureTaskQuery(context, 'UNLOCK TABLES');
   }
@@ -242,7 +243,7 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
 
 async function executeSchemaSynchronization(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, finalSql: string | undefined,
-  submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
+  submitting: () => void, check: () => void, onVerified?: (snapshot: SchemaComparisonSnapshot) => void): Promise<SchemaCompareApplyResult> {
   await checkSchemaSynchronizationTarget(context, source, target, preview);
   const changesTableComment = preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT');
   const changesTableEncoding = preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding);
@@ -331,6 +332,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     if (renamesColumns) {
       if (warningsVerified && after.identity === target.identity && verifySchemaColumnRenames(target, after, preview.statements)) {
         result.status = 'verified'; result.changed = preview.statements.length;
+        onVerified?.(after);
       }
       return result;
     }
@@ -439,7 +441,10 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       expectedGenerated.every(expected => after.generatedColumns!.some(actual => actual.name === expected.name &&
         actual.storage === expected.storage && (portableDefinitions && generatedNames.has(expected.name) || actual.key === expected.key)));
     if (warningsVerified && result.changed === preview.statements.length && after.identity === target.identity && generatedVerified &&
-        orderVerified && keptDefinitions && keptTableOptions && commentVerified && encodingVerified && storageVerified) result.status = 'verified';
+        orderVerified && keptDefinitions && keptTableOptions && commentVerified && encodingVerified && storageVerified) {
+      result.status = 'verified';
+      onVerified?.(after);
+    }
   } catch { /* DDL 已返回，回读失败须保留需核对状态。 */ }
   return result;
 }

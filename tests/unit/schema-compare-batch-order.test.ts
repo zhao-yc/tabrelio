@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { orderSchemaCompareBatch } from '../../src/engine/schemaCompareBatchOrder';
+import { orderSchemaCompareBatch, projectSchemaParentRename } from '../../src/engine/schemaCompareBatchOrder';
 import { readSchemaCompareForeignKeys } from '../../src/engine/schemaCompare';
 import { structureDocumentOf } from '../../src/engine/structureDefinition';
 import { readTableForeignKeyDefinition } from '../../src/engine/tableForeignKeyDefinition';
@@ -110,6 +110,30 @@ describe('批量结构同步外键依赖', () => {
     expect(plan.expectedTargets?.has(1)).toBe(false);
     addition.source.source = addition.source.source.replace('REFERENCES `parent` (`code`)', 'REFERENCES `parent` (`old_code`)');
     expect(() => orderSchemaCompareBatch([addition, parent])).toThrow('完整支持索引');
+  });
+
+  it('互相引用的已有父键可同批改名，先执行的一侧在另一侧提交后回读', () => {
+    const a = entry('a', [unique, foreign('fk_a', 'b')], [unique, foreign('fk_a', 'b')], [['columns', 'code']]);
+    const b = entry('b', [unique, foreign('fk_b', 'a')], [unique, foreign('fk_b', 'a')], [['columns', 'code']]);
+    for (const item of [a, b]) {
+      item.target.source = item.target.source.replaceAll('`code`', '`old_code`');
+      item.target.encodings = item.target.encodings.map(column => column.name === 'code' ? { ...column, name: 'old_code' } : column);
+      item.preview.statements[0].renameColumnFrom = 'old_code';
+    }
+    const plan = orderSchemaCompareBatch([a, b]);
+    expect(plan.order).toEqual([0, 1]);
+    expect(plan.dependencies).toEqual([
+      { table: 'a', parentTable: 'b', foreignKey: 'fk_a', parentColumnRename: true, verifyAfterParent: true },
+      { table: 'b', parentTable: 'a', foreignKey: 'fk_b', parentColumnRename: true },
+    ]);
+    expect(plan.lateParentReadbacks).toEqual(new Map([[1, [0]]]));
+    expect(plan.expectedTargets?.has(0)).toBe(false);
+    expect(readSchemaCompareForeignKeys(plan.expectedTargets!.get(1)!).foreignKeys[0])
+      .toMatchObject({ childColumnNames: ['old_code'], parentColumnNames: ['code'] });
+    const before = { ...a.target, source: a.target.source.replaceAll('`old_code`', '`code`').replace('REFERENCES `b` (`code`)', 'REFERENCES `b` (`old_code`)') };
+    expect(projectSchemaParentRename(before, b.target, b.preview).source)
+      .toBe(before.source.replace('REFERENCES `b` (`old_code`)', 'REFERENCES `b` (`code`)'));
+    expect(orderSchemaCompareBatch([b, a]).lateParentReadbacks).toEqual(new Map([[1, [0]]]));
   });
 
   it('缺失或未选择的父键及 MySQL 8.4 的非标准父键阻止开始批量执行', () => {

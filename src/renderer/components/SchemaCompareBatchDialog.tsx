@@ -904,7 +904,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         <legend>{text.batchTitle}</legend>
         <p>{batchPreview ? text.batchReady(target.database) : text.reviewTables(previewSize)} {previewSize === 1 ? text.batchMinimum : text.batchLimit(schemaCompareLimits.snapshots)}</p>
         {!!batchPreview?.dependencies.length && <ul>{batchPreview.dependencies.map(item => <li key={JSON.stringify([item.table, item.parentTable, item.foreignKey])}>
-          {(item.parentColumnRename ? text.renameDependency : text.dependency)(item.parentTable, item.table, item.foreignKey)}
+          {(item.verifyAfterParent ? text.renameReadbackAfterParent : item.parentColumnRename ? text.renameDependency : text.dependency)(
+            item.parentTable, item.table, item.foreignKey)}
         </li>)}</ul>}
         {staged.length > 0 && <ol>{(batchPreview?.ordered ?? staged).map(item => <li key={item.snapshotId}>
           <details open><summary>{item.target.database}.{item.target.table}</summary><pre>{item.sql}</pre></details>

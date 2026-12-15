@@ -14,9 +14,23 @@ interface Entry {
   preview: SchemaComparePreview;
 }
 
+type ForeignKeyCatalogue = ReturnType<typeof readSchemaCompareForeignKeys>;
+type ForeignKeyRename = { start: number; end: number; name: string };
+
+/** 只替换目录定位到的父列标识符，同名约束、子列和字符串不参与替换。 */
+function foreignKeyRenameEdits(catalogue: ForeignKeyCatalogue, key: ForeignKeyCatalogue['foreignKeys'][number], names: ReadonlyMap<string, string>) {
+  const renamed = key.parentColumnNames.map(column => names.get(column.toLowerCase()));
+  if (!renamed.some(Boolean)) return [];
+  if (!catalogue.complete || !key.name || key.parentColumnRanges?.length !== key.parentColumnNames.length)
+    throw Error('无法核对父列改名将影响的已有外键，请重新比较');
+  const ranges = key.parentColumnRanges;
+  return renamed.flatMap((name, position) => name ? [{ start: key.range.start + ranges[position].start,
+    end: key.range.start + ranges[position].end, name }] : []);
+}
+
 /** 原生父列改名只会改变 REFERENCES 的父列标识符，预检后仍按完整定义核对子表。 */
-function expectedForeignKeyRenames(target: SchemaComparisonSnapshot, catalogs: ReturnType<typeof readSchemaCompareForeignKeys>,
-  changes: { start: number; end: number; name: string }[]): SchemaComparisonSnapshot {
+function expectedForeignKeyRenames(target: SchemaComparisonSnapshot, catalogs: ForeignKeyCatalogue,
+  changes: ForeignKeyRename[]): SchemaComparisonSnapshot {
   const source = changes.sort((a, b) => b.start - a.start).reduce((sql, item) =>
     sql.slice(0, item.start) + identifier(item.name) + sql.slice(item.end), target.source);
   const expected = { ...target, source };
@@ -31,18 +45,30 @@ function expectedForeignKeyRenames(target: SchemaComparisonSnapshot, catalogs: R
   return expected;
 }
 
+/** 子表已提交时，以其刚核对的实际结构为基准投影后续父列改名。 */
+export function projectSchemaParentRename(child: SchemaComparisonSnapshot, parent: SchemaComparisonSnapshot, preview: SchemaComparePreview) {
+  const names = schemaRenamedColumns(preview.statements), catalogue = readSchemaCompareForeignKeys(child);
+  if (!catalogue.complete) throw Error('无法完整核对已执行子表的外键定义');
+  const parentKey = schemaForeignKeyRelationKey(parent, parent.target);
+  const changes = catalogue.foreignKeys.flatMap(key => key.parentTarget &&
+    schemaForeignKeyRelationKey(child, key.parentTarget) === parentKey ? foreignKeyRenameEdits(catalogue, key, names) : []);
+  return changes.length ? expectedForeignKeyRenames(child, catalogue, changes) : child;
+}
+
 /** 先完成表结构，再锁定触发器及依赖表，避免后续 ALTER 释放触发器阶段的持锁范围。 */
 export function orderSchemaCompareBatch(entries: readonly Entry[]): {
   order: number[]; dependencies: SchemaCompareBatchPlan['dependencies']; expectedTargets?: ReadonlyMap<number, SchemaComparisonSnapshot>;
+  lateParentReadbacks?: ReadonlyMap<number, readonly number[]>;
 } {
   const first = entries[0].target;
   if (!first.namespace) throw Error('批量结构同步无法确认目标命名空间');
   const indices = new Map(entries.map(({ target }, i) => [schemaForeignKeyRelationKey(first, target.target), i]));
   const required = entries.map(() => new Set<number>());
+  const preferred = entries.map(() => new Set<number>());
   const dependencies: SchemaCompareBatchPlan['dependencies'] = [];
-  const expectedTargets = new Map<number, SchemaComparisonSnapshot>();
-  function requireParent(index: number, parent: number, foreignKey: string, parentColumnRename?: true) {
-    required[index].add(parent);
+  const affected = new Map<number, { catalogue: ForeignKeyCatalogue; changes: (ForeignKeyRename & { parent: number })[] }>();
+  function bindParent(index: number, parent: number, foreignKey: string, needed: boolean, parentColumnRename?: true) {
+    (needed ? required : preferred)[index].add(parent);
     const table = entries[index].target.target.table, parentTable = entries[parent].target.target.table;
     const existing = dependencies.find(item => item.table === table && item.parentTable === parentTable && item.foreignKey === foreignKey);
     if (!existing) dependencies.push({ table, parentTable, foreignKey, ...(parentColumnRename ? { parentColumnRename } : {}) });
@@ -63,21 +89,17 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): {
   for (const [index, { source, target, preview }] of entries.entries()) {
     if (hasRenames) {
       const catalogs = readSchemaCompareForeignKeys(target);
-      const changes: { start: number; end: number; name: string }[] = [];
+      const changes: (ForeignKeyRename & { parent: number })[] = [];
       for (const key of catalogs.foreignKeys) {
         if (!key.parentTarget) continue;
         const parent = indices.get(schemaForeignKeyRelationKey(first, key.parentTarget));
-        if (parent === undefined || parent === index || !key.parentColumnNames.some(name => renamed[parent].has(name.toLowerCase()))) continue;
-        if (!catalogs.complete || !key.name || key.parentColumnRanges?.length !== key.parentColumnNames.length)
-          throw Error('无法核对父列改名将影响的已有外键，请重新比较');
-        for (const [position, column] of key.parentColumnNames.entries()) {
-          const name = renamed[parent].get(column.toLowerCase());
-          const range = key.parentColumnRanges[position];
-          if (name) changes.push({ start: key.range.start + range.start, end: key.range.start + range.end, name });
-        }
-        requireParent(index, parent, key.name, true);
+        if (parent === undefined || parent === index) continue;
+        const edits = foreignKeyRenameEdits(catalogs, key, renamed[parent]);
+        if (!edits.length) continue;
+        changes.push(...edits.map(edit => ({ ...edit, parent })));
+        bindParent(index, parent, key.name!, false, true);
       }
-      if (changes.length) expectedTargets.set(index, expectedForeignKeyRenames(target, catalogs, changes));
+      if (changes.length) affected.set(index, { catalogue: catalogs, changes });
     }
     const additions = preview.statements.filter(addsSchemaForeignKey);
     if (!additions.length) continue;
@@ -97,18 +119,37 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): {
       if (!finalIndexes[parent].some(supports)) throw Error(`新增外键 ${JSON.stringify(name)} 需要父表 ${JSON.stringify(parentTarget.table)} 的完整支持索引，请先选择父键后重新预览`);
       if (targetIndexes[parent].some(supports)) continue;
       const afterRename = new Set(renamed[parent].values());
-      requireParent(index, parent, name, key.parentColumnNames.some(column => afterRename.has(column)) ? true : undefined);
+      bindParent(index, parent, name, true, key.parentColumnNames.some(column => afterRename.has(column)) ? true : undefined);
     }
   }
 
-  // 批次最多八张表，每轮先取原顺序中已就绪的表，保持无依赖项的既有相对顺序。
+  // 新增外键必须等待所需父键。已有外键可随父列改名自动更新，互引时允许在父表提交后回读。
   const pending = entries.map((_, i) => i), order: number[] = [];
   while (pending.length) {
-    const ready = pending.findIndex(index => required[index].size === 0 && (!triggerPlans[index] || pending.every(item => triggerPlans[item])));
-    if (ready < 0) throw Error('批量预览存在循环外键依赖，请先同步父键，再预览外键');
-    const [next] = pending.splice(ready, 1);
+    const ready = pending.filter(index => required[index].size === 0 && (!triggerPlans[index] || pending.every(item => triggerPlans[item])));
+    const next = ready.find(index => !preferred[index].size) ?? ready[0];
+    if (next === undefined) throw Error('批量预览存在循环外键依赖，请先同步父键，再预览外键');
+    pending.splice(pending.indexOf(next), 1);
     order.push(next);
-    for (const index of pending) required[index].delete(next);
+    for (const index of pending) {
+      required[index].delete(next);
+      preferred[index].delete(next);
+    }
   }
-  return { order, dependencies, ...(expectedTargets.size ? { expectedTargets } : {}) };
+  const position = new Map(order.map((index, rank) => [index, rank]));
+  const expectedTargets = new Map<number, SchemaComparisonSnapshot>(), lateParentReadbacks = new Map<number, number[]>();
+  for (const [index, { catalogue, changes }] of affected) {
+    const before = changes.filter(({ parent }) => position.get(parent)! < position.get(index)!);
+    if (before.length) expectedTargets.set(index, expectedForeignKeyRenames(entries[index].target, catalogue, before));
+    for (const parent of new Set(changes.filter(({ parent }) => position.get(parent)! > position.get(index)!).map(change => change.parent))) {
+      lateParentReadbacks.set(parent, [...lateParentReadbacks.get(parent) ?? [], index]);
+    }
+  }
+  for (const item of dependencies) {
+    const child = indices.get(schemaForeignKeyRelationKey(first, { database: first.target.database, table: item.table }))!;
+    const parent = indices.get(schemaForeignKeyRelationKey(first, { database: first.target.database, table: item.parentTable }))!;
+    if (item.parentColumnRename && lateParentReadbacks.get(parent)?.includes(child)) item.verifyAfterParent = true;
+  }
+  return { order, dependencies, ...(expectedTargets.size ? { expectedTargets } : {}),
+    ...(lateParentReadbacks.size ? { lateParentReadbacks } : {}) };
 }

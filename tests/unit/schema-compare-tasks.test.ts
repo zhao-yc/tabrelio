@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SchemaCompareTasks } from '../../src/engine/schemaCompareTasks';
+import * as schemaApply from '../../src/engine/schemaCompareApply';
+import * as schemaCompare from '../../src/engine/schemaCompare';
+import * as structure from '../../src/engine/structureDefinition';
 import type { TaskEvent } from '../../src/shared/contracts';
 import { comparisonSnapshot as snapshot } from './schema-compare-fixtures';
 
@@ -81,6 +84,56 @@ describe('跨连接比较任务与快照生命周期', () => {
     await expect(h.tasks.compare({ ...input, taskId: '3' }, 1)).rejects.toThrow('繁忙');
     gates.splice(0).forEach(resolve => resolve()); await vi.waitFor(() => expect(gates).toHaveLength(2)); gates.splice(0).forEach(resolve => resolve()); await Promise.all([first, second]);
   });
+});
+
+it('后执行的父列改名回读不符时，批次保留父表成功回执并将先执行的子表标为需核对', async () => {
+  const makeTable = (table: string, parent: string, destination: boolean) => {
+    const field = destination ? 'old_code' : 'new_code';
+    const definition = `\`${field}\` int NOT NULL, UNIQUE KEY \`uq\` (\`${field}\`), ` +
+      `CONSTRAINT \`fk_${table}\` FOREIGN KEY (\`${field}\`) REFERENCES \`${parent}\` (\`${field}\`) ON DELETE RESTRICT ON UPDATE RESTRICT`;
+    const side = destination ? 'target' : 'source', result = snapshot(definition, table, side);
+    return { ...result, target: { ...result.target, connectionId: side }, originalMode: 'STRICT_TRANS_TABLES', normalizedMode: 'STRICT_TRANS_TABLES',
+      namespace: { identifierCase: 0 as const, serverIdentity: side } };
+  };
+  const sides = [['a', 'b'], ['b', 'a']].map(([table, parent]) => ({
+    source: makeTable(table, parent, false), target: makeTable(table, parent, true),
+  }));
+  const read = async (value: typeof source.target) => sides.find(item => item.source.target.table === value.table)![value.database === 'target' ? 'target' : 'source'];
+  const write = async <T,>(_target: unknown, _taskId: string, action: (context: structure.StructureTaskContext) => Promise<T>) =>
+    action({} as structure.StructureTaskContext);
+  const childAfterOwnRename = { ...sides[0].target, source: sides[0].target.source
+    .replaceAll('`old_code`', '`new_code`').replace('REFERENCES `b` (`new_code`)', 'REFERENCES `b` (`old_code`)') };
+  const events: TaskEvent[] = [];
+  const afterParent = vi.spyOn(schemaCompare, 'readSchemaComparisonTarget').mockResolvedValue(childAfterOwnRename);
+  const precheck = vi.spyOn(schemaApply, 'checkSchemaSynchronizationTarget').mockResolvedValue(undefined);
+  const query = vi.spyOn(structure, 'structureTaskQuery').mockResolvedValue({ rows: [], fields: [] });
+  const apply = vi.spyOn(schemaApply, 'applySchemaSynchronization').mockImplementation(async (_context, _source, target, _preview, _sql,
+    submitting, _check, onVerified) => {
+    submitting();
+    if (target.target.table === 'a') onVerified?.(childAfterOwnRename);
+    return { status: 'verified', changed: 1, warningCount: 0, target: target.target };
+  });
+  try {
+    const tasks = new SchemaCompareTasks({ read, cancel: async () => {}, write, writeBatch: write }, event => events.push(event));
+    const owner = 'cycle-owner', plans = [];
+    for (const [index, side] of sides.entries()) {
+      const report = await tasks.compare({ source: side.source.target, target: side.target.target, taskId: 'cycle-' + index }, 1, owner);
+      const preview = tasks.preview({ snapshotId: report.snapshotId, selections: [{ category: 'columns', name: 'new_code' }],
+        columnPairs: [{ source: 'new_code', target: 'old_code' }] }, 1, owner);
+      expect(preview.synchronization, JSON.stringify(preview.blocked)).toBeDefined();
+      plans.push({ snapshotId: report.snapshotId, previewId: preview.synchronization!.previewId });
+    }
+    const { connectionId, database } = sides[0].target.target;
+    const batch = { target: { connectionId, database }, plans };
+    expect(tasks.planBatch(batch, 1, owner).plans).toEqual(plans);
+    const result = await tasks.applyBatch({ ...batch, taskId: 'cycle-apply', confirmation: database, acknowledge: true }, 1, owner);
+    expect(afterParent).toHaveBeenCalledWith(expect.anything(), sides[0].target.target, expect.anything());
+    expect(result).toMatchObject({ status: 'incomplete', tables: [{ status: 'unverified', changed: 0 }, { status: 'verified', changed: 1 }] });
+    expect(events.filter(event => event.structureSyncProgress?.finished).at(-1)?.structureSyncProgress?.tables)
+      .toMatchObject([{ table: 'a', stage: 'unverified' }, { table: 'b', stage: 'verified' }]);
+  } finally {
+    for (const mock of [afterParent, precheck, query, apply]) mock.mockRestore();
+  }
 });
 
 describe('批量触发器计划的作用域检查', () => {

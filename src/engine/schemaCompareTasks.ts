@@ -3,12 +3,12 @@ import type { TaskEvent } from '../shared/contracts';
 import type { StructureSyncProgress } from '../shared/structureSyncReceipt';
 import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareInput, type SchemaComparePreview, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
-import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot, type SchemaEncodingSource } from './schemaCompare';
+import { readSchemaCompareForeignKeys, readSchemaComparisonTarget, type SchemaComparisonSnapshot, type SchemaEncodingSource } from './schemaCompare';
 import { buildSchemaComparePreview } from './schemaComparePreview';
 import { previewSchemaColumnRenames, schemaCanRenameColumns, schemaRenameFacts, schemaRenameRequiresForeignKeyCheck } from './schemaCompareColumnRenames';
 import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSynchronizationSql } from './schemaCompareApply';
-import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
-import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
+import { assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import { orderSchemaCompareBatch, projectSchemaParentRename } from './schemaCompareBatchOrder';
 import { addsSchemaForeignKey, schemaForeignKeyRelationKey, schemaForeignKeyTableNameKey } from './schemaCompareForeignKeys';
 import { schemaCollationChoices, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { schemaColumnCollationChoices } from './schemaCompareColumnCollation';
@@ -258,9 +258,9 @@ export class SchemaCompareTasks {
           plan.preview.statements.some(statement => !isSchemaRowFormat(statement) && (statement.category !== 'tableOptions' || statement.name !== 'COMMENT')))
         throw Error(`触发器依赖的目标表 ${JSON.stringify(snapshot.target.target.table)} 同批还有影响定义的变更，请先同步该表结构，再重新比较触发器。`);
     }
-    const { order, dependencies, expectedTargets } = orderSchemaCompareBatch(entries.map(({ snapshot, plan }) =>
+    const { order, dependencies, expectedTargets, lateParentReadbacks } = orderSchemaCompareBatch(entries.map(({ snapshot, plan }) =>
       ({ source: snapshot.source, target: snapshot.target, preview: plan.preview })));
-    return { entries, targets, first, order, dependencies, triggerEntries, triggerLocks, expectedTargets };
+    return { entries, targets, first, order, dependencies, triggerEntries, triggerLocks, expectedTargets, lateParentReadbacks };
   }
 
   planBatch(input: unknown, revision: number, owner: string): SchemaCompareBatchPlan {
@@ -296,7 +296,7 @@ export class SchemaCompareTasks {
     const write = this.host.writeBatch;
     if (!write) throw Error('批量结构同步不可用');
     if (this.batchBytes) throw Error('已有批量结构同步正在执行');
-    const { entries, targets, first, order, triggerEntries, triggerLocks, expectedTargets } = this.resolveBatch(checked, revision, owner);
+    const { entries, targets, first, order, triggerEntries, triggerLocks, expectedTargets, lateParentReadbacks } = this.resolveBatch(checked, revision, owner);
     if (order.some((index, position) => index !== position)) throw Error('批量执行顺序与父键依赖不符，请先重新生成批量预览并核对顺序');
     const result: SchemaCompareBatchApplyResult = { status: 'incomplete',
       tables: targets.map(target => ({ target, status: 'not-sent', changed: 0, warningCount: null })) };
@@ -309,6 +309,16 @@ export class SchemaCompareTasks {
     for (const item of checked.plans) this.snapshots.delete(item.snapshotId);
     const progress = this.synchronizationProgress(checked.taskId, entries);
     const sending = (index: number) => { submitted = true; progress.submitted(index); };
+    const earlyChildren = new Set([...lateParentReadbacks?.values() ?? []].flat());
+    const verifiedChildren = new Map<number, SchemaComparisonSnapshot>();
+    const markForeignKeyUnverified = (child: number) => {
+      const previous = result.tables[child];
+      if (previous.status !== 'verified') return;
+      const receipt: SchemaCompareApplyResult = { ...previous, status: 'unverified', changed: 0,
+        message: '本表变更已发送，后续父字段改名后的外键引用需重新核对。' };
+      result.tables[child] = receipt;
+      progress.record(child, receipt);
+    };
     try {
       this.emit({ taskId: checked.taskId, status: 'running', progress: 0, message: triggerEntries.length ? '复核来源触发器和目标表' : '复核全部目标表' });
       const guards: (typeof triggerEntries[number] & { crossFamily: boolean; proofs: Awaited<ReturnType<typeof readSchemaTriggerSource>> })[] = [];
@@ -373,8 +383,34 @@ export class SchemaCompareTasks {
           check();
           // 父表成功回读后，只接受预览已核对的原生外键引用变化，其余定义仍与预览严格一致。
           const target = { ...(expectedTargets?.get(index) ?? snapshot.target), originalMode: first.normalizedMode };
-          const receipt = await applySchemaSynchronization(context, snapshot.source, target, plan.preview, plan.sql, () => sending(index), check);
-          if (!record(index, receipt)) return;
+          const remember = earlyChildren.has(index) ? (after: SchemaComparisonSnapshot) => { verifiedChildren.set(index, after); } : undefined;
+          const receipt = await applySchemaSynchronization(context, snapshot.source, target, plan.preview, plan.sql, () => sending(index), check, remember);
+          if (!record(index, receipt)) {
+            if (receipt.status === 'unverified') for (const child of lateParentReadbacks?.get(index) ?? []) markForeignKeyUnverified(child);
+            return;
+          }
+          // 子表先于互引的父表提交时，从刚核验的子表实际定义出发，只接受预期的父列标识符更新。
+          let dependenciesVerified = true;
+          for (const child of lateParentReadbacks?.get(index) ?? []) {
+            try {
+              const previous = verifiedChildren.get(child);
+              if (!previous) throw Error('缺少已执行子表的回读定义');
+              const expected = projectSchemaParentRename(previous, target, plan.preview);
+              const actual = await readSchemaComparisonTarget(context, expected.target, { requireForeignKeyCatalog: !!expected.provenForeignKeys });
+              assertStructureDefinitionUnchanged(expected, actual);
+              if (!readSchemaCompareForeignKeys(actual).complete || JSON.stringify(expected.namespace) !== JSON.stringify(actual.namespace) ||
+                  JSON.stringify(expected.provenForeignKeys) !== JSON.stringify(actual.provenForeignKeys))
+                throw Error('父字段改名后的外键目录与预期不符');
+              verifiedChildren.set(child, actual);
+            } catch {
+              markForeignKeyUnverified(child);
+              dependenciesVerified = false;
+            }
+          }
+          if (!dependenciesVerified) {
+            result.message = '父字段改名后的外键回读未确认，已停止后续同步。';
+            return;
+          }
         }
         if (guards.length) await triggerPhase(context, true, true);
         current = undefined;
@@ -382,8 +418,9 @@ export class SchemaCompareTasks {
       if (result.tables.every(table => table.status === 'verified')) result.status = 'verified';
     } catch (reason) {
       const table = current === undefined ? undefined : result.tables[current];
-      if (submitted && table) {
+      if (submitted && table && current !== undefined) {
         table.status = 'unverified';
+        for (const child of lateParentReadbacks?.get(current) ?? []) markForeignKeyUnverified(child);
         result.message = '有 DDL 已发送但结果未确认。请重新比较，避免重复执行。';
       } else if (table?.status === 'not-sent') {
         table.message = reason instanceof Error ? reason.message : String(reason);

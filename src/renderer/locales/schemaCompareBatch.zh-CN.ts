@@ -93,6 +93,7 @@ export const schemaCompareBatchZh = {
   batchPlan: '生成批量预览', planning: '正在核对外键依赖…',
   dependency: (parent: string, child: string, key: string) => `先同步 ${parent} 的支持索引，再同步 ${child} 的外键 ${key}。`,
   renameDependency: (parent: string, child: string, key: string) => `先同步 ${parent} 的字段改名，再核对并同步 ${child}（外键 ${key}）。`,
+  renameReadbackAfterParent: (parent: string, child: string, key: string) => `同步 ${parent} 的字段改名后，重新核对 ${child} 的外键 ${key}。`,
   batchOrderMismatch: '未能核对批量预览的表清单，请重新预览。',
   removePlan: '移出同步清单', batchLoading: '正在复核和同步目标表…',
   batchRisk: '确认按清单顺序执行，每张表的 ALTER 分别提交，中途失败会停止后续操作。',
