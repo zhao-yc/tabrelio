@@ -1,5 +1,9 @@
 # 版本记录
 
+## 0.29.55 — 跨库数据核对与按所选差异同步
+
+PostgreSQL 与 MySQL／MariaDB 可双向核对已配对表，按复合键和两端筛选查看差异，再选择需要新增、更新或删除的记录。跨库传输方案可保存核对匹配键和两端筛选。本次安装包包含 SQLite 逐表补建和其他已支持的结构同步功能。[版本说明](docs/releases/v0.29.55.md)
+
 ## 0.29.54 — SQLite 双向直传与逐表补建数据
 
 SQLite 可与 PostgreSQL、MySQL 和 MariaDB 双向直传，支持写入已有表或创建目标表。SQLite 批量结构同步可逐表选择补建的数据范围。PostgreSQL 与 MySQL／MariaDB 跨库传输可批量配对同名表，并在更换数据库后保留配对配置。见[版本说明](docs/releases/v0.29.54.md)。
