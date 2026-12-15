@@ -256,6 +256,10 @@ export interface CommandMap {
   'dataCompareProfiles.list': { input: import('./dataCompareProfiles').DataCompareProfileScope; output: import('./dataCompareProfiles').DataCompareProfileSummary[] };
   'dataCompareProfiles.read': { input: import('./dataCompareProfiles').DataCompareProfileScope & { selected: import('./dataCompareProfiles').DataCompareProfileSummary }; output: import('./dataCompareProfiles').DataCompareProfileConfiguration };
   'dataCompareProfiles.mutate': { input: import('./dataCompareProfiles').DataCompareProfileMutation; output: import('./dataCompareProfiles').DataCompareProfileSummary[] };
+  'dataCompareProfileFiles.export': { input: { scope: import('./dataCompareProfiles').DataCompareProfileScope; selected: import('./profileFile').ProfileFileSelection }; output: { name: string } | null };
+  'dataCompareProfileFiles.inspect': { input: { scope: import('./dataCompareProfiles').DataCompareProfileScope }; output: import('./profileFile').ProfileFilePreview | null };
+  'dataCompareProfileFiles.apply': { input: { token: string; name: string; sourceId: string; targetId: string }; output: import('./profileFile').ProfileFileImport };
+  'dataCompareProfileFiles.release': { input: { token: string }; output: void };
   'mysqlDataTransferProfiles.list': { input: Record<string, never>; output: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileSummary[] };
   'mysqlDataTransferProfiles.read': { input: { selected: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileSummary }; output: import('./mysqlDataTransfer').MysqlDataTransferConfiguration };
   'mysqlDataTransferProfiles.mutate': { input: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileMutation; output: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileSummary[] };
@@ -272,8 +276,8 @@ export interface CommandMap {
   'sqliteDataTransferProfiles.read': { input: { selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: import('./sqliteTableCreate').SqliteTableTransferConfiguration };
   'sqliteDataTransferProfiles.mutate': { input: import('./sqliteDataTransferProfiles').SqliteDataTransferProfileMutation; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
   'dataTransferProfileFiles.export': { input: { kind: import('./dataTransferProfileFile').TransferProfileKind; selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: { name: string } | null };
-  'dataTransferProfileFiles.inspect': { input: { kind: import('./dataTransferProfileFile').TransferProfileKind }; output: import('./dataTransferProfileFile').TransferProfileFilePreview | null };
-  'dataTransferProfileFiles.apply': { input: { token: string; name: string; sourceId: string; targetId: string }; output: import('./dataTransferProfileFile').TransferProfileFileImport };
+  'dataTransferProfileFiles.inspect': { input: { kind: import('./dataTransferProfileFile').TransferProfileKind }; output: import('./profileFile').ProfileFilePreview | null };
+  'dataTransferProfileFiles.apply': { input: { token: string; name: string; sourceId: string; targetId: string }; output: import('./profileFile').ProfileFileImport };
   'dataTransferProfileFiles.release': { input: { token: string }; output: void };
   'workbench.save': { input: WorkbenchSnapshot; output: WorkbenchSnapshot };
   'workbench.resolve': { input: WorkbenchTarget; output: WorkbenchTarget };

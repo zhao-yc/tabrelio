@@ -16,7 +16,8 @@ import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { mysqlStructureCreationIssue, SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
 import { SchemaCompareCollationFields, SchemaCompareColumnPairFields, SchemaCompareResults } from './SchemaCompareResults';
-import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { CompareNamedProfiles } from './CompareNamedProfiles';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
@@ -815,7 +816,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       </div>
       <button onClick={() => void load()} disabled={busy || !sourceScope.success || !targetScope.success}>{loading ? text.loading : text.load}</button>
       <button onClick={() => void swap()} disabled={busy || !catalogue}>{text.swap}</button>
-      <NamedProfiles options={catalogue && !missingView && !invalidCreation ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
+      <CompareNamedProfiles scope={profileScope} options={catalogue && !missingView && !invalidCreation ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
         text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <ErrorBox message={error}/>
       {catalogue && <>

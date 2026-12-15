@@ -1,19 +1,16 @@
 import { z } from 'zod';
 import { crossEngineTransferProfileSchema } from './crossEngineTransferProfiles';
-import { dataTransferProfileNameSchema, dataTransferProfileReadSchema, type DataTransferProfileSummary } from './dataTransferProfiles';
+import { dataTransferProfileReadSchema } from './dataTransferProfiles';
 import { mysqlDataTransferProfileSchema } from './mysqlDataTransferProfiles';
 import { postgresBatchDataTransferProfileSchema, postgresDataTransferProfileSchema } from './postgresDataTransferProfiles';
 import { sqliteDataTransferProfileSchema } from './sqliteDataTransferProfiles';
-import type { ConnectionProfile } from './contracts';
+import { profileFileConnectionNamesSchema, profileFileSlots, type ProfileFileEnd } from './profileFile';
 
 export const transferProfileKindSchema = z.enum(['mysql', 'postgres', 'postgres_batch', 'cross_engine', 'sqlite']);
 export type TransferProfileKind = z.infer<typeof transferProfileKindSchema>;
 export const transferProfileFileIdentity = { format: 'tabrelio-data-transfer-profile', version: 1 } as const;
-// 两个位置使用固定代号，文件不引用原机连接 ID。导入时必须全部重新绑定。
-export const transferProfileFileSlots = ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'] as const;
-const connectionLabel = z.string().min(1).max(256);
 const envelope = { format: z.literal(transferProfileFileIdentity.format), version: z.literal(transferProfileFileIdentity.version),
-  connectionNames: z.tuple([connectionLabel, connectionLabel]) };
+  connectionNames: profileFileConnectionNamesSchema };
 const documentSchema = z.discriminatedUnion('kind', [
   z.object({ ...envelope, kind: z.literal('mysql'), profile: mysqlDataTransferProfileSchema }).strict(),
   z.object({ ...envelope, kind: z.literal('postgres'), profile: postgresDataTransferProfileSchema }).strict(),
@@ -22,7 +19,7 @@ const documentSchema = z.discriminatedUnion('kind', [
   z.object({ ...envelope, kind: z.literal('sqlite'), profile: sqliteDataTransferProfileSchema }).strict(),
 ]);
 export const transferProfileFileSchema = documentSchema.refine(document =>
-  transferProfileConnectionIds(document.profile.configuration).every((id, index) => id === transferProfileFileSlots[index]));
+  transferProfileConnectionIds(document.profile.configuration).every((id, index) => id === profileFileSlots[index]));
 export type TransferProfileFile = z.infer<typeof documentSchema>;
 export type TransferProfileConfiguration = TransferProfileFile['profile']['configuration'];
 
@@ -38,21 +35,8 @@ export function bindTransferProfileFile(configuration: TransferProfileConfigurat
     { ...configuration, source: { ...configuration.source, connectionId: sourceId }, target: { ...configuration.target, connectionId: targetId } };
 }
 
-export interface TransferProfileFileEnd { name: string; location: string; dialect: ConnectionProfile['dialect']; }
-export interface TransferProfileFilePreview {
-  token: string;
-  name: string;
-  source: TransferProfileFileEnd;
-  target: TransferProfileFileEnd;
-}
-export interface TransferProfileFileImport { name: string; profiles: DataTransferProfileSummary[]; }
 export const transferProfileFileExportSchema = dataTransferProfileReadSchema.extend({ kind: transferProfileKindSchema }).strict();
 export const transferProfileFileInspectSchema = z.object({ kind: transferProfileKindSchema }).strict();
-export const transferProfileFileReleaseSchema = z.object({ token: z.uuid() }).strict();
-const connectionId = z.string().min(1).max(200);
-export const transferProfileFileApplySchema = transferProfileFileReleaseSchema.extend({
-  name: dataTransferProfileNameSchema, sourceId: connectionId, targetId: connectionId,
-}).strict();
 
 export const transferProfileFileZh = {
   export: '另存传输方案文件', import: '导入传输方案文件', defaultName: '传输方案.json',
@@ -63,7 +47,7 @@ export const transferProfileFileZh = {
   hint: '方案沿用文件中的库表名、筛选及写入方式。选择本机的两端连接，保存后可从方案列表载入并重新预览。',
 };
 
-export function transferProfileFileEnds(document: TransferProfileFile): [TransferProfileFileEnd, TransferProfileFileEnd] {
+export function transferProfileFileEnds(document: TransferProfileFile): [ProfileFileEnd, ProfileFileEnd] {
   const { kind, profile: { configuration }, connectionNames: [left, right] } = document;
   if ('copy' in configuration) return [{ name: left, location: 'main', dialect: 'sqlite' }, { name: right, location: 'main', dialect: 'sqlite' }];
   const reverse = 'direction' in configuration;

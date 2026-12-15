@@ -152,21 +152,21 @@ const profileConfiguration = z.union([dataCompareConfigurationSchema, dataCompar
   schemaCompareBatchConfigurationSchema, postgresStructureBatchConfigurationSchema, sqliteStructureBatchConfigurationSchema,
   sqliteViewBatchConfigurationSchema]);
 export type DataCompareProfileConfiguration = z.infer<typeof profileConfiguration>;
-const profile = z.object({ name, configuration: profileConfiguration }).strict();
+export const dataCompareProfileSchema = z.object({ name, configuration: profileConfiguration }).strict();
 
-function matchesScope(scope: DataCompareProfileScope, configuration: DataCompareProfileConfiguration): boolean {
+export function matchesDataCompareProfileScope(scope: DataCompareProfileScope, configuration: DataCompareProfileConfiguration): boolean {
   const area = 'area' in configuration ? configuration.area : 'pairs' in configuration ? 'batch' : undefined;
   return scope.family === configuration.family && scope.area === area;
 }
 const selection = z.object({ name, revision: z.uuid() }).strict();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
-const stored = profile.extend({ revision: z.uuid(), bindings: z.tuple([digest, digest]) });
+const stored = dataCompareProfileSchema.extend({ revision: z.uuid(), bindings: z.tuple([digest, digest]) });
 export const dataCompareProfileReadSchema = dataCompareProfileScope.safeExtend({ selected: selection });
 export const dataCompareProfileMutationSchema = z.discriminatedUnion('kind', [
-  dataCompareProfileScope.safeExtend({ kind: z.literal('add'), profile }),
-  dataCompareProfileReadSchema.safeExtend({ kind: z.literal('update'), profile }),
+  dataCompareProfileScope.safeExtend({ kind: z.literal('add'), profile: dataCompareProfileSchema }),
+  dataCompareProfileReadSchema.safeExtend({ kind: z.literal('update'), profile: dataCompareProfileSchema }),
   dataCompareProfileReadSchema.safeExtend({ kind: z.literal('delete') }),
-]).refine(input => input.kind === 'delete' || matchesScope(input, input.profile.configuration), '比较方案与当前入口或数据库类型不一致');
+]).refine(input => input.kind === 'delete' || matchesDataCompareProfileScope(input, input.profile.configuration), '比较方案与当前入口或数据库类型不一致');
 export type DataCompareProfileSummary = z.infer<typeof selection>;
 export type DataCompareProfileMutation = z.infer<typeof dataCompareProfileMutationSchema>;
 export type StoredDataCompareProfile = z.infer<typeof stored>;
@@ -175,7 +175,7 @@ export type StoredDataCompareProfile = z.infer<typeof stored>;
 export function readDataCompareProfiles(scope: DataCompareProfileScope, data: string): StoredDataCompareProfile[] {
   if (new TextEncoder().encode(data).length > dataCompareProfileLimits.bytes) throw Error('比较方案总大小不能超过 2 MiB');
   const { profiles } = z.object({ version: z.literal(1), profiles: z.array(stored).max(dataCompareProfileLimits.count) }).strict().parse(JSON.parse(data));
-  if (new Set(profiles.map(item => item.name)).size !== profiles.length || profiles.some(item => !matchesScope(scope, item.configuration)))
+  if (new Set(profiles.map(item => item.name)).size !== profiles.length || profiles.some(item => !matchesDataCompareProfileScope(scope, item.configuration)))
     throw Error('比较方案存在重名或类型不一致');
   return profiles;
 }

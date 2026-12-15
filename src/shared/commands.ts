@@ -232,6 +232,8 @@ export const publicCommands: Record<Command, true> = {
   'workbench.get': true, 'workbench.save': true, 'workbench.resolve': true, 'workbench.copyUri': true,
   'queryExportProfiles.list': true, 'queryExportProfiles.mutate': true,
   'dataCompareProfiles.list': true, 'dataCompareProfiles.read': true, 'dataCompareProfiles.mutate': true,
+  'dataCompareProfileFiles.export': true, 'dataCompareProfileFiles.inspect': true,
+  'dataCompareProfileFiles.apply': true, 'dataCompareProfileFiles.release': true,
   'mysqlDataTransferProfiles.list': true, 'mysqlDataTransferProfiles.read': true, 'mysqlDataTransferProfiles.mutate': true,
   'postgresDataTransferProfiles.list': true, 'postgresDataTransferProfiles.read': true, 'postgresDataTransferProfiles.mutate': true,
   'postgresBatchDataTransferProfiles.list': true, 'postgresBatchDataTransferProfiles.read': true, 'postgresBatchDataTransferProfiles.mutate': true,

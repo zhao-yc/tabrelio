@@ -5,6 +5,7 @@ import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, re
 import { navigationMenuItem } from './navigation-menu';
 import { saveSqliteStructureScript, setStructureScriptPath } from './structure-script-fixture';
 import { saveStructureBatchReport, saveStructureReport } from './structure-report-fixture';
+import { roundTripCompareProfile } from './compare-profile-file-fixture';
 import { sqliteStructureBatchProfilesZh as profiles, sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 import { structureScriptExportZh } from '../../src/shared/structureScriptExport';
@@ -776,8 +777,13 @@ test('SQLite 结构方案恢复异名字段配对，字段变化时保留当前�
     await dialog.getByLabel(profiles.name, { exact: true }).fill('库存字段配对');
     await dialog.getByRole('button', { name: profiles.add, exact: true }).click();
     await expect(dialog.getByText(profiles.saved, { exact: true })).toBeVisible();
+    const saved = await roundTripCompareProfile(dialog, desktop, info, { filename: 'structure-compare-profile.json',
+      sourceId: 'batch-source', targetId: 'batch-target', savedName: '库存字段配对', importedName: '已导入字段配对' });
+    expect(saved.scope).toEqual({ family: 'sqlite', area: 'structure' });
+    expect(saved.profile.configuration).toMatchObject({ pairs: [{ source: 'ledger', target: 'ledger',
+      columnPairs: [{ source: 'sku', target: 'code', attributes: ['nullable'] }] }] });
     const load = dialog.getByRole('button', { name: profiles.apply, exact: true });
-    await dialog.getByLabel(profiles.select, { exact: true }).selectOption('库存字段配对');
+    await dialog.getByLabel(profiles.select, { exact: true }).selectOption('已导入字段配对');
     await (await showPair('sku')).selectOption('');
     await expect(check('code')).toBeVisible();
     await load.click();

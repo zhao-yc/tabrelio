@@ -16,7 +16,8 @@ import { sqliteStructureCompareZh as text, sqliteViewBatchZh as batch, sqliteVie
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { useWorkspace } from '../store';
 import { bindSqliteComparedView, readSqliteViewRelations, sqliteViewDefinitionMatches, type SqliteViewSyncScope } from '../sqliteViewStructureBindings';
-import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { CompareNamedProfiles } from './CompareNamedProfiles';
 import { SqliteViewTablePairs } from './SqliteViewTablePairs';
 import { StructureScriptExport } from './StructureScriptExport';
 import { ErrorBox, Field, Modal } from './ui';
@@ -391,7 +392,7 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
             </select>
           </Field>)}
       </div>
-      <NamedProfiles options={profileOptions} disabled={locked} limits={dataCompareProfileLimits} text={profileText}
+      <CompareNamedProfiles scope={profileScope} options={profileOptions} disabled={locked} limits={dataCompareProfileLimits} text={profileText}
         list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <div className="schema-compare-pair-actions">
         <button disabled={locked || !ready} onClick={() => void run('read')}>{batch.read}</button>

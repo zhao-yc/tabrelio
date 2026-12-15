@@ -1,8 +1,7 @@
 import { z } from 'zod';
 
 export const dataTransferProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
-export const dataTransferProfileNameSchema = z.string().trim().min(1).max(dataTransferProfileLimits.name).refine(value => !/\p{Cc}/u.test(value));
-const name = dataTransferProfileNameSchema;
+const name = z.string().trim().min(1).max(dataTransferProfileLimits.name).refine(value => !/\p{Cc}/u.test(value));
 const revision = z.uuid();
 const selection = z.object({ name, revision }).strict();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);

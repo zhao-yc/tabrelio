@@ -6,8 +6,9 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { DataTransferProfileFiles } from '../../src/main/dataTransferProfileFiles';
 import { writeQueryFileBytes } from '../../src/main/queryFiles';
 import { LocalStore } from '../../src/main/storage';
-import { bindTransferProfileFile, transferProfileConnectionIds, transferProfileFileSchema, transferProfileFileSlots,
+import { bindTransferProfileFile, transferProfileConnectionIds, transferProfileFileSchema,
   type TransferProfileConfiguration, type TransferProfileKind } from '../../src/shared/dataTransferProfileFile';
+import { profileFileSlots } from '../../src/shared/profileFile';
 
 const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
 const protector = { available: () => false, encrypt() { throw Error('方案无需加密'); }, decrypt() { throw Error('方案无需密码'); } };
@@ -72,7 +73,7 @@ it.each(cases)('迁移 $kind 方案时保留配置并重新绑定连接', async 
   await service.export(owner, { kind, selected }, async () => path, writeQueryFileBytes);
   const bytes = await readFile(path, 'utf8'), file = transferProfileFileSchema.parse(JSON.parse(bytes));
   const [source, target] = transferProfileConnectionIds(configuration);
-  expect(file.profile.configuration).toEqual(bindTransferProfileFile(configuration, transferProfileFileSlots));
+  expect(file.profile.configuration).toEqual(bindTransferProfileFile(configuration, profileFileSlots));
   for (const value of [source, target, root, 'pg.internal.test', 'my.internal.test', 'workspace-db-login-fixture', selected.revision]) expect(bytes).not.toContain(value);
 
   const preview = (await service.inspect(owner, kind, async () => path))!;

@@ -3,7 +3,7 @@ import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatc
 import { dataCompareProfileLimits, type DataCompareConfiguration, type DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
 import { invoke } from '../lib';
 import { dataCompareProfilesZh as text, dataCompareBatchProfilesZh as batchText } from '../locales/dataCompareProfiles.zh-CN';
-import { NamedProfiles } from './NamedProfiles';
+import { CompareNamedProfiles } from './CompareNamedProfiles';
 
 type Props = { family: DataCompareProfileFamily; disabled: boolean } & (
   { area?: undefined; options?: DataCompareConfiguration; onApply(configuration: DataCompareConfiguration): boolean } |
@@ -14,7 +14,7 @@ export function DataCompareProfiles(props: Props) {
   const { family, area, options, disabled } = props;
   const scope = { family, area };
   const list = useCallback(() => invoke('dataCompareProfiles.list', { family, area }), [family, area]);
-  return <NamedProfiles key={family + '/' + (area ?? '')} limits={dataCompareProfileLimits} options={options} disabled={disabled}
+  return <CompareNamedProfiles scope={scope} limits={dataCompareProfileLimits} options={options} disabled={disabled}
     text={area === 'batch' ? batchText : text} list={list}
     mutate={input => {
       if (input.kind === 'delete') return invoke('dataCompareProfiles.mutate', { ...scope, ...input });

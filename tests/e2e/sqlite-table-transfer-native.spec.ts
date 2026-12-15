@@ -7,7 +7,8 @@ import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as t
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { dataTransferReceiptZh as receiptText } from '../../src/shared/dataTransferReceipt';
-import { transferProfileFileSchema, transferProfileFileSlots, transferProfileFileZh as fileText } from '../../src/shared/dataTransferProfileFile';
+import { transferProfileFileSchema, transferProfileFileZh as fileText } from '../../src/shared/dataTransferProfileFile';
+import { profileFileSlots } from '../../src/shared/profileFile';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 批量传输专项');
@@ -95,8 +96,8 @@ test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交
     await dialog.getByRole('button', { name: fileText.export, exact: true }).click();
     await expect(dialog.getByText(fileText.exported('筛选订单归档'), { exact: true })).toBeVisible();
     const contents = readFileSync(filePath, 'utf8'), exported = transferProfileFileSchema.parse(JSON.parse(contents));
-    expect(exported).toMatchObject({ kind: 'sqlite', profile: { configuration: { targetConnectionId: transferProfileFileSlots[1],
-      copy: { sourceConnectionId: transferProfileFileSlots[0], mode: 'append', tables: [{ source: 'orders', name: 'orders_archive' }] },
+    expect(exported).toMatchObject({ kind: 'sqlite', profile: { configuration: { targetConnectionId: profileFileSlots[1],
+      copy: { sourceConnectionId: profileFileSlots[0], mode: 'append', tables: [{ source: 'orders', name: 'orders_archive' }] },
     } } });
     expect(contents).not.toContain(directory);
 

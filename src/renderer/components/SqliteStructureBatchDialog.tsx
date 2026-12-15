@@ -30,7 +30,8 @@ import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { useWorkspace } from '../store';
 import type { SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { collectSqliteTransferDependencies } from '../sqliteTransferDependencies';
-import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { CompareNamedProfiles } from './CompareNamedProfiles';
 import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
@@ -1218,7 +1219,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           disabled={locked} value={target} onChange={event => changeEndpoint(() => setTarget(event.target.value))}>
           <option value="">—</option>{connections.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></Field>
       </div>
-      <NamedProfiles options={profileOptions?.data} disabled={locked} limits={dataCompareProfileLimits} text={profileText}
+      <CompareNamedProfiles scope={profileScope} options={profileOptions?.data} disabled={locked} limits={dataCompareProfileLimits} text={profileText}
         list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <div className="schema-compare-pair-actions">
         <button disabled={locked || !valid} onClick={() => void run('directory')}>{text.read}</button>

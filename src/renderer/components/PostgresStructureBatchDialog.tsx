@@ -13,7 +13,8 @@ import { errorMessage, invoke, uid } from '../lib';
 import { collectPostgresDirectoryDependencies } from '../postgresStructureDependencies';
 import { restorePostgresStructureColumnPairs, savePostgresStructureColumnPairs } from '../postgresStructureRenameProfiles';
 import { postgresStructureBatchProfilesZh as profileText, postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
-import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { CompareNamedProfiles } from './CompareNamedProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { PostgresTableTransferBatchDialog, type PostgresCreationCandidate } from './PostgresTableTransferBatchDialog';
 import { PostgresTableTransferDialog } from './PostgresTableTransferDialog';
@@ -774,7 +775,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       <button type="button" disabled={busy || !hasScopes} onClick={() => void load()}>{text.load}</button>
       <button type="button" disabled={busy || !catalogue || unknown} onClick={() => void swap()}>{text.swap}</button>
       <button type="button" disabled={busy || !hasScopes || unknown} onClick={() => { clearPreview(); setViewEditor({}); }}>{text.addView}</button>
-      <NamedProfiles options={(catalogue || viewPairs.length) && !unknown ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
+      <CompareNamedProfiles scope={profileScope} options={(catalogue || viewPairs.length) && !unknown ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
         text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       {catalogue && <>
         <p>{text.directories(left.length, right.length)} · {text.pairCount(pairs.length, batchPairLimit)}</p>

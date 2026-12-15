@@ -20,6 +20,7 @@ import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { roundTripCompareProfile } from './compare-profile-file-fixture';
 
 const dialect = process.env.DBARK_BATCH_FILTER_DIALECT;
 test.skip(!dialect, '需要显式启用隔离的多表筛选实库专项');
@@ -330,13 +331,25 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await profiles.getByLabel(profileText.name, { exact: true }).fill('按表核对范围');
     await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
     await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    const [sourceId, targetId] = await page.evaluate(async names => {
+      const connections = await window.dbark.invoke('connections.list', {});
+      return names.map(name => connections.find(connection => connection.name === name)!.id);
+    }, names);
+    const imported = '导入的逐表范围';
+    const archive = await roundTripCompareProfile(profiles, application, info, { filename: 'data-compare-profile.json',
+      savedName: '按表核对范围', importedName: imported, sourceId, targetId });
+    expect(archive.scope).toEqual({ family: sqlite ? 'sqlite' : postgres ? 'postgresql' : 'mysql', area: 'batch' });
+    expect(archive.profile.configuration).toMatchObject({ pairs: expect.arrayContaining([
+      expect.objectContaining({ source: relation('alpha'), syncActions: ['update', 'delete'] }),
+      expect.objectContaining({ source: relation('beta'), syncActions: ['insert'] }),
+    ]), excludedSyncSources: [relation('gamma')] });
     await overview.getByRole('button', { name: profileText.swap, exact: true }).click();
     await expect(includePair('gamma')).not.toBeChecked();
     await expect(pairActions('alpha')).toHaveValue('update,delete');
     await includePair('beta').uncheck();
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('district', 'region'), exact: true })).toBeVisible();
     await expect(pair('beta').getByRole('button', { name: batch.configuredFilter('region'), exact: true })).toBeVisible();
-    await profiles.getByLabel(profileText.select, { exact: true }).selectOption('按表核对范围');
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption(imported);
     const applyProfile = profiles.getByRole('button', { name: profileText.apply, exact: true });
     if (sqlite) {
       await right.exec('ALTER TABLE delta RENAME COLUMN region TO removed_filter');

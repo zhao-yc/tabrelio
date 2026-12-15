@@ -41,7 +41,9 @@ import { fullQueryExportProfileMutation, fullQueryExportProfileScope } from './f
 import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope } from './dataCompareProfiles';
 import { mysqlDataTransferProfileMutationSchema, mysqlDataTransferProfileReadSchema } from './mysqlDataTransferProfiles';
 import { dataTransferProfileReadSchema } from './dataTransferProfiles';
-import { transferProfileFileApplySchema, transferProfileFileExportSchema, transferProfileFileInspectSchema, transferProfileFileReleaseSchema } from './dataTransferProfileFile';
+import { transferProfileFileExportSchema, transferProfileFileInspectSchema } from './dataTransferProfileFile';
+import { compareProfileFileExportSchema, compareProfileFileInspectSchema } from './dataCompareProfileFile';
+import { profileFileApplySchema, profileFileReleaseSchema } from './profileFile';
 import { postgresBatchDataTransferProfileMutationSchema, postgresDataTransferProfileMutationSchema } from './postgresDataTransferProfiles';
 import { crossEngineTransferProfileMutationSchema } from './crossEngineTransferProfiles';
 import { sqliteDataTransferProfileMutationSchema } from './sqliteDataTransferProfiles';
@@ -615,6 +617,10 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'queryExportProfiles.list': fullQueryExportProfileScope, 'queryExportProfiles.mutate': fullQueryExportProfileMutation,
   'dataCompareProfiles.list': dataCompareProfileScope, 'dataCompareProfiles.read': dataCompareProfileReadSchema,
   'dataCompareProfiles.mutate': dataCompareProfileMutationSchema,
+  'dataCompareProfileFiles.export': compareProfileFileExportSchema,
+  'dataCompareProfileFiles.inspect': compareProfileFileInspectSchema,
+  'dataCompareProfileFiles.apply': profileFileApplySchema,
+  'dataCompareProfileFiles.release': profileFileReleaseSchema,
   'mysqlDataTransferProfiles.list': empty, 'mysqlDataTransferProfiles.read': mysqlDataTransferProfileReadSchema,
   'mysqlDataTransferProfiles.mutate': mysqlDataTransferProfileMutationSchema,
   'postgresDataTransferProfiles.list': empty, 'postgresDataTransferProfiles.read': dataTransferProfileReadSchema,
@@ -627,8 +633,8 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'sqliteDataTransferProfiles.mutate': sqliteDataTransferProfileMutationSchema,
   'dataTransferProfileFiles.export': transferProfileFileExportSchema,
   'dataTransferProfileFiles.inspect': transferProfileFileInspectSchema,
-  'dataTransferProfileFiles.apply': transferProfileFileApplySchema,
-  'dataTransferProfileFiles.release': transferProfileFileReleaseSchema,
+  'dataTransferProfileFiles.apply': profileFileApplySchema,
+  'dataTransferProfileFiles.release': profileFileReleaseSchema,
   'workbench.protocolReady': externalObjectUriEmptySchema, 'workbench.protocolTake': externalObjectUriEmptySchema,
   'workbench.protocolResolve': externalObjectUriIdSchema, 'workbench.protocolCommit': externalObjectUriIdSchema, 'workbench.protocolFinish': externalObjectUriIdSchema,
   'queries.create': queryCreateSchema, 'queries.updateSource': queryUpdateSourceSchema,
