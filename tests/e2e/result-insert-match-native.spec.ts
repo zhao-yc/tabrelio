@@ -5,7 +5,9 @@ import { postgresRecordTransferZh as transfer } from '../../src/renderer/locales
 import { importMappingZh as mappingText } from '../../src/renderer/locales/importMapping.zh-CN';
 import { resultInsertZh as insert } from '../../src/renderer/locales/resultInsert.zh-CN';
 import { tableCheckedExportZh as checked } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_RESULT_INSERT_MATCH_NATIVE !== '1', '需要独占 MySQL 或 MariaDB 目标库及匹配键专项夹具');
@@ -108,6 +110,16 @@ test('从收集区按唯一键写入已有表，精确匹配大整数并保留�
     expect(await read('rollback_rows')).toEqual(baseline.get('rollback_rows'));
     await action(insert.close).click();
     await expect(group.getByRole('status')).toHaveText(checked.summary(1, 3));
+    await page.reload();
+    await (await navigationMenuItem(page, { name: zh.common.taskCenter, exact: true })).click();
+    const tasks = page.getByRole('dialog', { name: zh.common.taskCenter, exact: true }).locator('.task-card');
+    const receipt = (table: string) => tasks.filter({ hasText: `${profileName} / ${database}.${table}` });
+    await expect(receipt('skip_rows')).toContainText('新增 1 行，匹配更新 0 行，跳过已有 2 行，跳过未匹配 0 行');
+    await expect(receipt('merge_rows')).toContainText('新增 1 行，匹配更新 2 行，跳过已有 0 行，跳过未匹配 0 行');
+    await expect(receipt('update_rows')).toContainText('新增 0 行，匹配更新 1 行，跳过已有 0 行，跳过未匹配 2 行');
+    await expect(receipt('rollback_rows')).toContainText('写入已回滚');
+    await expect(receipt('rollback_rows')).not.toContainText('次级键冲突');
+    await expect(tasks.filter({ hasText: insert.receiptTitle })).toHaveCount(4);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }

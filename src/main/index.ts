@@ -127,8 +127,9 @@ import { sqliteWriteFactMessage } from '../shared/sqliteWriteFact';
 import { ColumnsMainCapabilities, type ColumnsInvocation } from './columnsMainCapabilities';
 import { mysqlViewRenameSql, type MysqlViewRenameTarget } from '../shared/mysqlViewRename';
 import { TableChecksMainCapabilities, tableChecksFailureProgress, type TableChecksInvocation } from './tableChecksMainCapabilities';
-import { ResultInsertOwners } from './resultInsertOwners';
-import type { ResultInsertPreviewInput, ResultInsertApplyInput, ResultInsertProgress } from '../shared/resultInsert';
+import { ResultInsertOwners, type ResultInsertWriteBinding } from './resultInsertOwners';
+import { resultInsertApplyOutputSchema, type ResultInsertPreviewInput, type ResultInsertApplyInput, type ResultInsertProgress } from '../shared/resultInsert';
+import { advanceResultInsertReceipt, confirmResultInsertReceipt, resultInsertReceiptMessage, resultInsertReceiptSchema } from '../shared/resultInsertReceipt';
 import { LocalStore } from './storage';
 import { ConnectionConfigManager } from './connectionConfig';
 import { ConnectionTransfer } from './connectionTransfer';
@@ -690,8 +691,10 @@ function engineTaskEvent(event:TaskEvent):void {
 function taskEvent(event: TaskEvent, deliverInsert=true): void {
   // 数据同步与传输回执只从 Main 原写入任务附加，普通进度事件不能声明提交或改写范围。
   const { dataSyncReceipt: _untrustedSyncReceipt, dataTransferReceipt: _untrustedTransferReceipt,
+    resultInsertReceipt: _untrustedResultInsert,
     structureSyncReceipt: _untrustedStructureSync, structureSyncProgress: _privateStructureSync,
     mysqlDataTransferCheckpoint: _privateTransferCheckpoint, ...taskProgress } = event; event = taskProgress;
+  const nativeInsertProgress = event.resultInsert;
   if (event.tableFilteredDelete) {
     const next = mergeTableFilteredDeleteProgress(filteredDeleteProgress.get(event.taskId), event.tableFilteredDelete);
     filteredDeleteProgress.set(event.taskId, next); event = { ...event, tableFilteredDelete: next }; filteredDeletes.observe();
@@ -769,6 +772,13 @@ function taskEvent(event: TaskEvent, deliverInsert=true): void {
     event = { ...event, dataTransferReceipt: transferReceipt, status, message: dataTransferReceiptZh[transferReceipt.outcome],
       progress: status === 'completed' ? 100 : status === 'running' ? Math.min(event.progress, 99) : 0 };
   }
+  const insertReceipt = current?.resultInsertReceipt && advanceResultInsertReceipt(current.resultInsertReceipt, nativeInsertProgress, event.status !== 'running');
+  if (current && insertReceipt) {
+    const status = insertReceipt.outcome === 'committed' && (event.status !== 'running' || current.status !== 'running') ? 'completed' :
+      current.status !== 'running' ? current.status : event.status === 'completed' ? 'failed' : event.status;
+    event = { ...event, status, resultInsertReceipt: insertReceipt, message: resultInsertReceiptMessage(insertReceipt),
+      progress: status === 'completed' ? 100 : status === 'running' ? Math.min(99, event.progress) : 0 };
+  }
   const candidate = current?.structureSyncReceipt ?? sqliteStructureSyncTasks.get(event.taskId);
   const structureSyncReceipt = current && candidate?.target.dialect === 'sqlite' && candidate.sqliteWriter === current.kind
     ? advanceSqliteStructureReceipt(current, candidate, event.status) : current?.structureSyncReceipt;
@@ -782,12 +792,13 @@ function taskEvent(event: TaskEvent, deliverInsert=true): void {
   if (current?.kind === 'table.exportFiltered' || current?.kind === 'sqlite.tableExport' || current?.kind === 'sqlite.queryExport' || current?.kind === 'sqlite.workbookExport' || current?.kind === 'postgres.workbookExport' || current?.kind === 'mysql.workbookExport') tableFilteredExports.observe(event.taskId);
   if (current) {
     // 服务器错误可能回显已绑定值；参数查询的失败细节仅送给当前界面，不写入磁盘任务记录。
-    const message = syncReceipt || transferReceipt || structureSyncReceipt ? event.message : current.kind === 'sqlite.tableRebuild.apply' && current.sqliteTableRebuild ? sqliteTableRebuildFactMessage(current.sqliteTableRebuild) : current.kind === 'sqlite.objects.apply' && current.sqliteObjects ? sqliteObjectsFactMessage(current.sqliteObjects) : current.kind === 'sqlite.tableMaintenance.apply' && current.sqliteTableMaintenance ? sqliteTableMaintenanceFactMessage(current.sqliteTableMaintenance) : current.kind === 'sqlite.tableRename.apply' && current.sqliteTableRename ? sqliteTableRenameFactMessage(current.sqliteTableRename) : current.kind === 'sqlite.columns.apply' && current.sqliteColumns ? sqliteColumnsFactMessage(current.sqliteColumns) : current.kind === 'sqlite.indexes.apply' && current.sqliteIndexes ? sqliteIndexesFactMessage(current.sqliteIndexes) : current.kind === 'sqlite.tableCreate.apply' && current.sqliteCreate ? sqliteCreateFactMessage(current.sqliteCreate) : current.kind === 'sqlite.tableImport.apply' && current.sqliteWrite ? sqliteImportFactMessage(current.sqliteWrite) : current.kind === 'sqlite.tableEdit.apply' && current.sqliteWrite ? sqliteWriteFactMessage(current.sqliteWrite) : persistedTaskMessage(current.kind, event);
+    const message = syncReceipt || transferReceipt || structureSyncReceipt || insertReceipt ? event.message : current.kind === 'sqlite.tableRebuild.apply' && current.sqliteTableRebuild ? sqliteTableRebuildFactMessage(current.sqliteTableRebuild) : current.kind === 'sqlite.objects.apply' && current.sqliteObjects ? sqliteObjectsFactMessage(current.sqliteObjects) : current.kind === 'sqlite.tableMaintenance.apply' && current.sqliteTableMaintenance ? sqliteTableMaintenanceFactMessage(current.sqliteTableMaintenance) : current.kind === 'sqlite.tableRename.apply' && current.sqliteTableRename ? sqliteTableRenameFactMessage(current.sqliteTableRename) : current.kind === 'sqlite.columns.apply' && current.sqliteColumns ? sqliteColumnsFactMessage(current.sqliteColumns) : current.kind === 'sqlite.indexes.apply' && current.sqliteIndexes ? sqliteIndexesFactMessage(current.sqliteIndexes) : current.kind === 'sqlite.tableCreate.apply' && current.sqliteCreate ? sqliteCreateFactMessage(current.sqliteCreate) : current.kind === 'sqlite.tableImport.apply' && current.sqliteWrite ? sqliteImportFactMessage(current.sqliteWrite) : current.kind === 'sqlite.tableEdit.apply' && current.sqliteWrite ? sqliteWriteFactMessage(current.sqliteWrite) : persistedTaskMessage(current.kind, event);
     const record = { ...current, status: event.status, progress: event.progress, message,
       ...(structureSyncReceipt && { structureSyncReceipt }),
-      finishedAt: event.status === 'running' ? undefined : (syncReceipt || transferReceipt || structureSyncReceipt ? current.finishedAt : undefined) ?? new Date().toISOString() };
+      ...(insertReceipt && { resultInsertReceipt: insertReceipt }),
+      finishedAt: event.status === 'running' ? undefined : (syncReceipt || transferReceipt || structureSyncReceipt || insertReceipt ? current.finishedAt : undefined) ?? new Date().toISOString() };
     tasks.set(event.taskId, record);
-    if (event.status !== 'running' || structureSyncReceipt !== current.structureSyncReceipt || Date.now() - (lastPersist.get(event.taskId) ?? 0) > 1000) {
+    if (event.status !== 'running' || structureSyncReceipt !== current.structureSyncReceipt || insertReceipt !== current.resultInsertReceipt || Date.now() - (lastPersist.get(event.taskId) ?? 0) > 1000) {
       persistAuxiliary(() => store.saveTask(record)); lastPersist.set(event.taskId, Date.now());
     }
   }
@@ -1088,12 +1099,19 @@ function registerQueryFileSourceTask(taskId: string, command: Command): void {
 
 /** 分派前检查配置保存锁，防止检查通过后另一个请求用旧凭据抢先建连。 */
 /** 结果写入独立登记原任务，只向引擎注入Main解密配置和修订，正文不进入历史。 */
-async function runResultInsert(command: 'result.insertPreview' | 'result.insertApply', input: ResultInsertPreviewInput | ResultInsertApplyInput, revision: number): Promise<unknown> {
+async function runResultInsert(command: 'result.insertPreview' | 'result.insertApply', input: ResultInsertPreviewInput | ResultInsertApplyInput,
+  revision: number, write?: ResultInsertWriteBinding): Promise<unknown> {
   const taskId = input.taskId;
-  if (shuttingDown || tasks.has(taskId) || completionTasks.has(taskId) || savedQueryPages?.owns(taskId) || historyPages?.owns(taskId) || historyDelete?.owns(taskId)) throw Error('结果写入任务编号已使用或客户端正在退出');
+  if (shuttingDown || tasks.has(taskId) || completionTasks.has(taskId) || savedQueryPages?.owns(taskId) || historyPages?.owns(taskId) ||
+      historyDelete?.owns(taskId) || store.tasks().some(task => task.id === taskId)) throw Error('结果写入任务编号已使用或客户端正在退出');
   connectionConfig.assertAvailable(input.connectionId);
   const profile = store.resolveConnection(input.connectionId), startedAt = new Date().toISOString();
   const task: TaskRecord = { id: taskId, kind: command, status: 'running', progress: 0, message: '正在检查查询结果写入；字段值仅存内存', startedAt };
+  if (write) {
+    task.resultInsertReceipt = resultInsertReceiptSchema.parse({ connection: profile.name, dialect: profile.dialect,
+      database: write.target.database, table: write.target.table, rows: write.rows, mode: write.conflict?.mode ?? 'append', outcome: 'pending' });
+    task.message = resultInsertReceiptMessage(task.resultInsertReceipt);
+  }
   let sent = false;
   try {
     // 首次落盘失败不留下永久running任务，也不能进入数据库发送阶段。
@@ -1101,6 +1119,18 @@ async function runResultInsert(command: 'result.insertPreview' | 'result.insertA
     if (revision !== store.connectionRevision()) throw Error('连接配置已变化，请重新预览');
     sent = true;
     const result = await broker.request(command, { ...input, profile, connectionRevision: revision });
+    const current = tasks.get(taskId);
+    if (write && current?.resultInsertReceipt) {
+      const applied = resultInsertApplyOutputSchema.safeParse(result);
+      if (applied.success && applied.data.target.connectionId === write.target.connectionId &&
+          applied.data.target.database === write.target.database && applied.data.target.table === write.target.table) {
+        const receipt = confirmResultInsertReceipt(current.resultInsertReceipt, applied.data.rows, applied.data.conflictCounts);
+        if (receipt !== current.resultInsertReceipt) {
+          tasks.set(taskId, { ...current, resultInsertReceipt: receipt });
+          taskEvent({ taskId, status: 'completed', progress: 100, message: resultInsertReceiptMessage(receipt) });
+        }
+      }
+    }
     if (tasks.get(taskId)?.status === 'running') taskEvent({ taskId, status: 'completed', progress: 100, message: '结果写入任务结束', resultInsert: resultInsertProgress.get(taskId) });
     return result;
   } catch (error) {

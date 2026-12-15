@@ -1,6 +1,7 @@
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 
 export const resultInsertZh = {
+  receiptTitle: '记录写入回执',
   open: '写入已有表', selected: '写入勾选行', title: '将已返回结果追加到已有表',
   transferEntry: '从暂存查询结果复制记录', transferTitle: '将暂存查询结果追加到当前表',
   transferTableEntry: '从暂存表页复制记录', transferTableTitle: '将暂存表页记录追加到当前表',

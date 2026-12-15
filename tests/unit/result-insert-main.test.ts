@@ -48,7 +48,7 @@ describe('结果写入Main能力与原任务归属', () => {
     const wait = deferred<unknown>(); f.run.mockImplementationOnce(() => wait.promise);
     const request = f.apply(preview), pending = f.owners.apply(request, f.capture());
     await expect(f.owners.apply({ ...request, taskId: randomUUID() }, f.capture())).rejects.toThrow();
-    expect(f.run).toHaveBeenLastCalledWith('result.insertApply', request, 7);
+    expect(f.run).toHaveBeenLastCalledWith('result.insertApply', request, 7, { target: preview.target, rows: 1, conflict: undefined });
     wait.resolve({ target: preview.target, rows: 1, outcome: 'committed', commitAcknowledged: true });
     await expect(pending).resolves.toMatchObject({ outcome: 'committed' });
     expect(f.release).toHaveBeenCalledWith({ connectionId: 'target', previewToken: preview.previewToken });

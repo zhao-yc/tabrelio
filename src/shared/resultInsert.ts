@@ -95,7 +95,7 @@ export function sameResultInsertConflict(left: FileImportConflictSelection | und
     JSON.stringify(left.key.columns) === JSON.stringify(right.key.columns);
 }
 /** 带策略的回执必须有同一批的实际分类，禁止把跳过的记录算成插入。 */
-export function resultInsertCountsMatch(conflict: FileImportConflictSelection | undefined, counts: FileImportConflictCounts | undefined): boolean {
+export function resultInsertCountsMatch(conflict: Pick<FileImportConflictSelection, 'mode'> | undefined, counts: FileImportConflictCounts | undefined): boolean {
   if (!conflict || !counts) return !conflict && !counts;
   if (conflict.mode === 'skip-existing') return counts.matchedUpdates === 0 && counts.skippedMissing === 0;
   if (conflict.mode === 'update-existing') return counts.inserted === 0 && counts.skippedExisting === 0;

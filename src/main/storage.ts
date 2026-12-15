@@ -23,6 +23,7 @@ import { recoverSqliteImportTask } from '../shared/sqliteTableImportFact';
 import { recoverSqliteWriteTask } from '../shared/sqliteWriteFact';
 import { recoverDataSyncTask } from '../shared/dataSyncReceipt';
 import { isDataTransferApplyCommand, recoverDataTransferTask } from '../shared/dataTransferReceipt';
+import { recoverResultInsertTask } from '../shared/resultInsertReceipt';
 import { isPostgresStructureSyncCommand, recoverStructureSyncTask } from '../shared/structureSyncReceipt';
 import { recoverSqliteTableCreateTask } from '../shared/sqliteTableCreateFact';
 import { restoreSqliteStructureSyncReceipt } from '../shared/sqliteStructureSyncFact';
@@ -275,6 +276,10 @@ export class LocalStore {
     }
     for (const task of storedTasks) if (task.dataTransferReceipt !== undefined && task.kind !== 'sqlite.tableCreate.apply' && isDataTransferApplyCommand(task.kind)) {
       const restored = recoverDataTransferTask(task);
+      if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
+    }
+    for (const task of storedTasks) if (task.resultInsertReceipt !== undefined && task.kind === 'result.insertApply') {
+      const restored = recoverResultInsertTask(task);
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     for (const task of storedTasks) if (task.structureSyncReceipt !== undefined &&

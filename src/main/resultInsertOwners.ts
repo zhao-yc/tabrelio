@@ -3,13 +3,14 @@ import { resultInsertApplyInputSchema, resultInsertApplyOutputSchema, resultInse
 import type { ResultInsertApplyInput, ResultInsertApplyOutput, ResultInsertPreviewInput, ResultInsertPreviewOutput, ResultInsertReleaseInput, ResultInsertTarget } from '../shared/resultInsert';
 
 type RunInput = ResultInsertPreviewInput | ResultInsertApplyInput;
+export type ResultInsertWriteBinding = Pick<Binding, 'target' | 'rows' | 'conflict'>;
 interface Runtime {
   assert(owner: ColumnsInvocation): void;
   same(left: ColumnsInvocation, right: ColumnsInvocation): boolean;
   revision(): number;
   closing(): boolean;
   available(connectionId: string): void;
-  run(command: 'result.insertPreview' | 'result.insertApply', input: RunInput, revision: number): Promise<unknown>;
+  run(command: 'result.insertPreview' | 'result.insertApply', input: RunInput, revision: number, write?: ResultInsertWriteBinding): Promise<unknown>;
   release(input: ResultInsertReleaseInput): Promise<unknown>;
   stop(taskId: string): Promise<unknown>;
 }
@@ -114,7 +115,8 @@ export class ResultInsertOwners {
     let committed = false;
     try {
       this.assert(operation); operation.sent = true;
-      const result = resultInsertApplyOutputSchema.parse(await this.runtime.run('result.insertApply', input, binding.revision));
+      const { target, rows, conflict } = binding;
+      const result = resultInsertApplyOutputSchema.parse(await this.runtime.run('result.insertApply', input, binding.revision, { target, rows, conflict }));
       if (result.target.connectionId !== binding.target.connectionId || result.target.database !== binding.target.database || result.target.table !== binding.target.table || result.rows !== binding.rows || !resultInsertCountsMatch(binding.conflict, result.conflictCounts)) throw Error(text.unknown);
       // 已知COMMIT优先于晚导航/取消；不能诱导重新插入同一批。
       committed = true;

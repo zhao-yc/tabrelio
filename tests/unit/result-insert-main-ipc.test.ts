@@ -16,6 +16,8 @@ import { persistedTaskMessage } from '../../src/main/taskPrivacy';
 import { validateCommand } from '../../src/shared/validation';
 import type { ConnectionProfile, TaskEvent, TaskRecord } from '../../src/shared/contracts';
 import type { ResultInsertApplyInput, ResultInsertPreviewInput, ResultInsertPreviewOutput, ResultInsertProgress } from '../../src/shared/resultInsert';
+import { resultInsertApplyOutputSchema } from '../../src/shared/resultInsert';
+import { advanceResultInsertReceipt, confirmResultInsertReceipt, resultInsertReceiptMessage, resultInsertReceiptSchema } from '../../src/shared/resultInsertReceipt';
 
 /** 只控制RAM broker的原Promise，不用定时器假装任务完成。 */
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; }
@@ -55,10 +57,11 @@ function fixture() {
     throw Error('RAM broker拒绝非本用途调用：' + command);
   });
   const context: any = createContext({ postgresImportChecks: new Map(), postgresPairOwners: new Map(), tablePresetReads: new Map(), filteredDeletes: emptyTableFilteredDeleteOwners(), Date, Map, Set, Error, Buffer, Promise, ColumnsMainCapabilities, TableChecksMainCapabilities, tableChecksFailureProgress, ResultInsertOwners, TableFilteredUpdateOwners, mergeTableFilteredUpdateProgress, filteredUpdateProgress: new Map(), persistedTaskMessage, validateCommand,
+    advanceResultInsertReceipt, confirmResultInsertReceipt, resultInsertApplyOutputSchema, resultInsertReceiptMessage, resultInsertReceiptSchema,
     window, rendererURL: frame.url, structureTokens: new Map(), tasks, resultInsertProgress: progress, completionTasks: new Set(), pendingQueryHistory: new Map(), preparingTasks: new Map(), sessions: new Map(), exportProgress: new Map(), structureProgress: new Map(), lastPersist: new Map(), lastStorageWarning: 0,
     tableApplyReceipts: undefined, savedQueryPages: undefined, historyPages: undefined, historyDelete: undefined, tableFilteredExports: { has: () => false }, queryInsertExports: { has: () => false },
     localSearchOperations: new Set(), queryFileOperations: new Set(), shuttingDown: false, rendererSettingsCurrent: true,
-    connectionConfig: { assertAvailable: available }, store: { saveTask, addHistory: history, connectionRevision: () => revision, resolveConnection: (id: string) => { available(id); return profile; } }, broker: networkBrokerRamPort(request),
+    connectionConfig: { assertAvailable: available }, store: { tasks: () => saved, saveTask, addHistory: history, connectionRevision: () => revision, resolveConnection: (id: string) => { available(id); return profile; } }, broker: networkBrokerRamPort(request),
   });
   runInContext(ts.transpileModule(productionParts(), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   context.actual.columnsMain.trackWindow(window);
@@ -77,6 +80,14 @@ function progress(patch: Partial<ResultInsertProgress> = {}): ResultInsertProgre
 function running(id: string, kind = 'result.insertApply'): TaskRecord { return { id, kind, status: 'running', progress: 0, message: 'RAM原任务', startedAt: new Date().toISOString() }; }
 
 describe('结果直接插入真实Main分派、IPC及事件（仅RAM）', () => {
+  it('重启后仅在任务库中的旧编号也不能被新写入覆盖', async () => {
+    const f = fixture(), preview = (await f.ipc('result.insertPreview', f.input)).result;
+    const input = f.applyInput(preview);
+    f.saved.push({ ...running(input.taskId), status: 'completed', progress: 100 });
+    expect((await f.ipc('result.insertApply', input)).ok).toBe(false);
+    expect(f.request.mock.calls.some(([command]) => command === 'result.insertApply')).toBe(false);
+    expect(f.saved.filter(task => task.id === input.taskId)).toHaveLength(1);
+  });
   it('首次任务落盘失败在发送前结束，不留下永久running或调用broker', async () => {
     const f = fixture(); f.saveTask.mockImplementationOnce(() => { throw Error('合成磁盘失败'); });
     const reply = await f.ipc('result.insertPreview', f.input);
@@ -93,6 +104,8 @@ describe('结果直接插入真实Main分派、IPC及事件（仅RAM）', () => 
     const second = await f.ipc('result.insertPreview', { ...f.input, taskId: randomUUID() }), applied = await f.ipc('result.insertApply', f.applyInput(second.result));
     expect(applied).toMatchObject({ ok: true, result: { rows: 1, outcome: 'committed', commitAcknowledged: true } }); expect(capture).toHaveBeenCalledTimes(4);
     const apply = f.request.mock.calls.find(([command]) => command === 'result.insertApply')!; expect(apply[1].profile).toBe(f.profile); expect(apply[1].connectionRevision).toBe(11); expect(apply[1]).not.toHaveProperty('data'); expect(apply[1]).not.toHaveProperty('sql');
+    expect(f.saved.filter(task => task.kind === 'result.insertApply').at(-1)).toMatchObject({ status: 'completed',
+      resultInsertReceipt: { connection: f.profile.name, dialect: 'mysql', database: '库', table: '目标', rows: 1, mode: 'append', outcome: 'committed' } });
     expect(f.history).not.toHaveBeenCalled(); expect(JSON.stringify(f.saved)).not.toContain(f.secret); expect(JSON.stringify(f.saved)).not.toContain(f.profile.password); expect(JSON.stringify(f.saved)).not.toContain('INSERT INTO');
   });
   it('真实IPC严格校验三命令，客户端注入SQL、配置、修订或apply数据均在broker前拒绝', async () => {

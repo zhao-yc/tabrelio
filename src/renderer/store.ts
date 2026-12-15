@@ -24,6 +24,7 @@ import { savedQueryPagesZh } from './locales/savedQueryPages.zh-CN';
 import { sqliteWriteFactMessage, sqliteWriteFactSchema } from '../shared/sqliteWriteFact';
 import { dataSyncReceiptSchema, dataSyncReceiptStatus, dataSyncReceiptTaskKind, dataSyncReceiptMessage } from '../shared/dataSyncReceipt';
 import { dataTransferReceiptSchema, dataTransferReceiptTaskKind, dataTransferReceiptZh, dataTransferTaskStatus } from '../shared/dataTransferReceipt';
+import { resultInsertReceiptSchema, resultInsertReceiptMessage } from '../shared/resultInsertReceipt';
 import { structureSyncReceiptSchema, structureSyncReceiptZh, structureSyncTaskKind, structureSyncTaskStatus } from '../shared/structureSyncReceipt';
 import { sqliteImportWriteFactSchema, assertSqliteImportWriteFactTransition } from '../shared/sqliteTableImport';
 import { sqliteImportFactMessage, sqliteImportTaskMessage } from '../shared/sqliteTableImportFact';
@@ -335,6 +336,10 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     const parsedTransfer = event.dataTransferReceipt && dataTransferReceiptSchema.safeParse(event.dataTransferReceipt);
     const transferReceipt = parsedTransfer?.success ? parsedTransfer.data : undefined;
     if (previous?.dataTransferReceipt && (!transferReceipt || previous.dataTransferReceipt.outcome !== 'pending' && previous.dataTransferReceipt.outcome !== transferReceipt.outcome)) return {};
+    const parsedInsert = event.resultInsertReceipt && resultInsertReceiptSchema.safeParse(event.resultInsertReceipt);
+    const insertReceipt = parsedInsert?.success ? parsedInsert.data : undefined;
+    if (previous?.resultInsertReceipt && (!insertReceipt ||
+      previous.resultInsertReceipt.outcome === 'committed' && insertReceipt.outcome !== 'committed')) return {};
     const parsedStructureSync = event.structureSyncReceipt && structureSyncReceiptSchema.safeParse(event.structureSyncReceipt);
     const structureSyncReceipt = parsedStructureSync?.success ? parsedStructureSync.data : undefined;
     if (previous?.structureSyncReceipt && (!structureSyncReceipt ||
@@ -514,6 +519,11 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       task.kind = dataTransferReceiptTaskKind(transferReceipt);
       task.status = dataTransferTaskStatus(transferReceipt, event.status);
       task.message = dataTransferReceiptZh[transferReceipt.outcome];
+    }
+    if (insertReceipt) {
+      task.kind = 'result.insertApply';
+      task.resultInsertReceipt = insertReceipt;
+      task.message = resultInsertReceiptMessage(insertReceipt);
     }
     if (structureSyncReceipt) {
       task.structureSyncReceipt = structureSyncReceipt;
