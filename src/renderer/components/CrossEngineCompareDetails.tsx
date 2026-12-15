@@ -6,10 +6,23 @@ import { errorMessage, invoke } from '../lib';
 import { postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
 import { ErrorBox, Field } from './ui';
 
-function CompareValue({ value, shortened = false }: { value: string | null; shortened?: boolean }) {
+export function CompareValue({ value, shortened = false }: { value: string | null; shortened?: boolean }) {
   if (value === null) return <em>{text.nullValue}</em>;
   if (value === '') return <em>{text.emptyValue}</em>;
   return <code>{value}{shortened && '…'}</code>;
+}
+
+export function CrossEngineCompareRecordView({ record, table }: { record: CrossEngineCompareRecord; table: CrossEngineTransferCompareTable }) {
+  return <section className="cross-compare-record" aria-label={text.openRecord(record.rowIndex + 1)}>
+    <p>{record.change ? text.changedRecord(record.rowIndex + 1, record.change.fieldIndexes.length) : text.recordCopies(record.rowIndex + 1, record.copies)}</p>
+    <dl>{table.fields.map((field, index) => <div key={field.target} data-changed={record.change?.fieldIndexes.includes(index)}>
+      <dt>{field.source} → {field.target}{record.change?.fieldIndexes.includes(index) && <small>{text.changedField}</small>}</dt>
+      {record.change ? <dd className="cross-compare-values">
+        <div><span>{text.sourceValue}</span><pre aria-label={`${field.source} ${text.sourceValue}`}><CompareValue value={record.values[index]}/></pre></div>
+        <div><span>{text.targetValue}</span><pre aria-label={`${field.target} ${text.targetValue}`}><CompareValue value={record.change.targetValues[index]}/></pre></div>
+      </dd> : <dd><pre><CompareValue value={record.values[index]}/></pre></dd>}
+    </div>)}</dl>
+  </section>;
 }
 
 export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, selected, fillResult, onSelect, onFill, onClear, onExport, onClose }: {
@@ -99,15 +112,6 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
       </div>
     </>)}
     {rowIndex !== undefined && !record && !error && <p role="status">{text.working}</p>}
-    {record && <section className="cross-compare-record" aria-label={text.openRecord(record.rowIndex + 1)}>
-      <p>{record.change ? text.changedRecord(record.rowIndex + 1, record.change.fieldIndexes.length) : text.recordCopies(record.rowIndex + 1, record.copies)}</p>
-      <dl>{table.fields.map((field, index) => <div key={field.target} data-changed={record.change?.fieldIndexes.includes(index)}>
-        <dt>{field.source} → {field.target}{record.change?.fieldIndexes.includes(index) && <small>{text.changedField}</small>}</dt>
-        {record.change ? <dd className="cross-compare-values">
-          <div><span>{text.sourceValue}</span><pre aria-label={`${field.source} ${text.sourceValue}`}><CompareValue value={record.values[index]}/></pre></div>
-          <div><span>{text.targetValue}</span><pre aria-label={`${field.target} ${text.targetValue}`}><CompareValue value={record.change.targetValues[index]}/></pre></div>
-        </dd> : <dd><pre><CompareValue value={record.values[index]}/></pre></dd>}
-      </div>)}</dl>
-    </section>}
+    {record && <CrossEngineCompareRecordView record={record} table={table}/>}
   </section>;
 }

@@ -3080,7 +3080,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   const sqliteMysqlTransfer = sqliteMysqlPreview || sqliteMysqlApply;
   const crossTransferCompare = command === 'mysql.dataTransfer.crossCompare';
   const crossTransferDetail = command === 'mysql.dataTransfer.crossComparePage' || command === 'mysql.dataTransfer.crossCompareRecord' ||
-    command === 'mysql.dataTransfer.crossCompareFillSelection';
+    command === 'mysql.dataTransfer.crossCompareFillSelection' || command === 'mysql.dataTransfer.crossCompareSelectionPage';
   const dataTransfer = sqliteMysqlTransfer || command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||
     command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply' || crossTransferCompare;
   const transferApply = sqliteMysqlApply || command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply';

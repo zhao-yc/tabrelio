@@ -180,6 +180,9 @@ const crossEngineSyncSelection = crossEngineCompareReleaseSchema.extend({
   rows: crossEngineSyncRows.min(1),
 });
 export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows });
+export const crossEngineCompareSelectionPageSchema = crossEngineSyncSelection.extend({
+  page: z.number().int().nonnegative().max(Math.ceil(crossEngineSyncLimit / crossEngineComparePageSize) - 1),
+});
 const crossEngineSyncPreviewFields = { ...task, selection: crossEngineSyncSelection };
 export const crossEngineSyncPreviewSchema = z.union([
   reverseEndpoints.extend(crossEngineSyncPreviewFields), endpoints.extend(crossEngineSyncPreviewFields),
@@ -189,6 +192,7 @@ export type CrossEngineSyncPreviewInput = z.infer<typeof crossEngineSyncPreviewS
 export type CrossEngineSyncRow = z.infer<typeof crossEngineSyncRow>;
 export const crossEngineSyncRowId = (row: CrossEngineSyncRow) => `${row.tableIndex}/${row.side}/${row.rowIndex}`;
 export type CrossEngineCompareFillInput = z.infer<typeof crossEngineCompareFillSchema>;
+export type CrossEngineCompareSelectionPageInput = z.infer<typeof crossEngineCompareSelectionPageSchema>;
 export interface CrossEngineCompareFillResult {
   added: CrossEngineSyncRow[];
   remaining: number;
@@ -207,6 +211,7 @@ export interface CrossEngineComparePage {
   groups: number;
   records: (CrossEngineCompareRow & { shortened: number[]; fieldIndexes?: number[] })[];
 }
+export type CrossEngineCompareSelectedRow = CrossEngineComparePage['records'][number] & Pick<CrossEngineSyncRow, 'tableIndex' | 'side'>;
 
 const sqliteEndpoint = sqlitePostgresSourceSchema.pick({ connectionId: true }).extend({ database: z.literal('main') });
 export const sqliteMysqlTransferPreviewSchema = z.object({

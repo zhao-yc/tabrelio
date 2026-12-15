@@ -8,6 +8,7 @@ import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresData
 import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
 import { postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
+import { dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -178,6 +179,20 @@ for (const reverse of [false, true]) {
       expect(pgRows).toEqual([['A', fresh], ['O', 'PG忽略'], ...(reverse ? [['P', 'PG独有']] : [])]);
       expect(myRows.map(row => [row.customer, row.memo])).toEqual([['A', fresh], ...(!reverse ? [['M', 'MySQL独有']] : []),
         ['N', 'MySQL另一条'], ['O', 'MySQL忽略']]);
+      const remaining = dialog.getByRole('button', { name: text.compareRemaining, exact: true });
+      // 独占表暂时离开目录，核对失败应保留已提交结果。恢复后沿换向后的配对和筛选重读。
+      const moved = table + '_moved';
+      await postgres.query(`ALTER TABLE ${qualified} RENAME TO ${moved}`);
+      await remaining.click();
+      await expect(dialog.getByRole('alert')).toContainText(table);
+      await expect(dialog.getByText(text.compareSyncWritten(1, 1), { exact: false })).toBeVisible();
+      await expect(remaining).toBeEnabled();
+      await postgres.query(`ALTER TABLE "public"."${moved}" RENAME TO ${table}`);
+      await remaining.click();
+      await expect(result.getByText(text.comparisonDirection(oldTarget, oldSource), { exact: true })).toBeVisible();
+      await expect(counts).toHaveText(reverse ? ['1', '1', '1', '0', text.openDifferences] : ['1', '2', '0', '0', text.openDifferences]);
+      await expect(review).toBeDisabled();
+      await expect(preview).toHaveCount(0);
       await check.click();
       await expect(result.getByText(text.comparisonDirection(oldSource, oldTarget), { exact: true })).toBeVisible();
       expect(pageErrors).toEqual([]);
@@ -551,8 +566,25 @@ for (const reverse of [false, true]) {
       await expect(recordTable.getByRole('checkbox', { name: text.compareSyncRow(119), exact: true })).toBeDisabled();
       await details.getByRole('button', { name: text.previousDifferences, exact: true }).click();
       await expect(recordTable.getByRole('checkbox', { checked: true })).toHaveCount(16);
+      await comparison.getByRole('button', { name: reviewText.review, exact: true }).click();
+      const selected = dialog.getByRole('region', { name: reviewText.review, exact: true });
+      await expect(selected.getByText(text.compareSelectionSummary(98, 0, 2), { exact: true })).toBeVisible();
+      const selectedRows = selected.getByRole('table', { name: reviewText.review, exact: true }).locator('tbody tr');
+      await expect(selectedRows.first()).toContainText(secondary.target);
+      await expect(selectedRows.first()).toContainText('999');
+      await expect(selectedRows.getByRole('cell', { name: text.compareSyncAction.target, exact: true })).toHaveCount(2);
+      await selected.getByRole('button', { name: text.openRecord(1), exact: true }).click();
+      await expect(selected.locator('.cross-compare-record')).toContainText('另一表');
+      for (let page = 1; page < 5; page++) await selected.getByRole('button', { name: text.nextDifferences, exact: true }).click();
+      await expect(selected.getByText(text.differencePage(5, 5, 100), { exact: true })).toBeVisible();
       await review.click();
       await expect(preview).toContainText(text.keyCounts({ inserted: 97, matchedUpdates: 0, skippedExisting: 0, skippedMissing: 0 }));
+      await selected.getByRole('button', { name: text.removeSelectedChange(100), exact: true }).click();
+      await expect(selectedRows).toHaveCount(19);
+      await expect(selected.getByText(text.compareSelectionSummary(97, 0, 2), { exact: true })).toBeVisible();
+      await expect(preview).toHaveCount(0);
+      await comparison.getByRole('button', { name: reviewText.returnToMatches, exact: true }).click();
+      await expect(details.getByText(text.differencePage(5, 6, 120), { exact: true })).toBeVisible();
       await details.getByRole('button', { name: text.clearCompareSelection, exact: true }).click();
       await expect(preview).toHaveCount(0);
       await expect(comparison.getByText(text.compareSyncSelected(3, 100), { exact: true })).toBeVisible();
@@ -574,6 +606,10 @@ for (const reverse of [false, true]) {
       const other = reverse ? (await postgres.query(`SELECT note FROM ${secondary.target}`)).rows :
         (await mysql.query<import('mysql2').RowDataPacket[]>(`SELECT note FROM ${secondary.target}`))[0];
       expect(other).toEqual([{ note: '另一表' }]);
+      await dialog.getByRole('button', { name: text.compareRemaining, exact: true }).click();
+      await expect(comparison.getByRole('row').nth(1).getByRole('cell')).toHaveText(['97', '23', '0', '1', text.openDifferences]);
+      await expect(comparison.getByRole('row').nth(2).getByRole('cell')).toHaveText(['1', '0', '0', '0', '']);
+      await expect(review).toBeDisabled();
       expect(pageErrors).toEqual([]);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }

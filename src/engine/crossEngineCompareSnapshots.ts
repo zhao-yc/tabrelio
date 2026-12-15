@@ -4,7 +4,8 @@ import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossE
 import { dataCompareReportBytes } from '../shared/dataCompareReport';
 import { crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLimit, type CrossEngineCompareFillInput,
   type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
-  type CrossEngineCompareRecord, type CrossEngineCompareRecordInput, type CrossEngineTransferCompareResult,
+  type CrossEngineCompareRecord, type CrossEngineCompareRecordInput, type CrossEngineCompareSelectedRow, type CrossEngineCompareSelectionPageInput,
+  type CrossEngineTransferCompareResult,
   type CrossEngineSyncPreviewInput, type CrossEngineSyncRow, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareTable } from '../shared/postgresMysqlTransfer';
 import type { CrossSyncProof, CrossSyncSelection, CrossSyncTable } from './crossEngineCompareSync';
 import type { TransferValues } from './mysqlDataTransfer';
@@ -84,6 +85,11 @@ function displayRow(row: PackedCompareRow, formats: CompareValueFormat[], rowInd
   return { rowIndex, copies: row.copies, values, shortened };
 }
 
+function previewDifference(row: PackedCompareRow | PackedChangedRow, table: CompareTableSnapshot, side: CrossEngineSyncRow['side'], rowIndex: number) {
+  if ('fieldIndexes' in row) return { ...displayRow(row.source, table.source.formats, rowIndex, true), fieldIndexes: [...row.fieldIndexes] };
+  return displayRow(row, table[side === 'target' ? 'target' : 'source'].formats, rowIndex, true);
+}
+
 type CompareReportRoute = { source: CrossEngineCompareReportConnection; target: CrossEngineCompareReportConnection };
 interface Snapshot extends CompletedCrossEngineCompare {
   owner: string;
@@ -99,7 +105,7 @@ function differenceRows(table: CompareTableSnapshot, side: CrossEngineSyncRow['s
 function syncScope(snapshot: Snapshot, { tableIndex, side }: Pick<CrossEngineSyncRow, 'tableIndex' | 'side'>) {
   const table = snapshot.details[tableIndex], pair = snapshot.sync?.input.tables[tableIndex];
   if (!table?.sync || !pair?.compareKey) throw Error('所选表须按键核对并能确认目标身份');
-  return { proof: table.sync, pair, keys: pair.compareKey, rows: differenceRows(table, side) };
+  return { table, proof: table.sync, pair, keys: pair.compareKey, rows: differenceRows(table, side) };
 }
 
 /** 批选和预览按同一规则计量。筛选更新同时计入需要复核的目标原值。 */
@@ -133,13 +139,24 @@ export class CrossEngineCompareSnapshots {
   }
 
   page(input: CrossEngineComparePageInput, owner: string, revision: number): CrossEngineComparePage {
-    const { table, rows, formats } = this.selection(input, owner, revision);
+    const { table, rows } = this.selection(input, owner, revision);
     const start = input.page * crossEngineComparePageSize;
     if (start >= rows.length && input.page !== 0) throw Error('差异记录页超出范围');
     return { groups: rows.length, records: rows.slice(start, start + crossEngineComparePageSize)
-      .map((row, index) => 'fieldIndexes' in row ? {
-        ...displayRow(row.source, table.source.formats, start + index, true), fieldIndexes: [...row.fieldIndexes],
-      } : displayRow(row, formats, start + index, true)) };
+      .map((row, index) => previewDifference(row, table, input.side, start + index)) };
+  }
+
+  /** 复用核对快照，仅返回本页选中记录的字段摘要。完整原值由记录详情读取。 */
+  selectionPage(input: CrossEngineCompareSelectionPageInput, owner: string, revision: number): CrossEngineCompareSelectedRow[] {
+    const snapshot = this.get(input.snapshotId, owner, revision);
+    const start = input.page * crossEngineComparePageSize;
+    if (start >= input.rows.length) throw Error('已选差异页超出范围');
+    return input.rows.slice(start, start + crossEngineComparePageSize).map(entry => {
+      const { table, rows } = syncScope(snapshot, entry);
+      const row = rows[entry.rowIndex];
+      if (!row) throw Error('所选差异记录不存在，请重新核对');
+      return { ...previewDifference(row, table, entry.side, entry.rowIndex), tableIndex: entry.tableIndex, side: entry.side };
+    });
   }
 
   record(input: CrossEngineCompareRecordInput, owner: string, revision: number): CrossEngineCompareRecord {

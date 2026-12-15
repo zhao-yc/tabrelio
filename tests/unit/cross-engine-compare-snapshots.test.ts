@@ -3,7 +3,8 @@ import { countComparedRow, CrossEngineCompareSnapshots, packCompareRow, type Com
 import { verifyFilteredCrossSyncResult, type CrossSyncTable } from '../../src/engine/crossEngineCompareSync';
 import { addTransferRowDigest } from '../../src/engine/transferRowDigest';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
-import { canReverseCrossEngineCompareBatch, crossEngineCompareFillSchema, crossEngineComparePageSize, crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema,
+import { canReverseCrossEngineCompareBatch, crossEngineCompareFillSchema, crossEngineComparePageSize, crossEngineCompareSelectionPageSchema,
+  crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema,
   reverseCrossEngineCompareRequest } from '../../src/shared/postgresMysqlTransfer';
 import { validateCommand } from '../../src/shared/validation';
 
@@ -268,6 +269,20 @@ describe('跨库数据核对快照', () => {
     expect(filled.added).toEqual(Array.from({ length: 97 }, (_, rowIndex) => ({ tableIndex: 0, side: 'source', rowIndex })));
     expect(filled.remaining).toBe(12);
     expect(store.fillSelection({ ...request, selected: [...request.selected, ...filled.added] }, '窗口一', 4)).toEqual({ added: [], remaining: 12 });
+    const review = crossEngineCompareSelectionPageSchema.parse({ snapshotId, rows: [...request.selected, ...filled.added], page: 0 });
+    const firstPage = store.selectionPage(review, '窗口一', 4);
+    expect(firstPage).toHaveLength(crossEngineComparePageSize);
+    expect(firstPage.slice(0, 3)).toEqual([
+      { ...other, copies: 1, values: ['1', 'c'.repeat(64)], shortened: [1] },
+      { ...deleteOne, copies: 1, values: ['5', ''], shortened: [] },
+      { ...far, copies: 1, values: ['119', null], shortened: [] },
+    ]);
+    expect(store.selectionPage({ ...review, page: 4 }, '窗口一', 4).map(row => row.rowIndex))
+      .toEqual(Array.from({ length: 20 }, (_, index) => 77 + index));
+    expect(() => store.selectionPage({ ...review, rows: [other], page: 1 }, '窗口一', 4)).toThrow('已选差异页超出范围');
+    expect(() => store.selectionPage(review, '窗口二', 4)).toThrow('快照已失效');
+    expect(validateCommand('mysql.dataTransfer.crossCompareSelectionPage', review)).toEqual(review);
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareSelectionPage', { ...review, rows: [far, far] })).toThrow();
 
     const changed = { ...request, side: 'changed' as const, selected: [other, deleteOne] };
     const small = { tableIndex: 0, side: 'changed', rowIndex: 1 };
