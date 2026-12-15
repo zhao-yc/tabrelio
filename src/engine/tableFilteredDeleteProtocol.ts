@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
-import { tableFilteredDeleteText as text, type TableFilteredDeleteTarget } from '../shared/tableFilteredDelete';
+import { tableFilteredDeleteText as text, tableFilteredDeleteVersionSupported, type TableFilteredDeleteTarget } from '../shared/tableFilteredDelete';
 import { tableFilteredUpdateText } from '../shared/tableFilteredUpdate';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import type { TableDefinitionContext } from '../shared/tableColumnPatches';
 import { command, header, readTarget as readBaseTarget } from './tableFilteredUpdateProtocol';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import { readAllIncomingReferenceRelations } from './incomingReferences';
+import { foreignKeyNamespaceRelationKey, hasVerifiedMacMode2InnoDbCatalog, type ForeignKeyNamespaceFacts } from './tableForeignKeyNamespaceEvidence';
+import { readForeignKeyNamespace, readForeignKeyNamespaceFacts } from './tableForeignKeyNamespaceRead';
 
 const literal = (value: string) => `_utf8mb4 X'${Buffer.from(value, 'utf8').toString('hex')}'`;
 interface Dependency { databaseName: string; tableName: string; constraintName: string; parentDatabase: string; parentTable: string; onDelete: string; }
@@ -69,11 +72,34 @@ export async function assertTableFilteredDeleteGlobalVisibility(context: Structu
   const grantTexts = grants.map(row => { const values = Object.values(row); if (values.length !== 1 || typeof values[0] !== 'string') throw Error(text.dependencies); return values[0]; });
   if (!tableFilteredDeleteGlobalVisibility(grantTexts, definition)) throw Error(text.dependencies);
 }
+/** 实际删除连接独立核对锁保护所需的版本及目录规则。只有确认能力后才能进入删除事务。 */
+export async function readTableFilteredDeleteServerFacts(context: StructureTaskContext) {
+  const { dialect, version } = context.managed.status;
+  if (!tableFilteredDeleteVersionSupported(dialect, version)) throw Error(text.version);
+  const facts = await readForeignKeyNamespaceFacts(context);
+  if (version === '8.4.13' && !hasVerifiedMacMode2InnoDbCatalog(facts)) throw Error(text.version);
+  return facts;
+}
+
 /** 原读取函数继续核完整DDL及触发器；本用途额外核跨库可见性和前后相同的反向外键目录。 */
-export async function readTableFilteredDeleteTarget(context: StructureTaskContext, target: TableFilteredDeleteTarget, verifiedBase?: Awaited<ReturnType<typeof readBaseTarget>>) {
+export async function readTableFilteredDeleteTarget(context: StructureTaskContext, target: TableFilteredDeleteTarget, facts: ForeignKeyNamespaceFacts) {
   await assertTableFilteredDeleteForeignKeys(context);
-  const base = verifiedBase ?? await readBaseTarget(context, target);
+  const base = await readBaseTarget(context, target);
   await assertTableFilteredDeleteGlobalVisibility(context, base.context);
-  const dependencies = validateTableFilteredDeleteDependencies((await structureTaskQuery<unknown>(context, tableFilteredDeleteDependenciesSql(target))).rows, target);
-  return { ...base, dependencies, definitionDigest: createHash('sha256').update(JSON.stringify([base.definitionDigest, dependencies])).digest('hex') };
+  let dependencies;
+  if (hasVerifiedMacMode2InnoDbCatalog(facts)) {
+    // 原生目录和 SQL 目录须完整对照后才按别名匹配，避免局部名称过滤把未知引用判为空集。
+    const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true });
+    if (evidence.kind !== 'complete' || !hasVerifiedMacMode2InnoDbCatalog(evidence.facts))
+      throw Error([text.dependencies, evidence.kind === 'partial' ? evidence.warnings.at(-1) : undefined].filter(Boolean).join('。'));
+    const identity = foreignKeyNamespaceRelationKey(evidence.facts, target);
+    dependencies = evidence.entries.filter(key => foreignKeyNamespaceRelationKey(evidence.facts, key.parent) === identity);
+  } else if (facts.lowerCaseTableNames === 0) {
+    dependencies = validateTableFilteredDeleteDependencies((await structureTaskQuery<unknown>(context, tableFilteredDeleteDependenciesSql(target))).rows, target);
+  } else {
+    dependencies = (await readAllIncomingReferenceRelations(context, base.source, base.definitionDigest, facts))
+      .map(({ database, table, foreignKey }) => ({ ...foreignKey, database, table }));
+  }
+  if (dependencies.some(({ onDelete }) => !['RESTRICT', 'NO ACTION'].includes(onDelete))) throw Error(text.dependencies);
+  return { ...base, dependencies, definitionDigest: createHash('sha256').update(JSON.stringify([base.definitionDigest, facts, dependencies])).digest('hex') };
 }

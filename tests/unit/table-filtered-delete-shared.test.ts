@@ -11,10 +11,10 @@ const output = () => ({ operation: 'delete' as const, previewToken: token, targe
 const progress = () => ({ phase: 'deleting' as const, rows: 30, totalRows: 61, snapshotBytes: 200, dmlMayHaveBeenSent: true, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false, transactionProtected: true, outcome: 'unknown' as const });
 
 describe('全部筛选行删除共享契约', () => {
-  it.each(['8.0.46','8.4.11','8.0.46-commercial','8.4.11 MySQL Community Server'])('仅开放已验MySQL版本 %s',version=>{
+  it.each(['8.0.46','8.4.11','8.0.46-commercial','8.4.11 MySQL Community Server','8.4.13'])('仅接受已验MySQL版本候选 %s',version=>{
     expect(tableFilteredDeleteVersionSupported('mysql',version)).toBe(true);
   });
-  it.each(['','5.7.44','8.0.45','8.0.460','8.4.12','9.0.0','8.4.11garbage','10.11.19-MariaDB','5.5.5-11.4.13-MariaDB'])('未证明的版本 %s 不推测支持',version=>{
+  it.each(['','5.7.44','8.0.45','8.0.460','8.4.12','8.4.13-custom','9.0.0','8.4.11garbage','10.11.19-MariaDB','5.5.5-11.4.13-MariaDB'])('未证明的版本 %s 不推测支持',version=>{
     expect(tableFilteredDeleteVersionSupported('mysql',version)).toBe(false);expect(tableFilteredDeleteVersionSupported('mariadb',version)).toBe(false);
   });
   it('方言不能由版本数字或调用方伪装',()=>{expect(tableFilteredDeleteVersionSupported('mariadb','8.4.11')).toBe(false);expect(tableFilteredDeleteVersionSupported('unknown','8.0.46')).toBe(false);});

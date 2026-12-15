@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+表数据页的「删除服务器全部筛选行」支持 macOS 原生 MySQL 8.4.13。在 `lower_case_table_names=2` 下会识别指向同一父表的 ASCII 大小写别名，限制性外键冲突会整批回滚，预览后新增的跨库级联引用会在实际删行前被拦截。[筛选删除及实库验收](development/table-filtered-delete-20261026.md)
+
 SQLite、PostgreSQL、MySQL 和 MariaDB 的多表结构比较可按当前配对顺序统一导出 JSON。报告保留可审阅差异、失败与未比较状态。PostgreSQL 可随表对导出已比较的视图。[多对象结构差异报告](development/schema-compare-connected-preview.md#导出多对象结构差异报告)
 
 SQLite、PostgreSQL、MySQL 和 MariaDB 的单表结构比较可在生成同步计划前保存 UTF-8 JSON 报告，记录两侧对象、差异定义及无法核对的项目。[结构差异报告](development/schema-compare-connected-preview.md#导出单表结构差异报告)

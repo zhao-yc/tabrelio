@@ -2,14 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { CellValue, ColumnInfo, DataRow, TableInfo } from '../shared/contracts';
 import { tableCopyMetadataKey } from '../shared/tableCopySource';
 import { buildTableReadOrder } from '../shared/tableReadSql';
-import { tableFilteredDeleteApplyInputSchema, tableFilteredDeleteScopeIdentity, tableFilteredDeleteConfirmation, tableFilteredDeleteLimits as limits, tableFilteredDeletePreviewInputSchema, tableFilteredDeleteReleaseInputSchema, tableFilteredDeleteText as text, tableFilteredDeleteVersionSupported, type TableFilteredDeleteApplyInput, type TableFilteredDeleteApplyOutput, type TableFilteredDeletePreviewInput, type TableFilteredDeletePreviewOutput, type TableFilteredDeleteProgress, type TableFilteredDeleteReleaseInput, type TableFilteredDeleteTarget } from '../shared/tableFilteredDelete';
+import { tableFilteredDeleteApplyInputSchema, tableFilteredDeleteScopeIdentity, tableFilteredDeleteConfirmation, tableFilteredDeleteLimits as limits, tableFilteredDeletePreviewInputSchema, tableFilteredDeleteReleaseInputSchema, tableFilteredDeleteText as text, type TableFilteredDeleteApplyInput, type TableFilteredDeleteApplyOutput, type TableFilteredDeletePreviewInput, type TableFilteredDeletePreviewOutput, type TableFilteredDeleteProgress, type TableFilteredDeleteReleaseInput, type TableFilteredDeleteTarget } from '../shared/tableFilteredDelete';
 import { parseTableColumnDefinition } from './tableColumnDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { consumeQueryFrames } from './queryStreamProtocol';
 import { buildChanges, buildTableFilterSql, deserializeCell, identifier, inlineParameters, qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { command, configure, header, transaction } from './tableFilteredUpdateProtocol';
-import { configureTableFilteredDeleteForeignKeys, readTableFilteredDeleteTarget as readTarget, tableFilteredDeleteFailure } from './tableFilteredDeleteProtocol';
+import { configureTableFilteredDeleteForeignKeys, readTableFilteredDeleteServerFacts, readTableFilteredDeleteTarget as readTarget, tableFilteredDeleteFailure } from './tableFilteredDeleteProtocol';
 import { TableFilteredUpdateSpool as TableFilteredDeleteSpool, type TableFilteredUpdateSnapshotRow as TableFilteredDeleteSnapshotRow } from './tableFilteredUpdateSpool';
 
 export interface TableFilteredDeleteHost {
@@ -96,12 +96,12 @@ export class TableFilteredDeleteTasks {
       const result = await this.host.run(entry.target, input.taskId, async context => {
         const check = () => { context.checkCancelled(); this.current(entry); }; check();
         // 连接握手的实际版本决定能力；拒绝发生在配置、事务、快照及任何写命令之前。
-        if (!tableFilteredDeleteVersionSupported(context.managed.status.dialect, context.managed.status.version)) throw Error(text.version);
+        const facts = await readTableFilteredDeleteServerFacts(context);
         await configureTableFilteredDeleteForeignKeys(context);
         await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await structureTaskQuery(context, 'START TRANSACTION READ ONLY');
         await structureTaskQuery(context, `SELECT 1 FROM ${qualified(input.database, input.table)} LIMIT 0`); transaction(context);
-        const zone = await tableFilteredDeleteTimeZone(context), read = await readTarget(context, entry.target); transaction(context);
+        const zone = await tableFilteredDeleteTimeZone(context), read = await readTarget(context, entry.target, facts); transaction(context);
         validateTableFilteredDeleteTarget(read); const plan = planTableFilteredDelete(read.source, input);
         entry.spool = await TableFilteredDeleteSpool.create(check); state.phase = 'snapshotting'; context.report();
         let starts = 0, ends = 0, warningCount: number | undefined, sampleBytes = 0, shownRows = 0, sampleFull = false; const sample: string[] = [];
@@ -123,7 +123,7 @@ export class TableFilteredDeleteTasks {
         } });
         const warnings = (await structureTaskQuery<unknown[]>(context, 'SHOW WARNINGS LIMIT 21')).rows;
         if (!Array.isArray(warnings) || warnings.length || warningCount !== 0 || starts !== 1 || ends !== 1) throw Error(text.warnings);
-        const after = await readTarget(context, entry.target), afterZone = await tableFilteredDeleteTimeZone(context);
+        const after = await readTarget(context, entry.target, facts), afterZone = await tableFilteredDeleteTimeZone(context);
         if (tableCopyMetadataKey(after.source) !== input.metadataKey || read.definitionDigest !== after.definitionDigest || read.serverIdentity !== after.serverIdentity || JSON.stringify(zone) !== JSON.stringify(afterZone)) throw Error(text.changed);
         await structureTaskQuery(context, 'ROLLBACK AND NO CHAIN NO RELEASE'); check();
         await entry.spool.seal(check); check(); entry.read = read; entry.zone = zone; state.phase = 'releasing'; context.report();
@@ -147,7 +147,7 @@ export class TableFilteredDeleteTasks {
       const result = await this.host.run(entry.target, input.taskId, async context => {
         const check = () => { context.checkCancelled(); this.current(entry); }; check();
         // 预览与执行是独立物理连接，不能仅相信预览时的版本或渲染进程传来的状态。
-        if (!tableFilteredDeleteVersionSupported(context.managed.status.dialect, context.managed.status.version)) throw Error(text.version);
+        const facts = await readTableFilteredDeleteServerFacts(context);
         await configure(context, entry.zone!.timeZone); await configureTableFilteredDeleteForeignKeys(context); check();
         if (JSON.stringify(await tableFilteredDeleteTimeZone(context)) !== JSON.stringify(entry.zone)) throw Error(text.changed);
         let begun = false;
@@ -158,7 +158,7 @@ export class TableFilteredDeleteTasks {
           const locked = await command(context, `DELETE FROM ${qualified(entry.target.database, entry.target.table)} WHERE 0`, undefined, () => { state.dmlMayHaveBeenSent = true; state.outcome = 'unknown'; context.report(); });
           if (!locked || !Number.isSafeInteger(locked.serverStatus) || !(locked.serverStatus & 1)) { state.transactionProtected = false; throw Error(text.transaction); }
           header(locked, true, 0); transaction(context);
-          const read = await readTarget(context, entry.target); transaction(context);
+          const read = await readTarget(context, entry.target, facts); transaction(context);
           if (read.definitionDigest !== entry.read!.definitionDigest || read.serverIdentity !== entry.read!.serverIdentity) throw Error(text.changed);
           validateTableFilteredDeleteTarget(read); state.transactionProtected = true; state.phase = 'validating'; context.report();
           for await (const row of entry.spool!.read(check)) { tableFilteredDeleteStatement(read.source, row); transaction(context); }
@@ -171,7 +171,7 @@ export class TableFilteredDeleteTasks {
             header(updated, true, 1); transaction(context); state.rows++; if (state.rows % 100 === 0 || state.rows === state.totalRows) context.report();
           }
           check(); transaction(context); if (state.rows !== state.totalRows || JSON.stringify(await tableFilteredDeleteTimeZone(context)) !== JSON.stringify(entry.zone)) throw Error(text.changed);
-          const after = await readTarget(context, entry.target); if (after.definitionDigest !== read.definitionDigest || after.serverIdentity !== read.serverIdentity) throw Error(text.changed);
+          const after = await readTarget(context, entry.target, facts); if (after.definitionDigest !== read.definitionDigest || after.serverIdentity !== read.serverIdentity) throw Error(text.changed);
           check(); transaction(context); state.phase = 'committing';
           await command(context, 'COMMIT', undefined, () => { state.commitMayHaveBeenSent = true; context.report(); }, acknowledged => {
             if (!acknowledged || acknowledged.affectedRows !== 0 || !Number.isSafeInteger(acknowledged.serverStatus) || acknowledged.serverStatus & 1) throw Error(text.unknown);

@@ -21,9 +21,9 @@ export const tableFilteredDeleteText = Object.freeze({
   omitted: 'SQL 仅展示有界样本；实际删除以完整冻结快照为准',
 });
 const text = tableFilteredDeleteText, limits = tableFilteredDeleteLimits;
-/** 只开放已核验父表外键DDL隔离的版本；旧版普通写MDL和显式表锁都不能覆盖外部关闭外键检查的路径。 */
+/** 旧版候选沿用已核验的版本范围，8.4.13 还须由独立连接核对实际构建和名称规则。 */
 export function tableFilteredDeleteVersionSupported(dialect: string, version: string): boolean {
-  return dialect === 'mysql' && ['8.0.46', '8.4.11'].includes(version.match(/^\d+\.\d+\.\d+(?=$|[- ])/u)?.[0] ?? '');
+  return dialect === 'mysql' && (version === '8.4.13' || ['8.0.46', '8.4.11'].includes(version.match(/^\d+\.\d+\.\d+(?=$|[- ])/u)?.[0] ?? ''));
 }
 const unicode = (value: string) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value);
 const bytes = (value: string) => new TextEncoder().encode(value).length;

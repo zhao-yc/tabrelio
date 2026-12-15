@@ -12,10 +12,10 @@
 
 - 删除使用独立 `table.filteredDelete.preview/apply/release`、独立一次性令牌及主文档能力，不能拿填充令牌确认删除。原连接修订、断开代次、主文档与完整范围摘要共同约束发布和提交；来源发生 ABA 变化也不会复活旧预览。
 - 只支持可证明完整定义与可靠非空整列唯一键的 InnoDB 基本表。完整旧值流式写入私有文件，最多两份删除预览，删除用途合计 10 GiB；单字段 8 MiB、单行 16 MiB，有效期从扫描完成起十分钟，超限整份拒绝。
-- 当前仅开放已核验的 MySQL 8.0.46、8.4.11，允许版本后的发行后缀。预览和执行各自根据实际独立连接版本检查；MySQL 5.7、MariaDB 及其它未验版本在配置、事务、快照和 DML 之前明确拒绝，不回退到无保护删除。当前页编辑和 SQL 工作区仍可用。
+- 支持已核验的 MySQL 8.0.46、8.4.11，允许发行后缀。macOS 原生 MySQL 8.4.13 支持 `macos15` 构建及 `lower_case_table_names=2`。预览和执行均通过独立连接确认服务器能力。MySQL 5.7、MariaDB 和未核验的版本可继续使用当前页删除及 SQL 工作区。
 - BIGINT、DECIMAL、NULL、二进制和日期时间保持原类型与精度。TIMESTAMP 额外冻结和比较绝对 epoch，不用墙钟字符串替代精确定位；原筛选继续使用原会话时区。
 - 专用会话显式启用并读回 `foreign_key_checks=1`，不修改父查询会话或 GLOBAL 设置。必须有可证明跨库目录完整的直接全局 SELECT，并有目标触发器目录可见性；隐藏目录不能视为空。引用的字面星号不当成全局授权通配符。
-- 拒绝目标触发器、无法证明无外部副作用的定义，以及反向 CASCADE、SET NULL、未知删除规则；RESTRICT／NO ACTION 由真实服务器约束处理。限制反向目录最多 4096 项，超限拒绝，不截断后继续。
+- 拒绝目标触发器、无法证明无外部副作用的定义，以及反向 CASCADE、SET NULL、未知删除规则。RESTRICT／NO ACTION 由数据库约束处理。区分大小写的实例最多核对 4096 项入向外键。macOS 原生路径需要 `PROCESS` 读取 InnoDB 目录，与 SQL 目录逐项比对后再匹配父表别名。该路径沿用全局目录的 1000 项外键、32000 项列映射、4 MiB 上限。[MySQL InnoDB 外键目录](https://dev.mysql.com/doc/refman/8.4/en/information-schema-innodb-foreign-table.html)
 - 明确确认后，事务先执行常量零行 `DELETE ... WHERE 0`，取得目标写 MDL，再核完整定义、反向依赖、实际服务器及快照身份。它不计入删除行数，但保守记录“DML 可能已发送”。每次实际行删除要求 affectedRows=1、零警告及原 IN_TRANS 位；提交前再次核依赖和时区。
 - 真实 COMMIT ACK 优先于晚取消、导航和收尾异常；已可能发送 COMMIT 后不发 KILL。取消等待原请求、实际取消及文件收尾；原结果未知不自动重连、重试或重放。
 
@@ -30,6 +30,8 @@ MySQL 8.0 的父子表 DDL／DML 隔离依据见 [WL#6049](https://dev.mysql.com
 删除及既有填充的 Main／renderer 进度合并同时修正：DML 可能发送后曾失去事务保护，该失败事实保持；晚旧进度不能恢复为 true，单独 ROLLBACK ACK 不能声称完整回滚。真实完整 COMMIT ACK 仍优先，不能被降级成可重放失败。
 
 ## 验证入口及当前记录
+
+2026-12-15 在 macOS arm64 使用源码 Electron 的正式删除 IPC，分别通过原生 MySQL 8.4.13 和 Server-200 隔离 MySQL 8.4.11 实库用例。零行写入持有的父表元数据锁阻塞了并发外键迁移，释放锁后迁移成功。验证筛选删除、RESTRICT 触发后的整批回滚、跨库级联拒绝及预览后新增引用拦截，并独立读回保留的父子记录。两个测试实例已释放。767 项定向单测、严格类型检查和生产构建通过，本次 Windows 与安装包待验。[实库用例](../../tests/e2e/mysql-filtered-delete-native.spec.ts) · [MySQL 8.4.13 外键元数据锁实现](https://github.com/mysql/mysql-server/blob/mysql-8.4.13/sql/sql_table.cc)
 
 单元入口为 `tests/unit/*table-filtered-delete*.test.ts(x)` 和 `table-range-mutation-progress.test.ts`。实库专项 `tests/integration/table-filtered-delete.test.ts` 需明确双门 `DBARK_INTEGRATION_ENABLED=1`、`DBARK_TABLE_FILTERED_DELETE_TEST=1`；源码窗口另需 `DBARK_TABLE_FILTERED_DELETE_UI_TEST=1` 及受控资源、完整输入摘要。默认及 list 不读取认证或启动引擎／桌面。
 

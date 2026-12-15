@@ -25,7 +25,7 @@ function apply(preview: { previewToken: string; target: TableFilteredDeleteTarge
 
 /** 实际磁盘spool、SQL编译和定义解析均参与；只替换物理数据库传输。 */
 function fixture() {
-  const f = { dialect:'mysql' as 'mysql'|'mariadb', version:'8.4.11', inheritedForeignKeys:'0', failForeignKeySet:false, foreignKeyReadOverride:undefined as string|undefined, dependencies: [] as Record<string,string>[], failGuard:false, guardAffected:0, guardWarning:0, guardLoseTransaction:false, source: table(), now: 1000, count: 1105, cancelled: false, triggers: false, grants: ['GRANT ALL PRIVILEGES ON *.* TO `offline`@`%`'], zone: 'SYSTEM', systemZone: 'UTC', offset: '0',
+  const f = { dialect:'mysql' as 'mysql'|'mariadb', version:'8.4.11', compileOs: 'Linux', nameMode: 0, inheritedForeignKeys:'0', failForeignKeySet:false, foreignKeyReadOverride:undefined as string|undefined, dependencies: [] as Record<string,string>[], failGuard:false, guardAffected:0, guardWarning:0, guardLoseTransaction:false, source: table(), now: 1000, count: 1105, cancelled: false, triggers: false, grants: ['GRANT ALL PRIVILEGES ON *.* TO `offline`@`%`'], zone: 'SYSTEM', systemZone: 'UTC', offset: '0',
     deleted: 0, failDelete: 0, affectedDelete: 0, warningDelete: 0, breakDelete: 0, loseTransaction: 0, failCommit: false, failRollback: false, lateCloseFailure: false, activeCommands: 0, activeRuns: 0,
     commands: [] as { sql: string; values?: unknown[] }[], runs: [] as { progress: TableFilteredDeleteProgress; execution: boolean }[], paths: [] as string[], holdEnd: '', heldEnds: [] as (() => void)[],
     afterDelete: undefined as (() => void) | undefined, beforeClose: undefined as (() => Promise<void>) | undefined,
@@ -37,11 +37,15 @@ function fixture() {
     const schedule = (sql: string, values: unknown[] | undefined, callback: (error: Error | null, rows?: unknown, fields?: unknown[]) => void) => {
       const operation = new EventEmitter(); f.commands.push({ sql, ...(values ? { values } : {}) });
       queueMicrotask(() => {
-        let error: Error | null = null, rows: unknown;
+        let error: Error | null = null, rows: unknown, fields: unknown[] = [];
         if (sql.startsWith('SELECT @@version AS version,')) rows = [{ version: f.version, hostname: 'offline-host', port: '3306', serverId: '1', currentUser: 'offline@%', connectionId: '32', quoteShowCreate: '1', charset: 'utf8mb4', collation: 'utf8mb4_unicode_ci', uuid: '00000000-0000-4000-8000-000000000001' }];
         else if (sql.startsWith('SELECT @@SESSION.time_zone AS timeZone,')) rows = [{ timeZone, systemTimeZone: f.systemZone, utcOffset: f.offset }];
         else if (sql === 'SELECT @@SESSION.sql_mode AS sqlMode') rows = [{ sqlMode: mode }];
         else if (sql === 'SELECT @@SESSION.sql_mode AS sqlMode,@@SESSION.time_zone AS timeZone') rows = [{ sqlMode: mode, timeZone }];
+        else if (sql === 'SELECT @@version_compile_os AS compileOs, @@lower_case_table_names AS lowerCaseTableNames') {
+          rows = [{ compileOs: f.compileOs, lowerCaseTableNames: f.nameMode }];
+          fields = [{ name: 'compileOs' }, { name: 'lowerCaseTableNames' }];
+        }
         else if (sql === 'SELECT CAST(@@SESSION.foreign_key_checks AS CHAR) AS foreignKeyChecks') rows=[{foreignKeyChecks:f.foreignKeyReadOverride??foreignKeys}];
         else if (sql === 'SHOW GRANTS') rows = f.grants.map(grant => ({ grant }));
         else if (sql.startsWith('SELECT CONSTRAINT_SCHEMA AS databaseName,')) rows = structuredClone(f.dependencies);
@@ -61,7 +65,7 @@ function fixture() {
           managed.serverStatus = 2 | (inTransaction ? 1 : 0);
           rows = { affectedRows: sql.endsWith(' WHERE 0') ? f.guardAffected : sql.startsWith('DELETE ') && !sql.endsWith(' WHERE 0') ? f.affectedDelete === f.deleted ? 0 : 1 : 0, serverStatus: managed.serverStatus, warningStatus: sql.endsWith(' WHERE 0') ? f.guardWarning : sql.startsWith('DELETE ') && !sql.endsWith(' WHERE 0') && f.warningDelete === f.deleted ? 1 : 0 };
         }
-        callback(error, rows, []); const end = () => operation.emit('end'); if (sql === f.holdEnd) f.heldEnds.push(end); else queueMicrotask(end);
+        callback(error, rows, fields); const end = () => operation.emit('end'); if (sql === f.holdEnd) f.heldEnds.push(end); else queueMicrotask(end);
       }); return operation;
     };
     connection.query = (sql: string, callback: Function) => schedule(sql, undefined, callback as never);
@@ -98,6 +102,12 @@ describe('服务器全部筛选行删除核心', () => {
     const {f,tasks}=fixture();f.count=1;const preview=await tasks.preview(request(f.source),4);f.commands=[];f.version='5.7.44';
     await expect(tasks.apply(apply(preview),4)).rejects.toThrow('当前数据库版本尚不能保证');
     expect(f.commands).toEqual([]);expect(f.deleted).toBe(0);expect(f.activeRuns).toBe(0);await expect(lstat(f.paths[0])).rejects.toMatchObject({code:'ENOENT'});
+  });
+  it.each([['Linux', 0], ['macos15', 0], ['macos14', 2]])('MySQL 8.4.13 需独立核对 %s/%s 的构建及命名规则', async (compileOs, nameMode) => {
+    const { f, tasks } = fixture(); f.version = '8.4.13'; f.compileOs = compileOs; f.nameMode = nameMode;
+    await expect(tasks.preview(request(f.source), 4)).rejects.toThrow('当前数据库版本尚不能保证');
+    expect(f.commands.map(command => command.sql)).toEqual(['SELECT @@version_compile_os AS compileOs, @@lower_case_table_names AS lowerCaseTableNames']);
+    expect(f.paths).toEqual([]);
   });
   it('完整嵌套/停用/排序沿表页语义，无LIMIT/OFFSET，TIMESTAMP附绝对epoch', () => {
     const source = table(), input = request(source, { filters: [{ column: 'id', operator: '>=', value: '9007199254740993' }, { column: 'note', operator: 'LIKE', value: '%?\\_%' }, { column: 'note', operator: 'IS NULL', enabled: false }], filterMode: 'any', filterGroup: { mode: 'any', children: [0, { mode: 'all', children: [1, 2] }] }, sort: [{ column: 'amount', direction: 'DESC' }] });
