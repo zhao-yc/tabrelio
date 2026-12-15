@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readIndexStructure, indexReferenceNames, type IndexReferenceNames, type IndexStructureRead } from './tableIndexRead';
 import { readStructureDefinition, structureDocumentOf, structureTaskQuery, assertStructureDefinitionUnchanged, type StructureTaskContext } from './structureDefinition';
-import { readTableForeignKeyDefinition, type ForeignKeyActionProof } from './tableForeignKeyDefinition';
-import { crossCheckForeignKeyCatalog, proveTableForeignKeyActions, proveTableForeignKeyCatalog, type ForeignKeyCatalogEntry } from './tableForeignKeyMetadata';
+import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
+import { crossCheckForeignKeyCatalog, proveOutgoingForeignKeysFromNamespace, proveTableForeignKeyActions, proveTableForeignKeyCatalog, type ForeignKeyCatalogEntry } from './tableForeignKeyMetadata';
 import { foreignKeyNamespaceRelationKey, hasVerifiedMacMode2InnoDbCatalog, type ForeignKeyNamespaceEvidence } from './tableForeignKeyNamespaceEvidence';
 import { defaultForeignKeyAction, type ForeignKeyPlanSnapshot, type ForeignKeyPlanOptions, type ForeignKeyTableSnapshot, type TrustedForeignKey } from '../shared/tableForeignKeyPatches';
 import type { DefinitionRange, TableColumnDefinitionDocument, TableColumnPatchTarget } from '../shared/tableColumnPatches';
@@ -109,18 +109,10 @@ function externalIncoming(read: IndexStructureRead): string {
   return hash(values.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 }
 
-/** SHOW CREATE 可能省略同库前缀。用已对照三类目录的身份和有序列回核原定义及省略的动作。 */
 function readNativeForeignKeys(namespace: CompleteNamespace, target: Target, document: TableColumnDefinitionDocument) {
   const identity = (value: Target) => foreignKeyNamespaceRelationKey(namespace.facts, value);
   const childKey = identity(target);
-  const keys = namespace.entries.filter(key => identity(key.child) === childKey);
-  const proof = new Map(keys.map(key => [key.name, { parentTarget: key.parent, onUpdate: key.onUpdate, onDelete: key.onDelete,
-    matchesParent: (database: string, table: string) => identity({ database, table }) === identity(key.parent) } satisfies ForeignKeyActionProof]));
-  const parsed = readTableForeignKeyDefinition(document, target.database, '', [], proof);
-  if (!parsed.complete || parsed.foreignKeys.length !== keys.length || keys.some(key => {
-    const actual = parsed.foreignKeys.find(value => value.name === key.name);
-    return !actual || hash(actual.childColumnNames) !== hash(key.childColumns) || hash(actual.parentColumnNames) !== hash(key.parentColumns);
-  })) throw Error('原生外键目录与子表原定义未完整对应');
+  const { source: parsed, keys } = proveOutgoingForeignKeysFromNamespace(document, target, namespace);
   const entries: ForeignKeyMapping[] = keys.map(key => ({ name: key.name, parentTarget: key.parent, childColumnNames: [...key.childColumns],
     parentColumnNames: [...key.parentColumns], onUpdate: key.onUpdate, onDelete: key.onDelete }));
   return { parsed, entries, outgoingDigest: hash(keys),
@@ -146,7 +138,7 @@ export async function readForeignKeyStructure(context: StructureTaskContext, tar
   const explicit = [...extras.map(checkedTarget), ...retained.map(checkedTarget)], childKey = targetKey(childTarget);
   const native = request.namespace?.kind === 'complete' && hasVerifiedMacMode2InnoDbCatalog(request.namespace.facts) &&
     [childTarget.database, childTarget.table].every(name => /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name)) ? request.namespace : undefined;
-  const indexScope = native ? { forForeignKeys: true } : undefined;
+  const indexScope = native ? { purpose: 'foreignKeys' as const } : undefined;
   const relationKey = (value: Target) => native ? foreignKeyNamespaceRelationKey(native.facts, value) : targetKey(value);
   const childRead = await io.readIndex(context, target, request.refs?.tables.get(childKey), indexScope);
   if (Buffer.byteLength(childRead.source) > limits.definitionBytes || childRead.bytes > limits.bytes) throw new Error('子表定义或结构快照超过预算');

@@ -4,14 +4,17 @@ import { readTableIndexDefinition, editableIndexDefinition } from './tableIndexD
 import { crossCheckIndexStatistics, deriveIndexCapabilities, deriveStatisticsCapabilities, deriveTrustedIndexColumn, type IndexColumnMetadata } from './tableIndexMetadata';
 import { readIndexDependencies } from './tableIndexDependencyRead';
 import { hasVerifiedMacMode2InnoDbCatalog } from './tableForeignKeyNamespaceEvidence';
+import { readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import { deriveSpecialIndexColumn } from './tableSpecialIndexMetadata';
 import type { TableIndexPatchTarget } from '../shared/tableIndexTasks';
 import type { IndexPlanOptions, IndexPlanSnapshot, TrustedIndexColumn, TrustedIndexDefinition } from '../shared/tableIndexPatches';
+import type { DefinitionRange } from '../shared/tableColumnPatches';
 
 export interface IndexStructureRead extends StructureDefinitionRead {
   model: IndexPlanSnapshot; options?: IndexPlanOptions; warnings: string[];
   /** 元数据摘要不含统计基数、连接编号或数据行，外部子表新增外键也会使摘要变化。 */
   catalogDigest: string; dependencyDigest: string; bytes: number;
+  parentAliasRanges?: readonly DefinitionRange[];
 }
 export interface IndexReferenceNames { columns: ReadonlyMap<string, string>; indexes: ReadonlyMap<string, string>; }
 const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -53,7 +56,7 @@ async function prepare(context: StructureTaskContext): Promise<{ generatedPrimar
 
 /** 读取原定义和实际目录并交叉证明索引能力；未知能力保留只读显示，不推断可写。 */
 export async function readIndexStructure(context: StructureTaskContext, target: TableIndexPatchTarget, refs?: IndexReferenceNames,
-  { forForeignKeys = false } = {}): Promise<IndexStructureRead> {
+  { purpose }: { purpose?: 'indexes' | 'foreignKeys' } = {}): Promise<IndexStructureRead> {
   const flags = await prepare(context);
   const read = await readStructureDefinition(context, target, true), definition = structureDocumentOf(read), indexDocument = readTableIndexDefinition(definition);
   const db = literal(target.database), table = literal(target.table);
@@ -68,8 +71,9 @@ export async function readIndexStructure(context: StructureTaskContext, target: 
   const tables = (await structureTaskQuery<{ ENGINE: string; ROW_FORMAT: string }[]>(context, `SELECT ENGINE, ROW_FORMAT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ${db} AND TABLE_NAME = ${table} LIMIT 2`)).rows;
   if (tables.length !== 1 || typeof tables[0].ENGINE !== 'string' || typeof tables[0].ROW_FORMAT !== 'string') throw new Error('无法唯一确认表引擎和行格式');
   const server = { dialect: read.context.dialect, serverVersion: read.serverVersion, lowerCaseTableNames: Number(facts[0].lowerCaseTableNames), compileOs: facts[0].compileOs as string };
+  const nativeMacMode2 = !!purpose && hasVerifiedMacMode2InnoDbCatalog(server);
   const capability = deriveIndexCapabilities({ ...server, engine: tables[0].ENGINE, rowFormat: tables[0].ROW_FORMAT,
-    pageSize: facts[0].pageSize as number, largePrefix, foreignKeyCatalogue: forForeignKeys ? server : undefined });
+    pageSize: facts[0].pageSize as number, largePrefix, macMode2: nativeMacMode2 ? server : undefined });
   // 不向5.7/MariaDB盲查SRS_ID；先读取目录自身能力，缺失时只关闭MySQL8空间写入。
   const sridHeaders = (await structureTaskQuery<{ COLUMN_NAME: string }[]>(context, "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'COLUMNS' AND COLUMN_NAME = 'SRS_ID' LIMIT 2")).rows;
   if (sridHeaders.length > 1 || sridHeaders.some(row => row.COLUMN_NAME !== 'SRS_ID')) throw new Error('空间字段SRID目录能力无效');
@@ -113,9 +117,10 @@ export async function readIndexStructure(context: StructureTaskContext, target: 
     if (visible === 'unknown' && capability.writable && knownPlain && ((read.context.dialect === 'mysql' && /^5\.7\.44(?:$|-)/.test(read.serverVersion) && !statsCapabilities.visibility) || (read.context.dialect === 'mariadb' && statsCapabilities.ignored && rows.every(row => row.IGNORED === 'NO')))) visible = true;
     indexes.set(reference(refs?.indexes, parsed.name), { parsed, ...(value ? { definition: value } : {}), visible, generated: knownPlain ? false : 'unknown' });
   }
-  const dependencyRead = await readIndexDependencies(context, target, definition, columns, indexes, { ...server, ...flags });
+  const namespace = nativeMacMode2 && purpose === 'indexes' ? (await readForeignKeyNamespace(context, { allowMacMode2: true })).evidence : undefined;
+  const dependencyRead = await readIndexDependencies(context, target, definition, columns, indexes, { ...server, ...flags }, namespace);
   // 外键窗口在这两个原生构建上使用已完整交叉核对的外键命名空间，索引编辑的局部依赖证明不适用。
-  if (!forForeignKeys || !hasVerifiedMacMode2InnoDbCatalog(server)) warnings.push(...dependencyRead.warnings);
+  if (purpose !== 'foreignKeys' || !nativeMacMode2) warnings.push(...dependencyRead.warnings);
   // 多次目录查询之间若目标自身发生 DDL，不能把前后两个表结构拼成一个可执行快照。
   const endRead = await readStructureDefinition(context, target, false);
   assertStructureDefinitionUnchanged(read, { ...endRead, originalMode: read.originalMode });
@@ -123,7 +128,8 @@ export async function readIndexStructure(context: StructureTaskContext, target: 
   const model: IndexPlanSnapshot = { definition, indexDocument, columns, indexes, dependencies: dependencyRead.dependencies };
   const catalogDigest = digest({ facts, flags, largePrefix, tables, sridHeaders, rawColumns, charsets: charsetRows, statsCapabilities, statistics });
   const bytes = Buffer.byteLength(read.source) * 2 + Buffer.byteLength(JSON.stringify([...columns])) + Buffer.byteLength(JSON.stringify([...indexes])) + Buffer.byteLength(JSON.stringify(rawColumns)) + Buffer.byteLength(JSON.stringify(statistics)) + dependencyRead.bytes + 4096;
-  return { ...read, model, options, warnings: [...new Set(warnings)], catalogDigest, dependencyDigest: dependencyRead.digest, bytes };
+  return { ...read, model, options, warnings: [...new Set(warnings)], catalogDigest, dependencyDigest: dependencyRead.digest, bytes,
+    parentAliasRanges: dependencyRead.parentAliasRanges };
 }
 
 /** 预览和执行必须复用同一快照引用，且目录/依赖摘要与完整定义均未变化。 */

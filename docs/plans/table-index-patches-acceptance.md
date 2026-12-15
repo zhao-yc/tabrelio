@@ -126,3 +126,13 @@
 静态审查另发现：原入向外键 ref 仅标识目录 ID，未投影外侧表身份、外侧有序列及 FOREIGN.TYPE；因此目标自身 SHOW CREATE 不变时，外侧语义变化可能被后核验忽略。目录读取器已由其 owner 补语义 ref，候选支持索引不纳入该 ref（允许合法新增扩大候选）。本文件追加4项受信任入向 ref 变化反例，保持目标 SQL、目标列及支持规则不变，生产后核验器必须拒绝完整核验，总数20项。**这4项只证明后核验器使用 ref；目录实际字段形成 ref 的正确性由生产 reader 的独立测试负责，不以手工纯快照冒称目录实测。**
 
 上述纯验证不证明入向目录在所有权限和版本下完整，也不证明 DDL/取消/断线资源行为或真实安装 UI；后续产品证据必须另记实际运行轮次，不用本节数量替代。
+
+## macOS 原生 BTREE 编辑
+
+索引差异窗口支持 `lower_case_table_names=2` 的 MySQL 8.4.13 `macos15` 与 MariaDB 11.4.14 `osx10.23` 构建。普通、唯一和主键 BTREE 继续核对 InnoDB/DYNAMIC/16 KiB 及字段、前缀、有序列和索引注释。读取完整外键依赖需要 `PROCESS` 及可核对 SQL 外键目录的权限。[MySQL 外键目录](https://dev.mysql.com/doc/refman/8.4/en/information-schema-innodb-foreign-table.html) · [MariaDB 外键目录](https://mariadb.com/docs/server/reference/system-tables/information-schema/information-schema-tables/information-schema-innodb-tables/information-schema-innodb_sys_foreign-table)
+
+InnoDB 和 SQL 目录完整闭合后，按实际对象匹配父库和父表的 ASCII 大小写别名。引用所在侧、两侧字段顺序和外键动作绑定到索引快照。执行前再次读取，支持关系不明或已发生变化时拦截对应操作。执行后如服务器仅归一了父表拼写，仍核对同一父表的有序引用列、动作及其余定义。
+
+2026-12-15 在 macOS arm64 的源码 Electron 上，用两套 macOS 原生库及 Server-200 隔离的 MySQL 8.4.11、MariaDB 11.4.13 完成 4 项桌面实库回归。窗口执行索引改名，正式 IPC 核对复合前缀、升降序、注释重建、删除和主键替换。独立查询确认跨库引用、子表支持键、自引用和原行均得到保留，预览后新增引用使旧计划被拦截。Windows 与本轮安装包待验。[实库用例](../../tests/e2e/table-index-editor-native.spec.ts)
+
+同一构建在上述四套数据库通过 4 项外键编辑回归。1637 项定向单测、严格类型检查和生产构建通过。隔离库进程和容器均已释放。[外键实库回归](../../tests/e2e/table-foreign-key-editor-native.spec.ts)

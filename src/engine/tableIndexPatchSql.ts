@@ -120,6 +120,7 @@ export function planTableIndexPatches(snapshot: IndexPlanSnapshot, input: unknow
       const old = snapshot.indexes.get(patch.indexRef);
       if (!old) throw new Error('索引引用不属于当前快照');
       if (!old.definition || old.parsed.opaqueReasons.length || old.visible !== true || old.generated !== false) throw new Error('目标索引包含未知、隐藏或生成属性，首批只读');
+      if (isSpecialIndexKind(old.definition.kind) && options.capabilities.specialIndexes?.[old.definition.kind] === false) throw new Error('当前服务器的该索引种类仅可查看');
       if (patch.op === 'drop') { final.delete(patch.indexRef); operations.push({ sourceIndexRef: patch.indexRef, strategy: 'drop', clauses: [dropClause(old.definition)] }); continue; }
       if (isSpecialIndexKind(old.definition.kind) || patch.changes.kind && isSpecialIndexKind(patch.changes.kind)) throw new Error('特殊索引本批仅新增或明确删除，不改名、重建或与BTREE互换');
       const next = { ...old.definition, ...patch.changes };

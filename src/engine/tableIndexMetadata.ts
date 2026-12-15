@@ -6,8 +6,8 @@ import { hasVerifiedMacMode2InnoDbCatalog, type ForeignKeyNamespaceFacts } from 
 export interface IndexCapabilityMetadata {
   dialect: 'mysql' | 'mariadb'; serverVersion: string; engine: string; rowFormat: string;
   pageSize: number | string; largePrefix?: boolean;
-  /** 外键编辑可复用已核验构建的索引读能力，通用索引编辑继续按原版本判断。 */
-  foreignKeyCatalogue?: ForeignKeyNamespaceFacts;
+  /** 仅显式接入已核验 macOS 构建的 BTREE 编辑入口提供。 */
+  macMode2?: ForeignKeyNamespaceFacts;
 }
 export interface IndexCapabilityResult { writable: boolean; capabilities?: IndexPlanOptions['capabilities']; reasons: string[]; }
 export interface IndexColumnMetadata {
@@ -27,12 +27,12 @@ function metadataInteger(value: unknown, name: string, allowZero = false): numbe
   return number;
 }
 
-/** 可写能力只覆盖 run01 已证明的五个基线，不按大版本或相似页大小外推。 */
+/** 可写能力按实际版本、构建和键类型独立证明。 */
 export function deriveIndexCapabilities(input: IndexCapabilityMetadata): IndexCapabilityResult {
   const reasons: string[] = [];
   const version = /^(\d+\.\d+\.\d+)(?:$|-)/.exec(input.serverVersion)?.[1];
   const baseline = input.dialect === 'mysql' ? ['5.7.44', '8.0.46', '8.4.11'] : ['10.11.19', '11.4.13'];
-  const catalogue = input.foreignKeyCatalogue;
+  const catalogue = input.macMode2;
   const verifiedMac = catalogue && catalogue.dialect === input.dialect && catalogue.serverVersion === input.serverVersion && hasVerifiedMacMode2InnoDbCatalog(catalogue);
   if ((!version || !baseline.includes(version)) && !verifiedMac || (input.dialect === 'mysql' && /mariadb/i.test(input.serverVersion))) reasons.push('该服务器版本尚无本批索引能力实证');
   if (input.engine.toUpperCase() !== 'INNODB') reasons.push('首批索引修改只支持已证明的 InnoDB');
@@ -43,7 +43,7 @@ export function deriveIndexCapabilities(input: IndexCapabilityMetadata): IndexCa
   // 官方 InnoDB 限制分别为 MySQL 16 列、MariaDB 32 列，不能用共享输入预算代替服务器上限。
   return { writable: true, reasons: [], capabilities: { renameIndex: true, descendingIndexes: version !== '5.7.44', maxKeyParts: input.dialect === 'mysql' ? 16 : 32, maxIndexNameCharacters: 64,
     // 1024 UTF-8 字节是客户端保守预算，不宣称五版服务器都按字节限制注释。
-    maxIndexCommentBytes: 1024, maxKeyBytes: 3072, specialIndexes: { fulltext: true, spatial: true, spatialRequiresSrid: input.dialect === 'mysql' && version?.startsWith('8.') === true } } };
+    maxIndexCommentBytes: 1024, maxKeyBytes: 3072, specialIndexes: { fulltext: !verifiedMac, spatial: !verifiedMac, spatialRequiresSrid: input.dialect === 'mysql' && version?.startsWith('8.') === true } } };
 }
 
 /** 只读自有数据字段，目录缺失或访问器都不能冒充显式 NULL。 */

@@ -96,7 +96,7 @@ export class TableIndexPatchTasks {
     try {
     const output = await this.host.run(input.connectionId, input.taskId, async context => {
       progress.phase = 'reading'; context.report();
-      const target = { connectionId: input.connectionId, database: input.database, table: input.table }, read = await readIndexStructure(context, target);
+      const target = { connectionId: input.connectionId, database: input.database, table: input.table }, read = await readIndexStructure(context, target, undefined, { purpose: 'indexes' });
       const optimizer = input.includeOptimizerFacts === true ? await readTableIndexOptimizerFacts(context, target, read) : undefined;
       const bytes = read.bytes + (optimizer?.kind === 'ready' ? optimizer.value.bytes : 0);
       this.cache.capacity(bytes, 'snapshot'); snapshot = { ...read, bytes, ...(optimizer ? { optimizer } : {}), id: randomUUID(), target, revision: currentRevision, expires: this.now() + structureCacheLimits.ttlMs };
@@ -119,7 +119,7 @@ export class TableIndexPatchTasks {
     if (patches[0]?.op === 'alter' && Object.hasOwn(patches[0].changes, 'optimizerVisible')) return this.previewOptimizer(input, snapshot, patches, token, progress);
     const output = await this.host.run(snapshot.target.connectionId, input.taskId, async context => {
       progress.phase = 'rechecking'; context.report();
-      const read = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot)); assertIndexStructureUnchanged(snapshot, read);
+      const read = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot), { purpose: 'indexes' }); assertIndexStructureUnchanged(snapshot, read);
       if (this.snapshots.get(input.snapshotId) !== snapshot || snapshot.expires <= this.now()) throw new Error('索引快照已释放或过期，未创建新预览');
       const plan = planTableIndexPatches(snapshot.model, patches, snapshot.options!);
       if (plan.kind === 'blocked') throw new Error(plan.issues.map(issue => issue.message).join('；'));
@@ -144,7 +144,7 @@ export class TableIndexPatchTasks {
     const progress = initialProgress();
     return this.host.run(snapshot.target.connectionId, input.taskId, async context => {
       progress.phase = 'rechecking'; context.report();
-      const current = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot)); assertIndexStructureUnchanged(snapshot, current);
+      const current = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot), { purpose: 'indexes' }); assertIndexStructureUnchanged(snapshot, current);
       if (preview.expires <= this.now()) throw new Error('索引预览在准备期间已过期，请重新预览；未发送 DDL');
       context.checkCancelled(); progress.phase = 'executing'; context.report();
       let result: ResultSetHeader;
@@ -167,7 +167,7 @@ export class TableIndexPatchTasks {
         } catch { output.warnings.push('DDL 已完成，但警告读取失败或被取消，请人工核对实际结果；不要重复执行。'); }
       }
       try {
-        const after = await readIndexStructure(context, snapshot.target, afterReferences(preview));
+        const after = await readIndexStructure(context, snapshot.target, afterReferences(preview), { purpose: 'indexes' });
         output.definitionVerified = progress.definitionVerified = verifyIndexAfter(snapshot, preview.plan, after);
         output.after = { ddlHash: hash(after.source), indexes: indexViews(after) };
         if (!output.definitionVerified) output.verificationError = 'DDL 已完成，但最终索引、原列或关联属性尚未全部核验一致，请核对最新定义；不要重复执行';
@@ -182,7 +182,7 @@ export class TableIndexPatchTasks {
     const originalFacts = snapshot.optimizer.value; let preview!: OptimizerPreview;
     const output = await this.host.run(snapshot.target.connectionId, input.taskId, async context => {
       progress.phase = 'rechecking'; context.report();
-      const read = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot)); assertIndexStructureUnchanged(snapshot, read);
+      const read = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot), { purpose: 'indexes' }); assertIndexStructureUnchanged(snapshot, read);
       const fresh = await readTableIndexOptimizerFacts(context, snapshot.target, read);
       if (fresh.kind !== 'ready') throw Error(fresh.reason);
       assertTableIndexOptimizerUnchanged(originalFacts, fresh.value);
@@ -204,7 +204,7 @@ export class TableIndexPatchTasks {
     const originalFacts = snapshot.optimizer.value;
     return this.host.run(snapshot.target.connectionId, input.taskId, async context => {
       progress.phase = 'rechecking'; context.report();
-      const read = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot)); assertIndexStructureUnchanged(snapshot, read);
+      const read = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot), { purpose: 'indexes' }); assertIndexStructureUnchanged(snapshot, read);
       const fresh = await readTableIndexOptimizerFacts(context, snapshot.target, read);
       if (fresh.kind !== 'ready') throw Error(fresh.reason);
       assertTableIndexOptimizerUnchanged(originalFacts, fresh.value);
@@ -229,7 +229,7 @@ export class TableIndexPatchTasks {
         } catch { output.warnings.push('原诊断读取失败或被取消；不要重复执行DDL。'); }
       }
       try {
-        const after = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot)), facts = await readTableIndexOptimizerFacts(context, snapshot.target, after);
+        const after = await readIndexStructure(context, snapshot.target, indexReferenceNames(snapshot), { purpose: 'indexes' }), facts = await readTableIndexOptimizerFacts(context, snapshot.target, after);
         if (facts.kind !== 'ready') throw Error(facts.reason);
         output.definitionVerified = progress.definitionVerified = result.warningStatus === 0 && verifyTableIndexOptimizer(read, fresh.value, after, facts.value, preview.plan);
         output.after = { ddlHash: hash(after.source), indexes: indexViews(after, facts) };

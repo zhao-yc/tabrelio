@@ -1,6 +1,6 @@
 import { sameStructureFragment } from './structureDefinition';
 import { hasUnprovenBinaryDefault, tableColumnDefaultRisks } from '../shared/tableColumnPatches';
-import type { IndexPlanResult, IndexPlanSnapshot, IndexDefinition, IndexDependencyInput } from '../shared/tableIndexPatches';
+import type { IndexPlanResult, IndexDefinition, IndexDependencyInput } from '../shared/tableIndexPatches';
 import type { IndexStructureRead } from './tableIndexRead';
 
 type ReadyPlan = Extract<IndexPlanResult, { kind: 'ready' }>;
@@ -24,8 +24,13 @@ export function verifyIndexAfter(before: IndexStructureRead, plan: ReadyPlan, af
   if (tableColumnDefaultRisks(current.definition).length || current.definition.columns.some(hasUnprovenBinaryDefault)) return false;
   if (JSON.stringify(before.nullability) !== JSON.stringify(after.nullability) || JSON.stringify(before.encodings) !== JSON.stringify(after.encodings) || JSON.stringify(before.tableEncoding) !== JSON.stringify(after.tableEncoding)) return false;
   if (original.definition.columns.length !== current.definition.columns.length || original.definition.columns.some((column, index) => column.name !== current.definition.columns[index].name || !sameStructureFragment(column.raw, current.definition.columns[index].raw, current.definition.context))) return false;
-  const constraints = (model: IndexPlanSnapshot) => model.indexDocument.otherConstraintRanges.map(range => model.definition.source.slice(range.start, range.end));
-  const previousConstraints = constraints(original), nextConstraints = constraints(current);
+  const constraints = (read: IndexStructureRead) => read.model.indexDocument.otherConstraintRanges.map(range => {
+    const source = read.model.definition.source;
+    // 已核对目录中的父表和外键语义仍由依赖摘要约束，这里只排除原生重建归一化的父表拼写。
+    const parent = read.parentAliasRanges?.find(value => value.start >= range.start && value.end <= range.end);
+    return parent ? source.slice(range.start, parent.start) + '`parent`' + source.slice(parent.end, range.end) : source.slice(range.start, range.end);
+  });
+  const previousConstraints = constraints(before), nextConstraints = constraints(after);
   if (previousConstraints.length !== nextConstraints.length || previousConstraints.some((value, position) => !sameStructureFragment(value, nextConstraints[position], current.definition.context))) return false;
   if (!sameStructureFragment(original.definition.tail.raw, current.definition.tail.raw, current.definition.context) || dependencies(original.dependencies) !== dependencies(current.dependencies)) return false;
   if (plan.finalIndexes.length !== current.indexes.size) return false;

@@ -1,6 +1,7 @@
 import { readTableForeignKeyDefinition, type ForeignKeyActionProof, type ParsedForeignKey, type TableForeignKeyDefinitionRead } from './tableForeignKeyDefinition';
 import type { ForeignKeyAction } from '../shared/tableForeignKeyPatches';
 import type { DefinitionRange, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
+import { foreignKeyNamespaceRelationKey, type ForeignKeyNamespaceEvidence } from './tableForeignKeyNamespaceEvidence';
 
 type Row = Record<string, unknown>;
 type Target = { database: string; table: string };
@@ -77,6 +78,23 @@ export function proveTableForeignKeyCatalog(document: TableColumnDefinitionDocum
 /** 将完整源定义与两套独立目录逐约束、逐有序字段交叉核对，不把权限空集当成无外键。 */
 export function crossCheckForeignKeyCatalog(source: TableForeignKeyDefinitionRead, target: Target, rcRows: readonly Row[], kcuRows: readonly Row[]): ForeignKeyCatalogEntry[] {
   return validateCatalog(source, readCatalog(target, rcRows, kcuRows));
+}
+
+/** 同一子表的源定义和完整命名空间逐项闭合，省略的父库前缀与外键动作以目录证明为准。 */
+export function proveOutgoingForeignKeysFromNamespace(document: TableColumnDefinitionDocument, target: Target,
+  namespace: Extract<ForeignKeyNamespaceEvidence, { kind: 'complete' }>) {
+  const identity = (value: Target) => foreignKeyNamespaceRelationKey(namespace.facts, value);
+  const childKey = identity(target);
+  const keys = namespace.entries.filter(key => identity(key.child) === childKey);
+  const proof = new Map(keys.map(key => [key.name, { parentTarget: key.parent, onUpdate: key.onUpdate, onDelete: key.onDelete,
+    matchesParent: (database: string, table: string) => identity({ database, table }) === identity(key.parent) } satisfies ForeignKeyActionProof]));
+  const source = readTableForeignKeyDefinition(document, target.database, '', [], proof);
+  if (!source.complete || source.foreignKeys.length !== keys.length || keys.some(key => {
+    const actual = source.foreignKeys.find(value => value.name === key.name);
+    return !actual || JSON.stringify(actual.childColumnNames) !== JSON.stringify(key.childColumns) ||
+      JSON.stringify(actual.parentColumnNames) !== JSON.stringify(key.parentColumns);
+  })) throw Error('原生外键目录与子表原定义未完整对应');
+  return { source, keys };
 }
 
 function validateCatalog(source: TableForeignKeyDefinitionRead, { rules, parts }: ReturnType<typeof readCatalog>): ForeignKeyCatalogEntry[] {

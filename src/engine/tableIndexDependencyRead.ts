@@ -1,20 +1,26 @@
 import { createHash } from 'node:crypto';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens, type TableDefinitionToken } from './tableColumnDefinition';
-import type { TableColumnDefinitionDocument, TableColumnPatchTarget } from '../shared/tableColumnPatches';
+import { proveOutgoingForeignKeysFromNamespace } from './tableForeignKeyMetadata';
+import { foreignKeyNamespaceRelationKey, hasVerifiedMacMode2InnoDbCatalog, type ForeignKeyNamespaceEvidence } from './tableForeignKeyNamespaceEvidence';
+import type { DefinitionRange, TableColumnDefinitionDocument, TableColumnPatchTarget } from '../shared/tableColumnPatches';
 import type { DependencyCoverage, ForeignKeyDependency, IndexDependencyInput, TrustedIndexColumn, TrustedIndexDefinition } from '../shared/tableIndexPatches';
 
 export interface IndexDependencyFacts {
   dialect: 'mysql' | 'mariadb'; serverVersion: string; lowerCaseTableNames: number; compileOs: string;
   restrictForeignKeysToUnique?: boolean; generatedPrimaryKeys?: boolean;
 }
-export interface IndexDependencyRead { dependencies: IndexDependencyInput; digest: string; bytes: number; warnings: string[]; }
+export interface IndexDependencyRead {
+  dependencies: IndexDependencyInput; digest: string; bytes: number; warnings: string[];
+  /** 完整目录已证明同一父表时，保留原定义中的父表标识符范围供执行后核验。 */
+  parentAliasRanges?: DefinitionRange[];
+}
 const limits = { foreignKeys: 256, parts: 8192, partitions: 4096, bytes: 4 * 1024 * 1024 } as const;
 type Row = Record<string, unknown>;
 type PartialReason = Extract<DependencyCoverage, { kind: 'partial' }>['reason'];
 class DirectoryProblem extends Error { constructor(readonly reason: PartialReason, message: string) { super(message); } }
 interface SourceForeignKey { name: string; child: string[]; parent: string[]; database: string; table: string; }
-interface ForeignHeader { id: string; child: string; parent: string; count: number; type: number; childColumns: string[]; parentColumns: string[]; }
+interface ForeignHeader { id: string; name?: string; child: string; parent: string; count: number; type: number; childColumns: string[]; parentColumns: string[]; }
 const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 /** 外键语义引用包含动作及两侧完整身份/列序，不包含支持索引候选，合法新增索引不会改写引用。 */
 function foreignReference(header: ForeignHeader): string {
@@ -121,7 +127,9 @@ function partitionDependency(document: TableColumnDefinitionDocument, rows: Row[
 }
 
 /** 依赖目录只通过共享结构查询发送，保留真实命令终态、取消和任务代次保护。 */
-export async function readIndexDependencies(context: StructureTaskContext, target: TableColumnPatchTarget, definition: TableColumnDefinitionDocument, columns: ReadonlyMap<string, TrustedIndexColumn>, indexes: ReadonlyMap<string, TrustedIndexDefinition>, facts: IndexDependencyFacts): Promise<IndexDependencyRead> {
+export async function readIndexDependencies(context: StructureTaskContext, target: TableColumnPatchTarget, definition: TableColumnDefinitionDocument,
+  columns: ReadonlyMap<string, TrustedIndexColumn>, indexes: ReadonlyMap<string, TrustedIndexDefinition>, facts: IndexDependencyFacts,
+  namespace?: ForeignKeyNamespaceEvidence): Promise<IndexDependencyRead> {
   if (definition.table !== target.table || (definition.database !== undefined && definition.database !== target.database) || definition.context.dialect !== facts.dialect) throw new Error('依赖读取目标与可信原定义不一致');
   let bytes = 0, coverage: DependencyCoverage = { kind: 'partial', reason: 'identity-unproven' };
   const warnings: string[] = [], evidence: unknown[] = [];
@@ -171,10 +179,37 @@ export async function readIndexDependencies(context: StructureTaskContext, targe
   // 仅接受已核对的 Linux 构建标识；不能靠包含 linux 的任意字符串扩大目录身份证明。
   const provedLinux = /^linux$/i.test(facts.compileOs) || (facts.dialect === 'mariadb' && /^(?:10\.11\.19|11\.4\.13)(?:$|-)/.test(facts.serverVersion) && facts.compileOs === 'debian-linux-gnu');
   const provedEnvironment = (mysql8 || sys) && facts.lowerCaseTableNames === 0 && provedLinux;
+  const native = namespace?.kind === 'complete' && hasVerifiedMacMode2InnoDbCatalog(facts) &&
+    namespace.facts.dialect === facts.dialect && namespace.facts.serverVersion === facts.serverVersion &&
+    namespace.facts.compileOs === facts.compileOs && namespace.facts.lowerCaseTableNames === facts.lowerCaseTableNames ? namespace : undefined;
   /** SYS 名称只接受实证可直接映射的 ASCII 子集，不实现未经证明的通用文件名编码器。 */
-  const engineName = (database: string, table: string): string | undefined => provedEnvironment && (mysql8 || (/^[A-Za-z0-9_]+$/.test(database) && /^[A-Za-z0-9_]+$/.test(table))) ? database + '/' + table : undefined;
+  const engineName = (database: string, table: string): string | undefined => {
+    const ascii = [database, table].every(name => /^[A-Za-z0-9_]+$/.test(name));
+    if (native && ascii) return foreignKeyNamespaceRelationKey(native.facts, { database, table });
+    if (provedEnvironment && (mysql8 || ascii)) return database + '/' + table;
+  };
   const targetName = engineName(target.database, target.table), headers: ForeignHeader[] = [];
-  if (targetName !== undefined) {
+  let parentAliasRanges: DefinitionRange[] | undefined;
+  if (native && targetName !== undefined) {
+    try {
+      // 先读闭合的全局目录，再按真实父子表身份双向筛选，覆盖跨库引用与自引用。
+      for (const key of native.entries) {
+        const child = foreignKeyNamespaceRelationKey(native.facts, key.child), parent = foreignKeyNamespaceRelationKey(native.facts, key.parent);
+        if (child === targetName || parent === targetName) headers.push({ id: key.id, name: key.name, child, parent,
+          count: key.childColumns.length, type: key.type, childColumns: [...key.childColumns], parentColumns: [...key.parentColumns] });
+      }
+      if (headers.length > limits.foreignKeys) throw new DirectoryProblem('budget', '目标外键目录超过预算');
+      addBytes(Buffer.byteLength(JSON.stringify(headers))); evidence.push(headers);
+      coverage = { kind: 'complete', source: 'innodb-dictionary' };
+      try {
+        const proven = proveOutgoingForeignKeysFromNamespace(definition, target, native);
+        source = { complete: true, keys: proven.keys.map(key => ({ name: key.name, child: [...key.childColumns],
+          parent: [...key.parentColumns], database: key.parent.database, table: key.parent.table })) };
+        parentAliasRanges = proven.source.foreignKeys.flatMap(key => key.referenceRange ? [{ start: key.range.start + key.referenceRange.start,
+          end: key.range.start + key.referenceRange.end }] : []);
+      } catch { warnings.push('原生外键目录与源定义未完整核对'); }
+    } catch (error) { coverage = { kind: 'partial', reason: degrade(error) }; headers.length = 0; }
+  } else if (targetName !== undefined) {
     try {
       const prefix = mysql8 ? 'INNODB_FOREIGN' : 'INNODB_SYS_FOREIGN';
       const headRows = await query(`SELECT ID, FOR_NAME, REF_NAME, N_COLS, TYPE FROM information_schema.${prefix} WHERE BINARY FOR_NAME = BINARY ${literal(targetName)} OR BINARY REF_NAME = BINARY ${literal(targetName)} ORDER BY ID LIMIT 257`, limits.foreignKeys);
@@ -195,10 +230,12 @@ export async function readIndexDependencies(context: StructureTaskContext, targe
       }
       coverage = { kind: 'complete', source: 'innodb-dictionary' };
     } catch (error) { coverage = { kind: 'partial', reason: degrade(error) }; headers.length = 0; }
-  } else warnings.push('当前名称、操作系统或大小写设置没有完整 InnoDB 目录映射证明');
+  } else if (namespace?.kind === 'partial') warnings.push(...namespace.warnings);
+  else warnings.push('当前名称、操作系统或大小写设置没有完整 InnoDB 目录映射证明');
 
   let outgoingComplete = false;
-  try {
+  if (native && targetName !== undefined) outgoingComplete = parentAliasRanges !== undefined;
+  else try {
     const rows = await query(`SELECT CONSTRAINT_NAME, COLUMN_NAME, ORDINAL_POSITION, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = ${literal(target.database)} AND TABLE_NAME = ${literal(target.table)} AND REFERENCED_TABLE_NAME IS NOT NULL ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION LIMIT 8193`, limits.parts);
     const groups = new Map<string, { child: string[]; parent: string[]; database: string; table: string }>();
     for (const row of rows) {
@@ -212,10 +249,13 @@ export async function readIndexDependencies(context: StructureTaskContext, targe
       const group = groups.get(key.name); return group && key.database === group.database && key.table === group.table && JSON.stringify(key.child.map(resolve)) === JSON.stringify(group.child.map(resolve)) && key.child.every(name => resolve(name)) && JSON.stringify(key.parent) === JSON.stringify(group.parent);
     });
   } catch (error) { degrade(error); }
-  if (coverage.kind === 'complete') {
+  const matchesSource = (header: ForeignHeader, key: SourceForeignKey): boolean => header.child === targetName &&
+    (header.name === undefined || header.name === key.name) && header.parent === engineName(key.database, key.table) &&
+    JSON.stringify(header.childColumns.map(resolve)) === JSON.stringify(key.child.map(resolve)) && JSON.stringify(header.parentColumns) === JSON.stringify(key.parent);
+  if (!native && coverage.kind === 'complete') {
     const outbound = headers.filter(header => header.child === targetName);
     // 源约束数和有序元组必须与全局目录互相覆盖，目录可见不代表可以忽略不一致定义。
-    const matches = source.keys.map(key => outbound.filter(header => header.parent === engineName(key.database, key.table) && JSON.stringify(header.childColumns.map(resolve)) === JSON.stringify(key.child.map(resolve)) && JSON.stringify(header.parentColumns) === JSON.stringify(key.parent)));
+    const matches = source.keys.map(key => outbound.filter(header => matchesSource(header, key)));
     if (!source.complete || outbound.length !== source.keys.length || matches.some(list => list.length !== 1) || new Set(matches.flat().map(header => header.id)).size !== outbound.length) {
       outgoingComplete = false; warnings.push('完整外键目录与源定义无法唯一对应');
     } else outgoingComplete = true;
@@ -232,10 +272,10 @@ export async function readIndexDependencies(context: StructureTaskContext, targe
   };
   const representedSelf = new Set<string>();
   for (const key of source.keys) {
-    const refs = key.child.map(resolve), matching = headers.filter(header => header.child === targetName && header.parent === engineName(key.database, key.table) && JSON.stringify(header.childColumns.map(resolve)) === JSON.stringify(refs) && JSON.stringify(header.parentColumns) === JSON.stringify(key.parent));
+    const refs = key.child.map(resolve), matching = headers.filter(header => matchesSource(header, key));
     const foreignKeyRef = matching.length === 1 ? foreignReference(matching[0]) : digest(['source', target.database, target.table, key.name]);
     if (refs.some(ref => !ref)) { outgoingComplete = false; continue; }
-    const candidates = candidateRefs(refs as string[]), self = key.database === target.database && key.table === target.table;
+    const candidates = candidateRefs(refs as string[]), self = native && targetName !== undefined ? engineName(key.database, key.table) === targetName : key.database === target.database && key.table === target.table;
     foreignKeys.push({ foreignKeyRef, direction: self ? 'self' : 'outgoing', targetColumnRefs: refs as string[], support: candidates.length ? { kind: 'known', candidateIndexRefs: candidates, rule: 'child-leading-full' } : { kind: 'unknown', reason: '无法证明子表支持键的完整列顺序与属性' } });
     if (self) { parentDependency(foreignKeyRef, key.parent, true); if (matching.length === 1) representedSelf.add(matching[0].id); }
   }
@@ -252,5 +292,5 @@ export async function readIndexDependencies(context: StructureTaskContext, targe
   const dependencies: IndexDependencyInput = { incomingCoverage: coverage, outgoingComplete, foreignKeys, autoIncrementColumnRefs: autoIncrementColumnRefs as string[], partition, hiddenDependencies,
     automaticForeignKeyIndexProvenance: source.keys.length || !outgoingComplete || coverage.kind !== 'complete' ? { kind: 'unknown' } : { kind: 'known', indexRefs: [] } };
   context.checkCancelled();
-  return { dependencies, digest: digest({ facts, dependencies, evidence }), bytes, warnings: [...new Set(warnings)] };
+  return { dependencies, digest: digest({ facts, dependencies, evidence }), bytes, warnings: [...new Set(warnings)], parentAliasRanges };
 }
