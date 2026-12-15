@@ -13,9 +13,10 @@ import type { SqliteTablePage } from '../../shared/sqliteTableBrowse';
 import { sqliteTableCreateOutcomeSchema, type SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { buildSqliteTableImportPlan, sqliteTableImportInspectSchema, sqliteTableImportInspectionSchema, sqliteTableImportMappingSchema, sqliteTableImportPreviewOutputSchema, sqliteTableImportOutcomeSchema, sqliteTableImportLimits, sqliteImportOutcomeCounts, type SqliteImportConflictSelection, sqliteImportWriteFactSchema, assertSqliteImportWriteFactTransition, type SqliteImportWriteFact, type SqliteTableImportInspectInput, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewInput, type SqliteTableImportPreviewOutput, type SqliteTableImportApplyInput, type SqliteTableImportReleaseInput, type SqliteTableImportOutcome, type SqliteTableImportMapping } from '../../shared/sqliteTableImport';
 import { errorMessage, invoke, uid } from '../lib';
-import { postgresSqliteImportZh as postgresText, sqliteTableImportZh as text, sqliteImportCommittedMessage } from '../locales/sqliteTableImport.zh-CN';
+import { mysqlSqliteImportZh, postgresSqliteImportZh, sqliteTableImportZh as text, sqliteImportCommittedMessage } from '../locales/sqliteTableImport.zh-CN';
 import { sqliteImportPostgresSchema, type PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
-import { SqlitePostgresImportSource } from './SqlitePostgresImportSource';
+import { SqliteDatabaseImportSource } from './SqliteDatabaseImportSource';
+import { sqliteImportMysqlSchema, type MysqlSqliteSource } from '../../shared/mysqlSqliteTransfer';
 import { fileImportConflictZh as conflictText } from '../locales/fileImportConflict.zh-CN';
 import { sqliteImportFactMessage } from '../../shared/sqliteTableImportFact';
 import { ErrorBox, Field, Modal, Spinner, UsageHelp } from './ui';
@@ -81,15 +82,16 @@ export const sqliteTableImportServices: SqliteTableImportServices = {
   choose: input => invoke('files.choose', input), inspect: input => invoke('sqlite.tableImport.inspect', input), preview: input => invoke('sqlite.tableImport.preview', input), apply: input => invoke('sqlite.tableImport.apply', input), release: input => invoke('sqlite.tableImport.release', input), cancel: taskId => invoke('query.cancel', { taskId }), subscribe: listener => window.dbark.onTask(listener),
 };
 export interface SqliteTableImportInitialSource { file: FileChoice; sourceId: string; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; csvDelimiter?: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; csvHasHeader?: boolean; csvRowRange?: ImportRecordRange; xmlOptions?: SqliteXmlImportOptions; txtOptions?: TxtImportOptions; excelOptions?: ExcelImportOptions; }
-interface Props { source: SqliteTableImportSource; initialSource?: SqliteTableImportInitialSource; postgres?: boolean; services?: SqliteTableImportServices; onActivity(delta: 1 | -1): void; onDirtyChange?(dirty: boolean): void; onClose(): void; onCommitted?(output: SqliteTableImportOutcome, sourceChanged: boolean): void; onCleanupError(message: string): void; }
+interface Props { source: SqliteTableImportSource; initialSource?: SqliteTableImportInitialSource; databaseFamily?: 'postgresql' | 'mysql'; services?: SqliteTableImportServices; onActivity(delta: 1 | -1): void; onDirtyChange?(dirty: boolean): void; onClose(): void; onCommitted?(output: SqliteTableImportOutcome, sourceChanged: boolean): void; onCleanupError(message: string): void; }
 type Mapping = { id: string; source: string | null; target: string; kind: SqliteTableImportMapping['kind'] };
 type Draft = { preset?: SqliteImportPresetConfiguration; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; delimiter: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; header: boolean; csvRowRange?: ImportRecordRange; xmlOptions: SqliteXmlImportOptions; txtOptions: TxtImportOptions; excelOptions: ExcelImportOptions; workbooks?: ImportBatchChoice; sheetIds?: Record<string, string>; file?: FileChoice; inspection?: SqliteTableImportInspectOutput; mapping: Mapping[]; matchMode?: SqliteImportConflictSelection['mode']; matchKeyId?: string; preview?: SqliteTableImportPreviewOutput; confirmation: string; outcome?: SqliteTableImportOutcome; locked: boolean; };
 type Operation = { kind: 'choose' | 'inspect' | 'preview' | 'apply'; id?: string; draft: Draft; generation: number; readonly expectedRows?: number; cancelled: boolean; sent: boolean; resultReceived?: boolean; receivedOutcome?: SqliteTableImportOutcome; commitBoundary: boolean; fact?: SqliteImportWriteFact; cancel?: Promise<void>; promise?: Promise<void>; committed?: SqliteTableImportOutcome; committedNotified?: boolean; };
 
 /** 完整文件检查与显式映射分阶段进行；只有一次明确确认才能提交原表的独立事务。 */
-export function SqliteTableImportDialog({ source, initialSource, postgres, services = sqliteTableImportServices, ...callbacks }: Props) {
-  const owner = useRef({ source, initialSource, postgres, services, callbacks }).current;
-  const [postgresSource, setPostgresSource] = useState<PostgresSqliteSource>();
+export function SqliteTableImportDialog({ source, initialSource, databaseFamily, services = sqliteTableImportServices, ...callbacks }: Props) {
+  const owner = useRef({ source, initialSource, databaseFamily, services, callbacks }).current;
+  const databaseText = owner.databaseFamily === 'mysql' ? mysqlSqliteImportZh : postgresSqliteImportZh;
+  const [databaseSource, setDatabaseSource] = useState<PostgresSqliteSource | MysqlSqliteSource>();
   // 只固定同一检查能力及原文件选项；仍需用户对真实新表重新检查、映射和预检。
   const seed = useRef(initialSource ? sqliteTableImportInspectSchema.safeParse({ ...source.target, sourceId: initialSource.sourceId, fileToken: initialSource.file.token, format: initialSource.format, encoding: initialSource.encoding, ...(initialSource.format === 'csv' ? { csvDelimiter: initialSource.csvDelimiter ?? ',', csvHasHeader: initialSource.csvHasHeader ?? true, ...csvRangeOption(initialSource.csvRowRange) } : {}), ...(initialSource.format === 'xml' ? { xmlOptions: initialSource.xmlOptions } : {}), ...(initialSource.format === 'txt' ? { txtOptions: initialSource.txtOptions } : {}), ...(initialSource.format === 'xlsx' ? { excelOptions: initialSource.excelOptions } : {}), taskId: 'initial-source-validation' }) : undefined).current;
   const [draft, setDraft] = useState<Draft>(() => ({ format: seed?.success ? seed.data.format : 'csv', encoding: seed?.success ? seed.data.encoding : 'utf8', delimiter: seed?.success ? seed.data.csvDelimiter ?? ',' : ',', header: seed?.success ? seed.data.csvHasHeader ?? true : true, csvRowRange: seed?.success ? seed.data.csvRowRange : undefined, xmlOptions: seed?.success && seed.data.xmlOptions ? seed.data.xmlOptions : sqliteXmlImportDefaults, txtOptions: seed?.success && seed.data.txtOptions ? seed.data.txtOptions : txtImportDefaults, excelOptions: seed?.success && seed.data.excelOptions ? seed.data.excelOptions : excelImportDefaults, ...(seed?.success ? { file: { ...initialSource!.file } } : {}), mapping: [], confirmation: '', locked: false })), live = useRef(draft); live.current = draft;
@@ -101,7 +103,7 @@ export function SqliteTableImportDialog({ source, initialSource, postgres, servi
   const batches = useRef(new Set<string>()), inspections = useRef(new Set<string>()), previews = useRef(new Set<string>()), releases = useRef(new Map<string, Promise<void>>());
   const renderTicket = {}, committed = useRef<object | undefined>(undefined);
   useLayoutEffect(() => { committed.current = renderTicket; return () => { if (committed.current === renderTicket) committed.current = undefined; }; });
-  if (owner.source !== source || owner.services !== services || owner.initialSource !== initialSource || owner.postgres !== postgres || seed && !seed.success) invalid.current = true;
+  if (owner.source !== source || owner.services !== services || owner.initialSource !== initialSource || owner.databaseFamily !== databaseFamily || seed && !seed.success) invalid.current = true;
   const sameTarget = (value: { connectionId: string; database: string; table: string }) => value.connectionId === owner.source.target.connectionId && value.database === 'main' && value.table === owner.source.target.table;
   function current(): boolean { if (!mounted.current || closed.current || invalid.current) return false; if (!owner.source.current()) invalid.current = true; return !invalid.current; }
   function localCurrent(): boolean { return mounted.current && !closed.current && committed.current === renderTicket && live.current === draft; }
@@ -208,7 +210,7 @@ export function SqliteTableImportDialog({ source, initialSource, postgres, servi
       if (!column) return [];
       const source = inspection.sourceColumns[index], existing = previous.get(column.name);
       if (existing?.source === source) return [existing];
-      const kind = inspection.postgresKinds?.[index] ?? (column.affinity === 'integer' || column.affinity === 'numeric' ? 'integer' :
+      const kind = inspection.transferKinds?.[index] ?? (column.affinity === 'integer' || column.affinity === 'numeric' ? 'integer' :
         column.affinity === 'real' ? 'real' : column.declaredType.toUpperCase().includes('BLOB') ? 'blob-base64' : 'text');
       return [{ id: uid(), source, target: column.name, kind }];
     });
@@ -224,7 +226,7 @@ export function SqliteTableImportDialog({ source, initialSource, postgres, servi
     const index = /^s\d+$/.test(encoded) ? Number(encoded.slice(1)) : -1;
     if (encoded !== '' && (!Number.isSafeInteger(index) || index < 0 || index >= draft.inspection.sourceColumns.length)) return;
     const source = encoded === '' ? null : draft.inspection.sourceColumns[index]; revokePreview();
-    const kind = draft.inspection.postgresKinds?.[index] ?? row.kind;
+    const kind = draft.inspection.transferKinds?.[index] ?? row.kind;
     replace({ ...draft, mapping: draft.mapping.map(value => value === row ? { ...row, source, kind } : value), preview: undefined, confirmation: '', outcome: undefined });
   }
   /** 同步原租约覆盖每个请求和原取消ACK；旧finally只释放自己的busy。 */
@@ -275,27 +277,30 @@ export function SqliteTableImportDialog({ source, initialSource, postgres, servi
   }
   /** 检查完整原文件和准确目标元数据；有限样本不作为导入记录来源。 */
   function inspect(): void {
-    if (!editable() || !(owner.postgres ? postgresSource : draft.file)) return;
+    if (!editable() || !(owner.databaseFamily ? databaseSource : draft.file)) return;
     const workbookBatch = draft.workbooks && { token: draft.workbooks.token,
       sheets: draft.workbooks.files.map(file => ({ fileToken: file.token, sheetId: draft.sheetIds?.[file.token] ?? '' })) };
     const excelOptions = workbookBatch ? { ...draft.excelOptions, sheetId: workbookBatch.sheets[0]?.sheetId ?? '' } : draft.excelOptions;
-    const parsedInput = owner.postgres
-      ? sqliteImportPostgresSchema.safeParse({ ...owner.source.target, source: postgresSource, taskId: uid() })
+    const parsedInput = owner.databaseFamily
+      ? (owner.databaseFamily === 'mysql' ? sqliteImportMysqlSchema : sqliteImportPostgresSchema).safeParse({ ...owner.source.target, source: databaseSource, taskId: uid() })
       : sqliteTableImportInspectSchema.safeParse({ ...owner.source.target, ...(seed?.success ? { sourceId: seed.data.sourceId } : {}), fileToken: draft.file!.token, format: draft.format, encoding: draft.encoding, ...(draft.format === 'csv' ? { csvDelimiter: draft.delimiter, csvHasHeader: draft.header, ...csvRangeOption(draft.csvRowRange) } : {}), ...(draft.format === 'xml' ? { xmlOptions: draft.xmlOptions } : {}), ...(draft.format === 'txt' ? { txtOptions: draft.txtOptions } : {}), ...(draft.format === 'xlsx' ? { excelOptions, ...(workbookBatch ? { workbookBatch } : {}) } : {}), taskId: uid() });
-    if (!parsedInput.success) { setError(owner.postgres ? parsedInput.error.issues[0]?.message ?? text.invalid : text.invalid); return; }
+    if (!parsedInput.success) { setError(owner.databaseFamily ? parsedInput.error.issues[0]?.message ?? text.invalid : text.invalid); return; }
     const input = parsedInput.data;
     // 首次释放能力前同步撤销可提交草稿，停止/失败不能恢复已经release的旧预览。
     const op = begin('inspect', { ...draft, inspection: undefined, preview: undefined, confirmation: '', outcome: undefined }); if (!op) return; input.taskId = op.id!;
     op.promise = (async () => {
       try {
         await releaseAll(); if (!accepts(op)) return; op.sent = true;
-        const raw = 'source' in input ? await invoke('sqlite.tableImport.inspectPostgres', input) : await owner.services.inspect(input);
+        const raw = 'source' in input
+          ? 'family' in input.source ? await invoke('sqlite.tableImport.inspectMysql', { ...input, source: input.source })
+            : await invoke('sqlite.tableImport.inspectPostgres', { ...input, source: input.source })
+          : await owner.services.inspect(input);
         if (typeof raw.inspectionId === 'string') inspections.current.add(raw.inspectionId); const value = sqliteTableImportInspectionSchema.parse(raw);
         if (!accepts(op)) { await releaseOne('inspectionId', value.inspectionId); return; }
         if (!sameTarget(value.target) || value.readOnly !== owner.source.readOnly || Date.parse(value.expiresAt) <= Date.now()) { await releaseOne('inspectionId', value.inspectionId); throw Error(text.invalid); }
         let restored: SqliteTableImportMapping[] | undefined;
-        if (value.postgresKinds) {
-          const kinds = value.postgresKinds;
+        if (value.transferKinds) {
+          const kinds = value.transferKinds;
           restored = matchImportColumns('name', value.sourceColumns, value.columns.filter(column => !column.generated))
             .flatMap((column, index) => column ? [{ source: value.sourceColumns[index], target: column.name, kind: kinds[index] }] : []);
           if (restored.length > sqliteTableImportLimits.mapping) restored = [];
@@ -313,9 +318,9 @@ export function SqliteTableImportDialog({ source, initialSource, postgres, servi
     })();
   }
   /** 全部映射先经共享严格合同，整文件预检有错误时没有可提交preview能力。 */
-  function configurePostgres(value?: PostgresSqliteSource): void {
-    if (!editable() || !owner.postgres) return;
-    setPostgresSource(value);
+  function configureDatabase(value?: PostgresSqliteSource | MysqlSqliteSource): void {
+    if (!editable() || !owner.databaseFamily) return;
+    setDatabaseSource(value);
     void releaseAll().catch(report);
     replace({ ...draft, inspection: undefined, mapping: [], matchMode: undefined, matchKeyId: undefined,
       preview: undefined, confirmation: '', outcome: undefined });
@@ -449,11 +454,11 @@ export function SqliteTableImportDialog({ source, initialSource, postgres, servi
       excelImportOptionsSchema.safeParse({ ...draft.excelOptions, sheetId: draft.sheetIds?.[draft.workbooks.files[0]?.token] }).success
     : excelImportOptionsSchema.safeParse(draft.excelOptions).success);
   const validCsv = draft.format !== 'csv' || validCsvRange({ csvHasHeader: draft.header, ...csvRangeOption(draft.csvRowRange) });
-  return <Modal title={owner.postgres ? postgresText.title : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-import" aria-busy={busy || closing || presetBusy}>
-    <p>{owner.source.target.connectionId} / {owner.source.target.database} / {owner.source.target.table}</p><UsageHelp><p>{owner.postgres ? postgresText.note : text.inspectHint}</p><p>{text.mappingHint}</p><p>{draft.format === 'xml' ? draft.xmlOptions?.documentResult === undefined ? xmlImportZh.hint : xmlImportZh.documentHint : text.nullHint}</p><p>{text.triggerHint}</p></UsageHelp>{owner.source.readOnly && <p className="warning-text">{text.readonly}</p>}{(!valid || stale) && !draft.outcome?.fact.commitAcknowledged && <ErrorBox message={text.stale}/>}
-    {owner.postgres ? <>
-      <SqlitePostgresImportSource disabled={configurationDisabled} onChange={configurePostgres}/>
-      <button type="button" disabled={disabled || !postgresSource} onClick={inspect}>{postgresText.inspect}</button>
+  return <Modal title={owner.databaseFamily ? databaseText.title : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-import" aria-busy={busy || closing || presetBusy}>
+    <p>{owner.source.target.connectionId} / {owner.source.target.database} / {owner.source.target.table}</p><UsageHelp><p>{owner.databaseFamily ? databaseText.note : text.inspectHint}</p><p>{text.mappingHint}</p><p>{draft.format === 'xml' ? draft.xmlOptions?.documentResult === undefined ? xmlImportZh.hint : xmlImportZh.documentHint : text.nullHint}</p><p>{text.triggerHint}</p></UsageHelp>{owner.source.readOnly && <p className="warning-text">{text.readonly}</p>}{(!valid || stale) && !draft.outcome?.fact.commitAcknowledged && <ErrorBox message={text.stale}/>}
+    {owner.databaseFamily ? <>
+      <SqliteDatabaseImportSource family={owner.databaseFamily} disabled={configurationDisabled} onChange={configureDatabase}/>
+      <button type="button" disabled={disabled || !databaseSource} onClick={inspect}>{databaseText.inspect}</button>
     </> : <>
     <div className="form-grid"><Field label={text.format}><select aria-label={text.format} value={draft.format} disabled={configurationDisabled} onChange={event => configure({ format: event.target.value as Draft['format'] })}><option value="csv">CSV</option><option value="json">JSON</option><option value="txt">{txtImportZh.format}</option><option value="xlsx">{excelImportZh.format}</option><option value="xml">XML</option></select></Field><Field label={text.encoding}><select aria-label={text.encoding} value={draft.encoding} disabled={configurationDisabled || draft.format === 'xml' || draft.format === 'xlsx'} onChange={event => configure({ encoding: event.target.value as Draft['encoding'] })}><option value="utf8">UTF-8</option><option value="utf16le">UTF-16 LE</option><option value="gb18030">GB18030</option></select></Field>{draft.format === 'csv' && <><Field label={text.delimiter}><select aria-label={text.delimiter} value={draft.delimiter} disabled={configurationDisabled} onChange={event => configure({ delimiter: event.target.value as Draft['delimiter'] })}>{csvImportDelimiters.map(value => <option value={value} key={value}>{value === '\t' ? 'Tab' : value}</option>)}</select></Field><label><input type="checkbox" aria-label={text.header} checked={draft.header} disabled={configurationDisabled} onChange={event => configure({ header: event.target.checked, csvRowRange: importRangeAfterHeaderChange(event.target.checked, draft.csvRowRange) })}/>{text.header}</label>
       <ImportRecordRangeFields hasHeader={draft.header} range={draft.csvRowRange} disabled={configurationDisabled}
@@ -468,18 +473,18 @@ export function SqliteTableImportDialog({ source, initialSource, postgres, servi
     {!validCsv && <ErrorBox message={csvRangeInvalid}/>}
     <div className="sqlite-import-actions"><button type="button" disabled={configurationDisabled} onClick={() => choose()}>{draft.file ? text.chooseAgain : text.choose}</button>
       {owner.services.chooseBatch && <button type="button" disabled={configurationDisabled} onClick={() => choose(true)}>{text.chooseBatch}</button>}<span aria-label={text.source}>{draft.file?.name ?? text.noFile}</span><button type="button" disabled={disabled || !draft.file || !validCsv || !validWorkbook} onClick={inspect}>{text.inspect}</button></div></>}
-    {!owner.initialSource && !owner.postgres && <details><summary>{presetsText.title}</summary>
+    {!owner.initialSource && !owner.databaseFamily && <details><summary>{presetsText.title}</summary>
       <ImportPresets source={JSON.stringify([owner.source.id, draft.file?.token, inspection?.inspectionId, draft.mapping, draft.preset])}
         busy={busy || closing || !valid || draft.locked} canSave={canSavePreset} isCurrent={current}
         supports={value => 'sqliteMapping' in value} applyHint={presetsText.sqliteApplyHint}
         capture={capturePreset} onApply={applyPreset} onActivity={presetActivity}/>
     </details>}
     {draft.preset && <button type="button" disabled={disabled} onClick={() => configure({})}>{presetsText.cancelApply}</button>}
-    {inspection && <><p>{inspection.postgresKinds ? postgresText.records(inspection.records) : draft.format === 'xml' && draft.xmlOptions?.documentResult !== undefined ? xmlImportZh.documentRecords(inspection.records) : text.records(inspection.records)} · {inspection.strict ? text.strict : ''}</p><p className="muted small">{inspection.postgresKinds ? postgresText.digest : inspection.files ? text.batchHash : text.sourceHash}：{inspection.source.sha256}</p>
+    {inspection && <><p>{inspection.transferKinds ? databaseText.records(inspection.records) : draft.format === 'xml' && draft.xmlOptions?.documentResult !== undefined ? xmlImportZh.documentRecords(inspection.records) : text.records(inspection.records)} · {inspection.strict ? text.strict : ''}</p><p className="muted small">{inspection.transferKinds ? databaseText.digest : inspection.files ? text.batchHash : text.sourceHash}：{inspection.source.sha256}</p>
       {inspection.files && <><p>{text.batchHint}</p><ol aria-label={text.batchFiles}>
         {inspection.files.map((file, index) => <li key={index}>{file.name}{file.sheet ? ' · ' + file.sheet : ''} · {text.records(file.records)}</li>)}
       </ol></>}<details><summary>{text.targetColumns}</summary><ul>{inspection.columns.map(column => <li key={column.name}>{column.name} · {column.declaredType} · {text.affinity} {column.affinity} · {column.nullable ? text.nullable : text.notNull} · {column.hasDefault ? text.hasDefault : text.noDefault}{column.generated ? ' · ' + text.generated : ''}</li>)}</ul></details>
-      <section aria-label={text.mapping}><h3>{text.mapping}</h3><ImportMappingActions disabled={disabled || inspectionExpired} onAction={remap}/><button type="button" disabled={disabled || inspectionExpired || draft.mapping.length >= sqliteTableImportLimits.mapping} onClick={addMapping}>{text.addMapping}</button>{draft.mapping.map((row, index) => <div className="sqlite-import-mapping" key={row.id}><select aria-label={text.sourceColumn(index + 1)} value={row.source === null ? '' : 's' + inspection.sourceColumns.indexOf(row.source)} disabled={disabled || inspectionExpired} onChange={event => sourceAt(row, event.target.value)}><option value="">{text.noSource}</option>{inspection.sourceColumns.map((name, at) => <option key={at} value={'s' + at}>{name || text.emptySource}</option>)}</select><select aria-label={text.target(row.source ?? text.noSource)} value={row.target} disabled={disabled || inspectionExpired || row.source === null} onChange={event => mappingAt(row, { target: event.target.value })}><option value="">{text.exclude}</option>{inspection.columns.map(column => <option key={column.name} value={column.name} disabled={column.generated}>{column.name}{column.generated ? ' · ' + text.generated : ''}</option>)}</select><select aria-label={text.kind(row.source ?? text.noSource)} value={row.kind} disabled={disabled || inspectionExpired || !row.target || !!inspection.postgresKinds} onChange={event => mappingAt(row, { kind: event.target.value as Mapping['kind'] })}>{Object.entries(text.kinds).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}</select><button type="button" aria-label={text.removeMapping(index + 1)} disabled={disabled || inspectionExpired} onClick={() => removeMapping(row)}>×</button></div>)}</section>
+      <section aria-label={text.mapping}><h3>{text.mapping}</h3><ImportMappingActions disabled={disabled || inspectionExpired} onAction={remap}/><button type="button" disabled={disabled || inspectionExpired || draft.mapping.length >= sqliteTableImportLimits.mapping} onClick={addMapping}>{text.addMapping}</button>{draft.mapping.map((row, index) => <div className="sqlite-import-mapping" key={row.id}><select aria-label={text.sourceColumn(index + 1)} value={row.source === null ? '' : 's' + inspection.sourceColumns.indexOf(row.source)} disabled={disabled || inspectionExpired} onChange={event => sourceAt(row, event.target.value)}><option value="">{text.noSource}</option>{inspection.sourceColumns.map((name, at) => <option key={at} value={'s' + at}>{name || text.emptySource}</option>)}</select><select aria-label={text.target(row.source ?? text.noSource)} value={row.target} disabled={disabled || inspectionExpired || row.source === null} onChange={event => mappingAt(row, { target: event.target.value })}><option value="">{text.exclude}</option>{inspection.columns.map(column => <option key={column.name} value={column.name} disabled={column.generated}>{column.name}{column.generated ? ' · ' + text.generated : ''}</option>)}</select><select aria-label={text.kind(row.source ?? text.noSource)} value={row.kind} disabled={disabled || inspectionExpired || !row.target || !!inspection.transferKinds} onChange={event => mappingAt(row, { kind: event.target.value as Mapping['kind'] })}>{Object.entries(text.kinds).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}</select><button type="button" aria-label={text.removeMapping(index + 1)} disabled={disabled || inspectionExpired} onClick={() => removeMapping(row)}>×</button></div>)}</section>
       {matchingKeys.length > 0 && <>
         <div className="form-grid">
           <Field label={conflictText.mode}><select aria-label={conflictText.mode} value={draft.matchMode ?? ''}
@@ -499,7 +504,7 @@ export function SqliteTableImportDialog({ source, initialSource, postgres, servi
         </div>
         {draft.matchMode && <p className="muted small">{keyOptions.some(option => option.enabled) ? text.conflictHint : text.conflictMappingHint}</p>}
       </>}
-      <details><summary>{text.sample}</summary>{inspection.sampleOmitted && <p>{inspection.postgresKinds ? postgresText.sample : text.sampleLimit}</p>}<div className="sqlite-import-scroll"><table aria-label={text.sample}><thead><tr>{inspection.sourceColumns.map(name => <th key={name}>{name}</th>)}</tr></thead><tbody>{inspection.sample.map((row, index) => <tr key={index}>{inspection.sourceColumns.map(name => <td key={name}>{!Object.hasOwn(row, name) ? draft.format === 'xml' ? text.null : text.missing : row[name] === null ? text.null : row[name] === '' ? text.empty : typeof row[name] === 'object' ? JSON.stringify(row[name]) : String(row[name])}</td>)}</tr>)}</tbody></table></div></details>
+      <details><summary>{text.sample}</summary>{inspection.sampleOmitted && <p>{inspection.transferKinds ? databaseText.sample : text.sampleLimit}</p>}<div className="sqlite-import-scroll"><table aria-label={text.sample}><thead><tr>{inspection.sourceColumns.map(name => <th key={name}>{name}</th>)}</tr></thead><tbody>{inspection.sample.map((row, index) => <tr key={index}>{inspection.sourceColumns.map(name => <td key={name}>{!Object.hasOwn(row, name) ? draft.format === 'xml' ? text.null : text.missing : row[name] === null ? text.null : row[name] === '' ? text.empty : typeof row[name] === 'object' ? JSON.stringify(row[name]) : String(row[name])}</td>)}</tr>)}</tbody></table></div></details>
     </>}
     {draft.preview && <section aria-label={text.report}><h3>{text.report}</h3><p>{text.reportSummary(draft.preview.report.checkedRecords, draft.preview.records, draft.preview.report.invalidRecords, draft.preview.report.issueCount)}</p>{draft.preview.report.truncated && <p className="warning-text">{text.reportTruncated(draft.preview.report.issues.length, draft.preview.report.issueCount)}</p>}{!draft.preview.report.complete && <p className="warning-text">{text.reportPartial}</p>}<div className="sqlite-import-scroll"><table><thead><tr><th>{text.reportRow}</th><th>{text.reportColumn}</th><th>{text.reportReason}</th></tr></thead><tbody>{draft.preview.report.issues.map((issue, index) => <tr key={index}><td>{issue.record ?? ''}</td><td>{[issue.source, issue.target].filter(Boolean).join(' → ')}</td><td>{issue.code} · {issue.message}</td></tr>)}</tbody></table></div>{draft.preview.warnings.map((warning, index) => <p key={index} className="warning-text">{warning}</p>)}{selected && <><p>{draft.matchMode ? text.conflictPreviewHint : text.previewHint}</p><pre aria-label={draft.matchMode ? text.conflictPreviewTitle : text.previewTitle}>{selected.sql}</pre><Field label={text.confirmationHint(selected.confirmation)}><input aria-label={text.confirmation} value={draft.confirmation} disabled={disabled || previewExpired} onChange={event => { if (editable() && draft.preview === selected) replace({ ...draft, confirmation: event.target.value }); }}/></Field></>}</section>}
     {draft.outcome && <details aria-label={text.factTitle}><summary>{text.phases[draft.outcome.fact.phase]}</summary><dl><dt>{text.factOperation}</dt><dd>{draft.outcome.operationId}</dd><dt>{text.factTarget}</dt><dd>{draft.outcome.target.connectionId} / {draft.outcome.target.database} / {draft.outcome.target.table}</dd><dt>{text.factRequested}</dt><dd>{draft.outcome.fact.requestedRows}</dd><dt>{text.factApplied}</dt><dd>{draft.outcome.fact.appliedRows}</dd></dl></details>}

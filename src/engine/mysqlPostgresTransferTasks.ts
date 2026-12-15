@@ -4,7 +4,8 @@ import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } fro
 import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
   type PostgresMysqlTransferPreview, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, MysqlPostgresTargetScopeError, stageMysqlPostgresRows } from './mysqlPostgresTransferRows';
-import { assertTransferJsonVersion, readTransferRows, readTransferTable, transferRowsWhere, type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
+import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
+  type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
 import { prepareMysqlPostgresCreate, type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
 import { prepareMysqlPostgresKey, stageMysqlPostgresKeyed, type MysqlPostgresKeyEvidence, type MysqlPostgresKeyPlan } from './mysqlPostgresTransferKeyed';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
@@ -33,14 +34,6 @@ interface TargetPlan {
   replacement?: Awaited<ReturnType<typeof preparePostgresTransferReplacement>>;
 }
 
-async function beginMysqlSource(context: TransferContext) {
-  await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
-  await structureTaskQuery(context, context.managed.status.dialect === 'mysql' ?
-    'SET SESSION max_execution_time = 120000' : 'SET SESSION max_statement_time = 120');
-  await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
-  await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-  await structureTaskQuery(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
-}
 
 /** 核对 PostgreSQL 批次的持久表、分区树及外键状态，再把已选字段绑定到真实目录。 */
 async function prepareTargets(connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput, source: TransferTable[],
@@ -107,7 +100,7 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
 
 /** 先固定全批来源目录，后续类型推导及记录读取共用这一只读快照。 */
 async function readDefinitions(context: TransferContext, input: MysqlPostgresTransferPreviewInput) {
-  await beginMysqlSource(context);
+  await beginMysqlTransferSource(context);
   let definitionsBytes = 0;
   const tables: TransferTable[] = [];
   for (const entry of input.tables) {

@@ -1,16 +1,18 @@
 import { useEffect, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import type { PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
+import type { MysqlSqliteSource } from '../../shared/mysqlSqliteTransfer';
 import { errorMessage, invoke } from '../lib';
-import { postgresSqliteImportZh as text } from '../locales/sqliteTableImport.zh-CN';
+import { mysqlSqliteImportZh, postgresSqliteImportZh } from '../locales/sqliteTableImport.zh-CN';
 import { useWorkspace } from '../store';
 import { PostgresTransferFilter } from './PostgresTransferFilter';
 import { ErrorBox, Field } from './ui';
 
 /** 目录始终按已保存连接和库读取；上一端点的异步回复不会改写当前选择。 */
-export function SqlitePostgresImportSource({ disabled, onChange }: {
-  disabled: boolean; onChange(value?: PostgresSqliteSource): void;
+export function SqliteDatabaseImportSource({ family, disabled, onChange }: {
+  family: 'postgresql' | 'mysql'; disabled: boolean; onChange(value?: PostgresSqliteSource | MysqlSqliteSource): void;
 }) {
+  const text = family === 'mysql' ? mysqlSqliteImportZh : postgresSqliteImportZh;
   const connections = useWorkspace(state => state.connections);
   const [connectionId, setConnectionId] = useState(''), [database, setDatabase] = useState(''), [table, setTable] = useState('');
   const [databases, setDatabases] = useState<string[]>([]), [tables, setTables] = useState<string[]>([]);
@@ -25,8 +27,9 @@ export function SqlitePostgresImportSource({ disabled, onChange }: {
       try {
         if (database) {
           const values = await invoke('metadata.objects', { connectionId, database, tableDetails: true });
-          if (current) setTables(values.filter(item => item.kind === 'table' &&
-            ['ordinary', 'partitioned', 'partition'].includes(item.details?.relation ?? '')).map(item => item.name));
+          if (current) setTables(values.filter(item => item.kind === 'table' && (family === 'mysql'
+            ? item.details?.storage?.toLowerCase() === 'innodb'
+            : ['ordinary', 'partitioned', 'partition'].includes(item.details?.relation ?? ''))).map(item => item.name));
         } else {
           await invoke('connections.open', { id: connectionId });
           if (!current) return;
@@ -37,16 +40,23 @@ export function SqlitePostgresImportSource({ disabled, onChange }: {
       finally { if (current) setLoading(false); }
     })();
     return () => { current = false; };
-  }, [connectionId, database, revision]);
+  }, [connectionId, database, revision, family]);
+
+  function source(name: string, rules: FilterRule[], join: FilterMode): PostgresSqliteSource | MysqlSqliteSource {
+    const endpoint = { connectionId, database, table: name };
+    const filtered = rules.some(rule => rule.enabled !== false);
+    return family === 'mysql' ? { ...endpoint, family, ...(filtered ? { filter: { table: name, filterMode: join, filters: rules } } : {}) }
+      : { ...endpoint, ...(filtered ? { filter: { mode: join, rules } } : {}) };
+  }
 
   function selectTable(name: string) {
     setTable(name); setFilters([]); setMode('all');
-    onChange(name ? { connectionId, database, table: name } : undefined);
+    onChange(name ? source(name, [], 'all') : undefined);
   }
   function updateFilter(rules: FilterRule[], join: FilterMode) {
     if (disabled || !table) return false;
     setFilters(rules); setMode(join);
-    onChange({ connectionId, database, table, ...(rules.some(rule => rule.enabled !== false) ? { filter: { mode: join, rules } } : {}) });
+    onChange(source(table, rules, join));
     return true;
   }
   return <>
@@ -54,7 +64,7 @@ export function SqlitePostgresImportSource({ disabled, onChange }: {
       <Field label={text.source}><select aria-label={text.source} value={connectionId} disabled={disabled} onChange={event => {
         setConnectionId(event.target.value); setDatabase(''); setDatabases([]); setTables([]); selectTable('');
       }}>
-        <option value="">—</option>{connections.filter(profile => profile.dialect === 'postgresql')
+        <option value="">—</option>{connections.filter(profile => family === 'mysql' ? profile.dialect === 'mysql' || profile.dialect === 'mariadb' : profile.dialect === 'postgresql')
           .map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
       </select></Field>
       <Field label={text.database}><select aria-label={text.database} value={database} disabled={disabled || !databases.length} onChange={event => {
@@ -68,7 +78,7 @@ export function SqlitePostgresImportSource({ disabled, onChange }: {
     </div>
     {loading && <p role="status">{text.loading}</p>}
     {error && <ErrorBox message={error}/>}
-    {table && <PostgresTransferFilter key={JSON.stringify([connectionId, revision, database, table])}
+    {table && <PostgresTransferFilter key={JSON.stringify([connectionId, revision, database, table])} family={family}
       endpoint={{ connectionId, database, table }} label={text.filter} loading={text.loading} filters={filters} mode={mode}
       disabled={disabled} onFiltersChange={value => updateFilter(value, mode)} onModeChange={value => updateFilter(filters, value)}/>}
   </>;

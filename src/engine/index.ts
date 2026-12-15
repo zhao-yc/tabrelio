@@ -50,6 +50,8 @@ import { batchSyncApplySchema } from '../shared/dataCompareBatchSync';
 import { dataSyncSqlReviewSchema } from '../shared/dataSyncSqlReview';
 import { MysqlDataTransferTasks, type MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { PostgresMysqlTransferTasks } from './postgresMysqlTransferTasks';
+import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
+import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
 import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
 import { MysqlStagedTableTasks } from './mysqlStagedTable';
 import { readSchemaCompareCatalogue, readSchemaComparisonTarget } from './schemaCompare';
@@ -666,6 +668,20 @@ export class Engine {
       case 'mysql.dataTransfer.crossRelease':
         this.postgresMysqlTransfers.release(input.previewId, input.owner);
         return this.mysqlPostgresTransfers.release(input.previewId, input.owner);
+      case 'mysql.table.sqliteTransferSnapshot': {
+        const source = mysqlSqliteSourceSchema.parse(input.source), { profile, taskId, destination, key } = input;
+        if ((profile?.dialect !== 'mysql' && profile?.dialect !== 'mariadb') || profile.id !== source.connectionId ||
+            typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) throw Error('缺少可信的 MySQL／MariaDB 传输来源');
+        this.copySourceProfile({ connectionId: source.connectionId, profile });
+        const label = '读取 SQLite 传输来源';
+        const digestKey = Buffer.from(key, 'hex');
+        try {
+          // 只读取来源，整次导入的终态由 SQLite 导入任务发布。
+          return await this.withIndependentTask(source.connectionId, taskId, (managed, control) =>
+            readMysqlSqliteSnapshot({ managed, ...control, stopRead: () => this.stopIndependentRead(taskId, label, null) },
+              source, digestKey, destination), undefined, label, 'no-default-database', undefined, true);
+        } finally { digestKey.fill(0); }
+      }
       case 'mysql.dataTransfer.sqlitePreview':
       case 'mysql.dataTransfer.sqliteApply': {
         const { targetProfile, connectionRevision, owner, snapshot, ...request } = input;

@@ -29,6 +29,7 @@ const rowFilter = z.object({ table: mysqlBackupTableName, filterMode: z.enum(['a
     if (!filters.some(filter => filter.enabled !== false)) throw Error('每个筛选范围至少需要启用一条条件。');
   } catch (reason) { context.addIssue({ code: 'custom', message: reason instanceof Error ? reason.message : '筛选条件无效。' }); }
 });
+export const mysqlDataTransferRowFilterSchema = rowFilter;
 const tableNameMapping = z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict();
 const tableReference = z.object({ database: mysqlBackupDatabase, table: mysqlBackupTableName }).strict();
 const parentMapping = z.object({ source: tableReference, target: tableReference }).strict();

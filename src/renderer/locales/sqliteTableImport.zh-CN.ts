@@ -63,3 +63,14 @@ export const postgresSqliteImportZh = {
   digest: '来源快照 SHA-256',
   sample: '样本按展示预算节选。预检仍覆盖全部来源记录。',
 } as const;
+export const mysqlSqliteImportZh = {
+  ...postgresSqliteImportZh,
+  title: '从 MySQL／MariaDB 表传输数据',
+  source: 'MySQL／MariaDB 来源连接',
+  database: 'MySQL／MariaDB 来源数据库',
+  table: 'MySQL／MariaDB 来源表',
+  filter: '筛选 MySQL／MariaDB 来源记录',
+  loading: '正在读取 MySQL／MariaDB 来源目录…',
+  inspect: '检查 MySQL／MariaDB 来源',
+  note: '支持普通 InnoDB 表。定点数和无符号 BIGINT 保存为精确文字，时间戳按 UTC 保存为文字。',
+} as const;

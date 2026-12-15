@@ -435,9 +435,13 @@ const sqliteTableImports = new SqliteTableImportMain({
   epoch: id => { let value = tableValueOptionsConnectionOwners.get(id); if (!value) { value = {}; tableValueOptionsConnectionOwners.set(id, value); } return value; },
   profile: id => { const value = store.connections().find(profile => profile.id === id); return value?.dialect === 'sqlite' ? value : undefined; },
   file: (token, format) => { resolveFileToken(files, token, 'import', format); return files.get(token)!; },
-  postgresSnapshot: (source, taskId, destination) => {
+  transferSnapshot: (source, taskId, key, destination) => {
     connectionConfig.assertAvailable(source.connectionId);
     const profile = store.resolveConnection(source.connectionId);
+    if ('family' in source) {
+      if (profile.dialect !== 'mysql' && profile.dialect !== 'mariadb') throw Error('请先保存 MySQL／MariaDB 来源连接');
+      return broker.request('mysql.table.sqliteTransferSnapshot', { profile, source, taskId, destination, key });
+    }
     if (profile.dialect !== 'postgresql') throw Error('请先保存 PostgreSQL 来源连接');
     return broker.request('postgres.table.sqliteTransferSnapshot', { connectionId: profile.id, database: source.database, profile, source, taskId, destination });
   },

@@ -65,6 +65,16 @@ export function addTransferRowDigest(sum: bigint, key: Buffer, values: TransferV
   return BigInt.asUintN(256, sum + BigInt('0x' + fingerprint));
 }
 export interface TransferContext extends StructureTaskContext { stopRead(): Promise<void>; }
+
+/** 来源目录与行在同一 InnoDB 快照中读取。时间文本固定以 UTC 提取。 */
+export async function beginMysqlTransferSource(context: TransferContext) {
+  await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+  await structureTaskQuery(context, context.managed.status.dialect === 'mysql' ?
+    'SET SESSION max_execution_time = 120000' : 'SET SESSION max_statement_time = 120');
+  await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
+  await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+  await structureTaskQuery(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+}
 type Row = Record<string, unknown>;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const word = (token: { kind: string; value: string } | undefined) => token?.kind === 'word' ? token.value.toUpperCase() : '';

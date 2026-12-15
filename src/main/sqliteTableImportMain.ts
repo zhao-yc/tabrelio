@@ -1,8 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { SqliteImportSourceMain } from './sqliteImportSourceMain';
 import type { ColumnsInvocation } from './columnsMainCapabilities';
-import type { SqliteImportWorkbook } from './sqliteTableImport';
+import type { SqliteImportWorkbook, SqliteTransferFile } from './sqliteTableImport';
 import type { ExcelSheet } from '../shared/excelTransfer';
 import type { SelectedFile } from './fileTokens';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
@@ -11,8 +11,12 @@ import { sqliteTableImportInspectSchema, sqliteTableImportInspectionSchema, sqli
 import { sqliteImportFactMessage, sqliteImportTaskMessage } from '../shared/sqliteTableImportFact';
 import { sqliteTableImportInspectRecordsSchema, sqliteTableImportPreviewRecordsSchema, sqliteRecordImportLimits, type SqliteTableImportInspectRecordsInput, type SqliteTableImportPreviewRecordsInput } from '../shared/sqliteTableImport';
 import { sqliteImportPostgresSchema, type PostgresSqliteSource, type SqliteImportPostgresInput } from '../shared/postgresSqliteTransfer';
+import { sqliteImportMysqlSchema, type MysqlSqliteSource, type SqliteImportMysqlInput } from '../shared/mysqlSqliteTransfer';
 import { createSqlitePostgresSpool } from './sqlitePostgresImport';
-import type { PostgresSqliteDestination, PostgresSqliteSnapshot } from '../engine/postgres/sqliteTransferSource';
+import type { SqliteTransferDestination, SqliteTransferSnapshot } from '../engine/sqliteTransferSnapshot';
+
+type DatabaseSource = PostgresSqliteSource | MysqlSqliteSource;
+type InspectInput = SqliteTableImportInspectInput | SqliteTableImportInspectRecordsInput | SqliteImportPostgresInput | SqliteImportMysqlInput;
 
 interface BatchGrant {
   paths: readonly string[];
@@ -25,11 +29,11 @@ interface Ports {
   profile(id: string): SqliteConnectionProfile | undefined; file(token: string, format: string): SelectedFile;
   batch?(owner: ColumnsInvocation, token: string, target: SqliteEditTarget, format: string): BatchGrant | undefined;
   request(command: string, input: unknown): Promise<unknown>;
-  postgresSnapshot?(source: PostgresSqliteSource, taskId: string, destination?: PostgresSqliteDestination): Promise<PostgresSqliteSnapshot>;
+  transferSnapshot?(source: DatabaseSource, taskId: string, key: string, destination?: SqliteTransferDestination): Promise<SqliteTransferSnapshot>;
   task(id: string): TaskRecord | undefined; replace(task: TaskRecord): void; save(task: TaskRecord): void; event(event: TaskEvent): void;
 }
 interface FileSelection { fileToken: string; file: SelectedFile; batch?: BatchGrant; workbooks?: readonly SqliteImportWorkbook[]; fileKey: string; format: string; }
-interface Source { sourceId?: string; owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteEditTarget; expires: number; revoked: boolean; selection?: FileSelection; recordColumns?: string[]; postgres?: { source: PostgresSqliteSource; stamp?: string }; source?: { sha256: string; bytes: number }; records?: number; cancelled?(): boolean; }
+interface Source { sourceId?: string; owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteEditTarget; expires: number; revoked: boolean; selection?: FileSelection; recordColumns?: string[]; databaseSource?: { endpoint: DatabaseSource; key: string; stamp?: string }; source?: { sha256: string; bytes: number }; records?: number; cancelled?(): boolean; }
 interface Inspection extends Source { id: string; matchKeys: SqliteImportMatchKey[]; primaryColumns: string[]; }
 interface Preview extends Source { id: string; inspectionId: string; confirmation: string; records: number; conflictMode?: SqliteImportConflictSelection['mode']; }
 interface Operation { owner: ColumnsInvocation; inspection?: Inspection; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
@@ -66,7 +70,7 @@ export class SqliteTableImportMain {
   /** TTL限制领取，不限制已经开始的长任务；其它身份和退出门持续复核。 */
   private valid(source: Source, claimed = false): void {
     this.ports.assert(source.owner); this.ports.available(source.target.connectionId);
-    if (source.postgres) this.ports.available(source.postgres.source.connectionId);
+    if (source.databaseSource) this.ports.available(source.databaseSource.endpoint.connectionId);
     const profile = this.ports.profile(source.target.connectionId);
     if (this.ports.closing() || source.revoked || source.cancelled?.() || !claimed && source.expires <= Date.now() || source.revision !== this.ports.revision() || source.epoch !== this.ports.epoch(source.target.connectionId) || !profile || profile.pendingFiles?.length || !profile.sqlite.filePath || profileKey(profile) !== source.profile) throw Error(stale);
     const selection = source.selection;
@@ -104,15 +108,16 @@ export class SqliteTableImportMain {
     for (const [id, operation] of this.operations) try { operation.check(); } catch { void this.stop(id, operation).catch(() => {}); }
   }
   /** 文件凭据与内存记录共享准确文档、连接和配置绑定，内存记录不读取文件令牌。 */
-  private source(owner: ColumnsInvocation, input: SqliteTableImportInspectInput | SqliteTableImportInspectRecordsInput | SqliteImportPostgresInput): Source {
+  private source(owner: ColumnsInvocation, input: InspectInput): Source {
     this.watch(owner); this.observe(); this.ports.assert(owner); this.ports.available(input.connectionId);
     const target: SqliteEditTarget = { connectionId: input.connectionId, database: 'main', table: input.table };
     const profile = this.ports.profile(input.connectionId);
     if (!profile || profile.pendingFiles?.length || !profile.sqlite.filePath) throw Error('请先保存并授权准确SQLite文件连接');
     const source: Source = { owner, revision: this.ports.revision(), epoch: this.ports.epoch(input.connectionId), profile: profileKey(profile), target, expires: Infinity, revoked: false };
     if ('source' in input) {
-      if (profile.sqlite.readOnly || !this.ports.postgresSnapshot) throw Error(stale);
-      source.postgres = { source: input.source }; this.valid(source); return source;
+      if (profile.sqlite.readOnly || !this.ports.transferSnapshot) throw Error(stale);
+      source.databaseSource = { endpoint: input.source, key: randomBytes(32).toString('hex') };
+      this.valid(source); return source;
     }
     if ('rows' in input) {
       if (profile.sqlite.readOnly) throw Error(stale);
@@ -146,25 +151,30 @@ export class SqliteTableImportMain {
     this.ports.replace(task); this.ports.save(task);
   }
   /** 检查只存来源摘要；每次预检和提交独立重读，文件只活到本次原任务退出。 */
-  private async postgresSnapshot(source: Source, operation: Operation, taskId: string, materialize: boolean) {
-    if (!source.postgres || !this.ports.postgresSnapshot) throw Error(stale);
+  private async transferSnapshot(source: Source, operation: Operation, taskId: string, materialize: boolean) {
+    const binding = source.databaseSource;
+    if (!binding || !this.ports.transferSnapshot) throw Error(stale);
+    const mysql = 'family' in binding.endpoint;
     let spool: ImportSpool | undefined;
     try {
       if (materialize) { spool = await createSqlitePostgresSpool(); await spool.close(); }
       operation.check(); operation.sent = true;
-      const snapshot = await this.ports.postgresSnapshot(source.postgres.source, taskId,
-        spool ? { path: spool.path, device: spool.device, inode: spool.inode } : undefined);
+      const destination = spool ? { path: spool.path, device: spool.device, inode: spool.inode } : undefined;
+      const snapshot = await this.ports.transferSnapshot(binding.endpoint, taskId, binding.key, destination);
       operation.check();
-      const stamp = digest([snapshot.schema, snapshot.sourceColumns, snapshot.kinds, snapshot.source, snapshot.records]);
-      if (source.postgres.stamp && source.postgres.stamp !== stamp)
-        throw Error('PostgreSQL 来源结构或记录已变化，请重新检查；尚未写入 SQLite');
-      source.postgres.stamp = stamp;
-      return { snapshot, spool };
+      if (mysql && !snapshot.rowDigest) throw Error('未确认 MySQL／MariaDB 来源记录摘要');
+      const stamp = digest([snapshot.schema, snapshot.sourceColumns, snapshot.kinds, snapshot.records, snapshot.source.bytes,
+        mysql ? snapshot.rowDigest : snapshot.source.sha256]);
+      if (binding.stamp && binding.stamp !== stamp)
+        throw Error((mysql ? 'MySQL／MariaDB' : 'PostgreSQL') + ' 来源结构或记录已变化，请重新检查；尚未写入 SQLite');
+      binding.stamp = stamp;
+      const snapshotFile: SqliteTransferFile | undefined = destination && { ...destination, source: snapshot.source };
+      return { snapshot, spool, snapshotFile };
     } catch (reason) {
       await spool?.dispose().catch(() => undefined);
       throw reason;
     } finally {
-      // PostgreSQL 到此只完成读取；SQLite 写事务的投递状态须由它自己的请求决定。
+      // 到此只完成来源读取；SQLite 写事务的投递状态须由它自己的请求决定。
       operation.sent = false;
     }
   }
@@ -207,7 +217,7 @@ export class SqliteTableImportMain {
     await Promise.all([inspection ? this.discard('inspection', inspection) : Promise.all(children.map(value => this.discard('preview', value))), preview ? this.discard('preview', preview) : undefined]);
   }
   /** 完整检查只发布有界元数据，持久任务不含文件名、摘要、值或路径。 */
-  private async inspect(owner: ColumnsInvocation, input: SqliteTableImportInspectInput | SqliteTableImportInspectRecordsInput | SqliteImportPostgresInput): Promise<SqliteTableImportInspectOutput> {
+  private async inspect(owner: ColumnsInvocation, input: InspectInput): Promise<SqliteTableImportInspectOutput> {
     const source = this.source(owner, input), selection = source.selection;
     const lease = 'fileToken' in input ? this.sources.bind(owner, input) : undefined; let claiming = !!lease;
     let operation: Operation;
@@ -217,11 +227,13 @@ export class SqliteTableImportMain {
     let output: SqliteTableImportInspectOutput | undefined, accepted: Inspection | undefined, receivedId: string | undefined;
     try {
       this.start(input.taskId, 'sqlite.tableImport.inspect');
-      const postgres = source.postgres ? await this.postgresSnapshot(source, operation, input.taskId, false) : undefined;
+      const database = source.databaseSource ? await this.transferSnapshot(source, operation, input.taskId, false) : undefined;
       operation.check(); operation.sent = true;
       const received = selection
         ? await this.ports.request('sqlite.tableImport.inspect', { ...input, filePath: selection.file.path, ...(selection.batch ? { batchPaths: selection.batch.paths, ...(selection.workbooks ? { batchWorkbooks: selection.workbooks } : {}) } : {}), assertCurrent: operation.check })
-        : postgres ? await this.ports.request('sqlite.tableImport.inspectPostgres', { ...input, snapshot: postgres.snapshot, assertCurrent: operation.check })
+        : database ? await this.ports.request('sqlite.tableImport.inspectDatabase', {
+          ...source.target, taskId: input.taskId, snapshot: database.snapshot, assertCurrent: operation.check,
+        })
           : await this.ports.request('sqlite.tableImport.inspectRecords', { ...input, assertCurrent: operation.check });
       const candidate = (received as { inspectionId?: unknown } | undefined)?.inspectionId;
       if (typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 200) receivedId = candidate;
@@ -235,10 +247,10 @@ export class SqliteTableImportMain {
         if (output.readOnly || output.records !== input.rows.length || output.sample.length || output.sourceColumns.length !== input.columns.length ||
           output.source.sha256 !== digest(payload) || output.source.bytes !== Buffer.byteLength(JSON.stringify(payload))) throw Error(stale);
       }
-      if (postgres && (output.readOnly || output.records !== postgres.snapshot.records ||
-          output.source.sha256 !== postgres.snapshot.source.sha256 || output.source.bytes !== postgres.snapshot.source.bytes ||
-          digest([output.sourceColumns, output.postgresKinds]) !==
-            digest([postgres.snapshot.sourceColumns, postgres.snapshot.kinds]))) throw Error(stale);
+      if (database && (output.readOnly || output.records !== database.snapshot.records ||
+          output.source.sha256 !== database.snapshot.source.sha256 || output.source.bytes !== database.snapshot.source.bytes ||
+          digest([output.sourceColumns, output.transferKinds]) !==
+            digest([database.snapshot.sourceColumns, database.snapshot.kinds]))) throw Error(stale);
       if (!sameTarget(output.target, source.target) || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.inspections.has(output.inspectionId) || this.inspections.size >= limits.previews) throw Error(stale);
       lease?.accept(output); claiming = false;
       accepted = { ...source, id: output.inspectionId, expires, records: output.records, source: output.source,
@@ -262,10 +274,11 @@ export class SqliteTableImportMain {
     let spool: ImportSpool | undefined;
     try {
       this.start(input.taskId, 'sqlite.tableImport.preview');
-      if (source.postgres) spool = (await this.postgresSnapshot(source, operation, input.taskId, true)).spool;
+      const materialized = source.databaseSource ? await this.transferSnapshot(source, operation, input.taskId, true) : undefined;
+      spool = materialized?.spool;
       operation.check(); operation.sent = true;
       const received = await this.ports.request(fileInput ? 'sqlite.tableImport.preview' : 'sqlite.tableImport.previewRecords',
-        { ...input, ...(spool ? { snapshotPath: spool.path } : {}), assertCurrent: operation.check });
+        { ...input, ...(materialized ? { snapshotFile: materialized.snapshotFile } : {}), assertCurrent: operation.check });
       const candidate = (received as { previewId?: unknown } | undefined)?.previewId;
       if (typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 200) receivedId = candidate;
       output = sqliteTableImportPreviewOutputSchema.parse(received); operation.check();
@@ -289,7 +302,7 @@ export class SqliteTableImportMain {
       else if (receivedId && !this.previews.has(receivedId)) await this.ports.request('sqlite.tableImport.release', { previewId: receivedId }).catch(() => {});
       this.ports.event({ taskId: input.taskId, status: operation.cancelled ? 'cancelled' : 'failed', progress: 0, message: sqliteImportTaskMessage('sqlite.tableImport.preview', 'failed') }); throw reason;
     } finally {
-      await spool?.dispose().catch(() => console.error('PostgreSQL 来源暂存清理未确认'));
+      await spool?.dispose().catch(() => console.error('数据库来源暂存清理未确认'));
       await this.finish(input.taskId, operation);
     }
   }
@@ -318,10 +331,11 @@ export class SqliteTableImportMain {
       this.record(input.taskId, operationId, source, fact);
       if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error('SQLite连接为只读，导入尚未发送');
       if (input.confirmation !== source.confirmation) throw Error('准确库.表名确认不匹配；原预览已消费，导入尚未发送');
-      if (source.postgres) spool = (await this.postgresSnapshot(source, operation, input.taskId, true)).spool;
+      const materialized = source.databaseSource ? await this.transferSnapshot(source, operation, input.taskId, true) : undefined;
+      spool = materialized?.spool;
       operation.check(); operation.sent = true;
       const output = sqliteTableImportOutcomeSchema.parse(await this.ports.request('sqlite.tableImport.apply', { ...input, operationId,
-        ...(spool ? { snapshotPath: spool.path } : {}), recordWriteFact: (fact: SqliteWriteFact) => this.record(input.taskId, operationId, source, fact), assertCurrent: operation.check }));
+        ...(materialized ? { snapshotFile: materialized.snapshotFile } : {}), recordWriteFact: (fact: SqliteWriteFact) => this.record(input.taskId, operationId, source, fact), assertCurrent: operation.check }));
       const recorded = this.ports.task(input.taskId)?.sqliteWrite;
       if (!recorded || output.operationId !== operationId || digest(recorded) !== digest(output.fact)) throw Error(stale); result = output;
     } catch (reason) {
@@ -367,6 +381,7 @@ export class SqliteTableImportMain {
     switch (command) {
       case 'sqlite.tableImport.inspect': return this.inspect(owner, sqliteTableImportInspectSchema.parse(input));
       case 'sqlite.tableImport.inspectPostgres': return this.inspect(owner, sqliteImportPostgresSchema.parse(input));
+      case 'sqlite.tableImport.inspectMysql': return this.inspect(owner, sqliteImportMysqlSchema.parse(input));
       case 'sqlite.tableImport.inspectRecords': return this.inspect(owner, sqliteTableImportInspectRecordsSchema.parse(input));
       case 'sqlite.tableImport.preview': return this.preview(owner, sqliteTableImportPreviewSchema.parse(input));
       case 'sqlite.tableImport.previewRecords': return this.preview(owner, sqliteTableImportPreviewRecordsSchema.parse(input));

@@ -10,7 +10,8 @@ import { dataSyncSqlReviewSchema } from '../../shared/dataSyncSqlReview';
 import { dataSyncSqlReviewText } from '../../shared/dataSyncSqlReviewText';
 import { postgresSequenceTargets, postgresSequenceVisibleSql, readPostgresSequence } from './sequence';
 import { randomUUID } from 'node:crypto';
-import { readPostgresSqliteSnapshot, type PostgresSqliteDestination } from './sqliteTransferSource';
+import { readPostgresSqliteSnapshot } from './sqliteTransferSource';
+import type { SqliteTransferDestination } from '../sqliteTransferSnapshot';
 import { postgresSqliteSourceSchema, type PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
 import type {
   ConnectionProfile,
@@ -1252,7 +1253,7 @@ export class PostgresEngine {
   }
 
   /** 原取消只归在途的 PostgreSQL 只读快照；SQLite 事务等原快照退出后才开始。 */
-  private async sqliteTransferSnapshot(raw: { source: PostgresSqliteSource; taskId: string; destination?: PostgresSqliteDestination },
+  private async sqliteTransferSnapshot(raw: { source: PostgresSqliteSource; taskId: string; destination?: SqliteTransferDestination },
     profile: PostgresConnectionProfile) {
     const source = postgresSqliteSourceSchema.parse(raw.source), { taskId, destination } = raw;
     if (source.connectionId !== profile.id || typeof taskId !== 'string' || !taskId || this.transfers.size >= 32 ||
