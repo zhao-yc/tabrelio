@@ -7,6 +7,7 @@ import { tableRowTransferZh } from '../locales/tableRowTransfer.zh-CN';
 import type { FileImportKeyCatalog } from '../../shared/fileImportConflict';
 import { ImportConflictController, initialImportConflictState, type ImportConflictMode, type ImportConflictSource } from '../importConflict';
 import { ImportConflictFields } from './ImportConflictFields';
+import { ImportMappingActions } from './ImportMappingActions';
 import { errorMessage, invoke, uid } from '../lib';
 import { useWorkspace } from '../store';
 import { ErrorBox, Field, Modal, Spinner, UsageHelp } from './ui';
@@ -243,7 +244,15 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
       <Field label={text.table}><select aria-label={text.table} disabled={disabled} value={draft.table} onChange={event => change({ ...draft, table: event.target.value, info: undefined, mapping: [] })}><option value="">{text.choose}</option>{draft.tables.map(name => <option key={name} value={name}>{name}</option>)}</select></Field><button disabled={disabled || !draft.table} onClick={() => catalogue('metadata')}>{text.metadata}</button></div>}
     {!!stagedSource?.textOnly.size && <p className="warning-text">{text.transferExactText}</p>}
     <Field label={text.timeZone}><input aria-label={text.timeZone} value={draft.timeZone} maxLength={6} disabled={disabled} onChange={event => change({ ...draft, timeZone: event.target.value })}/></Field><p className="warning-text">{stagedSource ? text.transferTimeZone : sourceText.timeZoneHint}</p>
-    {draft.info && <section aria-label={text.mapping}><strong>{text.mapping}</strong>{owner.intent.data.columns.map((column, index) => <Field key={column.key} label={text.sourceColumn(index + 1, column.name, column.key)}><select aria-label={text.mappingColumn(column.key)} value={draft.mapping.find(item => item.source === column.key)?.target ?? ''} disabled={disabled} onChange={event => change({ ...draft, mapping: [...draft.mapping.filter(item => item.source !== column.key), ...(event.target.value ? [{ source: column.key, target: event.target.value }] : [])] })}><option value="">{text.skip}</option>{writable.filter(name => acceptsMapping(exactTextTargets, column.key, name)).map(name => <option key={name} value={name} disabled={draft.mapping.some(item => item.target === name && item.source !== column.key)}>{name}</option>)}</select></Field>)}</section>}
+    {draft.info && <section aria-label={text.mapping}><strong>{text.mapping}</strong>
+      <ImportMappingActions disabled={disabled} onAction={action => {
+        if (!draft.info) return;
+        const mapping = suggestResultInsertMapping(owner.intent.data, draft.info, action)
+          .filter(item => acceptsMapping(exactTextTargets, item.source, item.target));
+        change({ ...draft, mapping });
+      }}/>
+      {owner.intent.data.columns.map((column, index) => <Field key={column.key} label={text.sourceColumn(index + 1, column.name, column.key)}><select aria-label={text.mappingColumn(column.key)} value={draft.mapping.find(item => item.source === column.key)?.target ?? ''} disabled={disabled} onChange={event => change({ ...draft, mapping: [...draft.mapping.filter(item => item.source !== column.key), ...(event.target.value ? [{ source: column.key, target: event.target.value }] : [])] })}><option value="">{text.skip}</option>{writable.filter(name => acceptsMapping(exactTextTargets, column.key, name)).map(name => <option key={name} value={name} disabled={draft.mapping.some(item => item.target === name && item.source !== column.key)}>{name}</option>)}</select></Field>)}
+    </section>}
     {conflictSource && <ImportConflictFields state={conflictState} source={conflictSource} busy={disabled}
       scope={text.matchScope} hint={text.matchHint} onMode={changeConflictMode} onKey={changeConflictKey} onRefresh={() => changeConflictMode(conflictState.mode)}/>}
     {busy && <Spinner text={operation.current?.kind === 'apply' ? (preview?.conflict ? text.matchApplying : text.applying) : operation.current?.kind === 'preview' ? text.previewing : text.loading}/>}{closing && <p>{text.closing}</p>}{progress?.commitMayHaveBeenSent && !progress.commitAcknowledged && <p className="warning-text">{text.committing}</p>}

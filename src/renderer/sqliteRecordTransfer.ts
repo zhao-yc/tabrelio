@@ -9,6 +9,7 @@ import { cellText } from './lib';
 import type { PostgresRecordTransfer } from './postgresRecordTransfer';
 import { prepareSqlitePaste, sqliteClipboardLimits, type SqliteClipboardCell, type SqlitePasteMapping } from './sqliteTableClipboard';
 import { sqliteRecordTransferZh as text } from './locales/sqliteRecordTransfer.zh-CN';
+import { matchImportColumns, type ImportMappingAction } from './importMapping';
 
 export type SqliteTransferEngine = 'PostgreSQL' | 'MySQL' | 'MariaDB' | 'SQLite';
 
@@ -107,18 +108,20 @@ export function sqliteTransferTargets(snapshot: PostgresRecordTransfer, page: Sq
     ? edit.columns.filter(column => values.every(row => sqliteColumnAcceptsTransferValue(column, !!edit.strict, row[index], preserveStorage))) : [];
 }
 
-export function defaultSqliteTransferMapping(snapshot: PostgresRecordTransfer, page: SqliteTablePage, values: readonly SqliteClipboardCell[][]): SqlitePasteMapping {
-  const edit = page.edit, targets = new Map(edit?.kind === 'editable' ? edit.columns.map(column => [column.name, column]) : []);
+export function defaultSqliteTransferMapping(snapshot: PostgresRecordTransfer, page: SqliteTablePage, values: readonly SqliteClipboardCell[][],
+  action: ImportMappingAction = 'name'): SqlitePasteMapping {
+  const edit = page.edit, columns = edit?.kind === 'editable' ? edit.columns : [];
   const preserveStorage = sqliteTransferEngine(snapshot) === 'SQLite';
   const names = new Map<string, number>();
   for (const { name } of snapshot.columns) {
     const key = name.toLowerCase();
     names.set(key, (names.get(key) ?? 0) + 1);
   }
-  return snapshot.columns.map(({ name }, index) => {
-    const target = targets.get(name);
-    const column = edit?.kind === 'editable' && target && names.get(name.toLowerCase()) === 1 &&
-      values.every(row => sqliteColumnAcceptsTransferValue(target, !!edit.strict, row[index], preserveStorage)) ? name : null;
+  const targets = matchImportColumns(action, snapshot.columns.map(column => column.name), columns.filter(column => !column.generated));
+  return targets.map((target, index) => {
+    const name = snapshot.columns[index].name;
+    const column = edit?.kind === 'editable' && target && (action !== 'name' || names.get(name.toLowerCase()) === 1) &&
+      values.every(row => sqliteColumnAcceptsTransferValue(target, !!edit.strict, row[index], preserveStorage)) ? target.name : null;
     return { column, kind: 'preserve' };
   });
 }

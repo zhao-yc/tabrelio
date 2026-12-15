@@ -8,6 +8,7 @@ import { zh } from '../../src/renderer/locales/zh-CN';
 import { postgresZh } from '../../src/renderer/locales/postgres.zh-CN';
 import { postgresTableZh as tableText } from '../../src/renderer/locales/postgresTable.zh-CN';
 import { postgresRecordTransferZh as transferText } from '../../src/renderer/locales/postgresRecordTransfer.zh-CN';
+import { importMappingZh as mappingText } from '../../src/renderer/locales/importMapping.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { sqliteRecordTransferZh as sqliteTransferText } from '../../src/renderer/locales/sqliteRecordTransfer.zh-CN';
 import { sqliteTableClipboardZh as clipboardText } from '../../src/renderer/locales/sqliteTableClipboard.zh-CN';
@@ -440,6 +441,13 @@ test('PostgreSQL 暂存记录按键写入普通表和分区表，支持单一写
       if (table === 'match_update') await expect(modeInput.getByRole('option', { name: transferText.matchModes.upsert })).toHaveAttribute('disabled', '');
       if (table === 'match_skip') await expect(modeInput.getByRole('option', { name: transferText.matchModes['update-existing'] })).toHaveAttribute('disabled', '');
       await modeInput.selectOption(mode);
+      if (table === 'match_update') {
+        const actions = mapping.getByRole('group', { name: mappingText.actions, exact: true });
+        await actions.getByRole('button', { name: mappingText.clear, exact: true }).click();
+        await expect(mapping.getByRole('button', { name: transferText.matchPreview, exact: true })).toBeDisabled();
+        await actions.getByRole('button', { name: mappingText.position, exact: true }).click();
+        await expect(mapping.getByRole('button', { name: transferText.remove('payload'), exact: true })).toBeVisible();
+      }
       if (table === 'match_identity') {
         await mapping.getByLabel(transferText.targetColumn, { exact: true }).selectOption({ label: 'id (bigint)' });
         await mapping.getByLabel(transferText.sourceColumn, { exact: true }).selectOption({ label: 'id (bigint)' });

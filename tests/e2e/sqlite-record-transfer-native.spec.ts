@@ -1,5 +1,6 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { importMappingZh as mappingText } from '../../src/renderer/locales/importMapping.zh-CN';
 import { expect, test as base } from '@playwright/test';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
@@ -120,6 +121,12 @@ for (const mode of ['query', 'collected'] as const) test(mode === 'query'
     await expect(mapping).toContainText('跨文件 SQLite 写入目标');
     const sourceColumn = mapping.getByLabel(transferText.sourceColumn, { exact: true });
     const targetColumn = mapping.getByLabel(transferText.targetColumn, { exact: true });
+    const actions = mapping.getByRole('group', { name: mappingText.actions, exact: true });
+    await actions.getByRole('button', { name: mappingText.clear, exact: true }).click();
+    await expect(mapping.getByRole('button', { name: clipboardText.stage, exact: true })).toBeDisabled();
+    await actions.getByRole('button', { name: mappingText.position, exact: true }).click();
+    await expect(targetColumn).toHaveValue(''); // 第一列为文本，目标首列 INTEGER 不接受它。
+    await actions.getByRole('button', { name: mappingText.name, exact: true }).click();
     await sourceColumn.selectOption('2');
     await expect(targetColumn).toHaveValue('mixed');
     await expect(targetColumn.getByRole('option', { name: 'lossy_integer (INTEGER)', exact: true })).toHaveCount(0);

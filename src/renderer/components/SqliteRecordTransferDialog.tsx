@@ -9,6 +9,7 @@ import { postgresRecordTransferZh } from '../locales/postgresRecordTransfer.zh-C
 import { sqliteTableClipboardZh as clipboardText } from '../locales/sqliteTableClipboard.zh-CN';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteRecordMatchDialog, type SqliteMappedRecords } from './SqliteRecordMatchDialog';
+import { ImportMappingActions } from './ImportMappingActions';
 import type { WorkspaceBusyLease } from '../store';
 import type { SqliteTableImportOutcome } from '../../shared/sqliteTableImport';
 import '../tableStatistics.css';
@@ -36,6 +37,10 @@ export function SqliteRecordTransferDialog({ engine, snapshot, page, values, tar
       <p>{text.scope(values.length)}</p><p>{engine === 'SQLite' ? text.sqlitePrecision : text.precision}</p>
       <dl><dt>{text.source(engine)}</dt><dd>{source.label} / {source.database && <>{source.database} / </>}{'title' in source ? postgresRecordTransferZh.queryResult(source.title, source.result) : source.table}</dd>
         <dt>{text.target}</dt><dd>{targetName} / {page.target.database}.{page.target.table}</dd></dl>
+      <ImportMappingActions disabled={!valid} onAction={action => {
+        if (!current()) return;
+        setMapping(defaultSqliteTransferMapping(snapshot, page, values, action)); setError('');
+      }}/>
       <div className="pg-table-controls">
         <Field label={text.sourceColumn}><select aria-label={text.sourceColumn} disabled={!valid} value={selected} onChange={event => setSelected(Number(event.target.value))}>
           {snapshot.columns.map((column, index) => <option key={column.key} value={index}>{field(index)}</option>)}

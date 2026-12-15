@@ -2,6 +2,7 @@ import { createConnection, type RowDataPacket } from 'mysql2/promise';
 import { mysqlDataCompareZh as endpoint } from '../../src/shared/mysqlDataCompare';
 import { fileImportConflictZh as conflicts } from '../../src/renderer/locales/fileImportConflict.zh-CN';
 import { postgresRecordTransferZh as transfer } from '../../src/renderer/locales/postgresRecordTransfer.zh-CN';
+import { importMappingZh as mappingText } from '../../src/renderer/locales/importMapping.zh-CN';
 import { resultInsertZh as insert } from '../../src/renderer/locales/resultInsert.zh-CN';
 import { tableCheckedExportZh as checked } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
@@ -60,6 +61,15 @@ test('从收集区按唯一键写入已有表，精确匹配大整数并保留�
       await picker.getByLabel(transfer.targetPicker.target + endpoint.table, { exact: true }).selectOption(target);
       await picker.getByRole('button', { name: transfer.targetPicker.append, exact: true }).click();
       await action(insert.metadata).click();
+      if (mode === 'skip-existing') {
+        const actions = dialog.getByRole('group', { name: mappingText.actions, exact: true });
+        await actions.getByRole('button', { name: mappingText.position, exact: true }).click();
+        await expect(dialog.getByLabel(insert.mappingColumn('position'), { exact: true })).toHaveValue('id');
+        await actions.getByRole('button', { name: mappingText.clear, exact: true }).click();
+        await expect(dialog.getByLabel(insert.mappingColumn('position'), { exact: true })).toHaveValue('');
+        await actions.getByRole('button', { name: mappingText.name, exact: true }).click();
+        await expect(dialog.getByLabel(insert.mappingColumn('id'), { exact: true })).toHaveValue('id');
+      }
       await dialog.getByLabel(insert.timeZone, { exact: true }).fill('+00:00');
       if (mode === 'update-existing') await dialog.getByLabel(insert.mappingColumn('kept'), { exact: true }).selectOption('');
       await dialog.getByLabel(conflicts.mode, { exact: true }).selectOption(mode);

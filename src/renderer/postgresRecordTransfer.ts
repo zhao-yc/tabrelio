@@ -5,6 +5,7 @@ import { postgresTableLimits, type PostgresImportConflict, type PostgresTableCha
 import { ownCell } from './lib';
 import { postgresRecordTransferZh as text } from './locales/postgresRecordTransfer.zh-CN';
 import { postgresClipboardFieldValue } from './postgresGridPaste';
+import { matchImportColumns, type ImportMappingAction } from './importMapping';
 
 export type PostgresTransferTable = Pick<PostgresTableTarget, 'connectionId' | 'database' | 'table'> & { label: string; dialect?: 'postgresql' | 'sqlite' | MysqlTransferDialect };
 type MysqlTransferDialect = 'mysql' | 'mariadb';
@@ -196,7 +197,17 @@ export function postgresTransferColumnsCompatible(source: PostgresTransferColumn
 }
 
 /** 自动匹配要求名称和类型相同。带序列默认的目标列由用户明确决定是否复制。 */
-export function defaultPostgresTransferMapping(source: PostgresRecordTransfer, targets: readonly PostgresTableColumn[]) {
+export function defaultPostgresTransferMapping(source: PostgresRecordTransfer, targets: readonly PostgresTableColumn[],
+  action: ImportMappingAction = 'name', matching = false): Map<string, string> {
+  if (action !== 'name') {
+    const writable = targets.filter(target => !target.generated || matching && target.identityAlways);
+    const positions = matchImportColumns(action, source.columns.map(column => column.name), writable);
+    // 类型不兼容时留空原位置，避免后续来源列错配到前面的目标列。
+    return new Map(positions.flatMap((target, index) => {
+      const column = source.columns[index];
+      return target && postgresTransferColumnsCompatible(column, target, matching) ? [[target.key, column.key] as const] : [];
+    }).slice(0, postgresTableLimits.fields));
+  }
   const fields = new Map<string, PostgresTransferColumn | undefined>();
   for (const column of source.columns) fields.set(column.name, fields.has(column.name) ? undefined : column);
   const crossEngine = 'dialect' in source.source && !!source.source.dialect && source.source.dialect !== 'postgresql';

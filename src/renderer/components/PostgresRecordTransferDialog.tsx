@@ -6,6 +6,7 @@ import { postgresRecordTransferZh as text } from '../locales/postgresRecordTrans
 import { postgresTableZh as tableText } from '../locales/postgresTable.zh-CN';
 import { defaultPostgresTransferMapping, postgresTransferColumnsCompatible, type PostgresRecordTransfer, type PostgresTransferColumn, type PostgresTransferSource, type PostgresTransferTable } from '../postgresRecordTransfer';
 import { ErrorBox, Field, Modal } from './ui';
+import { ImportMappingActions } from './ImportMappingActions';
 import '../tableStatistics.css';
 
 /** 显示准确来源、目标及整批映射，打开窗口和调整字段都不会修改草稿。 */
@@ -46,6 +47,10 @@ export function PostgresRecordTransferDialog({ snapshot, target, columns, canSta
       {'truncated' in snapshot.source && snapshot.source.truncated && <p className="warning-text">{text.truncated}</p>}
       {mixed && <p className="warning-text">{text.mixedBinary(mixed)}</p>}
       <p>{text.rows(snapshot.rows.length)} · {matching ? text.matchMappingHint : text.mappingHint}</p>
+      <ImportMappingActions disabled={busy} onAction={action => {
+        setMapping(defaultPostgresTransferMapping(snapshot, columns, action, matching));
+        setTargetKey(''); setSourceKey(''); setError('');
+      }}/>
       {!!mapping.size && <div className="table-statistics-results"><table>
         <thead><tr><th>{text.sourceColumn}</th><th>{text.targetColumn}</th><th/></tr></thead>
         <tbody>{columns.filter(column => mapping.has(column.key)).map(column => {

@@ -1,6 +1,7 @@
 import type { ResultExportData, TableInfo } from '../shared/contracts';
 import { assertResultInsertData, resultInsertApplyOutputSchema, resultInsertCountsMatch, sameResultInsertConflict, resultInsertPreviewOutputSchema, resultInsertProgressSchema, type ResultInsertApplyOutput, type ResultInsertMapping, type ResultInsertPreviewInput, type ResultInsertPreviewOutput, type ResultInsertProgress } from '../shared/resultInsert';
 import { resultInsertZh as text } from './locales/resultInsert.zh-CN';
+import { matchImportColumns, type ImportMappingAction } from './importMapping';
 
 /** 本次源是完整typed副本，不携带原SQL、会话或可重跑查询的能力。 */
 export class ResultInsertSourceIntent {
@@ -23,8 +24,12 @@ export function resultInsertWritableColumns(info: TableInfo): string[] {
   return info.columns.filter(column => !column.generated && !/\b(?:VIRTUAL|STORED|PERSISTENT)\s+GENERATED\b/i.test(column.extra)).map(column => column.name);
 }
 /** 重名源标题没有唯一对应，不按显示名猜测内部键；建议只是可审阅的初值。 */
-export function suggestResultInsertMapping(data: ResultExportData, info: TableInfo): ResultInsertMapping[] {
+export function suggestResultInsertMapping(data: ResultExportData, info: TableInfo, action: ImportMappingAction = 'name'): ResultInsertMapping[] {
   const available = resultInsertWritableColumns(info), counts = new Map<string, number>();
+  if (action !== 'name') {
+    const columns = matchImportColumns(action, data.columns.map(column => column.name), available.map(name => ({ name })));
+    return columns.flatMap((column, index) => column ? [{ source: data.columns[index].key, target: column.name }] : []);
+  }
   for (const column of data.columns) counts.set(column.name, (counts.get(column.name) ?? 0) + 1);
   return data.columns.filter(column => column.name && counts.get(column.name) === 1 && available.filter(name => name === column.name).length === 1).map(column => ({ source: column.key, target: column.name }));
 }
