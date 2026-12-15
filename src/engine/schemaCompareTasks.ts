@@ -280,7 +280,7 @@ export class SchemaCompareTasks {
     } else entries = [this.resolvePreview(checked, revision, owner)];
     if (entries.some(({ plan }) => plan.triggers)) throw Error('触发器同步预览仅供审阅，请在比较窗口确认执行。');
     if (entries.some(({ snapshot, plan }) => schemaRenameRequiresForeignKeyCheck(snapshot.target, plan.preview.statements)))
-      throw Error('MySQL 字段改名并同步属性需在比较窗口执行，以便锁内复核外键依赖。');
+      throw Error('字段改名并同步所选属性需在比较窗口执行，以便锁内复核外键依赖。');
     return {
       sql: mysqlStructureScript(entries[0].snapshot.target, entries.map(({ plan }) => plan.sql),
         entries.some(({ snapshot, plan }) => usesPortableSchemaDefinitions(snapshot.source, snapshot.target) ||

@@ -1,4 +1,4 @@
-import { isSchemaPrimaryKeyChange, needsSchemaCapacityValueCheck, schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult } from '../shared/schemaCompare';
+import { isSchemaPrimaryKeyChange, needsSchemaCapacityValueCheck, schemaColumnCapacityChange, schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult } from '../shared/schemaCompare';
 import { assertTableStructureExportable, columnRestateAccess } from '../shared/tableColumnPatches';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { structureDocumentOf } from './structureDefinition';
@@ -18,7 +18,7 @@ import { addsSchemaForeignKey, schemaForeignKeyAddClause, schemaForeignKeyFinalS
 import { portableSchemaGeneratedColumn, isSchemaGeneratedColumn, schemaGeneratedColumnReasons, schemaGeneratedDependencyBlocks } from './schemaCompareGenerated';
 import { planSchemaColumnCollation, schemaColumnCollationIndexBlocks } from './schemaCompareColumnCollation';
 import { isSchemaRowFormat, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
-import { schemaCapacityValueBlocks, schemaColumnCapacityChange } from './schemaCompareCapacity';
+import { schemaCapacityValueBlocks } from './schemaCompareCapacity';
 import { portableSchemaColumn, portableSchemaColumnMetadataSql, portableSchemaIndexSql, isPortableSchemaIndex, usesPortableSchemaDefinitions } from './schemaComparePortable';
 
 const tableOptions = ['COMMENT', schemaCompareDefaultEncoding, schemaCompareRowFormat];

@@ -34,7 +34,7 @@ export function SchemaCompareColumnPairFields({ report, selection, disabled, onC
     <p>{labels.renameDescription}</p>
     {!!pairs.length && <ul>{pairs.map(pair => {
       const selected = attributes.find(item => item.name === pair.source)?.attributes ?? [];
-      const choices = schemaCompareRenameAttributeChoices(report.renameFacts, pair);
+      const choices = schemaCompareRenameAttributeChoices(report.renameFacts, pair, selected.includes('type'));
       return <li key={pair.source}>{pair.target} → {pair.source}{' '}
         <button type="button" onClick={() => onChange(pairs.filter(item => item !== pair), attributes)}>{labels.removeColumnPair(pair.target)}</button>
         {!!choices.length && <div className="inline-field">{choices.map(attribute => <label key={attribute}>

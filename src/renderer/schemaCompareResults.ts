@@ -42,7 +42,7 @@ export function changeSchemaCompareColumnPairs(report: SchemaCompareResult, sele
       !report.rows.some(row => row.category === 'columns' && row.status === 'removed' && row.name === pair.target))) return selection;
   const renameAttributes = pairs.flatMap(pair => {
     const selected = attributes.find(item => item.name === pair.source)?.attributes;
-    const allowed = schemaCompareRenameAttributeChoices(report.renameFacts, pair).filter(attribute => selected?.includes(attribute));
+    const allowed = schemaCompareRenameAttributeChoices(report.renameFacts, pair, selected?.includes('type')).filter(attribute => selected?.includes(attribute));
     return allowed.length ? [{ name: pair.source, attributes: allowed }] : [];
   });
   return { ids: pairs.map(pair => schemaCompareResultsId({ category: 'columns', name: pair.source })),

@@ -1,4 +1,4 @@
-import { schemaCompareRenameAttributeChoices, unavailableSchemaCompareColumnPair, type SchemaCompareColumnPair, type SchemaComparePreview, type SchemaCompareRenameSelection, type SchemaCompareResult } from '../shared/schemaCompare';
+import { isExactSchemaNumericType, schemaColumnCapacityChange, schemaCompareRenameAttributeChoices, unavailableSchemaCompareColumnPair, type SchemaCompareColumnPair, type SchemaComparePreview, type SchemaCompareRenameSelection, type SchemaCompareResult } from '../shared/schemaCompare';
 import { hasUnprovenBinaryDefault, tableColumnDefaultRisks, type TableColumnDefinition, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { portableTransferDefault } from './mysqlTransferPortableTable';
 import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot } from './schemaCompare';
@@ -8,7 +8,7 @@ import { portableSchemaColumn } from './schemaComparePortable';
 import { schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { identifier, qualified } from './sql';
 import { structureDocumentOf } from './structureDefinition';
-import { parseTableColumnDefinition, tableDefinitionTokens } from './tableColumnDefinition';
+import { editableColumnType, parseTableColumnDefinition, tableDefinitionTokens } from './tableColumnDefinition';
 import { modifiedColumnDefinitionSql } from './tableColumnPatchSql';
 import { structureTailHasUnknownDependencies } from './tableGeneratedExpressionPlan';
 
@@ -31,8 +31,9 @@ export function schemaRenameSql(target: SchemaComparisonSnapshot, statements: Sc
     return clause && statement.sql === prefix + clause + ';' ? clause : undefined;
   });
   if (!clauses.length || clauses.some(clause => !clause)) return;
-  // 重述时要求原位变更。服务器遇到不兼容依赖时拒绝整条 ALTER，避免隐式切到复制算法。
-  if (target.context.dialect === 'mysql' || statements.some(statement => statement.renameChanges)) clauses.push('ALGORITHM=INPLACE');
+  // 类型转换使用显式复制算法；仅改名及属性重述维持原位执行。
+  if (statements.some(statement => statement.renameChanges?.type)) clauses.push('ALGORITHM=COPY', 'LOCK=SHARED');
+  else if (target.context.dialect === 'mysql' || statements.some(statement => statement.renameChanges)) clauses.push('ALGORITHM=INPLACE');
   return prefix + clauses.join(',\n  ') + ';';
 }
 
@@ -58,7 +59,9 @@ export function schemaRenameFacts(source: SchemaComparisonSnapshot, target: Sche
       const metadata = column && encoding && portableSchemaColumn(column, snapshot, encoding);
       if (!metadata || metadata.properties.autoIncrement) return [];
       const properties = metadata.properties;
-      return [{ name, type: JSON.stringify([properties.type, properties.charset]), default: JSON.stringify(properties.default),
+      const typePatch = isExactSchemaNumericType(properties.type) || properties.type.kind === 'string' ? properties.type : undefined;
+      return [{ name, type: JSON.stringify([properties.type, properties.charset]), typePatch,
+        encoding: JSON.stringify([properties.charset, properties.collation]), default: JSON.stringify(properties.default),
         nullable: properties.nullable, comment: properties.comment }];
     });
   };
@@ -72,12 +75,13 @@ export function schemaRenamedColumns(statements: SchemaComparePreview['statement
 }
 
 export const schemaRenameRequiresForeignKeyCheck = (target: SchemaComparisonSnapshot, statements: SchemaComparePreview['statements']) =>
-  target.context.dialect === 'mysql' && statements.some(statement => statement.renameChanges);
+  statements.some(statement => statement.renameChanges && (target.context.dialect === 'mysql' || statement.renameChanges.type));
 
 /** MySQL 原位重建和外键列改名同条执行可能只更新目录，子表约束实际失效。 */
-export function schemaRenameForeignKeyReason(columns: readonly string[] | undefined, renamed: ReadonlySet<string>) {
-  if (!columns) return '无法完整核对 MySQL 外键依赖，请单独执行字段改名';
-  if (columns.some(column => renamed.has(column))) return 'MySQL 外键字段改名需独立执行，请取消本表附带属性，改名后重新比较';
+export function schemaRenameForeignKeyReason(columns: readonly string[] | undefined, renamed: ReadonlySet<string>, changesType = false) {
+  if (!columns) return '无法完整核对外键依赖，请单独执行字段改名';
+  if (columns.some(column => renamed.has(column))) return changesType ? '本表配对字段仍有外键依赖，无法同批改名并同步类型' :
+    'MySQL 外键字段改名需独立执行，请取消本表附带属性，改名后重新比较';
 }
 
 /** 从两侧原目录确认独有列。只有显式勾选的属性才会写入目标列定义。 */
@@ -101,8 +105,9 @@ export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, tar
   if (tableColumnDefaultRisks(right).length || right.columns.some(hasUnprovenBinaryDefault) || dependency) reasons.push(unproven);
   if (unavailableSchemaCompareColumnPair(pairs, left.columnsByName.keys(), right.columnsByName.keys()))
     reasons.push('字段配对已变化，请重新比较来源独有字段与目标独有字段。');
-  if (attributes.length && target.context.dialect === 'mysql') {
-    const reason = schemaRenameForeignKeyReason(target.renameForeignKeyColumns, names);
+  const changesType = attributes.some(item => item.attributes.includes('type'));
+  if (changesType || attributes.length && target.context.dialect === 'mysql') {
+    const reason = schemaRenameForeignKeyReason(target.renameForeignKeyColumns, names, changesType);
     if (reason) reasons.push(reason);
   }
   if (reasons.length) {
@@ -117,7 +122,7 @@ export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, tar
       const selected = selection.get(pair.source);
       if (selected?.length) {
         const column = right.columnsByName.get(pair.target)!, metadata = portableSchemaColumn(left.columnsByName.get(pair.source)!, source);
-        const choices = schemaCompareRenameAttributeChoices(report.renameFacts, pair);
+        const choices = schemaCompareRenameAttributeChoices(report.renameFacts, pair, selected.includes('type'));
         if (!metadata || selected.some(attribute => !choices.includes(attribute))) throw Error('此字段配对的所选属性无法安全同步，请重新比较');
         const nullable = selected.includes('nullable') ? metadata.properties.nullable : undefined;
         const value = selected.includes('default') ? metadata.defaultPatch : undefined;
@@ -128,7 +133,22 @@ export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, tar
         const replayedDefault = value ?? column.default;
         if (replayedDefault.kind === 'literal' && replayedDefault.value === '' && target.normalizedMode.split(',').includes('EMPTY_STRING_IS_NULL'))
           throw Error('目标 SQL 模式会把空字符串默认值解释成 NULL');
-        statement.renameChanges = { default: value, nullable, comment: selected.includes('comment') ? metadata.properties.comment : undefined };
+        const type = selected.includes('type') ? metadata.properties.type : undefined;
+        if (type) {
+          const originals = portableSchemaColumn(column, target);
+          const capacity = schemaColumnCapacityChange(originals?.properties.type, type);
+          if (!originals || !capacity || capacity === 'members' || originals.properties.charset !== metadata.properties.charset ||
+              originals.properties.collation !== metadata.properties.collation)
+            throw Error('字段类型或有效编码无法按同一规则转换');
+          if (target.context.dialect === 'mysql' && type.kind === 'decimal' && type.scale > 30)
+            throw Error('目标 MySQL 的 DECIMAL 小数位上限为 30');
+          if (indexes.some(index => index.method !== 'BTREE' && index.parts.some(part => part.columnName?.toLowerCase() === pair.target.toLowerCase())))
+            throw Error('目标字段涉及非 BTREE 索引，需先核对索引定义');
+          if (capacity === 'increase') statement.increasesCapacity = true;
+          if (capacity === 'reduce') statement.reducesCapacity = true;
+          if (capacity === 'convert') statement.numericConversion = true;
+        }
+        statement.renameChanges = { ...(type ? { type } : {}), default: value, nullable, comment: selected.includes('comment') ? metadata.properties.comment : undefined };
         if (nullable !== undefined) statement.nullability = nullable ? 'nullable' : 'required';
       }
       statement.sql = prefix + renameClause(right, statement)! + ';';
@@ -140,13 +160,15 @@ export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, tar
   if (preview.blocked.length) { preview.statements = []; return preview; }
   preview.sql = schemaRenameSql(target, preview.statements)!;
   preview.warnings.push('服务器会隐式提交 ALTER。视图、触发器和例程中的列名引用需事先核对。');
+  if (changesType) preview.warnings.push('改名并同步类型会复制目标表，执行时锁定目标并核对存量值、原默认值、索引容量和外键依赖。');
   if (preview.statements.some(statement => statement.nullability === 'required'))
     preview.warnings.push('将字段改为不允许 NULL 时，会在目标表写锁内核对原字段的存量记录。');
   return preview;
 }
 
 /** 仅将已核实的字段位置映射到新名称，比较目标原有属性、索引和外键。 */
-function renameSignature(snapshot: SchemaComparisonSnapshot, mapping: ReadonlyMap<string, string>, restated: ReadonlyMap<string, TableColumnDefinition>) {
+function renameSignature(snapshot: SchemaComparisonSnapshot, mapping: ReadonlyMap<string, string>, restated: ReadonlyMap<string, TableColumnDefinition>,
+  retyped: ReadonlySet<string>) {
   const document = structureDocumentOf(snapshot);
   const rename = (name: string) => mapping.get(name.toLowerCase()) ?? name;
   const tokens = (raw: string) => tableDefinitionTokens(raw, document.context).map(token => [token.kind, token.value]);
@@ -159,8 +181,8 @@ function renameSignature(snapshot: SchemaComparisonSnapshot, mapping: ReadonlyMa
       if (!revised) return [name, tokens(column.raw.slice(column.nameRange.end - column.range.start))];
       // MySQL 重述列时可补写等价的 CHARACTER SET。编码由实际目录核对，其余属性仍逐词核对。
       const other = column.attributes.filter(attribute => !['default', 'nullable', 'comment', 'charset', 'collation'].includes(attribute.kind));
-      const typeName = /^[A-Z]+/i.exec(column.type.raw)?.[0].toUpperCase() ?? '';
-      return [name, tokens(column.type.raw), other.map(attribute => tokens(attribute.raw)),
+      const typeName = /^[A-Z]+/i.exec(revised.type.raw)?.[0].toUpperCase() ?? '';
+      return [name, retyped.has(name) ? editableColumnType(revised, document.context) : tokens(column.type.raw), other.map(attribute => tokens(attribute.raw)),
         portableTransferDefault(revised, typeName), revised.comment ?? ''];
     }),
     nullability: snapshot.nullability.map(([name, nullable]) => [rename(name), restated.get(rename(name))?.nullable ?? nullable]),
@@ -184,14 +206,19 @@ export function verifySchemaColumnRenames(before: SchemaComparisonSnapshot, afte
   if (!readSchemaCompareForeignKeys(after).complete) return false;
   const document = structureDocumentOf(before), current = structureDocumentOf(after);
   const expected = new Map<string, TableColumnDefinition>(), actual = new Map<string, TableColumnDefinition>();
+  const retyped = new Set<string>();
   for (const { renameColumnFrom, renameChanges, name } of statements) {
     if (!renameChanges || !renameColumnFrom) continue;
     const original = document.columnsByName.get(renameColumnFrom), column = current.columnsByName.get(name);
     if (!original || !column) return false;
     const definition = modifiedColumnDefinitionSql(original, { ...renameChanges, name }, document, false);
     const planned = parseTableColumnDefinition(`CREATE TABLE tabrelio_expected (${definition})`, document.context).columns[0];
+    if (renameChanges.type) {
+      if (!editableColumnType(planned, document.context)) return false;
+      retyped.add(name);
+    }
     expected.set(name, { ...planned, nullable: renameChanges.nullable ?? original.nullable });
     actual.set(name, column);
   }
-  return renameSignature(before, names, expected) === renameSignature(after, new Map(), actual);
+  return renameSignature(before, names, expected, retyped) === renameSignature(after, new Map(), actual, retyped);
 }

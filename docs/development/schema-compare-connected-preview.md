@@ -10,9 +10,11 @@
 
 ### 配对异名字段并重命名
 
-MySQL 8.0／8.4 和 MariaDB 10.11／11.4 的普通 InnoDB 目标表可在单表比较或多表的逐表明细中使用「配对异名字段」。选择来源独有字段和目标已有字段，点击「添加字段配对」。同类型、同字符集的普通字段可勾选一并同步的默认值、可空性和注释。只改名的配对使用 `RENAME COLUMN`，勾选属性的配对使用 `CHANGE COLUMN`。同一目标表的所有配对合并成一条 ALTER。
+MySQL 8.0／8.4 和 MariaDB 10.11／11.4 的普通 InnoDB 目标表可在单表比较或多表的逐表明细中使用「配对异名字段」。选择来源独有字段和目标已有字段，点击「添加字段配对」。可一并同步已核对的类型、默认值、可空性和注释。同一目标表的配对合并成一条 ALTER。
 
-勾选属性的同步要求服务器支持 `ALGORITHM=INPLACE`。执行前会重新读取来源列。目标表锁内检查原列定义和收紧可空性的存量 NULL。完成后回读目标字段顺序、类型、编码、所选属性、索引和出向外键。设置新的默认值会影响后续省略该字段的写入。[MySQL InnoDB 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB InnoDB 原位 DDL](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-inplace-alter-algorithm)
+类型同步支持相同有效字符集及排序规则下的 `VARCHAR`、`VARBINARY` 长度调整，以及整数和 `DECIMAL` 的精确数值转换。两端类型不同时，先选择「类型」才能同步来源默认值。只选类型会保留能无损转换的目标默认值。缩容及数值转换会在目标写锁内检查原默认值和存量记录，避免截断或舍入。
+
+改名并同步类型使用 `ALGORITHM=COPY, LOCK=SHARED`。配对涉及外键字段时可先单独改名，再核对类型变更。单独同步默认值、可空性及注释的配对使用 `ALGORITHM=INPLACE`。完成后回读目标列顺序、类型、编码、所选属性、索引和出向外键。[MySQL InnoDB 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
 MySQL 的配对涉及外键字段时，先单独改名，再比较并同步属性。同一 ALTER 混用外键列改名和列重述时，MySQL 8.4 实测曾出现目录已更新但子表仍接收无匹配父键的记录。MySQL 改名并同步属性需要在比较窗口确认执行，预览和执行前都核对外键依赖，执行前的核对在目标写锁内完成。
 

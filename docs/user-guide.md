@@ -2369,7 +2369,7 @@ PostgreSQL 的 `varchar` 缩容以及整数和 `numeric` 的精确转换，可�
 
 从「工具 → 结构比较与同步」比较两张基本表，可选择差异并保存 SQL 审查稿。受支持的 InnoDB 字段、索引和约束差异可合并执行。生成预览后输入准确的 `目标库.表名` 并确认，执行前会重读目标定义，执行后会回读所选差异。遇到回执或检查未确认，请重新比较目标。[结构比较支持范围](development/schema-compare-connected-preview.md)
 
-在 MySQL 或 MariaDB 的单表结果或多表的逐表明细中，打开「配对异名字段」。选择来源独有字段和目标已有字段，点击「添加字段配对」。配对的普通字段类型、字符集一致时，可勾选一并同步的默认值、可空性和注释，再预览 SQL。若要将字段改为不允许 NULL，目标字段中的存量 NULL 会阻止提交。[配对异名字段并重命名](development/schema-compare-connected-preview.md#配对异名字段并重命名)
+在 MySQL 或 MariaDB 的单表结果或多表的逐表明细中，打开「配对异名字段」。选择来源独有字段和目标已有字段，点击「添加字段配对」。按需勾选兼容的字段类型、默认值、可空性和注释，再预览 SQL。应用会在目标表锁内检查字段范围和依赖。存量值需要截断或舍入、或违反所选非空要求时，会阻止提交。[配对异名字段并重命名](development/schema-compare-connected-preview.md#配对异名字段并重命名)
 
 生成可执行的单表或批量结构同步预览后，点「另存同步 SQL」。保存文件无需确认执行，也不会改库。批量脚本按预览顺序执行，MySQL 和 MariaDB 的 DDL 会隐式提交。执行前请核对目标实例和结构，设置遇错即停。[另存同步 SQL](development/schema-compare-connected-preview.md#另存同步-sql)
 

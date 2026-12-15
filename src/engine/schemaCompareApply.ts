@@ -136,7 +136,8 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
   if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
   if (schemaRenameRequiresForeignKeyCheck(current, preview.statements)) {
     const columns = await readSchemaRenameForeignKeyColumns(context, current.target);
-    const reason = schemaRenameForeignKeyReason(columns, new Set(schemaRenamedColumns(preview.statements).keys()));
+    const reason = schemaRenameForeignKeyReason(columns, new Set(schemaRenamedColumns(preview.statements).keys()),
+      preview.statements.some(statement => statement.renameChanges?.type));
     if (reason) throw Error(reason + '。未发送 ALTER');
   }
   const mysqlVersion = current.serverVersion.match(/^8\.(0|4)\.(\d+)/);

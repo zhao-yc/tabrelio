@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { batchPairLimit } from './dataCompareBatch';
 import type { TableEncodingPair } from './tableDefaultEncoding';
-import type { ColumnDefaultPatch } from './tableColumnPatches';
+import type { ColumnDefaultPatch, ColumnTypePatch } from './tableColumnPatches';
 
 export const schemaCompareDefaultEncoding = 'DEFAULT CHARACTER SET';
 export const schemaCompareRowFormat = 'ROW_FORMAT';
@@ -40,12 +40,13 @@ export function unavailableSchemaCompareColumnPair(pairs: readonly SchemaCompare
     rightNames.has(pair.source.toLowerCase()) || leftNames.has(pair.target.toLowerCase()));
 }
 const collationName = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
-const renameAttribute = z.enum(['default', 'nullable', 'comment']);
+const renameAttribute = z.enum(['type', 'default', 'nullable', 'comment']);
 const renameSelection = z.object({ name, attributes: z.array(renameAttribute).min(1).max(renameAttribute.options.length)
   .refine(attributes => new Set(attributes).size === attributes.length) }).strict();
 export type SchemaCompareRenameSelection = z.infer<typeof renameSelection>;
 export interface SchemaCompareRenameFacts {
   name: string; type: string; default: string; nullable: boolean; comment: string;
+  typePatch?: ColumnTypePatch; encoding?: string;
 }
 export const schemaComparePreviewSchema = z.object({ snapshotId: z.string().min(1).max(200),
   selections: z.array(schemaCompareSelectionSchema).min(1).max(schemaCompareLimits.selections),
@@ -123,7 +124,7 @@ export interface SchemaComparePreview {
   statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
     nullability?: 'nullable' | 'required'; increasesCapacity?: true; reducesCapacity?: true; numericConversion?: true; columnMembers?: true;
     movesColumn?: true; renameColumnFrom?: string; indexChange?: 'add' | 'replace' | 'drop';
-    renameChanges?: { default?: ColumnDefaultPatch; nullable?: boolean; comment?: string };
+    renameChanges?: { type?: ColumnTypePatch; default?: ColumnDefaultPatch; nullable?: boolean; comment?: string };
     generatedColumn?: 'add' | 'modify'; columnCollation?: true; columnCharset?: true; targetColumnCollation?: string;
     foreignKeyReplacement?: { temporaryName: string; finalClause: string };
     checkChange?: 'add' | 'replace' | 'drop' | 'enforcement'; triggerChange?: SchemaCompareTriggerChange }[];
@@ -134,10 +135,41 @@ export interface SchemaComparePreview {
   synchronization?: { previewId: string; sql: string; requiresLiveForeignKeyCheck?: true };
 }
 
-/** 附带属性要求两侧已核验为相同值域，改名始终使用目标定义。 */
-export function schemaCompareRenameAttributeChoices(facts: SchemaCompareResult['renameFacts'], pair: SchemaCompareColumnPair) {
+const integerWidths = ['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'BIGINT'] as const;
+export type ExactSchemaNumericType = Extract<ColumnTypePatch, { kind: 'integer' | 'decimal' }>;
+export const isExactSchemaNumericType = (type: ColumnTypePatch | undefined): type is ExactSchemaNumericType =>
+  type?.kind === 'integer' || type?.kind === 'decimal';
+
+/** 类型差异使用两端共同的容量、精确数值或候选成员规则。 */
+export function schemaColumnCapacityChange(before: ColumnTypePatch | undefined, after: ColumnTypePatch | undefined): 'increase' | 'reduce' | 'convert' | 'members' | undefined {
+  if (before?.kind === 'string' && after?.kind === 'string' && before.type === after.type && ['VARCHAR', 'VARBINARY'].includes(before.type)) {
+    if (after.length !== before.length) return after.length > before.length ? 'increase' : 'reduce';
+  }
+  if (isExactSchemaNumericType(before) && isExactSchemaNumericType(after) && (before.kind !== after.kind || before.unsigned !== after.unsigned)) return 'convert';
+  if (before?.kind === 'integer' && after?.kind === 'integer' && before.type !== after.type)
+    return integerWidths.indexOf(after.type) > integerWidths.indexOf(before.type) ? 'increase' : 'reduce';
+  if (before?.kind === 'decimal' && after?.kind === 'decimal') {
+    if (after.scale < before.scale || after.precision - after.scale < before.precision - before.scale) return 'reduce';
+    if (after.precision > before.precision) return 'increase';
+  }
+  if (before?.kind === 'enumeration' && after?.kind === 'enumeration' && before.type === after.type) {
+    const types = [before, after];
+    if (types.some(({ values, type }) => new Set(values).size !== values.length ||
+        type === 'SET' && (values.length > 64 || values.some(value => !value || value.includes(','))))) return;
+    if (before.values.length !== after.values.length || before.values.some((value, index) => value !== after.values[index])) return 'members';
+  }
+}
+
+/** 改类型使用已核验的容量变更规则。随改名同步异型列默认值时须一并选择类型。 */
+export function schemaCompareRenameAttributeChoices(facts: SchemaCompareResult['renameFacts'], pair: SchemaCompareColumnPair, changeType = false) {
   const source = facts?.source.find(column => column.name === pair.source), target = facts?.target.find(column => column.name === pair.target);
-  return source && target && source.type === target.type ? renameAttribute.options.filter(attribute => source[attribute] !== target[attribute]) : [];
+  if (!source || !target) return [];
+  const same = source.type === target.type;
+  const capacity = source.encoding !== undefined && source.encoding === target.encoding && schemaColumnCapacityChange(target.typePatch, source.typePatch);
+  const convertible = !!capacity && capacity !== 'members';
+  if (!same && !convertible) return [];
+  return renameAttribute.options.filter(attribute => attribute === 'type' ? convertible :
+    (attribute !== 'default' || same || changeType) && source[attribute] !== target[attribute]);
 }
 export const isSchemaPrimaryKeyChange = (statement: SchemaComparePreview['statements'][number]): boolean =>
   statement.category === 'indexes' && statement.name === 'PRIMARY' && statement.indexChange !== undefined;

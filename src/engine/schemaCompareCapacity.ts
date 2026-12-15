@@ -1,5 +1,4 @@
-import { needsSchemaCapacityValueCheck, type SchemaComparePreview } from '../shared/schemaCompare';
-import type { ColumnTypePatch } from '../shared/tableColumnPatches';
+import { isExactSchemaNumericType, needsSchemaCapacityValueCheck, schemaColumnCapacityChange, type ExactSchemaNumericType, type SchemaComparePreview } from '../shared/schemaCompare';
 import { identifier, qualified, stringLiteral } from './sql';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
@@ -9,31 +8,6 @@ import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCom
 import { isSchemaRowFormat } from './schemaCompareRowFormat';
 import { tableAutoIncrementMaximum } from './tableAutoIncrementSql';
 import { schemaGeneratedDependents } from './schemaCompareGenerated';
-
-const integerWidths = ['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'BIGINT'] as const;
-type ExactNumericType = Extract<ColumnTypePatch, { kind: 'integer' | 'decimal' }>;
-const isExactNumericType = (type: ColumnTypePatch | undefined): type is ExactNumericType =>
-  type?.kind === 'integer' || type?.kind === 'decimal';
-
-/** 字段的类型差异须能用同族容量、精确数值或候选成员的规则完整核对。 */
-export function schemaColumnCapacityChange(before: ColumnTypePatch | undefined, after: ColumnTypePatch | undefined): 'increase' | 'reduce' | 'convert' | 'members' | undefined {
-  if (before?.kind === 'string' && after?.kind === 'string' && before.type === after.type && ['VARCHAR', 'VARBINARY'].includes(before.type)) {
-    if (after.length !== before.length) return after.length > before.length ? 'increase' : 'reduce';
-  }
-  if (isExactNumericType(before) && isExactNumericType(after) && (before.kind !== after.kind || before.unsigned !== after.unsigned)) return 'convert';
-  if (before?.kind === 'integer' && after?.kind === 'integer' && before.type !== after.type)
-    return integerWidths.indexOf(after.type) > integerWidths.indexOf(before.type) ? 'increase' : 'reduce';
-  if (before?.kind === 'decimal' && after?.kind === 'decimal') {
-    if (after.scale < before.scale || after.precision - after.scale < before.precision - before.scale) return 'reduce';
-    if (after.precision > before.precision) return 'increase';
-  }
-  if (before?.kind === 'enumeration' && after?.kind === 'enumeration' && before.type === after.type) {
-    const types = [before, after];
-    if (types.some(({ values, type }) => new Set(values).size !== values.length ||
-        type === 'SET' && (values.length > 64 || values.some(value => !value || value.includes(','))))) return;
-    if (before.values.length !== after.values.length || before.values.some((value, index) => value !== after.values[index])) return 'members';
-  }
-}
 
 /** 类型容量参与生成表达式求值。同批没有明确选中重算的存量生成列必须保留原语义。 */
 export function schemaCapacityValueBlocks(target: SchemaComparisonSnapshot, statements: SchemaComparePreview['statements']): SchemaComparePreview['blocked'] {
@@ -50,7 +24,7 @@ export function schemaCapacityValueBlocks(target: SchemaComparisonSnapshot, stat
 }
 
 /** 用定点字面量比较有符号值和无符号值，避免浮点舍入及不同整数符号的运算转换。 */
-function numericCapacityPredicate(column: string, before: ExactNumericType, after: ExactNumericType, usesSignedCopy: boolean): string {
+function numericCapacityPredicate(column: string, before: ExactSchemaNumericType, after: ExactSchemaNumericType, usesSignedCopy: boolean): string {
   const scale = after.kind === 'decimal' ? after.scale : 0;
   let minimum: string, maximum: string;
   if (after.kind === 'integer') {
@@ -74,8 +48,10 @@ export async function assertSchemaColumnValues(context: StructureTaskContext, so
   const edits = preview.statements.filter(needsSchemaCapacityValueCheck);
   if (!edits.length) return;
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
-  const predicates = edits.flatMap<{ name: string; sql: string; note?: string; columnMembers?: true }>(({ name, columnCharset, numericConversion, columnMembers }) => {
-    const original = targetDoc.columnsByName.get(name), selected = sourceDoc.columnsByName.get(name);
+  const defaults: { name: string; sql: string }[] = [];
+  const predicates = edits.flatMap<{ name: string; sql: string; note?: string; columnMembers?: true }>(({ name, columnCharset, numericConversion, columnMembers, renameColumnFrom, renameChanges }) => {
+    const oldName = renameColumnFrom ?? name;
+    const original = targetDoc.columnsByName.get(oldName), selected = sourceDoc.columnsByName.get(name);
     const before = original && editableColumnType(original, target.context);
     const after = selected && editableColumnType(selected, source.context);
     const expected = columnMembers ? 'members' : numericConversion ? 'convert' : 'reduce';
@@ -83,7 +59,9 @@ export async function assertSchemaColumnValues(context: StructureTaskContext, so
       throw Error('字段「' + name + '」的容量变更与预览不一致，未发送 ALTER');
     // 跨字符集时已用目标编码转换结果检查字符数，同时核对了往返字节。
     if (columnCharset) return [];
-    const column = identifier(name);
+    const column = identifier(oldName);
+    // 改名后保留原默认值时，即使目标表没有记录也要单独检查字面量，防止隐式舍入。
+    const retained = renameChanges?.type && !renameChanges.default && original?.default.kind === 'literal' ? original.default.value : undefined;
     if (before?.kind === 'enumeration' && after.kind === 'enumeration') {
       // 用旧序号检查成员，避免不区分大小写的排序规则把删除成员误认作新标签。
       const retained = new Set(after.values), removed = before.values.flatMap((value, index) => retained.has(value) ? [] : [index]);
@@ -96,17 +74,33 @@ export async function assertSchemaColumnValues(context: StructureTaskContext, so
     }
     if (after.kind === 'string') {
       const measure = after.type === 'VARCHAR' ? 'CHAR_LENGTH' : 'OCTET_LENGTH';
-      return [{ name, sql: measure + '(' + column + ') > ' + after.length }];
+      const tooLong = (expression: string) => measure + '(' + expression + ') > ' + after.length;
+      if (retained !== undefined) defaults.push({ name, sql: tooLong(stringLiteral(retained, target.context.mode.noBackslashEscapes)) });
+      return [{ name, sql: tooLong(column) }];
     }
-    if (isExactNumericType(before) && isExactNumericType(after)) {
+    if (isExactSchemaNumericType(before) && isExactSchemaNumericType(after)) {
       // MySQL COPY 将有符号 DECIMAL 先转成有符号 64 位整数。无符号 DECIMAL 和 MariaDB 可使用完整的无符号值域。
       const usesSignedCopy = target.context.dialect === 'mysql' && before.kind === 'decimal' && !before.unsigned &&
         after.kind === 'integer' && after.type === 'BIGINT' && after.unsigned;
+      if (retained !== undefined) {
+        if (!/^[+-]?\d+(?:\.\d+)?$/.test(retained)) throw Error('目标字段「' + name + '」的原默认值无法核对，未发送 ALTER');
+        const literal = '(' + retained + (retained.includes('.') ? '' : '.0') + ')';
+        defaults.push({ name, sql: numericCapacityPredicate(literal, before, after, false) });
+      }
       return [{ name, sql: numericCapacityPredicate(column, before, after, usesSignedCopy),
         note: usesSignedCopy ? '。MySQL 在这条 ALTER 中可无损转换的整数范围为 0 到 ' + tableAutoIncrementMaximum('BIGINT') : '' }];
     }
     throw Error('无法确认字段「' + name + '」的目标值域，未发送 ALTER');
   });
+  if (defaults.length) {
+    const cases = defaults.map(({ sql }, index) => 'WHEN (' + sql + ') THEN ' + (index + 1)).join(' ');
+    const { rows, fields } = await structureTaskQuery<{ matched: unknown }[]>(context, 'SELECT CASE ' + cases + ' ELSE 0 END AS matched');
+    const raw = rows[0]?.matched;
+    const invalid = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
+    if (fields.length !== 1 || fields[0].name !== 'matched' || rows.length !== 1 || !Number.isInteger(invalid) || invalid < 0 || invalid > defaults.length)
+      throw Error('无法核对目标字段的原默认值，未发送 ALTER');
+    if (invalid) throw Error('目标字段「' + defaults[invalid - 1].name + '」的原默认值无法无损转换，请一并同步默认值，未发送 ALTER');
+  }
   if (!predicates.length) return;
   const match = predicates.map(({ sql }, index) => 'WHEN ' + sql + ' THEN ' + (index + 1)).join(' ');
   const { rows, fields } = await structureTaskQuery<{ matched: unknown }[]>(context, 'SELECT CASE ' + match + ' END AS matched FROM ' +
@@ -143,7 +137,8 @@ export async function schemaCapacityWarningsVerified(context: StructureTaskConte
 /** 扩容和转码都可能使 MariaDB 缩短普通索引或改用 HASH。按执行端的实际能力核对完整键。 */
 export async function assertSchemaCapacityIndexes(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
-  const resizing = new Set(preview.statements.filter(statement => statement.increasesCapacity || needsSchemaCapacityValueCheck(statement)).map(statement => statement.name));
+  const resizing = new Map(preview.statements.filter(statement => statement.increasesCapacity || needsSchemaCapacityValueCheck(statement))
+    .map(statement => [statement.renameColumnFrom ?? statement.name, statement.name]));
   const converting = new Set(preview.statements.filter(statement => statement.columnCharset).map(statement => statement.name));
   const rebuilt = new Set(preview.statements.filter(statement => statement.indexChange === 'replace' || statement.indexChange === 'add').map(statement => statement.name));
   const generated = new Set(preview.statements.filter(statement => statement.generatedColumn === 'add').map(statement => statement.name));
@@ -173,8 +168,9 @@ export async function assertSchemaCapacityIndexes(context: StructureTaskContext,
   assertInnoDbIndexCapacity(affected, name => {
     const useSource = resizing.has(name) || converting.has(name) || addedColumns.has(name);
     const snapshot = useSource ? source : target;
-    const column = (useSource ? sourceDoc : targetDoc).columnsByName.get(name);
-    const encoding = snapshot.encodings.find(value => value.name === name);
+    const finalName = resizing.get(name) ?? name;
+    const column = (useSource ? sourceDoc : targetDoc).columnsByName.get(finalName);
+    const encoding = snapshot.encodings.find(value => value.name === finalName);
     return column ? { rawType: column.type.raw, charset: encoding?.charset ?? null, parsed: editableColumnType(column, snapshot.context, encoding) } : undefined;
   }, pageSize, finalFormat, charsets, changesFormat ? '目标行格式的键长度上限' : '目标键长度上限');
 }

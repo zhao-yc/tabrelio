@@ -152,8 +152,8 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
   }
   const triggerCatalogue = triggers ? await readSchemaCompareTriggers(context, target, read.context.dialect) : undefined;
   const leftNames = new Set(encodingSource?.encodings.map(item => item.name)), rightNames = new Set(read.encodings.map(item => item.name));
-  // 普通比较不读取全局外键。仅在受支持的 MySQL 目标存在异名列配对候选时取证。
-  const renameForeignKeyColumns = read.context.dialect === 'mysql' && /^8\.[04]\./.test(read.serverVersion) &&
+  // 普通比较不读取全局外键。仅在支持同步异名字段的目标存在配对候选时取证。
+  const renameForeignKeyColumns = /^(?:8\.[04]\.|10\.11\.|11\.4\.)/.test(read.serverVersion) &&
     [...leftNames].some(name => !rightNames.has(name)) && [...rightNames].some(name => !leftNames.has(name))
     ? await readSchemaRenameForeignKeyColumns(context, target) : undefined;
   context.checkCancelled();
