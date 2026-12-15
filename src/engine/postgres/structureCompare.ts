@@ -3,7 +3,7 @@ import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresRenameColumnSql } from '../../shared/postgresColumnEdit';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresTableOutcome } from '../../shared/postgresTable';
-import { postgresStructureColumnDifferenceId, postgresStructureColumnPairAvailable, postgresStructureCompareZh, type PostgresStructureColumnPair,
+import { postgresStructureColumnDifferenceId, postgresStructureColumnPairAvailable, postgresStructureCompareZh, postgresStructureRenameDifferences, type PostgresRenameColumnAttributes, type PostgresStructureColumnPair,
   type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureDifference,
   type PostgresStructureDifferenceCategory, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
@@ -513,9 +513,22 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
 
 }
 
+/** 配对前按两端真实声明记录属性。执行预览时仍由当前目录重建全部候选。 */
+function renameAttributes(side: Snapshot, name: string, primaryColumns?: ReadonlySet<string>): PostgresRenameColumnAttributes {
+  const column = side.columns.get(name)!;
+  const { defaultExpression, nullable, comment } = column;
+  const portableDefault = !column.identity && !column.generation && !side.serials.has(name) &&
+    (defaultExpression === null || !containsPostgresSequenceCall(defaultExpression) && side.dependencies.has(id('column', name)));
+  return { defaultExpression, nullable, comment,
+    ...(portableDefault ? { defaultSignature: digest([side.entries.get(id('column', name))!.signature,
+      column.collation === 'pg_catalog."default"' ? side.databaseCollation : null]) } : {}),
+    ...(column.identity || primaryColumns?.has(name) ? { requiresNotNull: true } : {}) };
+}
+
 function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<string, PostgresColumnDropEffects>,
   redirected: ReadonlyMap<string, RedirectedParent>, withTriggerParent: boolean): PostgresStructureComparison {
   const differences: PostgresStructureDifference[] = [];
+  const primaryColumns = new Set(target.facts.output.constraints.flatMap(item => item.kind === 'p' ? item.keyColumns ?? [] : []));
   for (const key of new Set([...source.entries.keys(), ...target.entries.keys()])) {
     const left = source.entries.get(key), right = target.entries.get(key), entry = (left ?? right)!;
     const reference = entry.category === 'constraint' ? redirected.get(entry.name) : undefined;
@@ -532,6 +545,9 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
         return property ? [property.category === 'default' ? 'DEFAULT ' + property.value : property.value] : [];
       })].join('\n') : item?.value;
     differences.push({ id: key, category: entry.category, name: entry.name, source: reference?.original ?? detail(source, left), target: detail(target, right),
+      ...(target.facts.output.editStamp && entry.category === 'column' && (!left || !right) ? {
+        renameAttributes: renameAttributes(left ? source : target, entry.name, left ? undefined : primaryColumns),
+      } : {}),
       foreignBinding: reference && { source: reference.source, target: reference.target,
         ...(reference.requiresPartition ? { requiresPartition: true } : {}) },
       ...(requiresTriggerParent ? { requiresTriggerParent: true as const } : {}),
@@ -692,30 +708,56 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   if (pair.columnPairs?.length) {
     const pairs = pair.columnPairs;
     const selectedNames = new Set(selected);
-    if (!right.facts.output.editStamp || pairs.length !== selectedNames.size ||
+    if (!right.facts.output.editStamp ||
         pairs.some(pair => !selectedNames.has(postgresStructureColumnDifferenceId(pair.source)) ||
           !postgresStructureColumnPairAvailable(pair, left.columns, right.columns)))
-      throw Error('异名字段配对已失效，或当前表同时选中了其它结构差异，请重新比较');
-    // 原生改名保留 attnum 和依赖对象。本表改名完成后再比较基于新名称的属性差异。
+      throw Error('异名字段配对已失效，请重新比较');
+    // 先改名，再用新标识符执行所选属性。未选属性和原依赖身份仍从旧列投影回读。
+    const attributes = new Map(postgresStructureRenameDifferences(report.differences, pairs).map(item => [item.id, item]));
+    const renames = new Set(pairs.map(pair => postgresStructureColumnDifferenceId(pair.source)));
     const names = new Map(pairs.map(({ source, target }) => [target, source]));
-    const statements = pairs.map(pair => postgresRenameColumnSql(right.sql, pair.target, pair.source));
-    const columnIdentity = (column: Column, name = column.name) => [name, column.position, column.type,
-      column.nullable, column.collation, column.comment, column.identity, column.generation, column.defaultExpression !== null];
-    const expected = right.facts.output.columns.map(column => columnIdentity(column, names.get(column.name)));
+    const finalColumns = new Map(right.facts.output.columns.map(column => {
+      const name = names.get(column.name) ?? column.name;
+      return [name, { ...column, name }];
+    }));
+    const steps: { sql: string; phase: number }[] = pairs.map(pair => ({ sql: postgresRenameColumnSql(right.sql, pair.target, pair.source), phase: phase.baseColumn }));
+    for (const key of selected) {
+      if (renames.has(key)) continue;
+      const attribute = attributes.get(key);
+      if (!attribute || attribute.blocked) throw Error('所选改名属性不可同步' + (attribute?.blocked ? '：' + attribute.blocked : '，请重新比较'));
+      const { name, category } = attribute;
+      const source = left.columns.get(name)!, column = finalColumns.get(name)!;
+      const alter = 'ALTER TABLE ONLY ' + right.sql + ' ALTER COLUMN ' + quote(name);
+      if (category === 'nullability') {
+        column.nullable = source.nullable;
+        steps.push({ phase: phase.columnAttribute, sql: alter + (source.nullable ? ' DROP NOT NULL' : ' SET NOT NULL') });
+      } else if (category === 'default') {
+        column.defaultExpression = source.defaultExpression;
+        steps.push({ phase: phase.columnAttribute, sql: alter + (source.defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + source.defaultExpression + ')') });
+      } else {
+        column.comment = source.comment;
+        steps.push({ phase: phase.comment, sql: comment('COLUMN ' + right.sql + '.' + quote(name), source.comment) });
+      }
+    }
+    steps.sort((a, b) => a.phase - b.phase);
+    const statements = steps.map(step => step.sql);
+    const columnIdentity = (column: Column) => [column.name, column.position, column.type,
+      column.nullable, column.collation, column.comment, column.identity, column.generation, column.defaultExpression];
+    const expected = [...finalColumns.values()].map(columnIdentity);
     const ids = (facts: Facts) => [facts.indexIds, facts.checkIds, facts.keyIds, facts.foreignIds].map(values => [...values].sort());
-    return { statements, steps: statements.map(sql => ({ sql, phase: phase.baseColumn })),
+    return { statements, steps,
       stamp: digest([report.stamp, pairs, statements]), generationEdits: [], columnDrops: [], enumPlans: [], checkedColumns: [],
       serialRelations: [], partitionRelations: [], attachedIndexNames: [],
       async execute(index: number) {
         check();
-        if ((await target.query(statements[index], undefined, small(), undefined, 'extended')).postgresCommand !== 'ALTER')
-          throw Error('目标字段重命名未获确认');
+        if ((await target.query(statements[index], undefined, small(), undefined, 'extended')).postgresCommand !==
+          (steps[index].phase === phase.comment ? 'COMMENT' : 'ALTER')) throw Error('目标字段改名或属性修改未获确认');
         check();
       },
       async verify() {
         const final = await readPostgresStructureFacts(target, right.sql);
         if (final.oid !== right.facts.oid || final.output.kind !== right.facts.output.kind ||
-            digest(final.output.columns.map(column => columnIdentity(column))) !== digest(expected) || digest(ids(final)) !== digest(ids(right.facts)))
+            digest(final.output.columns.map(columnIdentity)) !== digest(expected) || digest(ids(final)) !== digest(ids(right.facts)))
           throw Error('目标字段位置、属性或依赖身份与重命名预览不一致');
         check();
       },

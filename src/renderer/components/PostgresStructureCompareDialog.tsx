@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { postgresStructureColumnDifferenceId, postgresStructureCompareZh as text, postgresStructureSelectionLimit,
+import { postgresStructureColumnDifferenceId, postgresStructureCompareZh as text, postgresStructureRenameDifferences, postgresStructureSelectionLimit,
   type PostgresStructureColumnPair, type PostgresStructureCompareInput,
   type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
 import { postgresNewIdentifier } from '../../shared/postgresCreateTable';
@@ -51,6 +51,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   const [selected, setSelected] = useState<string[]>([]);
   const [copyPartitions, setCopyPartitions] = useState<string[]>([]);
   const [columnPairs, setColumnPairs] = useState<PostgresStructureColumnPair[]>([]);
+  const [pairedSelected, setPairedSelected] = useState<string[]>([]);
   const [renameSource, setRenameSource] = useState(''), [renameTarget, setRenameTarget] = useState('');
   const [preview, setPreview] = useState<PostgresStructureSyncPreview>();
   const [confirmation, setConfirmation] = useState('');
@@ -63,7 +64,8 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   const ready = !!source.table && !!target.table;
   const disabled = busy || unknown;
   const renaming = columnPairs.length > 0;
-  const chosen = renaming ? columnPairs.map(pair => postgresStructureColumnDifferenceId(pair.source)) : selected;
+  const pairedDifferences = renaming && report ? postgresStructureRenameDifferences(report.differences, columnPairs) : [];
+  const chosen = renaming ? [...columnPairs.map(pair => postgresStructureColumnDifferenceId(pair.source)), ...pairedSelected] : selected;
   const partitionCopies = renaming ? [] : copyPartitions;
   const unmatched = report?.canRenameColumns ? report.differences.filter(row => row.category === 'column') : [];
   const renameSources = unmatched.filter(row => row.source !== undefined && row.target === undefined &&
@@ -78,11 +80,19 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   }
   function changeEndpoint(set: (value: Endpoint) => void, value: Endpoint) {
     if (active.current || unknown) return;
-    set(value); setReport(undefined); setSelected([]); setCopyPartitions([]); setColumnPairs([]); clearPreview();
+    set(value); setReport(undefined); setSelected([]); setCopyPartitions([]); setColumnPairs([]); setPairedSelected([]); clearPreview();
   }
   function changeColumnPairs(next: PostgresStructureColumnPair[]) {
     if (active.current || unknown) return;
+    const available = new Set(postgresStructureRenameDifferences(report?.differences ?? [], next).filter(row => !row.blocked).map(row => row.id));
+    setPairedSelected(current => current.filter(id => available.has(id)));
     clearPreview(); setColumnPairs(next); setRenameSource(''); setRenameTarget('');
+  }
+  function pickPairedAttribute(id: string, enabled: boolean) {
+    if (active.current || unknown || !pairedDifferences.some(row => row.id === id && !row.blocked)) return;
+    clearPreview();
+    setPairedSelected(current => enabled ? columnPairs.length + current.length < postgresStructureSelectionLimit && !current.includes(id)
+      ? [...current, id] : current : current.filter(key => key !== id));
   }
   function pick(id: string, enabled: boolean) {
     if (active.current || unknown || (enabled && selected.length >= postgresStructureSelectionLimit)) return;
@@ -105,7 +115,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     const input = { ...pair, comparison: report?.stamp ?? '', selected: chosen, ...(renaming ? { columnPairs } : {}) };
     try {
       if (operation === 'read') {
-        setReport(undefined); setSelected([]); setCopyPartitions([]); setColumnPairs([]);
+        setReport(undefined); setSelected([]); setCopyPartitions([]); setColumnPairs([]); setPairedSelected([]);
         const result = await invoke('postgres.structureCompare.read', { ...pair, ...(sides?.createTablePairs ? { createTablePairs: sides.createTablePairs } : {}) });
         setReport(result);
         const currentStage = staged?.comparison === result.stamp;
@@ -121,13 +131,19 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
           const invalid = saved.find(pair => !sourceOnly.has(pair.source) || !targetOnly.has(pair.target));
           if (!result.canRenameColumns) setError(batchText.cannotRenameTarget(target.table));
           else if (invalid) setError(batchText.changedColumnPair(target.table, invalid.source, invalid.target));
-          else setColumnPairs(saved);
+          else {
+            setColumnPairs(saved);
+            if (currentStage) {
+              const available = new Set(postgresStructureRenameDifferences(result.differences, saved).filter(row => !row.blocked).map(row => row.id));
+              setPairedSelected(staged.selected.filter(id => available.has(id)));
+            }
+          }
         }
       } else if (operation === 'preview') setPreview(await invoke('postgres.structureCompare.preview', input));
       else {
         const outcome = await invoke('postgres.structureCompare.apply', { ...input, token: preview!.token, confirmation });
         if (outcome.outcome === 'committed') {
-          setMessage(outcome.message); setReport(undefined); setSelected([]); setColumnPairs([]);
+          setMessage(outcome.message); setReport(undefined); setSelected([]); setColumnPairs([]); setPairedSelected([]);
           onRefresh(target.connectionId, renaming);
         } else {
           setUnknown(outcome.outcome === 'unknown'); setError(outcome.message);
@@ -178,9 +194,14 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
           <Field label={text.renameTargetColumn}><select aria-label={text.renameTargetColumn} value={targetColumn} onChange={event => setRenameTarget(event.target.value)}>
             {renameTargets.map(row => <option key={row.name} value={row.name}>{row.name}</option>)}
           </select></Field>
-          <button type="button" disabled={columnPairs.length >= postgresStructureSelectionLimit}
+          <button type="button" disabled={columnPairs.length + pairedSelected.length >= postgresStructureSelectionLimit}
             onClick={() => changeColumnPairs([...columnPairs, { source: sourceColumn, target: targetColumn }])}>{text.addColumnPair}</button>
         </div>}
+      </fieldset>}
+      {!!pairedDifferences.length && <fieldset>
+        <legend>{text.renameAttributes}</legend>
+        <PostgresTableStructureDifferences differences={pairedDifferences} selected={pairedSelected} disabled={disabled} pick={pickPairedAttribute}
+          selectionLimit={postgresStructureSelectionLimit - columnPairs.length}/>
       </fieldset>}
       {report && !renaming && <PostgresTableStructureDifferences key={'differences-' + report.stamp} differences={report.differences} selected={selected} disabled={disabled} pick={pick}
         partitionPolicyScope={report.partitionPolicyScope}

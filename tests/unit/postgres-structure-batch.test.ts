@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { validateCommand } from '../../src/shared/validation';
+import { postgresStructureRenameDifferences, type PostgresStructureDifference } from '../../src/shared/postgresStructureCompare';
 import { collectPostgresDirectoryDependencies } from '../../src/renderer/postgresStructureDependencies';
 import type { PostgresDirectoryCandidate } from '../../src/renderer/components/PostgresStructureCatalogueDifferences';
 
@@ -8,6 +9,19 @@ const request = () => ({
   taskId: randomUUID(), source: { connectionId: 'source', database: 'upstream' }, target: { connectionId: 'target', database: 'warehouse' },
   tables: ['上游', '下游'].map(table => ({ source: '"public"."' + table + '"', target: '"public"."' + table + '"',
     comparison: 'a'.repeat(64), selected: [JSON.stringify(['column', '新增字段'])] })),
+});
+
+it('配对后的属性选择拒绝不兼容默认值及移除主键非空性，仍可选择备注', () => {
+  const differences: PostgresStructureDifference[] = [
+    { id: 'new', category: 'column', name: 'new_code', source: 'bigint',
+      renameAttributes: { defaultExpression: '42', defaultSignature: 'bigint', nullable: true, comment: '新备注' } },
+    { id: 'old', category: 'column', name: 'old_code', target: 'integer',
+      renameAttributes: { defaultExpression: null, defaultSignature: 'integer', nullable: false, requiresNotNull: true, comment: null } },
+  ];
+  const [defaultValue, nullable, comment] = postgresStructureRenameDifferences(differences, [{ source: 'new_code', target: 'old_code' }]);
+  expect(defaultValue).toMatchObject({ category: 'default', blocked: expect.any(String) });
+  expect(nullable).toMatchObject({ category: 'nullability', blocked: expect.any(String) });
+  expect(comment).toEqual({ id: '["column-comment","new_code"]', category: 'column-comment', name: 'new_code', source: '新备注', target: undefined });
 });
 
 it('批量 IPC 只接收两侧范围、各表的差异摘要及选择，执行另需令牌和目标名', () => {

@@ -25,13 +25,15 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
   const single = '"public"."rename_single"', parent = '"public"."rename_batch_parent"', child = '"public"."rename_batch_child"';
   try {
     await left.connect(); await right.connect();
-    await left.query(`CREATE TABLE ${single}(id integer PRIMARY KEY, "新 名" text);
-      CREATE TABLE ${parent}(new_code integer PRIMARY KEY);
+    await left.query(`CREATE TABLE ${single}(id integer PRIMARY KEY, "新 名" text, qty integer NOT NULL DEFAULT 42);
+      COMMENT ON COLUMN ${single}.qty IS '来源数量';
+      CREATE TABLE ${parent}(new_code integer PRIMARY KEY DEFAULT 17);
       CREATE TABLE ${child}(parent_code integer, CONSTRAINT batch_parent_fk FOREIGN KEY (parent_code) REFERENCES ${parent}(new_code))`);
-    await right.query(`CREATE TABLE ${single}(id integer PRIMARY KEY, "旧 名" text NOT NULL DEFAULT '留用');
+    await right.query(`CREATE TABLE ${single}(id integer PRIMARY KEY, "旧 名" text NOT NULL DEFAULT '留用', old_qty integer DEFAULT 7);
       CREATE UNIQUE INDEX original_name_key ON ${single}("旧 名");
       COMMENT ON COLUMN ${single}."旧 名" IS '原目标备注';
-      INSERT INTO ${single}(id, "旧 名") VALUES (1, '保留数据');
+      COMMENT ON COLUMN ${single}.old_qty IS '目标数量';
+      INSERT INTO ${single}(id, "旧 名", old_qty) VALUES (1, '保留数据', NULL);
       CREATE VIEW public.rename_view AS SELECT "旧 名" AS stable_name FROM ${single};
       CREATE TABLE public.ref_original(value text REFERENCES ${single}("旧 名"));
       INSERT INTO public.ref_original VALUES ('保留数据');
@@ -65,16 +67,34 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
     const original = await column(), identities = await dependency();
     await compare();
     await pair('新 名', '旧 名');
-    await button(modal, text.preview).click();
-    await expect(modal.locator('pre')).toHaveText(`ALTER TABLE ONLY ${single} RENAME COLUMN "旧 名" TO "新 名";`);
+    await pair('qty', 'old_qty');
+    for (const category of ['default', 'nullability', 'column-comment'] as const)
+      await modal.getByRole('checkbox', { name: `${text.categories[category]} qty`, exact: true }).check();
+    const applyPaired = async () => {
+      await button(modal, text.preview).click();
+      const sql = modal.getByRole('group', { name: text.statements, exact: true }).locator('pre');
+      await expect(sql).toContainText(`ALTER TABLE ONLY ${single} RENAME COLUMN "旧 名" TO "新 名";`);
+      expect(await sql.innerText()).toContain(`ALTER TABLE ONLY ${single} ALTER COLUMN "qty" SET DEFAULT (42);`);
+      expect(await sql.innerText()).toContain(`ALTER TABLE ONLY ${single} ALTER COLUMN "qty" SET NOT NULL;`);
+      expect(await sql.innerText()).toContain(`COMMENT ON COLUMN ${single}."qty" IS E'来源数量';`);
+      await modal.getByLabel(text.confirmation, { exact: true }).fill(targetDatabase + '.' + single);
+      await button(modal, text.apply).click();
+    };
+    await applyPaired();
+    await expect(modal.getByRole('alert')).toContainText(/null values/i);
     expect(await column()).toEqual(original);
-    await modal.getByLabel(text.confirmation, { exact: true }).fill(targetDatabase + '.' + single);
-    await button(modal, text.apply).click();
-    await expect(modal.getByRole('status')).toContainText('已同步并核对 1 项');
+    expect(await dependency()).toEqual(identities);
+    expect((await right.query(`SELECT old_qty FROM ${single}`)).rows).toEqual([{ old_qty: null }]);
+    await right.query(`UPDATE ${single} SET old_qty = 19`);
+    await applyPaired();
+    await expect(modal.getByRole('status')).toContainText('已同步并核对 5 项');
     expect(await column()).toEqual({ ...original, attname: '新 名' });
     expect(await dependency()).toEqual(identities);
     expect((await right.query('SELECT stable_name FROM public.rename_view')).rows).toEqual([{ stable_name: '保留数据' }]);
-    expect((await right.query(`INSERT INTO ${single}(id) VALUES (2) RETURNING "新 名"`)).rows).toEqual([{ '新 名': '留用' }]);
+    expect((await right.query(`SELECT qty FROM ${single} WHERE id=1`)).rows).toEqual([{ qty: 19 }]);
+    expect((await right.query(`INSERT INTO ${single}(id) VALUES (2) RETURNING "新 名", qty`)).rows).toEqual([{ '新 名': '留用', qty: 42 }]);
+    expect((await right.query(`SELECT attnotnull, col_description(attrelid, attnum) AS comment FROM pg_attribute WHERE attrelid=$1::regclass AND attname='qty'`, [single])).rows)
+      .toEqual([{ attnotnull: true, comment: '来源数量' }]);
 
     await button(modal, batchText.open).click();
     const batch = page.getByRole('dialog', { name: batchText.title, exact: true });
@@ -109,6 +129,16 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
     await button(batch, batchText.run).click();
     await button(batch, batchText.stageSavedColumnPairs).click();
     await expect(batch.getByText('old_code → new_code', { exact: false }).last()).toBeVisible();
+    const parentRow = batch.getByRole('row').filter({ has: page.getByRole('cell', { name: parent, exact: true }) });
+    await button(parentRow, batchText.inspect).click();
+    await compare();
+    const defaultValue = modal.getByRole('checkbox', { name: `${text.categories.default} new_code`, exact: true });
+    await defaultValue.check();
+    await button(modal, batchText.stage).click();
+    await button(parentRow, batchText.inspect).click();
+    await compare();
+    await expect(defaultValue).toBeChecked();
+    await button(modal, batchText.stage).click();
     const childRow = batch.getByRole('row').filter({ has: page.getByRole('cell', { name: child, exact: true }) });
     await button(childRow, batchText.inspect).click();
     await compare();
@@ -120,8 +150,10 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
       await button(batch, batchText.batchPlan).click();
       const sql = await batchPreview.locator('pre').innerText();
       const rename = sql.indexOf(`ALTER TABLE ONLY ${parent} RENAME COLUMN "old_code" TO "new_code"`);
+      const setDefault = sql.indexOf(`ALTER TABLE ONLY ${parent} ALTER COLUMN "new_code" SET DEFAULT (17)`);
       expect(rename).toBeGreaterThanOrEqual(0);
-      expect(sql.indexOf('ADD CONSTRAINT "batch_parent_fk"')).toBeGreaterThan(rename);
+      expect(setDefault).toBeGreaterThan(rename);
+      expect(sql.indexOf('ADD CONSTRAINT "batch_parent_fk"')).toBeGreaterThan(setDefault);
       await batchPreview.getByLabel(batchText.batchConfirm, { exact: true }).fill(targetDatabase);
     };
     const parentUnchanged = async () => expect((await right.query(`SELECT old_code FROM ${parent}`)).rows).toEqual([{ old_code: 7 }]);
@@ -140,6 +172,7 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
     await applyBatch();
     await expect(batch.getByRole('status')).toContainText('已同步并核对');
     expect((await right.query(`SELECT new_code FROM ${parent}`)).rows).toEqual([{ new_code: 7 }]);
+    expect((await right.query(`INSERT INTO ${parent} DEFAULT VALUES RETURNING new_code`)).rows).toEqual([{ new_code: 17 }]);
     const [foreign] = (await right.query("SELECT pg_get_constraintdef(oid) AS sql FROM pg_constraint WHERE conname='batch_parent_fk'")).rows;
     expect(foreign.sql).toContain('REFERENCES rename_batch_parent(new_code)');
     await expect(right.query(`INSERT INTO ${child} VALUES (99)`)).rejects.toMatchObject({ code: '23503' });

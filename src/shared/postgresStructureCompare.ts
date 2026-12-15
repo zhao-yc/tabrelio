@@ -107,6 +107,15 @@ export interface PostgresStructureColumnDrop {
   required: string[];
   implicit: string[];
 }
+export type PostgresRenameAttribute = 'default' | 'nullability' | 'column-comment';
+export interface PostgresRenameColumnAttributes {
+  defaultExpression: string | null;
+  /** 类型、枚举和排序规则相同时，才可原样使用来源默认值。 */
+  defaultSignature?: string;
+  nullable: boolean;
+  requiresNotNull?: true;
+  comment: string | null;
+}
 export interface PostgresStructureDifference {
   id: string;
   category: PostgresStructureDifferenceCategory;
@@ -119,6 +128,34 @@ export interface PostgresStructureDifference {
   requiresTriggerParent?: true;
   partitionFields?: { id: string; category: PostgresStructureDifferenceCategory; name: string }[];
   copyPartition?: true;
+  renameAttributes?: PostgresRenameColumnAttributes;
+}
+
+/** 只有两侧确实存在于本次独有字段清单中，才派生可同批同步的属性差异。 */
+export function postgresStructureRenameDifferences(differences: readonly PostgresStructureDifference[],
+  pairs: readonly PostgresStructureColumnPair[]): (PostgresStructureDifference & { category: PostgresRenameAttribute })[] {
+  const source = new Map<string, PostgresRenameColumnAttributes>(), target = new Map<string, PostgresRenameColumnAttributes>();
+  for (const difference of differences) {
+    if (difference.category !== 'column' || !difference.renameAttributes) continue;
+    if (difference.source === undefined) target.set(difference.name, difference.renameAttributes);
+    if (difference.target === undefined) source.set(difference.name, difference.renameAttributes);
+  }
+  const rows: (PostgresStructureDifference & { category: PostgresRenameAttribute })[] = [];
+  for (const { source: name, target: oldName } of pairs) {
+    const left = source.get(name), right = target.get(oldName);
+    if (!left || !right) continue;
+    const add = (category: PostgresRenameAttribute, from: string | null, to: string | null, blocked?: string) => {
+      if (from !== to) rows.push({ id: JSON.stringify([category, name]), category, name,
+        source: from ?? undefined, target: to ?? undefined, ...(blocked ? { blocked } : {}) });
+    };
+    add('default', left.defaultExpression, right.defaultExpression,
+      !left.defaultSignature || left.defaultSignature !== right.defaultSignature ? postgresStructureCompareZh.renameDefaultBlocked : undefined);
+    const nullable = (value: boolean) => value ? '允许 NULL' : 'NOT NULL';
+    add('nullability', nullable(left.nullable), nullable(right.nullable),
+      left.nullable && right.requiresNotNull ? postgresStructureCompareZh.renameNullabilityBlocked : undefined);
+    add('column-comment', left.comment, right.comment);
+  }
+  return rows;
 }
 export interface PostgresStructureComparison {
   stamp: string;
@@ -152,7 +189,10 @@ export interface PostgresStructureBatchPreview {
 export const postgresStructureCompareZh = {
   renameColumns: '配对异名字段', renameSourceColumn: '来源独有字段', renameTargetColumn: '目标已有字段',
   addColumnPair: '添加字段配对', removeColumnPair: (name: string) => `移除字段配对 ${name}`,
-  renameDescription: '将目标字段改为来源名称，保留目标数据及字段属性。改名后重新比较，核对剩余字段差异。',
+  renameDescription: '将目标字段改为来源名称，保留目标数据。默认值、可空性和备注可一并勾选同步。',
+  renameAttributes: '改名后的字段属性',
+  renameDefaultBlocked: '列类型、排序规则或默认值依赖需单独核对。',
+  renameNullabilityBlocked: '目标主键或标识列要求保留非空属性。',
   title: 'PostgreSQL 结构比较与同步', source: '来源', target: '目标',
   direction: '同步方向为来源到目标。比较字段、约束、索引、触发器、策略和分区。',
   partitionPolicyScope: '行级策略按访问时指定的表生效。直接读写子分区时，使用该分区自己的行级安全设置。',

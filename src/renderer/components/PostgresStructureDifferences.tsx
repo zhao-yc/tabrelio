@@ -15,13 +15,15 @@ export function ColumnDropEffects({ drop }: { drop: PostgresStructureColumnDrop 
   </>;
 }
 
-export function PostgresTableStructureDifferences({ differences, selected, disabled, pick, partitionCopies, partitionPolicyScope }: {
+export function PostgresTableStructureDifferences({ differences, selected, disabled, pick, partitionCopies, partitionPolicyScope,
+  selectionLimit = postgresStructureSelectionLimit }: {
   differences: readonly PostgresStructureDifference[];
   selected: readonly string[];
   disabled: boolean;
   pick(id: string, checked: boolean): void;
   partitionCopies?: { selected: readonly string[]; pick(id: string, checked: boolean): void };
   partitionPolicyScope?: true;
+  selectionLimit?: number;
 }) {
   const [page, setPage] = useState(0);
   const pages = Math.ceil(differences.length / pageSize);
@@ -36,7 +38,7 @@ export function PostgresTableStructureDifferences({ differences, selected, disab
         const category = tableText.categories[row.category], checked = selected.includes(row.id);
         return <tr key={row.id}>
           <td>{!row.blocked && <input type="checkbox" aria-label={[category, row.name].filter(Boolean).join(' ')}
-            checked={checked} disabled={disabled || selected.length >= postgresStructureSelectionLimit && !checked}
+            checked={checked} disabled={disabled || selected.length >= selectionLimit && !checked}
             onChange={event => pick(row.id, event.target.checked)}/>}</td>
           <td>{category}</td><td>{row.name || '—'}</td>
           <td><details><summary>{row.blocked ?? (row.removal ? tableText.dropColumn :
