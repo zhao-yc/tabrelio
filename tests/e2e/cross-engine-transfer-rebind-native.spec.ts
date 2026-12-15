@@ -1,0 +1,168 @@
+import { Client } from 'pg';
+import mysql from 'mysql2/promise';
+import type { TestInfo } from '@playwright/test';
+import type { ConnectionProfile } from '../../src/shared/contracts';
+import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
+import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
+import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+test.skip(process.env.DBARK_CROSS_TRANSFER_REBIND_NATIVE !== '1', '需要两端各两套独占数据库');
+test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
+
+function fixture(info: TestInfo) {
+  const name = process.env.DBARK_TRANSFER_DATABASE ?? '', mysqlDb = name + '_target';
+  const pgAlt = name + '_alt', mysqlAlt = mysqlDb + '_alt';
+  const password = process.env.DBARK_TRANSFER_PASSWORD ?? '', dialect = process.env.DBARK_TRANSFER_TARGET_DIALECT;
+  const pgPort = Number(process.env.DBARK_TRANSFER_SOURCE_PORT), mysqlPort = Number(process.env.DBARK_TRANSFER_TARGET_PORT);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL || process.env.DBARK_USER_DATA ||
+      info.config.workers !== 1 || info.retry || !/^tabrelio_xfer_[a-f0-9]{12}$/.test(name) || !/^[a-f0-9]{64}$/.test(password) ||
+      (dialect !== 'mysql' && dialect !== 'mariadb') || pgPort === mysqlPort ||
+      [pgPort, mysqlPort].some(port => !Number.isInteger(port) || port < 1025 || port > 65535)) throw Error('需要本轮独占回环数据库');
+  const { page } = ownedDesktopResources(info);
+  const login = { host: '127.0.0.1', user: name, password };
+  const pg = (database: string) => new Client({ ...login, port: pgPort, database });
+  const network = (database: string) => mysql.createConnection({ ...login, port: mysqlPort, database, charset: 'utf8mb4_bin' });
+  const open = async (reverse = false) => {
+    const profiles: ConnectionProfile[] = [
+      { ...login, database: name, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
+      { ...login, database: mysqlDb, port: mysqlPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
+    ];
+    const [pgId, mysqlId] = await page.evaluate(async profiles => {
+      const ids: string[] = [];
+      for (const profile of profiles) ids.push((await window.dbark.invoke('connections.save', profile)).id);
+      return ids;
+    }, profiles);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: postgresMysqlTransferMenu, exact: true })).click();
+    if (reverse) await page.getByRole('dialog', { name: postgresMysqlTransferTitle, exact: true }).getByLabel(text.direction).selectOption('reverse');
+    const dialog = page.getByRole('dialog', { name: reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle, exact: true });
+    for (const [side, id, database] of reverse
+      ? [[text.mysqlSource, mysqlId, mysqlDb], [text.postgresTarget, pgId, name]]
+      : [[text.source, pgId, name], [text.target, mysqlId, mysqlDb]]) {
+      await dialog.getByLabel(side + endpoint.connection, { exact: true }).selectOption(id);
+      await dialog.getByLabel(side + endpoint.database, { exact: true }).selectOption(database);
+    }
+    return dialog;
+  };
+  return { page, name, mysqlDb, pgAlt, mysqlAlt, pg, network, open };
+}
+
+test('更换跨引擎清单的两端数据库，保留异名字段、业务键和来源筛选', async ({}, info) => {
+  test.setTimeout(120000);
+  const { name, mysqlDb, pgAlt, mysqlAlt, pg, network, open } = fixture(info);
+  const origin = pg(name), originAlt = pg(pgAlt);
+  let target: Awaited<ReturnType<typeof network>> | undefined, alternate: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await origin.connect(); await originAlt.connect();
+    target = await network(mysqlDb); alternate = await network(mysqlAlt);
+    for (const source of [origin, originAlt]) await source.query('CREATE TABLE public.route_feed (rid int PRIMARY KEY, sku int, title text, zone text)');
+    await origin.query("INSERT INTO public.route_feed VALUES (1,8,'旧来源','保留')");
+    await originAlt.query("INSERT INTO public.route_feed VALUES (2,8,'新来源','保留'),(3,9,'范围外','跳过')");
+    const table = 'CREATE TABLE route_archive (id INT PRIMARY KEY, sku INT NOT NULL, UNIQUE KEY route_sku(sku)) ENGINE=InnoDB';
+    for (const db of [target, alternate]) await db.query(table);
+    await target.query('ALTER TABLE route_archive ADD COLUMN memo VARCHAR(64)');
+    await target.query("INSERT INTO route_archive VALUES (70,8,'原库记录')");
+    await alternate.query('INSERT INTO route_archive VALUES (80,8)');
+    const dialog = await open();
+    await dialog.getByLabel(text.targetMode, { exact: true }).selectOption('merge');
+    await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption('"public"."route_feed"');
+    await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption('route_archive');
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    const mappedId = dialog.getByLabel('route_archive rid ' + text.targetField, { exact: true });
+    const mappedTitle = dialog.getByLabel('route_archive title ' + text.targetField, { exact: true });
+    const key = dialog.getByLabel('route_archive ' + text.key, { exact: true });
+    await mappedId.selectOption('id'); await mappedTitle.selectOption('memo'); await key.selectOption('route_sku');
+    const filter = dialog.getByText(text.filter, { exact: true });
+    await filter.click();
+    const form = filter.locator('..').locator('form.filter-rule-form');
+    await form.getByLabel(zh.table.text009).selectOption('zone');
+    await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+    await form.getByLabel(zh.table.text011).fill('保留');
+    await form.locator('button[type="submit"]').click();
+    const preview = dialog.getByRole('region', { name: text.previewTransfer, exact: true });
+    const previewButton = dialog.getByRole('button', { name: text.previewTransfer, exact: true });
+    const apply = dialog.getByRole('button', { name: text.applyTransfer, exact: true });
+    await previewButton.click();
+    await expect(apply).toBeEnabled();
+    const selectRoute = async () => {
+      await dialog.getByRole('button', { name: text.rebindRoute, exact: true }).click();
+      const route = dialog.getByRole('group', { name: text.rebindRoute, exact: true });
+      await route.getByLabel(text.rebindSource + endpoint.database, { exact: true }).selectOption(pgAlt);
+      await route.getByLabel(text.rebindTarget + endpoint.database, { exact: true }).selectOption(mysqlAlt);
+      return route;
+    };
+    const route = await selectRoute();
+    await route.getByRole('button', { name: text.checkRoute, exact: true }).click();
+    await expect(route.getByRole('alert')).toContainText('memo');
+    await expect(dialog.getByLabel(text.target + endpoint.database, { exact: true })).toHaveValue(mysqlDb);
+    await expect(preview).toContainText('route_sku');
+    await expect(apply).toBeDisabled();
+    await route.getByRole('button', { name: text.cancelRoute, exact: true }).click();
+    await expect(apply).toBeEnabled();
+
+    await alternate.query('ALTER TABLE route_archive ADD COLUMN memo VARCHAR(64)');
+    await (await selectRoute()).getByRole('button', { name: text.checkRoute, exact: true }).click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.routeChanged(1) })).toBeVisible();
+    await expect(dialog.getByLabel(text.source + endpoint.database, { exact: true })).toHaveValue(pgAlt);
+    await expect(dialog.getByLabel(text.target + endpoint.database, { exact: true })).toHaveValue(mysqlAlt);
+    await expect(apply).toHaveCount(0);
+    await expect(mappedId).toHaveValue('id'); await expect(mappedTitle).toHaveValue('memo'); await expect(key).toHaveValue('route_sku');
+    await previewButton.click();
+    await expect(preview).toContainText(text.sourceRows(1));
+    await expect(preview).toContainText('route_sku · 新增 0 · 更新 1');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toBeVisible();
+    expect((await alternate.query('SELECT id,sku,memo FROM route_archive ORDER BY id'))[0]).toEqual([{ id: 80, sku: 8, memo: '新来源' }]);
+    expect((await target.query('SELECT id,sku,memo FROM route_archive ORDER BY id'))[0]).toEqual([{ id: 70, sku: 8, memo: '原库记录' }]);
+    expect(pageErrors).toEqual([]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([origin.end(), originAlt.end(), target?.end(), alternate?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
+test('换 PostgreSQL 目标时识别已有序列，恢复后保留待建表配置', async ({}, info) => {
+  test.setTimeout(120000);
+  const { name, mysqlDb, pgAlt, pg, network, open } = fixture(info);
+  const target = pg(name), alternate = pg(pgAlt);
+  let source: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await target.connect(); await alternate.connect(); source = await network(mysqlDb);
+    await source.query("CREATE TABLE rt_template (id INT PRIMARY KEY, title VARCHAR(30)) ENGINE=InnoDB");
+    await source.query("INSERT INTO rt_template VALUES (121,'来源记录')");
+    await alternate.query('CREATE SEQUENCE public.rt_copy');
+    const dialog = await open(true);
+    await dialog.getByLabel(text.targetMode, { exact: true }).selectOption('create');
+    await dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption('rt_template');
+    await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+    await dialog.getByLabel(text.targetTableName, { exact: true }).fill('rt_copy');
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    const mapped = dialog.getByLabel('"public"."rt_copy" title ' + text.targetField, { exact: true });
+    await mapped.fill('caption');
+    const preview = dialog.getByRole('button', { name: text.previewTransfer, exact: true });
+    const apply = dialog.getByRole('button', { name: text.applyTransfer, exact: true });
+    await preview.click();
+    await expect(apply).toBeEnabled();
+    await dialog.getByRole('button', { name: text.rebindRoute, exact: true }).click();
+    const route = dialog.getByRole('group', { name: text.rebindRoute, exact: true });
+    await route.getByLabel(text.rebindTarget + endpoint.database, { exact: true }).selectOption(pgAlt);
+    const switchRoute = route.getByRole('button', { name: text.checkRoute, exact: true });
+    await switchRoute.click();
+    await expect(route.getByRole('alert')).toContainText(text.routeTargetOccupied('"public"."rt_copy"'));
+    await expect(dialog.getByLabel(text.postgresTarget + endpoint.database, { exact: true })).toHaveValue(name);
+    expect((await alternate.query("SELECT relkind::text AS kind FROM pg_class WHERE relname='rt_copy'")).rows).toEqual([{ kind: 'S' }]);
+    await alternate.query('DROP SEQUENCE public.rt_copy');
+    await switchRoute.click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.routeChanged(1) })).toBeVisible();
+    await expect(mapped).toHaveValue('caption'); await expect(apply).toHaveCount(0);
+    await preview.click(); await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.created(1, 1) })).toBeVisible();
+    expect((await alternate.query('SELECT * FROM public.rt_copy')).rows).toEqual([{ id: 121, caption: '来源记录' }]);
+    expect((await target.query("SELECT pg_catalog.to_regclass('public.rt_copy') AS relation")).rows).toEqual([{ relation: null }]);
+    expect(pageErrors).toEqual([]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([source?.end(), target.end(), alternate.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
