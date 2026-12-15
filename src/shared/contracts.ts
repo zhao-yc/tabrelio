@@ -91,10 +91,10 @@ export interface PostgresConnectionProfile extends Omit<NetworkConnectionProfile
 export type ConnectionProfile = NetworkConnectionProfile | PostgresConnectionProfile | SqliteConnectionProfile;
 export interface NetworkConnectionStatus { version: string; dialect: 'mysql' | 'mariadb'; connectionId?: number; }
 export type ConnectionStatus = NetworkConnectionStatus | { version: string; dialect: 'postgresql'; connectionId?: number } | { version: string; dialect: 'sqlite' };
-/** 内部配置检查仅由主进程调用，不加入渲染进程可访问的 CommandMap/参数白名单。 */
+/** 内部命令仅由主进程调用，不加入渲染进程可访问的 CommandMap/参数白名单。 */
 export type EngineCommand = Command | '__connections.prepareSave' | 'postgres.table.draft.capture' | 'postgres.table.draft.restoreVerified' |
   'postgres.table.importKeys' | 'postgres.table.sqliteTransferSnapshot' | 'mysql.table.sqliteTransferSnapshot' |
-  'schema.compareScript' | 'mysql.compareData.reviewSql' | 'postgres.compareData.reviewSql';
+  'schema.compareScript' | 'mysql.compareData.reviewSql' | 'postgres.compareData.reviewSql' | 'mysql.dataTransfer.crossCompareReport';
 export interface DatabaseObjectDetails {
   storage?: string;
   schema?: string;
@@ -204,6 +204,7 @@ export interface CommandMap {
   'gridRange.savePng': { input: import('./gridRangePng').GridRangePngInput; output: import('./binaryCellFiles').BinaryCellFileSaveOutput };
   'cellFiles.saveText': { input: import('./binaryCellFiles').TextCellFileSaveInput; output: import('./binaryCellFiles').BinaryCellFileSaveOutput };
   'dataCompare.report.save': { input: { report: import('./dataCompareReport').DataCompareReportDocument }; output: { name: string } | null };
+  'dataCompare.crossEngineReport.save': { input: import('./crossEngineCompareReport').CrossEngineCompareReportInput; output: { name: string; tableCount: number } | null };
   'structureCompare.report.save': { input: { report: import('./structureCompareReport').StructureCompareReportDocument }; output: { name: string } | null };
   'files.importPresets.list': { input: Record<string, never>; output: import('./importPresets').ImportPresetSnapshot };
   'files.importPresets.save': { input: import('./importPresets').ImportPresetSaveInput; output: import('./importPresets').ImportPresetSnapshot };

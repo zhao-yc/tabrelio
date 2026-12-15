@@ -1,7 +1,9 @@
+import { access, mkdir, readFile } from 'node:fs/promises';
 import { Client } from 'pg';
 import mysql from 'mysql2/promise';
-import type { TestInfo } from '@playwright/test';
+import type { Locator, TestInfo } from '@playwright/test';
 import type { ConnectionProfile } from '../../src/shared/contracts';
+import { crossEngineCompareReportFormat, crossEngineCompareReportZh as reportText, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
@@ -49,6 +51,36 @@ function fixture(info: TestInfo) {
     return dialog;
   };
   return { page, name, mysqlDb, pgAlt, mysqlAlt, pg, network, open };
+}
+
+/** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */
+async function saveCrossEngineReport(dialog: Locator, action: Locator, info: TestInfo, name: string, cancelFirst = false) {
+  const filePath = info.outputPath(name + '.json');
+  await mkdir(info.outputDir, { recursive: true });
+  await ownedDesktopResources(info).application.evaluate(({ dialog, BrowserWindow }, input) => {
+    const original = dialog.showSaveDialog;
+    let cancel = input.cancelFirst;
+    dialog.showSaveDialog = (async (...args: unknown[]) => {
+      const options = args.at(-1) as Electron.SaveDialogOptions;
+      if (!(args[0] instanceof BrowserWindow) || options.title !== input.title || options.defaultPath !== input.defaultName ||
+          !options.filters?.some(filter => filter.extensions.includes('json'))) throw Error('非本例跨库报告保存对话框');
+      if (cancel) { cancel = false; return { canceled: true, filePath: '' }; }
+      dialog.showSaveDialog = original;
+      return { canceled: false, filePath: input.filePath };
+    }) as typeof original;
+  }, { filePath, title: reportText.save, defaultName: reportText.defaultName, cancelFirst });
+  if (cancelFirst) {
+    await action.click();
+    await expect(action).toBeEnabled();
+    await expect(access(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
+  }
+  await action.click();
+  await expect(action).toBeEnabled();
+  await expect(dialog.getByText(reportText.saved(1), { exact: true })).toBeVisible();
+  const report: CrossEngineCompareReport = JSON.parse(await readFile(filePath, 'utf8'));
+  expect(report.format).toBe(crossEngineCompareReportFormat);
+  expect(report.tables).toHaveLength(1);
+  return report;
 }
 
 for (const reverse of [false, true]) {
@@ -115,6 +147,17 @@ for (const reverse of [false, true]) {
       await expect(result.getByText(text.selectedCompareKey(reverse ? ['customer', 'mid'] : ['account', 'pid']), { exact: true })).toBeVisible();
       await expect(review).toBeDisabled();
       await expect(preview).toHaveCount(0);
+      const switched = await saveCrossEngineReport(dialog, result.getByRole('button', { name: reportText.save, exact: true }), info, '换向报告', true);
+      expect(switched).toMatchObject({ source: { database: reverse ? name : mysqlDb }, target: { database: reverse ? mysqlDb : name } });
+      expect(switched.tables[0]).toMatchObject({
+        filter: { rules: [{ column: reverse ? 'pg_scope' : 'my_scope', value: reverse ? 'PG范围' : 'MY范围' }] },
+        targetFilter: { rules: [{ column: reverse ? 'my_scope' : 'pg_scope', value: reverse ? 'MY范围' : 'PG范围' }] },
+        keyColumns: reverse ? [{ source: 'account', target: 'customer' }, { source: 'pid', target: 'mid' }] :
+          [{ source: 'customer', target: 'account' }, { source: 'mid', target: 'pid' }],
+      });
+      const changed = switched.tables[0].differences.find(row => row.side === 'changed');
+      expect(changed).toMatchObject({ source: ['A', '9007199254740993', fresh], target: ['A', '9007199254740993', reverse ? 'MySQL原值' : 'PG原值'],
+        changedFields: [2] });
       await result.getByRole('button', { name: text.openDifferences, exact: true }).click();
       await visibleValues.getByRole('button').click();
       await expect(details.getByLabel(`${reverse ? 'note' : 'memo'} ${text.sourceValue}`, { exact: true })).toHaveText(fresh);
@@ -212,6 +255,8 @@ for (const reverse of [false, true]) {
       await expect(comparison.getByRole('status')).toHaveText(text.comparisonEqual);
       await expect(counts).toHaveText(['4', '0', '0']);
       await expect(details).toHaveCount(0);
+      const equalReport = await saveCrossEngineReport(dialog, comparison.getByRole('button', { name: reportText.save, exact: true }), info, '一致报告');
+      expect(equalReport.tables[0]).toMatchObject({ equal: 4, sourceOnly: 0, targetOnly: 0, keyColumns: [], differences: [] });
 
       const longValue = '汉😀'.repeat(75);
       await postgres.query(`INSERT INTO ${qualified} SELECT id, id, NULL, $1, '核对' FROM generate_series(10, 30) id`, [longValue]);
@@ -225,6 +270,13 @@ for (const reverse of [false, true]) {
       await expect(differences.getByText(/…/)).toBeVisible();
       await details.getByRole('button', { name: text.openRecord(21), exact: true }).click();
       await expect(record).toContainText(longValue);
+      const snapshotReport = await saveCrossEngineReport(dialog, details.getByRole('button', { name: reportText.saveTable, exact: true }), info, '整表报告');
+      expect(snapshotReport.tables[0].differences).toHaveLength(21);
+      for (const difference of snapshotReport.tables[0].differences) {
+        expect(difference.side).toBe(pgSide);
+        expect('source' in difference ? difference.source : difference.target).toContain(longValue);
+      }
+      expect(snapshotReport.tables[0].targetFilter).toMatchObject({ rules: [{ column: 'scope', value: '核对' }] });
       await dialog.getByLabel(`${target} scope ${text.targetField}`, { exact: true }).selectOption('scope');
       await expect(comparison).toHaveCount(0);
       await expect(details).toHaveCount(0);

@@ -52,6 +52,7 @@ import { MysqlDataTransferTasks, type MysqlTransferTargetPort } from './mysqlDat
 import { PostgresMysqlTransferTasks } from './postgresMysqlTransferTasks';
 import { compareCrossEngineTransfer } from './crossEngineTransferCompare';
 import { CrossEngineCompareSnapshots } from './crossEngineCompareSnapshots';
+import { crossEngineCompareReportInputSchema } from '../shared/crossEngineCompareReport';
 import { crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineSyncPreviewSchema,
   crossEngineTransferCompareSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
@@ -660,11 +661,18 @@ export class Engine {
           postgres?.dialect !== 'postgresql' || postgres.id !== pgEndpoint.connectionId) throw Error('缺少可信的跨库数据核对连接');
         this.copySourceProfile({ connectionId: endpoint.connectionId, profile: mysql });
         const label = '跨库数据核对';
+        const pgReport = { connection: postgres.name, dialect: postgres.dialect };
+        const myReport = { connection: mysql.name, dialect: mysql.dialect };
+        const reportRoute = reverse ? { source: myReport, target: pgReport } : { source: pgReport, target: myReport };
         return this.crossEngineCompareSnapshots.capture(owner, connectionRevision, () =>
           this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId, () =>
           this.withIndependentTask(endpoint.connectionId, request.taskId, (managed, control) =>
             compareCrossEngineTransfer({ managed, ...control, stopRead: () => this.stopIndependentRead(request.taskId, label, null) }, request, postgres),
-          undefined, label, 'no-default-database'))));
+          undefined, label, 'no-default-database'))), reportRoute);
+      }
+      case 'mysql.dataTransfer.crossCompareReport': {
+        const { owner, connectionRevision, ...request } = input;
+        return this.crossEngineCompareSnapshots.report(crossEngineCompareReportInputSchema.parse(request), owner, connectionRevision);
       }
       case 'mysql.dataTransfer.crossComparePage':
       case 'mysql.dataTransfer.crossCompareRecord':

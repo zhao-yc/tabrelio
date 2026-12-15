@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { countComparedRow, CrossEngineCompareSnapshots, packCompareRow, type CompletedCrossEngineCompare, type PackedCompareRow } from '../../src/engine/crossEngineCompareSnapshots';
 import { verifyFilteredCrossSyncResult, type CrossSyncTable } from '../../src/engine/crossEngineCompareSync';
 import { addTransferRowDigest } from '../../src/engine/transferRowDigest';
+import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
 import { canReverseCrossEngineCompareBatch, crossEngineComparePageSize, crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema,
   reverseCrossEngineCompareRequest } from '../../src/shared/postgresMysqlTransfer';
+import { validateCommand } from '../../src/shared/validation';
 
 const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex');
 const first = { tableIndex: 0, side: 'source' as const, page: 0 };
@@ -63,6 +65,59 @@ describe('跨库反向核对请求', () => {
 });
 
 describe('跨库数据核对快照', () => {
+  it('从原快照导出跨表完整差异，按 UTF-8 拒绝超限文件并保护快照身份', async () => {
+    const fields = [{ source: 'id', target: 'serial' }, { source: 'note', target: 'memo' }, { source: 'data', target: 'payload' }];
+    const pairs = [
+      { source: '"public"."订单"', target: 'invoices', fields, compareKey: ['serial'],
+        filter: { mode: 'all', rules: [{ column: 'scope', operator: '=', value: '甲' }] },
+        targetFilter: { mode: 'all', rules: [{ column: 'segment', operator: '=', value: '乙' }] } },
+      { source: '"public"."其它"', target: 'other', fields },
+    ];
+    const input = crossEngineTransferCompareSchema.parse({
+      source: { connectionId: 'pg-private-id', database: 'master' }, target: { connectionId: 'mysql-private-id', database: 'copy' },
+      taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd', tables: pairs,
+    });
+    const data: CompletedCrossEngineCompare = {
+      tables: [{ ...pairs[0], equal: 0, sourceOnly: 2, targetOnly: 1, changed: 1 }, { ...pairs[1], equal: 7, sourceOnly: 0, targetOnly: 0 }],
+      details: [{
+        source: { rows: [{ ...packCompareRow([hex('9007199254740993'), hex(large), '']), copies: 2 }], formats: ['text', 'text', 'mysql-binary'] },
+        target: { rows: [packCompareRow([hex('3'), null, 'ff'])], formats: ['text', 'text', 'mysql-binary'] },
+        changed: [{ source: packCompareRow([hex('2'), hex('行\n"甲"'), '00ff']), target: packCompareRow([hex('2'), '', '00ff']), fieldIndexes: Uint8Array.of(1) }],
+      }, { source: { rows: [], formats: [] }, target: { rows: [], formats: [] } }],
+      sync: { input, targetKey: 'private-hmac-key' },
+    };
+    const store = new CrossEngineCompareSnapshots();
+    const route = { source: { connection: '来源', dialect: 'postgresql' }, target: { connection: '目标', dialect: 'mysql' } } as const;
+    const { snapshotId } = await store.capture('窗口一', 4, async () => data, route);
+    const request = { snapshotId: snapshotId! };
+    const output = store.report(request, '窗口一', 4);
+    const report: CrossEngineCompareReport = JSON.parse(output.json);
+    expect(report.format).toBe(crossEngineCompareReportFormat);
+    expect(report.source).toEqual({ ...route.source, database: 'master' });
+    expect(report.target).toEqual({ ...route.target, database: 'copy' });
+    expect(report.tables[0]).toMatchObject({ keyColumns: [fields[0]], filter: input.tables[0].filter, targetFilter: input.tables[0].targetFilter, differences: [
+      { side: 'source', source: ['9007199254740993', large, '0x'], copies: 2 },
+      { side: 'target', target: ['3', null, '0xff'], copies: 1 },
+      { side: 'changed', source: ['2', '行\n"甲"', '0x00ff'], target: ['2', '', '0x00ff'], changedFields: [1], copies: 1 },
+    ] });
+    expect(report.tables[0].differences[0]).not.toHaveProperty('target');
+    const single = store.report({ ...request, tableIndex: 1 }, '窗口一', 4);
+    expect(single.tableCount).toBe(1);
+    expect(JSON.parse(single.json).tables).toEqual([report.tables[1]]);
+    expect(report.tables[1]).toMatchObject({ equal: 7, keyColumns: [], differences: [] });
+    expect(output.json).not.toMatch(/private-|taskId|snapshotId/);
+    const bytes = Buffer.byteLength(output.json);
+    expect(store.report(request, '窗口一', 4, bytes)).toEqual(output);
+    expect(() => store.report(request, '窗口一', 4, bytes - 1)).toThrow(crossEngineCompareReportZh.budget);
+    expect(() => store.report({ ...request, tableIndex: 2 }, '窗口一', 4)).toThrow('核对表配对已变化');
+    expect(() => store.report(request, '窗口二', 4)).toThrow('快照已失效');
+    expect(validateCommand('dataCompare.crossEngineReport.save', { ...request, tableIndex: 1 })).toEqual({ ...request, tableIndex: 1 });
+    expect(() => validateCommand('dataCompare.crossEngineReport.save', { ...request, owner: '窗口一', path: '差异.json' })).toThrow();
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareReport', request)).toThrow();
+    expect(() => store.report(request, '窗口一', 5)).toThrow('快照已失效');
+    store.clear();
+  });
+
   it('筛选范围回读校验原值，即使越界后行数和字节数恰好一样也会拒绝', async () => {
     const key = Buffer.alloc(32, 7);
     const old = ['31', 'AA'], removed = ['32', null], kept = ['33', 'CC'];

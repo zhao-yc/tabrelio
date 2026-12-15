@@ -125,6 +125,7 @@ import { uiMenuStateSchema, objectCategories, assertObjectBrowserTabs } from './
 import { tableFilteredDeletePreviewInputSchema, tableFilteredDeleteApplyInputSchema, tableFilteredDeleteReleaseInputSchema } from './tableFilteredDelete';
 import { binaryCellFileOpenSchema, binaryCellFileSaveSchema, textCellFileSaveSchema } from './binaryCellFiles';
 import { dataCompareReportDocumentSchema } from './dataCompareReport';
+import { crossEngineCompareReportInputSchema } from './crossEngineCompareReport';
 import { structureCompareReportDocumentSchema } from './structureCompareReport';
 import { relationshipDiagramPngSchema } from './relationshipDiagramPng';
 import { gridRangePngSchema } from './gridRangePng';
@@ -954,6 +955,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'gridRange.choosePng': empty,
   'cellFiles.saveText': textCellFileSaveSchema,
   'dataCompare.report.save': z.object({ report: dataCompareReportDocumentSchema }).strict(),
+  'dataCompare.crossEngineReport.save': crossEngineCompareReportInputSchema,
   'structureCompare.report.save': z.object({ report: structureCompareReportDocumentSchema }).strict(),
   'schema.databaseDrop.get': z.object({ connectionId: id, database: databaseDropName, taskId: id }).strict(),
   'schema.databaseDrop.preview': z.object({ snapshotId: id, taskId: id }).strict(),

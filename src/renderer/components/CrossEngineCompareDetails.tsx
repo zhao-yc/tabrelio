@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { crossEngineCompareReportZh as reportText } from '../../shared/crossEngineCompareReport';
 import { crossEngineComparePageSize, crossEngineSyncLimit, crossEngineSyncRowId, type CrossEngineComparePage, type CrossEngineComparePageInput,
   type CrossEngineCompareRecord, type CrossEngineSyncRow, type CrossEngineTransferCompareTable } from '../../shared/postgresMysqlTransfer';
 import { errorMessage, invoke } from '../lib';
@@ -11,8 +12,8 @@ function CompareValue({ value, shortened = false }: { value: string | null; shor
   return <code>{value}{shortened && '…'}</code>;
 }
 
-export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, selected, onSelect, onClose }: {
-  snapshotId: string; tableIndex: number; table: CrossEngineTransferCompareTable; locked: boolean; onClose(): void;
+export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, selected, onSelect, onExport, onClose }: {
+  snapshotId: string; tableIndex: number; table: CrossEngineTransferCompareTable; locked: boolean; onExport(): void; onClose(): void;
   selected: ReadonlyMap<string, CrossEngineSyncRow>; onSelect(row: CrossEngineSyncRow, value: boolean): void;
 }) {
   const [side, setSide] = useState<CrossEngineComparePageInput['side']>(table.changed ? 'changed' : table.sourceOnly ? 'source' : 'target');
@@ -54,6 +55,7 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
           {table.compareKey && <option value="changed">{text.changedRows}（{table.changed ?? 0}）</option>}
         </select>
       </Field>
+      <button type="button" disabled={locked} onClick={onExport}>{reportText.saveTable}</button>
       <button type="button" disabled={locked} onClick={onClose}>{text.closeDifferences}</button>
     </div>
     <ErrorBox message={error}/>

@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossEngineCompareReport, type CrossEngineCompareReportConnection,
+  type CrossEngineCompareReportInput } from '../shared/crossEngineCompareReport';
+import { dataCompareReportBytes } from '../shared/dataCompareReport';
 import { crossEngineComparePageSize, type CrossEngineComparePage, type CrossEngineComparePageInput,
   type CrossEngineCompareRecord, type CrossEngineCompareRecordInput, type CrossEngineTransferCompareResult,
   type CrossEngineSyncPreviewInput, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareTable } from '../shared/postgresMysqlTransfer';
@@ -79,9 +82,11 @@ function displayRow(row: PackedCompareRow, formats: CompareValueFormat[], rowInd
   return { rowIndex, copies: row.copies, values, shortened };
 }
 
-interface Snapshot extends Pick<CompletedCrossEngineCompare, 'details' | 'sync'> {
+type CompareReportRoute = { source: CrossEngineCompareReportConnection; target: CrossEngineCompareReportConnection };
+interface Snapshot extends CompletedCrossEngineCompare {
   owner: string;
   revision: number;
+  reportRoute?: CompareReportRoute;
   timer: NodeJS.Timeout;
 }
 
@@ -90,7 +95,8 @@ export class CrossEngineCompareSnapshots {
   private readonly snapshots = new Map<string, Snapshot>();
   private running = false;
 
-  async capture(owner: string, revision: number, read: () => Promise<CompletedCrossEngineCompare>): Promise<CrossEngineTransferCompareResult> {
+  async capture(owner: string, revision: number, read: () => Promise<CompletedCrossEngineCompare>,
+    reportRoute?: CompareReportRoute): Promise<CrossEngineTransferCompareResult> {
     if (this.running) throw Error('已有跨库数据核对任务正在运行');
     this.running = true;
     try {
@@ -98,9 +104,8 @@ export class CrossEngineCompareSnapshots {
       // 给本次两端读流预留内存。命中空闲上限时释放最早的其他快照。
       if (this.snapshots.size >= snapshotLimit) this.remove(this.snapshots.keys().next().value!);
       const { tables, details, sync } = await read();
-      if (tables.every(table => !table.sourceOnly && !table.targetOnly && !table.changed)) return { tables };
       const id = randomUUID(), timer = setTimeout(() => this.remove(id), idleTime).unref();
-      this.snapshots.set(id, { owner, revision, details, sync, timer });
+      this.snapshots.set(id, { owner, revision, tables, details, sync, reportRoute, timer });
       return { snapshotId: id, tables };
     } finally { this.running = false; }
   }
@@ -126,6 +131,52 @@ export class CrossEngineCompareSnapshots {
     }
     const { rowIndex, copies, values } = displayRow(row, formats, input.rowIndex, false);
     return { rowIndex, copies, values };
+  }
+
+  /** 直接从原快照逐行编码完整值，达到字节上限即拒绝整份报告。 */
+  report({ snapshotId, tableIndex }: CrossEngineCompareReportInput, owner: string, revision: number, maxBytes = dataCompareReportBytes) {
+    const { tables, details, sync, reportRoute } = this.get(snapshotId, owner, revision);
+    if (!sync || !reportRoute) throw Error(expired);
+    if (tableIndex !== undefined && !tables[tableIndex]) throw Error('核对表配对已变化，请重新核对');
+    const indexes = tableIndex === undefined ? tables.map((_, index) => index) : [tableIndex];
+    const chunks: string[] = [];
+    let bytes = 0;
+    function append(chunk: string) {
+      bytes += Buffer.byteLength(chunk, 'utf8');
+      if (bytes > maxBytes) throw Error(crossEngineCompareReportZh.budget);
+      chunks.push(chunk);
+    }
+    const header: Omit<CrossEngineCompareReport, 'tables'> = {
+      format: crossEngineCompareReportFormat, version: 1, snapshot: 'separate',
+      source: { ...reportRoute.source, database: sync.input.source.database },
+      target: { ...reportRoute.target, database: sync.input.target.database },
+    };
+    append(JSON.stringify(header).slice(0, -1) + ',"tables":[');
+    for (const [position, index] of indexes.entries()) {
+      const { source, target, fields, equal, sourceOnly, targetOnly, changed, compareKey } = tables[index];
+      const { filter, targetFilter } = sync.input.tables[index];
+      const snapshot = details[index];
+      const metadata: Omit<CrossEngineCompareReport['tables'][number], 'differences'> = {
+        source, target, fields, equal, sourceOnly, targetOnly, changed, filter, targetFilter,
+        keyColumns: (compareKey ?? []).map(key => fields.find(field => field.target === key)!),
+      };
+      append((position ? ',' : '') + JSON.stringify(metadata).slice(0, -1) + ',"differences":[');
+      let separator = '';
+      const write = (row: CrossEngineCompareReport['tables'][number]['differences'][number]) => {
+        append(separator + JSON.stringify(row));
+        separator = ',';
+      };
+      for (const row of snapshot.source.rows) write({ side: 'source', copies: row.copies, source: displayRow(row, snapshot.source.formats, 0, false).values });
+      for (const row of snapshot.target.rows) write({ side: 'target', copies: row.copies, target: displayRow(row, snapshot.target.formats, 0, false).values });
+      for (const row of snapshot.changed ?? []) write({
+        side: 'changed', copies: row.source.copies, changedFields: [...row.fieldIndexes],
+        source: displayRow(row.source, snapshot.source.formats, 0, false).values,
+        target: displayRow(row.target, snapshot.target.formats, 0, false).values,
+      });
+      append(']}');
+    }
+    append(']}\n');
+    return { json: chunks.join(''), tableCount: indexes.length };
   }
 
   /** 将行位置解析为引擎保存的原值，不从界面接收字段、匹配键或写入内容。 */
