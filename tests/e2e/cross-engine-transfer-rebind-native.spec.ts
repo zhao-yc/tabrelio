@@ -214,6 +214,87 @@ for (const reverse of [false, true]) {
   });
 }
 
+for (const reverse of [false, true]) {
+  test(`从核对快照勾选差异并同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，拒绝过期目标`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'sync_reverse' : 'sync_forward', qualified = `"public"."${table}"`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified} (account text, id bigint, amount numeric(24,3), payload bytea,
+        note text, local_note text NOT NULL DEFAULT '新记录默认值', PRIMARY KEY (account,id))`);
+      await mysql.query(`CREATE TABLE ${table} (account VARCHAR(24), id BIGINT, amount DECIMAL(24,3), payload VARBINARY(24),
+        note VARCHAR(64), local_note VARCHAR(64) NOT NULL DEFAULT '新记录默认值', PRIMARY KEY (account,id)) ENGINE=InnoDB`);
+      const setup = async (source: boolean) => {
+        const pgSide = source !== reverse, dst = pgSide ? qualified : table;
+        const bin = (hex: string) => pgSide ? `decode('${hex}','hex')` : `X'${hex}'`;
+        const values = source ? `('A',9007199254740993,9007199254740993.125,${bin('00FF')},NULL,'来源私有'),
+          ('B',9007199254740993,2.125,${bin('A0')},'新增','来源私有'),
+          ('C',9007199254740993,3.125,NULL,'未选择','来源私有')` :
+          `('A',9007199254740993,1,${bin('01')},'目标旧值','目标私有'),('D',9,4,NULL,'仅目标有','目标私有')`;
+        const sql = `INSERT INTO ${dst} VALUES ${values}`;
+        if (pgSide) await postgres.query(sql); else await mysql!.query(sql);
+      };
+      await setup(true); await setup(false);
+      const setSource = (value: string) => reverse ? mysql!.query(`UPDATE ${table} SET note = ? WHERE account = 'A'`, [value]) :
+        postgres.query(`UPDATE ${qualified} SET note = $1 WHERE account = 'A'`, [value]);
+      const setTarget = (value: string) => reverse ? postgres.query(`UPDATE ${qualified} SET note = $1 WHERE account = 'A'`, [value]) :
+        mysql!.query(`UPDATE ${table} SET note = ? WHERE account = 'A'`, [value]);
+      const columnList = reverse ? "account, id::text AS id, amount::text AS amount, encode(payload,'hex') AS payload, note, local_note" :
+        'account, CAST(id AS CHAR) AS id, CAST(amount AS CHAR) AS amount, LOWER(HEX(payload)) AS payload, note, local_note';
+      const readTarget = async () => reverse ? (await postgres.query(`SELECT ${columnList} FROM ${qualified} ORDER BY account`)).rows :
+        (await mysql!.query(`SELECT ${columnList} FROM ${table} ORDER BY account`))[0];
+      const dialog = await open(reverse), target = reverse ? qualified : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : qualified);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${target} local_note ${text.targetField}`, { exact: true }).selectOption('');
+      await dialog.getByText(text.compareKey, { exact: true }).click();
+      await dialog.getByRole('checkbox', { name: 'id → id', exact: true }).check();
+      await dialog.getByRole('checkbox', { name: 'account → account', exact: true }).check();
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const compare = dialog.getByRole('button', { name: text.compareTarget, exact: true });
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      const rows = details.getByRole('table', { name: text.differenceRows, exact: true }).locator('tbody tr');
+      const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+      const select = async () => {
+        await compare.click();
+        await comparison.getByRole('button', { name: text.openDifferences, exact: true }).click();
+        await expect(details.getByLabel(text.differenceSide)).toHaveValue('changed');
+        await rows.getByRole('checkbox').check();
+        await details.getByLabel(text.differenceSide).selectOption('target');
+        await expect(rows).toHaveCount(1);
+        await expect(rows.getByRole('checkbox')).toHaveCount(0);
+        await details.getByLabel(text.differenceSide).selectOption('source');
+        await rows.filter({ has: page.getByRole('cell', { name: 'B', exact: true }) }).getByRole('checkbox').check();
+        await expect(comparison.getByText(text.compareSyncSelected(2, 100), { exact: true })).toBeVisible();
+        await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+        await expect(preview).toContainText(text.keyCounts({ inserted: 1, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }), { timeout: 12000 });
+      };
+      const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+      await select();
+      await setTarget('并发更改');
+      const concurrent = await readTarget();
+      await apply.click();
+      await expect(dialog.getByRole('alert')).toContainText('目标表或核对范围内的原值已变化');
+      expect(await readTarget()).toEqual(concurrent);
+      await select();
+      await setSource('核对后来源已变');
+      await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.written(2));
+      expect(await readTarget()).toEqual([
+        { account: 'A', id: '9007199254740993', amount: '9007199254740993.125', payload: '00ff', note: null, local_note: '目标私有' },
+        { account: 'B', id: '9007199254740993', amount: '2.125', payload: 'a0', note: '新增', local_note: '新记录默认值' },
+        { account: 'D', id: '9', amount: '4.000', payload: null, note: '仅目标有', local_note: '目标私有' },
+      ]);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 test('更换跨引擎清单的两端数据库，保留异名字段、业务键和来源筛选', async ({}, info) => {
   test.setTimeout(120000);
   const { name, mysqlDb, pgAlt, mysqlAlt, pg, network, open } = fixture(info);

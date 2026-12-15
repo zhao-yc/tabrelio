@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { crossEngineComparePageSize, type CrossEngineComparePage, type CrossEngineComparePageInput, type CrossEngineCompareRecord,
-  type CrossEngineTransferCompareTable } from '../../shared/postgresMysqlTransfer';
+import { crossEngineComparePageSize, crossEngineSyncLimit, crossEngineSyncRowId, type CrossEngineComparePage, type CrossEngineComparePageInput,
+  type CrossEngineCompareRecord, type CrossEngineSyncRow, type CrossEngineTransferCompareTable } from '../../shared/postgresMysqlTransfer';
 import { errorMessage, invoke } from '../lib';
 import { postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
 import { ErrorBox, Field } from './ui';
@@ -11,8 +11,9 @@ function CompareValue({ value, shortened = false }: { value: string | null; shor
   return <code>{value}{shortened && '…'}</code>;
 }
 
-export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, onClose }: {
+export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, selected, onSelect, onClose }: {
   snapshotId: string; tableIndex: number; table: CrossEngineTransferCompareTable; locked: boolean; onClose(): void;
+  selected: ReadonlyMap<string, CrossEngineSyncRow>; onSelect(row: CrossEngineSyncRow, value: boolean): void;
 }) {
   const [side, setSide] = useState<CrossEngineComparePageInput['side']>(table.changed ? 'changed' : table.sourceOnly ? 'source' : 'target');
   const [pageNumber, setPageNumber] = useState(0);
@@ -38,6 +39,7 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
   function choosePage(index: number) { chooseRecord(); setPage(undefined); setPageNumber(index); }
 
   const pageCount = Math.max(1, Math.ceil((page?.groups ?? 0) / crossEngineComparePageSize));
+  const selectable = table.canSync && side !== 'target';
   return <section className="cross-compare-details" aria-label={text.differenceDetails}>
     <div className="schema-compare-pair-actions">
       <Field label={text.differenceSide}>
@@ -58,16 +60,24 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
     {page && (!page.records.length ? <p>{text.noDifferencesOnSide}</p> : <>
       <div className="schema-compare-results cross-compare-grid">
         <table aria-label={text.differenceRows}><thead><tr><th>{text.rowNumber}</th><th>{text.occurrences}</th>
+          {selectable && <th>{text.compareSyncSelection}</th>}
           {table.fields.map(field => <th key={field.target}>{field.source} → {field.target}</th>)}<th>{text.fieldValues}</th>
-        </tr></thead><tbody>{page.records.map(row => <tr key={row.rowIndex} data-selected={rowIndex === row.rowIndex}>
-          <th scope="row">{row.rowIndex + 1}</th><td>{row.copies}</td>
-          {row.values.map((value, index) => <td key={table.fields[index].target} data-changed={row.fieldIndexes?.includes(index)}>
-            <CompareValue value={value} shortened={row.shortened.includes(index)}/>
-          </td>)}
-          <td><button type="button" disabled={locked} aria-expanded={rowIndex === row.rowIndex}
-            aria-label={text.openRecord(row.rowIndex + 1)} onClick={() => chooseRecord(rowIndex === row.rowIndex ? undefined : row.rowIndex)}>
-            {text.fieldValues}</button></td>
-        </tr>)}</tbody></table>
+        </tr></thead><tbody>{page.records.map(row => {
+          const choice = selectable ? { tableIndex, side, rowIndex: row.rowIndex } : undefined;
+          const checked = !!choice && selected.has(crossEngineSyncRowId(choice));
+          return <tr key={row.rowIndex} data-selected={rowIndex === row.rowIndex}>
+            <th scope="row">{row.rowIndex + 1}</th><td>{row.copies}</td>
+            {choice && <td><input type="checkbox" aria-label={text.compareSyncRow(row.rowIndex + 1)} checked={checked}
+              disabled={locked || !checked && selected.size >= crossEngineSyncLimit}
+              onChange={event => onSelect(choice, event.target.checked)}/></td>}
+            {row.values.map((value, index) => <td key={table.fields[index].target} data-changed={row.fieldIndexes?.includes(index)}>
+              <CompareValue value={value} shortened={row.shortened.includes(index)}/>
+            </td>)}
+            <td><button type="button" disabled={locked} aria-expanded={rowIndex === row.rowIndex}
+              aria-label={text.openRecord(row.rowIndex + 1)} onClick={() => chooseRecord(rowIndex === row.rowIndex ? undefined : row.rowIndex)}>
+              {text.fieldValues}</button></td>
+          </tr>;
+        })}</tbody></table>
       </div>
       <div className="schema-compare-pair-actions">
         <button type="button" disabled={locked || pageNumber === 0} onClick={() => choosePage(pageNumber - 1)}>{text.previousDifferences}</button>

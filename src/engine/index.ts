@@ -52,7 +52,8 @@ import { MysqlDataTransferTasks, type MysqlTransferTargetPort } from './mysqlDat
 import { PostgresMysqlTransferTasks } from './postgresMysqlTransferTasks';
 import { compareCrossEngineTransfer } from './crossEngineTransferCompare';
 import { CrossEngineCompareSnapshots } from './crossEngineCompareSnapshots';
-import { crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineTransferCompareSchema } from '../shared/postgresMysqlTransfer';
+import { crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineSyncPreviewSchema,
+  crossEngineTransferCompareSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
 import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
@@ -677,7 +678,10 @@ export class Engine {
       }
       case 'mysql.dataTransfer.crossPreview':
       case 'mysql.dataTransfer.crossApply': {
-        const { sourceProfile, targetProfile, connectionRevision, owner, ...request } = input;
+        const { sourceProfile, targetProfile, connectionRevision, owner, ...raw } = input;
+        const selected = command === 'mysql.dataTransfer.crossPreview' && raw.selection ?
+          this.crossEngineCompareSnapshots.syncSelection(crossEngineSyncPreviewSchema.parse(raw), owner, connectionRevision) : undefined;
+        const request = selected?.input ?? raw;
         if (request.direction === 'mysql-to-postgres') {
           if ((sourceProfile?.dialect !== 'mysql' && sourceProfile?.dialect !== 'mariadb') || sourceProfile.id !== request.source.connectionId ||
             targetProfile?.dialect !== 'postgresql' || targetProfile.id !== request.target.connectionId)
@@ -685,7 +689,7 @@ export class Engine {
           this.copySourceProfile({ connectionId: request.source.connectionId, profile: sourceProfile });
           return this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId,
             async () => command === 'mysql.dataTransfer.crossPreview'
-              ? this.mysqlPostgresTransfers.preview(request, targetProfile, connectionRevision, owner)
+              ? this.mysqlPostgresTransfers.preview(request, targetProfile, connectionRevision, owner, selected?.selection)
               : this.mysqlPostgresTransfers.apply(request, targetProfile, connectionRevision, owner)));
         }
         if (sourceProfile?.dialect !== 'postgresql' || sourceProfile.id !== request.source.connectionId ||
@@ -694,7 +698,7 @@ export class Engine {
         this.copySourceProfile({ connectionId: request.target.connectionId, profile: targetProfile });
         return this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId,
           async () => command === 'mysql.dataTransfer.crossPreview'
-            ? this.postgresMysqlTransfers.preview(request, sourceProfile, connectionRevision, owner)
+            ? this.postgresMysqlTransfers.preview(request, sourceProfile, connectionRevision, owner, selected?.selection)
             : this.postgresMysqlTransfers.apply(request, sourceProfile, connectionRevision, owner)));
       }
       case 'mysql.dataTransfer.crossRelease':

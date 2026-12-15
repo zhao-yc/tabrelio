@@ -5,6 +5,8 @@ import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } fro
 import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema,
   sqliteMysqlTransferApplySchema, sqliteMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferApplyInput, type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
+import { assertCrossSyncCounts, assertCrossSyncTarget, mysqlCompareTableStamp, stageCrossSyncRows,
+  type CrossSyncSelection } from './crossEngineCompareSync';
 import { orderTransferTables, readTransferRows, transferRowsWhere, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
   type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
@@ -27,10 +29,12 @@ interface Plan {
   input: PostgresMysqlTransferPreviewInput; evidence: Evidence[]; targetStamps: string[];
   matches: (ReturnType<typeof transferMergeFacts> | undefined)[];
   replacements: (TransferRows | undefined)[];
+  sync?: CrossSyncSelection;
   key: Buffer; expires: number; revision: number; owner: string; sqlite: boolean;
 }
 interface TargetEntry {
   table: TransferTable; write: TransferRowTable; stamp: string; defaults: string[];
+  id: string;
   keyed?: { columns: MergeColumns; name: string; required?: string };
   replacement?: { where?: string };
 }
@@ -54,11 +58,11 @@ async function beginTarget(context: TransferContext, writable: boolean, keyed: b
   await structureTaskQuery(context, 'START TRANSACTION ' + (writable || keyed ? 'READ WRITE' : 'READ ONLY'));
 }
 
-async function readTargets(context: TransferContext, input: PostgresMysqlTransferPreviewInput) {
+async function readTargets(context: TransferContext, input: PostgresMysqlTransferPreviewInput, sync?: CrossSyncSelection) {
   const grants = await readTransferTargetGrants(context, '传输');
   const output: TargetEntry[] = [];
   let definitionBytes = 0;
-  for (const { source, target, fields, mode, key, replacement } of input.tables) {
+  for (const [slot, { source, target, fields, mode, key, replacement }] of input.tables.entries()) {
     const byKey = crossTransferUsesKey(mode);
     const { id, table } = await readTransferWriteTarget(context, input.target, target, byKey ? '按键传输' : replacement ? '替换' : '追加', grants, true, true);
     if (!table.safeDefaults || !table.serverIdentity) throw Error('无法核对目标表「' + target + '」的原生身份或默认值');
@@ -78,7 +82,7 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
     const stamp = JSON.stringify([id, table.serverIdentity, table.definitionKey, table.dialect, table.version,
       table.mode.split(',').filter(mode => mode !== 'NO_AUTO_VALUE_ON_ZERO'), table.checks, table.foreignKeys]);
     const write = { name: target, dialect: table.dialect, columns };
-    const result: TargetEntry = { table, write, stamp, defaults: omitted.map(column => column.name) };
+    const result: TargetEntry = { table, write, stamp, id, defaults: omitted.map(column => column.name) };
     if (replacement) {
       const where = replacement.scope === 'filtered' ? transferRowsWhere(table, {
         table: target, filters: replacement.filter.rules, filterMode: replacement.filter.mode,
@@ -86,9 +90,17 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
       result.replacement = { where };
     }
     if (byKey) {
+      const selection = sync?.tables[slot];
+      const unique = selection && table.indexes.find(index => index.method === 'BTREE' && (index.kind === 'primary' || index.kind === 'unique') &&
+        index.parts.length === selection.keys.length && index.parts.every(part => part.columnName &&
+          part.prefixLength === undefined && selection.keys.includes(part.columnName)));
+      if (selection && !unique) throw Error('目标表「' + target + '」的核对键须对应完整主键或唯一索引');
+      const selectedKey = unique ? { name: unique.name, columns: unique.parts.map(part => part.columnName!) } : key;
       const columns = planTransferMergeTarget({ id, table, write, mapping: { table: source, fields, defaultFields: result.defaults } },
-        mode === 'merge' ? 'merge' : mode === 'update-existing' ? 'updateExisting' : 'insertMissing', key);
-      result.keyed = { columns, name: key?.name ?? 'PRIMARY', required: required?.name };
+        mode === 'merge' ? 'merge' : mode === 'update-existing' ? 'updateExisting' : 'insertMissing', selectedKey);
+      if (selection?.changedFields.some(name => !columns.update.some(index => write.columns[index].name === name)))
+        throw Error('目标表「' + target + '」的差异含受保护的主键或自增字段');
+      result.keyed = { columns, name: selectedKey?.name ?? 'PRIMARY', required: required?.name };
     }
     output.push(result);
   }
@@ -105,13 +117,16 @@ function remainingTargetBudget(evidence: readonly Evidence[]) {
 
 /** 预览和执行使用同一套目标键语义。执行先锁定所有目标并核对旧行，再开始任何写入。 */
 async function observeTargets(context: TransferContext, endpoint: MysqlDataTransferEndpoint, entries: TargetEntry[], evidence: Evidence[],
-  staging: MysqlDataTransferStaging, expected?: Plan['matches']) {
+  staging: MysqlDataTransferStaging, expected?: Plan['matches'], sync?: CrossSyncSelection) {
   const budget = remainingTargetBudget(evidence);
   const observed = [];
   const plans: MergeColumns[] = [], facts: ReturnType<typeof transferMergeFacts>[] = [];
-  for (const [index, { keyed, table, write, replacement }] of entries.entries()) {
+  for (const [index, { keyed, table, write, replacement, id }] of entries.entries()) {
     if (keyed) {
       const rows = evidence[index].rows;
+      const selection = sync?.tables[index];
+      if (selection) await assertCrossSyncTarget(selection, mysqlCompareTableStamp(table), sync.targetKey,
+        (budget, key) => readTransferRows(context, endpoint, write, budget, key, { lock: expected ? 'update' : undefined }), id);
       const matched = await readPostgresMysqlMatches(context, endpoint, keyed.columns,
         staging.read(index, write, rows, context.checkCancelled), rows.records, staging.digestKey, budget, !!expected);
       const match = transferMergeFacts(matched.state);
@@ -121,7 +136,9 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
       if (match.before.records + match.insertedRows > limits.rows) throw Error('按键传输后的目标记录超过本批上限');
       plans.push(keyed.columns);
       facts.push(match);
-      observed.push({ baseline: undefined, matched, facts: match, counts: postgresMysqlMatchCounts(keyed.columns, matched.state) });
+      const counts = postgresMysqlMatchCounts(keyed.columns, matched.state);
+      if (selection) assertCrossSyncCounts(selection, counts);
+      observed.push({ baseline: undefined, matched, facts: match, counts });
       continue;
     }
     let baseline: TransferRows | undefined;
@@ -157,7 +174,12 @@ async function observeReplacements(context: TransferContext, endpoint: MysqlData
 }
 
 async function streamSource(context: TransferContext, input: PostgresMysqlTransferPreviewInput, profile: TransferSource,
-  tables: TransferRowTable[], key: Buffer, staging?: MysqlDataTransferStaging, expected?: Evidence[]): Promise<Evidence[]> {
+  tables: TransferRowTable[], key: Buffer, staging?: MysqlDataTransferStaging, expected?: Evidence[], sync?: CrossSyncSelection): Promise<Evidence[]> {
+  if (sync) {
+    const evidence: Evidence[] = [];
+    for (const table of sync.tables) evidence.push({ stamp: '', rows: await stageCrossSyncRows(staging!, table, context.checkCancelled) });
+    return evidence;
+  }
   if ('sqliteSnapshot' in profile) {
     const stamp = JSON.stringify([profile.schemaKey, profile.sha256]);
     if (expected && stamp !== expected[0].stamp) throw Error('SQLite 来源在预览后已变化，请重新预览');
@@ -202,10 +224,10 @@ export class PostgresMysqlTransferTasks {
     plan.key.fill(0);
   }
 
-  async preview(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferPreview> {
+  async preview(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string, sync?: CrossSyncSelection): Promise<PostgresMysqlTransferPreview> {
     const input = postgresMysqlTransferPreviewSchema.parse(value);
     if (crossTransferCreatesTable(input.tables[0].mode)) return this.creations.preview(input, source, revision, owner);
-    return this.previewExisting(input, source, revision, owner);
+    return this.previewExisting(input, source, revision, owner, sync);
   }
 
   previewSqlite(value: unknown, snapshot: SqliteMysqlSnapshot, revision: number, owner: string) {
@@ -215,7 +237,7 @@ export class PostgresMysqlTransferTasks {
   }
 
   private async previewExisting(input: PostgresMysqlTransferPreviewInput, source: TransferSource, revision: number,
-    owner: string): Promise<PostgresMysqlTransferPreview> {
+    owner: string, sync?: CrossSyncSelection): Promise<PostgresMysqlTransferPreview> {
     for (const [id, plan] of this.previews) if (plan.expires <= this.now()) this.release(id, plan.owner);
     if (!owner || this.running || this.previews.size >= 8) throw Error('跨引擎数据传输正在运行或预览已达上限');
     this.running = true;
@@ -224,12 +246,12 @@ export class PostgresMysqlTransferTasks {
       const result = await this.ports.target(input.target, input.taskId, async context => {
         const keyed = input.tables.some(entry => crossTransferUsesKey(entry.mode));
         await beginTarget(context, false, keyed);
-        const targets = await readTargets(context, input);
+        const targets = await readTargets(context, input, sync);
         const replacements = await observeReplacements(context, input.target, targets.entries, key);
         const staging = keyed ? new MysqlDataTransferStaging(key) : undefined;
         try {
-          const evidence = await streamSource(context, input, source, targets.entries.map(entry => entry.write), key, staging);
-          const observed = staging ? await observeTargets(context, input.target, targets.entries, evidence, staging) : [];
+          const evidence = await streamSource(context, input, source, targets.entries.map(entry => entry.write), key, staging, undefined, sync);
+          const observed = staging ? await observeTargets(context, input.target, targets.entries, evidence, staging, undefined, sync) : [];
           await structureTaskQuery(context, 'ROLLBACK');
           return { targets, evidence, observed, replacements };
         } finally { await staging?.dispose(); }
@@ -242,7 +264,7 @@ export class PostgresMysqlTransferTasks {
       });
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
       this.previews.set(previewId, { input, evidence: result.evidence, targetStamps: result.targets.entries.map(entry => entry.stamp),
-        matches: result.observed.map(entry => entry.facts), replacements: result.replacements, key, expires, revision, owner,
+        matches: result.observed.map(entry => entry.facts), replacements: result.replacements, sync, key, expires, revision, owner,
         sqlite: 'sqliteSnapshot' in source });
       return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((count, table) => count + table.records, 0),
         ...(tables.some(table => table.replacement) ? { confirmation: input.target.database } : {}) };
@@ -281,11 +303,11 @@ export class PostgresMysqlTransferTasks {
         let stage = '准备目标事务';
         try {
           await beginTarget(context, true, plan.input.tables.some(entry => crossTransferUsesKey(entry.mode)));
-          const targets = await readTargets(context, plan.input);
+          const targets = await readTargets(context, plan.input, plan.sync);
           if (targets.entries.some((entry, index) => entry.stamp !== plan.targetStamps[index])) throw Error('目标表定义已变化，请重新预览');
-          const current = await streamSource(context, plan.input, source, targets.entries.map(entry => entry.write), staging.digestKey, staging, plan.evidence);
+          const current = await streamSource(context, plan.input, source, targets.entries.map(entry => entry.write), staging.digestKey, staging, plan.evidence, plan.sync);
           const replacements = await observeReplacements(context, input.target, targets.entries, staging.digestKey, plan.replacements);
-          const observed = await observeTargets(context, input.target, targets.entries, current, staging, plan.matches);
+          const observed = await observeTargets(context, input.target, targets.entries, current, staging, plan.matches, plan.sync);
           // 保持数据库约束启用。先按子表优先删除，随后按父表优先写入。
           for (const index of [...targets.order].reverse()) {
             const { table, replacement } = targets.entries[index], before = replacements[index];

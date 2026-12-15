@@ -3,6 +3,8 @@ import type { PostgresConnectionProfile } from '../shared/contracts';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
   type PostgresMysqlTransferPreview, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
+import { assertCrossSyncCounts, assertCrossSyncTarget, mysqlCompareTableStamp, stageCrossSyncRows, type CrossSyncSelection } from './crossEngineCompareSync';
+import { openPostgresCompareTarget, postgresCompareStamp } from './crossEngineTransferCompare';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, MysqlPostgresTargetScopeError, stageMysqlPostgresRows } from './mysqlPostgresTransferRows';
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
@@ -12,6 +14,7 @@ import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import type { PostgresConnection } from './postgres/connection';
 import { beginPostgresTransferTransaction, deletePostgresTransferRows, preparePostgresTransferReplacement, readPostgresTransferRelation } from './postgres/tableTransfer';
 import { orderPostgresTransferTables, readPostgresTransferOrder } from './postgres/tableTransferOrder';
+import { readLockedPostgresTransferRelation } from './postgresMysqlTransferRows';
 import { qualified } from './sql';
 import { structureTaskQuery } from './structureDefinition';
 
@@ -23,6 +26,7 @@ interface Ports {
 interface Evidence { source: string; target: string; rows: TransferRows; matched?: MysqlPostgresKeyEvidence; replacementStamp?: string; }
 interface Plan {
   input: MysqlPostgresTransferPreviewInput; evidence: Evidence[]; order: number[];
+  sync?: CrossSyncSelection;
   key: Buffer; expires: number; revision: number; owner: string;
 }
 const sameEndpoint = (a: MysqlDataTransferEndpoint, b: MysqlDataTransferEndpoint) => a.connectionId === b.connectionId && a.database === b.database;
@@ -37,7 +41,7 @@ interface TargetPlan {
 
 /** 核对 PostgreSQL 批次的持久表、分区树及外键状态，再把已选字段绑定到真实目录。 */
 async function prepareTargets(connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput, source: TransferTable[],
-  writing: boolean, check: () => void) {
+  writing: boolean, check: () => void, sync?: CrossSyncSelection) {
   if (!connection.serverIdentity || connection.database !== input.target.database) throw Error('无法核对实际 PostgreSQL 目标库');
   const hasKeys = input.tables.some(entry => crossTransferUsesKey(entry.mode));
   await beginPostgresTransferTransaction(connection, writing ? 'BEGIN ISOLATION LEVEL READ COMMITTED' :
@@ -62,7 +66,9 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
       continue;
     }
     const keyMode = crossTransferUsesKey(entry.mode) ? entry.mode : undefined;
-    const exclusive = entry.mode === 'replace' || keyMode === 'merge' || keyMode === 'update-existing';
+    // 核对同步使用目标整表投影作为提交前证据，新增时也须锁住并发修改。
+    const selection = sync?.tables[index];
+    const exclusive = selection || entry.mode === 'replace' || keyMode === 'merge' || keyMode === 'update-existing';
     const relation = await readPostgresTransferRelation(connection, entry.target, {
       insert: keyMode !== 'update-existing', update: keyMode === 'merge' || keyMode === 'update-existing', delete: entry.mode === 'replace',
     }, writing ? exclusive ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE' : undefined);
@@ -83,7 +89,9 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
     const omitted = [...available.values()].map(({ column }) => column);
     const required = omitted.find(column => !column.nullable && !column.defaultValue && !column.generated);
     if (required && !keyMode) throw Error('目标字段「' + entry.target + '.' + required.name + '」没有默认值，必须映射');
-    const keyed = keyMode ? await prepareMysqlPostgresKey(connection, relation, mapped.map(field => field.column), keyMode, entry.key, required?.name) : undefined;
+    const keyed = keyMode ? await prepareMysqlPostgresKey(connection, relation, mapped.map(field => field.column), keyMode, entry.key, required?.name, selection?.keys) : undefined;
+    if (selection?.changedFields.some(name => !keyed?.updates.includes(name)))
+      throw Error('目标表「' + entry.target + '」的差异含受保护的身份或键字段');
     const replacement = entry.replacement ? await preparePostgresTransferReplacement(connection, relation, entry.replacement) : undefined;
     deleted += replacement?.deleted ?? 0;
     if (deleted > limits.rows) throw Error('同一批次最多替换 100,000 条目标记录');
@@ -118,7 +126,7 @@ async function readDefinitions(context: TransferContext, input: MysqlPostgresTra
 
 /** 从同一个 MySQL／MariaDB 只读快照取全批，摘要使用服务器读取的原生值。 */
 async function readSource(context: TransferContext, input: MysqlPostgresTransferPreviewInput, tables: TransferTable[],
-  targets: TargetPlan[], key: Buffer, plan?: Plan, staging?: MysqlDataTransferStaging) {
+  targets: TargetPlan[], key: Buffer, plan?: Plan, staging?: MysqlDataTransferStaging, sync?: CrossSyncSelection) {
   const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
   let encodedBytes = 0;
   const result = [];
@@ -132,6 +140,9 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
     });
     const stamp = JSON.stringify([table.serverIdentity, table.definitionKey, table.version, table.mode, table.foreignKeys, table.checks, table.creationSource]);
     const target = targets[index];
+    const selection = sync?.tables[index];
+    if (selection && mysqlCompareTableStamp(table) !== selection.mysqlSourceStamp)
+      throw Error('来源字段目录已变化，无法继续使用核对快照');
     const previous = plan?.evidence[index];
     if (previous && (previous.source !== stamp || previous.target !== target.stamp)) throw Error('来源表或目标表定义已变化，请重新预览');
     if (previous && previous.replacementStamp !== target.replacement?.stamp)
@@ -145,7 +156,8 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
       encodedBytes += bytes;
       if (bytes > limits.rowBytes || encodedBytes > limits.bytes) throw Error('转换后的来源记录超过数据传输字节上限');
     };
-    const rows = entry.mode === 'create-structure' ? { records: 0, bytes: 0, digest: '0' } :
+    const rows = selection ? await stageCrossSyncRows(staging!, selection, context.checkCancelled) :
+      entry.mode === 'create-structure' ? { records: 0, bytes: 0, digest: '0' } :
       staging ? await staging.stage(context, input.source, sourceTable, budget, where, observe) :
       await readTransferRows(context, input.source, sourceTable, budget, key, { where, accept: async row => { observe(row); } });
     if (previous && JSON.stringify(previous.rows) !== JSON.stringify(rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');
@@ -160,7 +172,8 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
 
 /** 先核对全批已暂存记录及匹配范围，再允许建表或写入任何持久目标。 */
 async function prepareWrites(connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput, targets: TargetPlan[],
-  observed: Awaited<ReturnType<typeof readSource>>, staging: MysqlDataTransferStaging, check: () => void, plan?: Plan) {
+  observed: Awaited<ReturnType<typeof readSource>>, staging: MysqlDataTransferStaging, check: () => void, plan?: Plan,
+  sync?: CrossSyncSelection) {
   const commands: ((() => Promise<void>) | undefined)[] = [];
   let slot = 0;
   for (const [index, entry] of observed.entries()) {
@@ -170,7 +183,14 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
     if (!keyed && !plan) continue;
     const batches = staging.read(position, entry.sourceTable, rows, check);
     if (keyed) {
+      const selection = sync?.tables[index];
+      if (selection) {
+        const relation = await readLockedPostgresTransferRelation(connection, input.tables[index].target);
+        await assertCrossSyncTarget(selection, postgresCompareStamp(connection, relation), sync.targetKey,
+          openPostgresCompareTarget(connection, relation, entry.fields, check));
+      }
       const command = await stageMysqlPostgresKeyed(connection, index, sql, keyed, entry.fields, batches, rows.records, check);
+      if (selection) assertCrossSyncCounts(selection, command.evidence.counts);
       entry.evidence.matched = command.evidence;
       if (plan && JSON.stringify(command.evidence) !== JSON.stringify(plan.evidence[index].matched))
         throw Error('目标表「' + input.tables[index].target + '」的匹配记录已变化，请重新预览');
@@ -195,7 +215,7 @@ export class MysqlPostgresTransferTasks {
     plan.key.fill(0);
   }
 
-  async preview(raw: unknown, profile: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferPreview> {
+  async preview(raw: unknown, profile: PostgresConnectionProfile, revision: number, owner: string, sync?: CrossSyncSelection): Promise<PostgresMysqlTransferPreview> {
     const input = mysqlPostgresTransferPreviewSchema.parse(raw);
     for (const [id, plan] of this.previews) if (plan.expires <= this.now()) this.release(id, plan.owner);
     if (!owner || this.running || this.previews.size >= 8) throw Error('跨引擎数据传输正在运行或预览已达上限');
@@ -205,11 +225,11 @@ export class MysqlPostgresTransferTasks {
       const { targets, order, observed } = await this.ports.source(input.source, input.taskId, context =>
         this.ports.target(profile, input.target.database, context.managed.signal, async connection => {
           const source = await readDefinitions(context, input);
-          const { targets, order } = await prepareTargets(connection, input, source, false, context.checkCancelled);
+          const { targets, order } = await prepareTargets(connection, input, source, false, context.checkCancelled, sync);
           const staging = targets.some(target => target.keyed) ? new MysqlDataTransferStaging(key) : undefined;
           try {
-            const observed = await readSource(context, input, source, targets, key, undefined, staging);
-            if (staging) await prepareWrites(connection, input, targets, observed, staging, context.checkCancelled);
+            const observed = await readSource(context, input, source, targets, key, undefined, staging, sync);
+            if (staging) await prepareWrites(connection, input, targets, observed, staging, context.checkCancelled, undefined, sync);
             await connection.query('ROLLBACK', undefined, noRows());
             return { targets, order, observed };
           } finally { await staging?.dispose(); }
@@ -225,7 +245,7 @@ export class MysqlPostgresTransferTasks {
           ...(creation ? { creation: { statements: [...creation.statements, ...creation.foreign], notes: creation.notes,
             structureOnly: pair.mode === 'create-structure' } } : {}) };
       });
-      this.previews.set(previewId, { input, evidence, order, key, expires, revision, owner });
+      this.previews.set(previewId, { input, evidence, order, sync, key, expires, revision, owner });
       return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((sum, table) => sum + table.records, 0),
         ...(tables.some(table => table.replacement) ? { confirmation: input.target.database } : {}) };
     } catch (error) {
@@ -255,10 +275,10 @@ export class MysqlPostgresTransferTasks {
           let stage = '准备目标事务';
           try {
             const source = await readDefinitions(context, plan.input);
-            const { targets, order } = await prepareTargets(connection, plan.input, source, true, context.checkCancelled);
+            const { targets, order } = await prepareTargets(connection, plan.input, source, true, context.checkCancelled, plan.sync);
             if (order.some((index, position) => index !== plan.order[position])) throw Error('目标外键顺序已变化，请重新预览');
-            const observed = await readSource(context, plan.input, source, targets, staging.digestKey, plan, staging);
-            const commands = await prepareWrites(connection, plan.input, targets, observed, staging, context.checkCancelled, plan);
+            const observed = await readSource(context, plan.input, source, targets, staging.digestKey, plan, staging, plan.sync);
+            const commands = await prepareWrites(connection, plan.input, targets, observed, staging, context.checkCancelled, plan, plan.sync);
             await staging.dispose();
             disposed = true;
             // 先建全批表及索引，再绑定外键；新表校验、记录回读和最终提交位于同一事务。

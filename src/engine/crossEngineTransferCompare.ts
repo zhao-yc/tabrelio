@@ -8,9 +8,11 @@ import { postgresTableCondition } from '../shared/postgresTableReadSql';
 import type { CrossEngineTransferCompareInput } from '../shared/postgresMysqlTransfer';
 import { countComparedRow, packCompareRow, unpackCompareHex, type CompareValueFormat, type CompletedCrossEngineCompare,
   type PackedChangedRow, type PackedCompareRow } from './crossEngineCompareSnapshots';
+import { mysqlCompareTableStamp, type CrossSyncProof } from './crossEngineCompareSync';
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferTable, type TransferValues } from './mysqlDataTransfer';
-import { mysqlPostgresColumn } from './mysqlPostgresTransferRows';
+import { readTransferTableId } from './mysqlDataTransferParents';
+import { mysqlPostgresColumn, type MysqlPostgresField } from './mysqlPostgresTransferRows';
 import type { PostgresConnection } from './postgres/connection';
 import { openPostgresMysqlRows, readLockedPostgresTransferRelation, streamPostgresTransferRows, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { qualified } from './sql';
@@ -58,8 +60,23 @@ function mysqlReader(context: TransferContext, endpoint: MysqlDataTransferEndpoi
   return { read, formats };
 }
 
+type PostgresCompareRelation = Awaited<ReturnType<typeof readLockedPostgresTransferRelation>>;
+
+export function postgresCompareStamp(connection: PostgresConnection, relation: PostgresCompareRelation) {
+  return JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint]);
+}
+
+export function openPostgresCompareTarget(connection: PostgresConnection, relation: PostgresCompareRelation,
+  fields: MysqlPostgresField[], check: () => void, where?: string) {
+  const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
+  // 浮点保留位模式，时间和 bytea 使用连接固定的输出格式。
+  return streamPostgresTransferRows(connection, fields.map(field => ({
+    sql: `pg_catalog.encode(pg_catalog.convert_to((${field.actual()}), 'UTF8'), 'hex')`, convert: value => value,
+  })), from, check);
+}
+
 async function postgresTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair,
-  mysql: ReturnType<typeof mysqlReader>, mysqlColumns: ReturnType<typeof mysqlProjection>['columns']): Promise<[CompareSide, CompareSide]> {
+  mysql: ReturnType<typeof mysqlReader>, mysqlColumns: ReturnType<typeof mysqlProjection>['columns']) {
   const relation = await readLockedPostgresTransferRelation(connection, pair.target);
   const indexes = new Map(relation.columns.map((column, index) => [column.name, index]));
   const pgField = (name: string) => {
@@ -69,18 +86,28 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
   };
   const fields = pair.fields.map(({ target }, index) => mysqlPostgresColumn(mysqlColumns[index], { name: target }, relation.typeOids[pgField(target)]));
   const where = postgresTableCondition(pair.targetFilter, name => { pgField(name); return quote(name); }, postgresDdlLiteral);
-  const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
-  // 复用实际存储值的表示。浮点保留位模式，时间和 bytea 使用只读连接固定的输出格式。
-  const target = streamPostgresTransferRows(connection, fields.map(field => ({
-    sql: `pg_catalog.encode(pg_catalog.convert_to((${field.actual()}), 'UTF8'), 'hex')`, convert: value => value,
-  })), from, context.checkCancelled);
+  const target = openPostgresCompareTarget(connection, relation, fields, context.checkCancelled, where);
   const normalize = (values: TransferValues) => values.map((value, index) => {
     if (value === null) return null;
     const converted = fields[index].convert(value);
     return hex(converted.proof ?? converted.input);
   });
   const source: CompareReader = (budget, key, accept) => mysql.read(budget, key, async values => accept(normalize(values), values));
-  return [{ read: source, formats: mysql.formats, normalize }, sameValues(target, fields.map(field => field.floating ? 'postgres-float' : 'text'))];
+  const from: CompareSide = { read: source, formats: mysql.formats, normalize };
+  return { from, to: sameValues(target, fields.map(field => field.floating ? 'postgres-float' : 'text')),
+    stamp: postgresCompareStamp(connection, relation), mysqlId: undefined };
+}
+
+async function mysqlTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair, endpoint: MysqlDataTransferEndpoint,
+  table: TransferTable, projection: ReturnType<typeof mysqlProjection>, mysql: ReturnType<typeof mysqlReader>) {
+  let mysqlId: string | undefined;
+  if (pair.compareKey && !pair.targetFilter) {
+    // InnoDB 物理目录权限只用于写入能力。权限不足时仍可取得只读核对结果。
+    try { mysqlId = await readTransferTableId(context, endpoint, table.name); }
+    catch { context.checkCancelled(); }
+  }
+  return { from: sameValues((await openPostgresMysqlRows(connection, pair, projection, context.checkCancelled)).read, mysql.formats),
+    to: sameValues(mysql.read, mysql.formats), stamp: mysqlCompareTableStamp(table), mysqlId };
 }
 
 function matchWholeRows(key: Buffer): MatchRows {
@@ -141,16 +168,15 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
     await beginMysqlTransferSource(context);
     const results = await withPostgresMysqlSource(context, pg, postgres, async connection => {
       if (reverse) await connection.query("SET LOCAL bytea_output = 'hex'", undefined, { rows: 0, bytes: 0 });
-      const result: CompletedCrossEngineCompare = { tables: [], details: [] };
+      const result: CompletedCrossEngineCompare = { tables: [], details: [], sync: { input, targetKey: key.toString('hex') } };
       for (const pair of input.tables) {
         context.checkCancelled();
         const table = await lockedMysqlTable(context, my, reverse ? pair.source : pair.target);
         const projection = mysqlProjection(table, pair.fields.map(field => reverse ? field.source : field.target));
         const mysql = mysqlReader(context, my, table, projection, reverse ? pair.filter : pair.targetFilter);
-        const [from, to] = reverse ? await postgresTargetReaders(connection, context, pair, mysql, projection.columns) : [
-          sameValues((await openPostgresMysqlRows(connection, pair, projection, context.checkCancelled)).read, mysql.formats),
-          sameValues(mysql.read, mysql.formats),
-        ];
+        const readers = reverse ? await postgresTargetReaders(connection, context, pair, mysql, projection.columns) :
+          await mysqlTargetReaders(connection, context, pair, my, table, projection, mysql);
+        const { from, to, stamp, mysqlId } = readers;
         const matching = pair.compareKey ? matchKeyedRows(pair, pair.compareKey, from, key) : matchWholeRows(key);
         const source = await from.read(remaining, key, matching.source);
         remaining.rows -= source.records;
@@ -160,10 +186,13 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
         remaining.bytes -= target.bytes;
         const { equal, source: sourceRows, target: targetRows, changed } = matching.finish();
         const paired = equal + (changed?.length ?? 0);
+        const sync: CrossSyncProof | undefined = pair.compareKey && !pair.targetFilter && (reverse || mysqlId) ? {
+          stamp, mysqlId, target, ...(reverse ? { mysqlSourceStamp: mysqlCompareTableStamp(table) } : {}),
+        } : undefined;
         result.tables.push({ source: pair.source, target: pair.target, fields: pair.fields, equal,
           sourceOnly: source.records - paired, targetOnly: target.records - paired,
-          ...(pair.compareKey ? { compareKey: pair.compareKey, changed: changed?.length ?? 0 } : {}) });
-        result.details.push({ source: { formats: from.formats, rows: sourceRows }, target: { formats: to.formats, rows: targetRows }, changed });
+          ...(pair.compareKey ? { compareKey: pair.compareKey, changed: changed?.length ?? 0, ...(sync ? { canSync: true } : {}) } : {}) });
+        result.details.push({ source: { formats: from.formats, rows: sourceRows }, target: { formats: to.formats, rows: targetRows }, changed, sync });
       }
       return result;
     });

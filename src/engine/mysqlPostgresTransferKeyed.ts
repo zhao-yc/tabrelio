@@ -23,8 +23,9 @@ export interface MysqlPostgresKeyEvidence {
 /** 使用目标目录确认键的比较规则，并沿用 PostgreSQL 导入对可更新列的约束。 */
 export async function prepareMysqlPostgresKey(connection: PostgresConnection,
   relation: Awaited<ReturnType<typeof readPostgresTransferRelation>>, columns: PostgresTableColumn[], mode: MysqlPostgresKeyMode,
-  selection: { name: string; columns: string[] } | undefined, required: string | undefined): Promise<MysqlPostgresKeyPlan> {
-  const keys = selection?.columns ?? relation.keys;
+  selection: { name: string; columns: string[] } | undefined, required: string | undefined,
+  compareKey?: string[]): Promise<MysqlPostgresKeyPlan> {
+  const keys = compareKey ?? selection?.columns ?? relation.keys;
   if (!keys.length || keys.some(name => !columns.some(column => column.name === name)))
     throw Error('请选择目标的完整匹配键，并映射键的全部字段');
   const selected = new Set(columns.filter(column => keys.includes(column.name)).map(column => column.key));

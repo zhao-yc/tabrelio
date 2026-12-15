@@ -85,7 +85,6 @@ export const postgresMysqlTransferApplySchema = endpoints.extend({ ...task, prev
   confirmation: mysqlDataTransferEndpointSchema.shape.database.optional() });
 export const mysqlPostgresTransferApplySchema = reverseEndpoints.extend({ ...task, previewId: z.uuid(), confirmed: z.literal(true),
   confirmation: postgresEndpoint.shape.database.optional() });
-export const crossEngineTransferPreviewSchema = z.union([postgresMysqlTransferPreviewSchema, mysqlPostgresTransferPreviewSchema]);
 export const crossEngineTransferApplySchema = z.union([postgresMysqlTransferApplySchema, mysqlPostgresTransferApplySchema]);
 export const postgresMysqlTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
 
@@ -115,6 +114,7 @@ export interface CrossEngineTransferCompareTable {
   targetOnly: number;
   compareKey?: string[];
   changed?: number;
+  canSync?: boolean;
 }
 export interface CrossEngineTransferCompareResult {
   snapshotId?: string;
@@ -131,6 +131,20 @@ export const crossEngineComparePageSchema = crossEngineCompareDetailSchema.exten
 export const crossEngineCompareRecordSchema = crossEngineCompareDetailSchema.extend({
   rowIndex: z.number().int().min(0).max(limits.rows - 1),
 });
+export const crossEngineSyncLimit = 100;
+const crossEngineSyncRow = crossEngineCompareRecordSchema.omit({ snapshotId: true }).extend({ side: z.enum(['source', 'changed']) });
+const crossEngineSyncSelection = crossEngineCompareReleaseSchema.extend({
+  rows: z.array(crossEngineSyncRow).min(1).max(crossEngineSyncLimit).refine(rows =>
+    new Set(rows.map(row => `${row.tableIndex}/${row.side}/${row.rowIndex}`)).size === rows.length, '不能重复选择同一差异记录'),
+});
+const crossEngineSyncPreviewFields = { ...task, selection: crossEngineSyncSelection };
+export const crossEngineSyncPreviewSchema = z.union([
+  reverseEndpoints.extend(crossEngineSyncPreviewFields), endpoints.extend(crossEngineSyncPreviewFields),
+]);
+export const crossEngineTransferPreviewSchema = z.union([postgresMysqlTransferPreviewSchema, mysqlPostgresTransferPreviewSchema, crossEngineSyncPreviewSchema]);
+export type CrossEngineSyncPreviewInput = z.infer<typeof crossEngineSyncPreviewSchema>;
+export type CrossEngineSyncRow = z.infer<typeof crossEngineSyncRow>;
+export const crossEngineSyncRowId = (row: CrossEngineSyncRow) => `${row.tableIndex}/${row.side}/${row.rowIndex}`;
 export type CrossEngineComparePageInput = z.infer<typeof crossEngineComparePageSchema>;
 export type CrossEngineCompareRecordInput = z.infer<typeof crossEngineCompareRecordSchema>;
 interface CrossEngineCompareRow {
