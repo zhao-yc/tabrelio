@@ -5,6 +5,14 @@ import { createDataCompareKeyMatcher, dataCompareKeySearchLimit } from './dataCo
 
 export const batchSyncActions = ['insert', 'update', 'delete'] as const;
 export type BatchSyncAction = typeof batchSyncActions[number];
+export const batchSyncActionScopeSchema = z.array(z.enum(batchSyncActions)).min(1).max(batchSyncActions.length)
+  .refine(actions => new Set(actions).size === actions.length, '表对同步操作不能重复');
+
+/** 表级设置只能收窄本次已勾选的操作，尤其不能通过载入方案直接开启删除。 */
+export function batchSyncActionsForPair(batch: readonly BatchSyncAction[], allowed?: readonly BatchSyncAction[]) {
+  return allowed ? batch.filter(action => allowed.includes(action)) : batch;
+}
+
 export type BatchSyncCounts = Record<BatchSyncAction, number>;
 export const batchSyncLimits = { candidates: 2000, previewBytes: 8 * 1024 * 1024, selected: 100, writeBytes: 1024 * 1024, page: 25 } as const;
 export const batchSyncWindowOffsetSchema = z.number().int().nonnegative().optional();

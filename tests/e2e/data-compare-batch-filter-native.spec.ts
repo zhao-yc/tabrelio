@@ -199,6 +199,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     const rows = overview.getByRole('table', { name: batch.result, exact: true }).locator('tbody>tr');
     const pair = (name: string) => rows.filter({ has: page.getByRole('cell', { name: relation(name), exact: true }) });
     const includePair = (name: string) => pair(name).getByRole('checkbox', { name: sync.includePair(relation(name), relation(name)), exact: true });
+    const pairActions = (name: string) => pair(name).getByLabel(batch.syncActionsForPair(relation(name), relation(name)), { exact: true });
     const includeAll = overview.getByRole('button', { name: sync.includeAllTables, exact: true });
     const excludeAll = overview.getByRole('button', { name: sync.excludeAllTables, exact: true });
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region', 'district'), exact: true })).toBeVisible();
@@ -294,12 +295,16 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     }
 
     const profiles = overview.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    await pairActions('alpha').selectOption('update,delete');
+    await pairActions('beta').selectOption('insert');
+    await pairActions('gamma').selectOption('delete');
     await profiles.locator('summary').click();
     await profiles.getByLabel(profileText.name, { exact: true }).fill('按表核对范围');
     await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
     await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
     await overview.getByRole('button', { name: profileText.swap, exact: true }).click();
     await expect(includePair('gamma')).not.toBeChecked();
+    await expect(pairActions('alpha')).toHaveValue('update,delete');
     await includePair('beta').uncheck();
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('district', 'region'), exact: true })).toBeVisible();
     await expect(pair('beta').getByRole('button', { name: batch.configuredFilter('region'), exact: true })).toBeVisible();
@@ -317,6 +322,9 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
     await expect(includePair('gamma')).not.toBeChecked();
     await expect(includePair('beta')).toBeChecked();
+    await expect(pairActions('alpha')).toHaveValue('update,delete');
+    await expect(pairActions('beta')).toHaveValue('insert');
+    await expect(overview.getByRole('checkbox', { name: sqliteDataSyncZh.delete, exact: true })).not.toBeChecked();
     await expect(overview.getByText(sync.tableSelectionCount(3, 4), { exact: true })).toBeVisible();
     await pair('alpha').getByRole('button', { name: batch.review, exact: true }).click();
     await expect(single.getByLabel(text.filterColumn, { exact: true })).toHaveValue('region');
@@ -325,15 +333,34 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     if (sqlite) await expect(single.getByLabel(sqliteDataCompareZh.filterType, { exact: true })).toHaveValue('integer');
     await single.getByRole('button', { name: text.close, exact: true }).click();
 
-    await overview.getByRole('checkbox', { name: sqliteDataSyncZh.delete, exact: true }).check();
-    await prepare.click();
     const preview = overview.getByRole('group', { name: sync.previewTitle, exact: true });
-    await expect(preview).toContainText('插入 2 · 更新 2 · 删除 2');
     const first = sqlite ? 'main.alpha' : postgres ? targetDb + '."public"."alpha"' : '`' + targetDb + '`.`alpha`';
     const apply = async () => {
       await overview.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill(first + ' 等 2 张表');
       await overview.getByRole('button', { name: sync.apply, exact: true }).click();
     };
+    await includePair('gamma').check();
+    await expect(overview.getByText(batch.eligibleSyncPairs(3), { exact: true })).toBeVisible();
+    await prepare.click();
+    // gamma 的筛选不支持写入。其删除动作未在批次启用，因此本次不读取该表的写入证据。
+    await expect(preview).toContainText('插入 1 · 更新 1 · 删除 0');
+    await apply();
+    await expect(overview.getByRole('status')).toContainText(sync.confirmed);
+    expect(await data(right)).toEqual([
+      [{ id: 1, region: 41, note: '左更新' }, { id: 2, region: 0, note: '范围外右' },
+        { id: 4, region: 41, note: '右删除' }, { id: 6, region: 0, note: '外侧右独有' }],
+      [{ id: 11, region: 73, note: '右原值二' }, { id: 12, region: 73, note: '左新增二' },
+        { id: 13, region: 73, note: '右删除二' }, { id: 16, region: 41, note: '另一范围保留' }],
+    ]);
+    await right.exec("UPDATE alpha SET district=0,note='右原值' WHERE id=1");
+    await right.exec('DELETE FROM beta WHERE id=12');
+    expect(await data(right)).toEqual(targetSnapshot);
+    await includePair('gamma').uncheck();
+    await pairActions('alpha').selectOption('');
+    await pairActions('beta').selectOption('');
+    await overview.getByRole('checkbox', { name: sqliteDataSyncZh.delete, exact: true }).check();
+    await prepare.click();
+    await expect(preview).toContainText('插入 2 · 更新 2 · 删除 2');
     if (mysqlFamily) {
       await right.exec("INSERT INTO alpha(id,district,note) VALUES(1,0,'新增重复键')");
       const withDuplicate = await data(right);
@@ -353,7 +380,8 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await apply();
     await expect(overview.getByRole('status')).toContainText(sync.confirmed);
     const submitted = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
-      task.dataSyncReceipt?.mode === 'batch' && task.dataSyncReceipt.outcome === 'committed' && task.dataSyncReceipt.tables.length === 2);
+      task.dataSyncReceipt?.mode === 'batch' && task.dataSyncReceipt.outcome === 'committed' && task.dataSyncReceipt.tables.length === 2 &&
+      task.dataSyncReceipt.tables.every(table => table.counts.delete === 1));
     expect(submitted?.dataSyncReceipt?.target).toEqual({ connection: names[1], database: sqlite ? 'main' : targetDb });
     expect(submitted?.dataSyncReceipt?.tables.map(item => item.counts)).toEqual(Array.from({ length: 2 }, () => ({ insert: 1, update: 1, delete: 1 })));
     await overview.getByText(receiptText.detail, { exact: true }).click();

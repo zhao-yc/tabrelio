@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
 import { displaySqliteCompareValue } from '../shared/dataCompareValues';
 import { sqliteCompareCondition } from '../shared/dataComparePairFilter';
 import type { SqliteDataCompareEndpoint, SqliteDataCompareInput, SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
@@ -80,6 +80,8 @@ export async function buildSqliteBatchSync(
   const byDifference = { insert: 'source-only', update: 'different', delete: 'target-only' } as const;
   let initialTarget: Pick<SqliteSyncEvidence, 'identity' | 'schemaVersion'> | undefined;
   for (const pair of input.pairs) {
+    const allowed = batchSyncActionsForPair(input.actions, pair.syncActions);
+    if (!allowed.length) continue;
     let evidence: SqliteSyncEvidence | undefined;
     const output = await compare({
       source: { connectionId: input.sourceConnectionId, database: 'main', table: pair.source },
@@ -87,7 +89,7 @@ export async function buildSqliteBatchSync(
       taskId: input.taskId, ...sqliteCompareCondition(pair.filter), mapping: pair.mapping,
     }, value => { evidence = value; });
     if (pair.filter) requireBatchSyncFilterScope(pair.target, output.filterScope);
-    const requested = input.actions.reduce((count, action) => count + output.counts[byDifference[action]], 0);
+    const requested = allowed.reduce((count, action) => count + output.counts[byDifference[action]], 0);
     if (!requested) continue;
     if (!evidence) throw Error('右侧表不能生成完整同步证据：' + pair.target);
     candidateTables.push(pair.target);
@@ -101,7 +103,7 @@ export async function buildSqliteBatchSync(
     let found = 0;
     for (const [index, row] of evidence.rows.entries()) {
       const action = row.before ? row.after ? 'update' : 'delete' : 'insert';
-      if (!input.actions.includes(action)) continue;
+      if (!allowed.includes(action)) continue;
       found++;
       const difference = output.differences[index];
       if (!difference || difference.kind !== byDifference[action]) throw Error('SQLite 多表同步证据与比较结果不一致');

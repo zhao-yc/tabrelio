@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { batchSyncActions, batchSyncLimits, batchSyncSelectionIssue, resolveBatchSyncSelection,
+import { batchSyncActions, batchSyncActionsForPair, batchSyncLimits, batchSyncSelectionIssue, resolveBatchSyncSelection,
   type BatchPreviewFilter, type BatchSyncAction, type BatchSyncPreview } from '../../shared/dataCompareBatchSync';
 import { sqliteDataSyncZh as syncText } from '../../shared/sqliteDataCompare';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from '../../shared/dataCompareFilterScope';
@@ -34,6 +34,10 @@ type PairEditor = { table: string; kind: 'mapping' | 'filter' };
 type CandidateNavigation = { offset: number; previous: number[] };
 type PreviewFilters = { filter: BatchPreviewFilter; search?: BatchPreviewFilter };
 const emptyPreviewFilter: BatchPreviewFilter = { table: '', action: '', key: '' };
+const pairActionChoices: BatchSyncAction[][] = [
+  ['insert'], ['update'], ['delete'], ['insert', 'update'], ['insert', 'delete'], ['update', 'delete'], [...batchSyncActions],
+];
+const pairActionKey = (actions?: readonly BatchSyncAction[]) => batchSyncActions.filter(action => actions?.includes(action)).join(',');
 
 async function catalogue(family: DataCompareProfileFamily, scope: CompareScope) {
   if (family === 'sqlite') {
@@ -179,6 +183,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const configuration = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs,
     ...(excludedSyncSources.size ? { excludedSyncSources: pairs.filter(pair => excludedSyncSources.has(pair.source)).map(pair => pair.source) } : {}) });
   const syncPairs = pairs.filter(pair => !excludedSyncSources.has(pair.source));
+  const eligiblePairs = syncPairs.filter(pair => batchSyncActionsForPair(actions, pair.syncActions).length);
   const syncConfiguration = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs: syncPairs });
   const label = (scope: CompareScope) => {
     const name = connections.find(item => item.id === scope.connectionId)?.name ?? scope.connectionId;
@@ -307,11 +312,21 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     });
   }
 
-  /** 替换单对配置时保留其它表的结果，并废弃此表对使用旧字段或筛选计算的结果。 */
-  function updatePair(pair: ComparePair, next: ComparePair) {
+  /** 只有比较字段或筛选变化才需要重读差异。同步范围变化时清除旧写入预览。 */
+  function updatePair(pair: ComparePair, next: ComparePair, keepComparison = false) {
     if (!mounted.current || generation.current !== version || hasOperation() || syncPreview) return;
     generation.current++;
-    setPairs(pairs.map(item => item === pair ? next : item)); forget(pair); setRemainingPreview(undefined);
+    setPairs(pairs.map(item => item === pair ? next : item));
+    if (keepComparison) setResults(previous => {
+      const result = previous.get(pair);
+      if (!result) return previous;
+      const retained = new Map(previous);
+      retained.delete(pair);
+      retained.set(next, result);
+      return retained;
+    });
+    else forget(pair);
+    setRemainingPreview(undefined);
   }
 
   /** 只写入预览使用勾选范围，比较仍会读取全部表对。 */
@@ -382,7 +397,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   }
 
   async function prepareSync(resume?: PreviewFilters, navigation?: CandidateNavigation) {
-    if (!actions.length || !syncConfiguration.success || hasOperation() || (syncPreview && !navigation)) return;
+    if (!eligiblePairs.length || !syncConfiguration.success || hasOperation() || (syncPreview && !navigation)) return;
     const taskId = uid();
     generation.current++;
     syncWork.current = { taskId, phase: 'preview' }; setSyncPhase('preview');
@@ -462,7 +477,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         </div>
       </fieldset>}
       {!!pairs.length && <table aria-label={text.result}>
-        <thead><tr><th>{batchSyncText.includeTable}</th><th>{text.source}</th><th>{text.target}</th><th>{text.result}</th><th>{text.review}</th></tr></thead>
+        <thead><tr><th>{batchSyncText.includeTable}</th><th>{text.source}</th><th>{text.target}</th><th>{text.result}</th><th>{text.syncActions}</th><th>{text.review}</th></tr></thead>
         <tbody>{pairs.map(pair => {
           const result = results.get(pair);
           const editor = editing?.table === pair.source ? editing.kind : undefined;
@@ -477,6 +492,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                   text.rightOnly + ' ' + result.counts['target-only'], text.different + ' ' + result.counts.different].join(' · ')}
                 {result && 'counts' in result && result.filterScope && <p>{result.filterScope === 'either-side' ? dataCompareFilterScopeZh.matchedScope : dataCompareFilterScopeZh.independentScope}</p>}
               </td>
+              <td><select aria-label={text.syncActionsForPair(pair.source, pair.target)} disabled={locked} value={pairActionKey(pair.syncActions)}
+                onChange={event => updatePair(pair, { ...pair, syncActions: pairActionChoices.find(choice => pairActionKey(choice) === event.target.value) }, true)}>
+                <option value="">{text.inheritSyncActions}</option>
+                {pairActionChoices.map(choice => <option key={pairActionKey(choice)} value={pairActionKey(choice)}>
+                  {choice.map(action => syncText[action]).join('、')}
+                </option>)}
+              </select></td>
               <td>
                 <button disabled={locked || needsKey} onClick={() => { generation.current++; setReview(pair); }}>{text.review}</button>
                 <button disabled={locked} aria-expanded={editor === 'mapping'} onClick={() => {
@@ -494,14 +516,14 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                 }}>{text.remove}</button>
               </td>
             </tr>
-            {editor === 'mapping' && <tr><td colSpan={5}>
+            {editor === 'mapping' && <tr><td colSpan={6}>
               <section aria-label={text.fieldEditor(pair.source, pair.target)}>
                 <h3>{text.fieldEditor(pair.source, pair.target)}</h3>
                 <DataCompareMapping inline family={family} source={targets.source} target={targets.target}
                   mapping={pair.mapping ?? []} disabled={locked} change={mapping => updatePair(pair, { ...pair, mapping: mapping.length ? mapping : undefined })}/>
               </section>
             </td></tr>}
-            {editor === 'filter' && <tr><td colSpan={5}>
+            {editor === 'filter' && <tr><td colSpan={6}>
               <section aria-label={text.filterEditor(pair.source, pair.target)}>
                 <BatchPairFilterEditor family={family} initial={pair.filter} disabled={locked}
                   apply={filter => updatePair(pair, { ...pair, filter })}/>
@@ -530,6 +552,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             }}/>{syncText[action]}
           </label>)}
         </div>
+        {eligiblePairs.length < syncPairs.length && <p>{text.eligibleSyncPairs(eligiblePairs.length)}</p>}
       </fieldset>}
       {selection && <fieldset ref={reviewSync} className="sqlite-data-compare-endpoint" disabled={!!syncPhase}>
         <legend>{batchSyncText.previewTitle}</legend>
@@ -674,8 +697,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         <button className="danger" disabled={!!syncPhase || !selection?.groups.length || !!selectionIssue || confirmation !== selection.confirmation}
           onClick={() => void applySync()}>{batchSyncText.apply}</button>
       </> : pairs.length > 0 && <>
-        <button disabled={locked || !actions.length || !syncConfiguration.success} onClick={() => void prepareSync()}>{batchSyncText.preview}</button>
-        {remainingPreview && <button disabled={locked || !actions.length || !syncConfiguration.success}
+        <button disabled={locked || !eligiblePairs.length || !syncConfiguration.success} onClick={() => void prepareSync()}>{batchSyncText.preview}</button>
+        {remainingPreview && <button disabled={locked || !eligiblePairs.length || !syncConfiguration.success}
           onClick={() => void prepareSync(remainingPreview)}>{batchSyncText.previewRemaining}</button>}
       </>}
       <span className="grow"/>

@@ -1,11 +1,34 @@
 import { describe, expect, it } from 'vitest';
 import { dataCompareBatchConfigurationSchema, reverseComparePair } from '../../src/shared/dataCompareBatch';
-import { batchSyncLimits } from '../../src/shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncLimits } from '../../src/shared/dataCompareBatchSync';
 import { sqliteCompareCondition } from '../../src/shared/dataComparePairFilter';
 import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, suggestComparePairs } from '../../src/renderer/dataCompareBatch';
 import { validateCommand } from '../../src/shared/validation';
 
 describe('多表数据比较', () => {
+  it('表对限制只缩小批次操作范围，方案换向保持对目标的写入策略', () => {
+    const pair = { source: '源表', target: '目标表', syncActions: ['delete', 'update'] as ('delete' | 'update')[] };
+    expect(batchSyncActionsForPair(['insert', 'update'], pair.syncActions)).toEqual(['update']);
+    expect(batchSyncActionsForPair(['insert'], pair.syncActions)).toEqual([]);
+    expect(batchSyncActionsForPair(['delete'])).toEqual(['delete']);
+    expect(reverseComparePair(pair)).toEqual({ source: pair.target, target: pair.source, syncActions: pair.syncActions });
+  });
+
+  it('批量同步 IPC 只接受非空且不重复的表级操作', () => {
+    const source = { connectionId: 'left', database: 'staging' }, target = { connectionId: 'right', database: 'dev' };
+    const request = { taskId: '31f0759b-9e09-4eb3-ac92-a1b50f6000d3', actions: ['insert', 'update'] };
+    const pair = { source: 'a', target: 'b', syncActions: ['delete', 'update'] };
+    for (const [command, scopes] of [
+      ['mysql.compareData.batchPreview', { source, target }],
+      ['postgres.compareData.batchPreview', { source, target }],
+      ['sqlite.compareSync.batchPreview', { sourceConnectionId: source.connectionId, targetConnectionId: target.connectionId }],
+    ] as const) {
+      expect(validateCommand(command, { ...request, ...scopes, pairs: [pair] })).toMatchObject({ pairs: [pair] });
+      for (const syncActions of [[], ['insert', 'insert'], ['truncate']])
+        expect(() => validateCommand(command, { ...request, ...scopes, pairs: [{ ...pair, syncActions }] })).toThrow();
+    }
+  });
+
   it('预览组合筛选按显示键文本匹配，保留原表与原序号', () => {
     const counts = { insert: 0, update: 0, delete: 0 };
     const tables = indexBatchPreview([

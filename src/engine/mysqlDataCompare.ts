@@ -2,7 +2,7 @@ import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataC
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { randomUUID } from 'node:crypto';
 import type { CellValue, TaskEvent } from '../shared/contracts';
-import { batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
 import { displayServerCompareValue } from '../shared/dataCompareValues';
 import { mysqlBatchSyncPreviewSchema } from '../shared/mysqlBatchSync';
 import { mysqlDataCompareSchema, mysqlDataCompareZh as text, mysqlDataSyncZh } from '../shared/mysqlDataCompare';
@@ -254,6 +254,8 @@ export class MysqlDataCompareTasks {
       const matches = createBatchPreviewMatcher<CellValue>(input.candidateFilter, value => displayServerCompareValue(value, 'mysql'));
       const candidateTables = new Set<string>();
       for (const pair of input.pairs) {
+        const allowed = batchSyncActionsForPair(input.actions, pair.syncActions);
+        if (!allowed.length) continue;
         const target = { ...input.target, table: pair.target };
         const { result, evidence } = await compare({
           source: { ...input.source, table: pair.source }, target, taskId: input.taskId, mapping: pair.mapping, filter: pair.filter,
@@ -265,7 +267,7 @@ export class MysqlDataCompareTasks {
         const columns = result.columns.map(column => column.name);
         for (const [index, difference] of result.differences.entries()) {
           const action = actions[difference.kind];
-          if (!input.actions.includes(action)) continue;
+          if (!allowed.includes(action)) continue;
           const row = evidence?.rows[index];
           if (!row) throw Error('右侧表不能生成同步证据：' + table);
           candidateTables.add(table);

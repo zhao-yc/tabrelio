@@ -3,11 +3,12 @@ import { dataCompareMappingSchema, reverseDataCompareMapping, type DataCompareMa
 import { tableDataCompareRequestSchema, type PostgresDataCompareEndpoint } from './postgresDataCompare';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
 import { networkCompareFilterSchema, reverseCompareFilter, sqliteCompareFilterSchema, type DataComparePairFilter } from './dataComparePairFilter';
+import { batchSyncActionScopeSchema, type BatchSyncAction } from './dataCompareBatchSync';
 
 const network = tableDataCompareRequestSchema.shape.source;
 const sqlite = sqliteDataCompareSchema.shape.source;
 export const batchPairLimit = 32;
-export type ComparePair = { source: string; target: string; mapping?: DataCompareMapping; filter?: DataComparePairFilter };
+export type ComparePair = { source: string; target: string; mapping?: DataCompareMapping; filter?: DataComparePairFilter; syncActions?: BatchSyncAction[] };
 export type ComparePairEndpoints = {
   source: PostgresDataCompareEndpoint;
   target: PostgresDataCompareEndpoint;
@@ -18,9 +19,9 @@ export type CompareScope = Omit<z.infer<typeof network>, 'table'>;
 const networkScope = network.omit({ table: true });
 const sqliteScope = sqlite.omit({ table: true });
 export const networkDataComparePairSchema = z.object({ source: network.shape.table, target: network.shape.table,
-  mapping: dataCompareMappingSchema.optional(), filter: networkCompareFilterSchema.optional() }).strict();
+  mapping: dataCompareMappingSchema.optional(), filter: networkCompareFilterSchema.optional(), syncActions: batchSyncActionScopeSchema.optional() }).strict();
 export const sqliteDataComparePairSchema = z.object({ source: sqlite.shape.table, target: sqlite.shape.table,
-  mapping: dataCompareMappingSchema.optional(), filter: sqliteCompareFilterSchema.optional() }).strict();
+  mapping: dataCompareMappingSchema.optional(), filter: sqliteCompareFilterSchema.optional(), syncActions: batchSyncActionScopeSchema.optional() }).strict();
 
 export function sameCompareScope(source: CompareScope, target: CompareScope): boolean {
   return source.connectionId === target.connectionId && source.database === target.database;
@@ -51,5 +52,5 @@ export type DataCompareBatchConfiguration = z.infer<typeof dataCompareBatchConfi
 
 export function reverseComparePair(pair: ComparePair): ComparePair {
   return { source: pair.target, target: pair.source, ...(pair.mapping ? { mapping: reverseDataCompareMapping(pair.mapping) } : {}),
-    ...(pair.filter ? { filter: reverseCompareFilter(pair.filter) } : {}) };
+    ...(pair.filter ? { filter: reverseCompareFilter(pair.filter) } : {}), ...(pair.syncActions ? { syncActions: pair.syncActions } : {}) };
 }

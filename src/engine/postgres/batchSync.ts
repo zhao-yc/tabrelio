@@ -4,7 +4,7 @@ import type { PostgresDataCompareInput, PostgresDataCompareOutput } from '../../
 import type { PostgresSyncEvidence } from './dataCompare';
 import type { CellValue } from '../../shared/contracts';
 import { requireDistinctPostgresSyncTargets, type PostgresSyncGroup } from './tableWorkspace';
-import { batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope } from '../../shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope } from '../../shared/dataCompareBatchSync';
 import { displayServerCompareValue } from '../../shared/dataCompareValues';
 
 type Compare = (input: Pick<PostgresDataCompareInput, 'source' | 'target' | 'mapping' | 'filter'>, capture: boolean) =>
@@ -20,6 +20,8 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
   const matches = createBatchPreviewMatcher<CellValue>(input.candidateFilter, value => displayServerCompareValue(value, 'postgres'));
   const candidateTables: string[] = [];
   for (const pair of input.pairs) {
+    const allowed = batchSyncActionsForPair(input.actions, pair.syncActions);
+    if (!allowed.length) continue;
     const { report, evidence } = await compare({
       source: { ...input.source, table: pair.source }, target: { ...input.target, table: pair.target }, mapping: pair.mapping,
       ...(pair.filter ? { filter: pair.filter } : {}),
@@ -27,7 +29,7 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
     if (pair.filter) requireBatchSyncFilterScope(pair.target, report.filterScope);
     const selected = report.differences.flatMap((row, index) => {
       const action = actions[row.kind];
-      return input.actions.includes(action) ? [{ action, row, index }] : [];
+      return allowed.includes(action) ? [{ action, row, index }] : [];
     });
     if (!selected.length) continue;
     if (!evidence) throw Error('右侧表不能生成同步证据：' + pair.target);

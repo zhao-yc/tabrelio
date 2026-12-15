@@ -123,8 +123,9 @@ describe('多表比较方案', () => {
     expect(store.listDataCompareProfiles(sqlite)).toEqual([single]);
   });
 
-  it('重开后保留只比较的异名表对，并允许整份方案只用于比较', async () => {
-    const restricted = { ...configuration, excludedSyncSources: ['旧名'] };
+  it('重开后保留各表允许的操作及只比较的表对，并允许整份方案只用于比较', async () => {
+    const restricted = { ...configuration, pairs: [{ ...configuration.pairs[0], syncActions: ['insert', 'delete'] }, configuration.pairs[1]],
+      excludedSyncSources: ['旧名'] };
     const [selected] = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', {
       ...request, profile: { ...request.profile, configuration: restricted },
     }));
@@ -154,6 +155,8 @@ describe('多表比较方案', () => {
         { ...configuration, excludedSyncSources: ['新名'] },
         { ...configuration, excludedSyncSources: ['旧名', '旧名'] },
         { ...configuration, excludedSyncSources: ['旧名'], confirmation: '旧预览' },
+        { ...configuration, pairs: [{ source: 'a', target: 'x', syncActions: [] }] },
+        { ...configuration, pairs: [{ source: 'a', target: 'x', syncActions: ['delete', 'delete'] }] },
         { ...configuration, results: [] },
         { ...configuration, source: { ...configuration.source, password: '凭据' } },
       ].map(item => ({ ...request, profile: { ...request.profile, configuration: item } })),
