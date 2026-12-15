@@ -2820,7 +2820,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
     onAddRow={editable && !blocked && !externalStale ? addGridRecord : undefined}/> }}/></div>{record.formOpen && <RecordFormPanel editor={record} context={getRecordContext()} rows={rows} visibleKeys={visibleKeys} pageNavigation={{ ...(tableEdits.selected ? { previousLabel: workspaceText.stagePrevious, nextLabel: workspaceText.stageNext } : {}), previous: !restoredDraftView && pageIndex > 1 && (rows.length === 0 || !!record.draft), next: !restoredDraftView && !!page?.hasMore && pageIndex < maxTablePage && !!record.draft, message: recordPageMessage.revision === recordPages.revision ? recordPageMessage.text : '', onNavigate: navigateRecordPage }} onSelect={rowId => { const key = selection?.key && visibleKeys.includes(selection.key) ? selection.key : visibleKeys[0]; if (key) jumpToMatch(rowId, key); }}/>}</div>{(page || checkedExport.value) && <TableCheckedExportActions collection={checkedExport.value}
       position={page?.page ?? -1} selected={selectedRows.size}
       ready={pageExportAvailable && settings.activeTabId === tab.id} hasDrafts={!!changes.length}
-      onCollect={collectCheckedPage} onExport={exportCollectedPages}
+      isCurrent={checkedExportCurrent} onCollect={collectCheckedPage} onExport={exportCollectedPages}
       onTransfer={() => { if (checkedExport.value) openRowTransfer(undefined, checkedExport.value); }}
       canTransfer={checkedRowTransferAvailable}
       onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>}

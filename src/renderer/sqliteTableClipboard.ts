@@ -1,7 +1,7 @@
 import { encodeClipboard, decodeClipboard, cellClipboardType, type ClipboardCell } from './gridClipboard';
-import type { DataRow, QueryResult } from '../shared/contracts';
+import type { DataRow } from '../shared/contracts';
 import { sqliteResultCellMatches } from '../shared/sqliteResultStorage';
-import { gridRangeSqliteStorage } from './gridRangeExport';
+import { gridRangeSqliteStorage, type GridRangeExportData } from './gridRangeExport';
 import type { SqliteTablePage } from '../shared/sqliteTableBrowse';
 import { sqliteEditValueSchema, type SqliteOriginalValue } from '../shared/sqliteTableEdit';
 import { sqliteTableClipboardZh as text } from './locales/sqliteTableClipboard.zh-CN';
@@ -87,7 +87,7 @@ function fromGeneric(value: ClipboardCell): SqliteClipboardCell {
   let decoded: string; try { decoded = atob(binary.base64); } catch { throw Error(text.invalid); } if (btoa(decoded) !== binary.base64) throw Error(text.invalid); return nativeCell({ kind: 'blob', value: [...decoded].map(byte => byte.charCodeAt(0).toString(16).padStart(2, '0')).join('') });
 }
 /** 只补充 SQLite 原生剪贴板格式；无类型、无法完整编码或超限时保留普通复制。 */
-export function encodeSqliteResultClipboard(source: QueryResult | undefined, rows: DataRow[], positions: readonly number[],
+export function encodeSqliteResultClipboard(source: Pick<GridRangeExportData, 'columns' | 'rows' | 'sqliteStorage'> | undefined, rows: DataRow[], positions: readonly number[],
   keys: readonly string[]): string | undefined {
   const readStorage = gridRangeSqliteStorage(source, rows);
   if (!readStorage || !positions.length || !keys.length || positions.length > sqliteClipboardLimits.copyRows ||

@@ -3,6 +3,10 @@ export const tableCheckedExportZh = {
   collect: '收集本页勾选',
   replace: '更新本页收集',
   export: '导出已收集记录',
+  copy: '复制已收集记录',
+  copyValues: '仅复制数据',
+  copyWithHeaders: '复制列名和数据',
+  copied: (rows: number) => `已复制 ${rows} 条收集记录`,
   transfer: '复制已收集记录到已有表',
   stageTransfer: '暂存已收集记录以跨库复制',
   clear: '清空已收集记录',
@@ -10,6 +14,6 @@ export const tableCheckedExportZh = {
   exportScope: '导出各页收集时的可见列和原始值，按页码与页内显示顺序排列。',
   summary: (pages: number, rows: number) => '已收集 ' + pages + ' 页、' + rows + ' 条记录',
   hint: '按当前可见列收集原始记录。重新收集同一页会替换该页，空勾选会移除该页。不同页来自各次读取。',
-  clean: '请先处理记录草稿，再收集或导出。',
+  clean: '请先处理记录草稿，再收集、复制或导出。',
   invalid: '本页勾选或列布局已变化，请重新勾选。',
 } as const;

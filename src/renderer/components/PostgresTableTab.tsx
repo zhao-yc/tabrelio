@@ -2087,7 +2087,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
             </div>}
             <TableCheckedExportActions collection={checkedExport.value} position={options.offset} selected={selected.size}
               ready={canFind && !draft.length} hasDrafts={!!draft.length}
-              onCollect={() => collectCheckedPage(selected, current)}
+              isCurrent={checkedExportCurrent} onCollect={() => collectCheckedPage(selected, current)}
               onExport={() => { if (checkedExport.value && checkedExportCurrent()) setCollectedDialog({ result: checkedExport.value.result, scope: 'collected' }); }}
               onTransfer={captureCollectedTransfer} stageTransfer
               canTransfer={!!checkedExport.value && !checkedExport.value.result.truncated}

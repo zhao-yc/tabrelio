@@ -7,7 +7,7 @@ import type { GridRangeTarget } from './useGridCellRange';
 export type GridRangeExportData = ResultExportData & Pick<QueryResult, 'sqliteStorage'>;
 
 /** 按原始列键及行位置取类型，避免隐藏列、冻结列或同名列导致类型错配。 */
-export function gridRangeSqliteStorage(source: QueryResult | undefined, rows: DataRow[]) {
+export function gridRangeSqliteStorage(source: Pick<GridRangeExportData, 'columns' | 'rows' | 'sqliteStorage'> | undefined, rows: DataRow[]) {
   const storage = source?.sqliteStorage;
   if (!source || source.rows !== rows || storage?.version !== 1 || storage.rows.length !== rows.length) return undefined;
   const positions = new Map(source.columns.map((column, index) => [column.key, index]));

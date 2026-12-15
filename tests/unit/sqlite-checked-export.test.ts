@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
 import { projectSqliteTableStorage, snapshotSqliteCheckedExport, sqliteCheckedExportSignature } from '../../src/renderer/sqliteCheckedExport';
-import { replaceTableCheckedExport, type TableCheckedExport } from '../../src/renderer/tableCheckedExport';
+import { encodeTableCheckedClipboard, replaceTableCheckedExport, type TableCheckedExport } from '../../src/renderer/tableCheckedExport';
 import type { ResultColumn } from '../../src/shared/contracts';
 import { captureSqliteTableTransfer } from '../../src/renderer/postgresRecordTransfer';
 import { queryToSqliteValues } from '../../src/renderer/sqliteRecordTransfer';
+import { maxClipboardCells, parseTabularText } from '../../src/renderer/gridClipboard';
 
 function collectSqliteCheckedExport(scope: object, current: TableCheckedExport | undefined, page: SqliteTablePage, columns: ResultColumn[], indices: ReadonlySet<number>) {
   return replaceTableCheckedExport(scope, sqliteCheckedExportSignature(page, columns), current, page.offset,
@@ -42,11 +43,29 @@ describe('SQLite 跨页勾选导出', () => {
       [{ kind: 'null' }, { kind: 'integer', value: '2' }],
       [{ kind: 'blob', value: '0001' }, { kind: 'text', value: '9223372036854775807' }],
     ]);
+    const content = encodeTableCheckedClipboard(both, true);
+    expect(parseTabularText(content.text)).toEqual([
+      ['data', 'id'], ['0x0001', '9223372036854775807'], ['NULL', '2'], ['0x0001', '9223372036854775807'],
+    ]);
+    expect(JSON.parse(content.typed).rows).toEqual([
+      [{ type: 'binary', base64: 'AAE=' }, '9223372036854775807'], [null, '2'], [{ type: 'binary', base64: 'AAE=' }, '9223372036854775807'],
+    ]);
+    expect(JSON.parse(content.sqlite!).rows).toEqual(queryToSqliteValues(snapshot));
     second.storageTypes = undefined;
     const untyped = collectSqliteCheckedExport(scope, both, second, projected(second), new Set([0]))!;
     expect(untyped.sqliteStorage).toBeUndefined();
     expect(untyped.result.rows).toEqual(both.result.rows);
+    expect(encodeTableCheckedClipboard(untyped, false).sqlite).toBeUndefined();
     expect(collectSqliteCheckedExport(scope, untyped, second, projected(second), new Set())!.sqliteStorage).toEqual(['bi', 'ni']);
+  });
+
+  it('剪贴板预算包含表头，超限时保留已收集结果', () => {
+    const scope = {}, rows = Array.from({ length: maxClipboardCells }, () => ({ id: '1' }));
+    const collection = replaceTableCheckedExport(scope, 'id', undefined, 0, {
+      rows, columns: [{ key: 'id', name: 'id' }], truncated: false,
+    })!;
+    expect(() => encodeTableCheckedClipboard(collection, true)).toThrow(/50,?000|超|过大/);
+    expect(collection.result.rows).toHaveLength(maxClipboardCells);
   });
 
   it('按页偏移和页内位置输出独立快照，重收与移除同页不会改写旧快照', () => {

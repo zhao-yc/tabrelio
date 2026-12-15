@@ -2100,6 +2100,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     {(page || collectedCurrent) && <TableCheckedExportActions collection={collectedCurrent}
       position={page?.offset ?? -1} selected={renderedEditor ? checkedCount : readCheckedCount}
       ready={exportChecksReady} hasDrafts={drafts.protected} onCollect={collectCheckedPage}
+      isCurrent={checkedExportCurrent}
       onExport={() => { if (collectedCurrent && checkedExportCurrent()) setExportData({ result: collectedCurrent.result, scope: 'collected' }); }}
       onTransfer={captureCollectedTransfer} stageTransfer
       canTransfer={page?.target.kind === 'table' && !!collectedCurrent?.sqliteStorage && !collectedCurrent.result.truncated}
