@@ -3063,6 +3063,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   const sqliteMysqlPreview = command === 'mysql.dataTransfer.sqlitePreview', sqliteMysqlApply = command === 'mysql.dataTransfer.sqliteApply';
   const sqliteMysqlTransfer = sqliteMysqlPreview || sqliteMysqlApply;
   const crossTransferCompare = command === 'mysql.dataTransfer.crossCompare';
+  const crossTransferDetail = command === 'mysql.dataTransfer.crossComparePage' || command === 'mysql.dataTransfer.crossCompareRecord';
   const dataTransfer = sqliteMysqlTransfer || command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||
     command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply' || crossTransferCompare;
   const transferApply = sqliteMysqlApply || command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply';
@@ -4434,11 +4435,19 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       sqliteImportSpool = undefined;
     }
     if (structureSyncApply && taskId) finishStructureSyncTask(taskId, 'lost');
-    if (crossTransferCompare) {
-      columnsMain.assertCapturedOwner(columns);
-      connectionConfig.assertAvailable(input.source.connectionId);
-      connectionConfig.assertAvailable(input.target.connectionId);
-      if (shuttingDown || store.connectionRevision() !== input.connectionRevision) throw Error('核对期间连接已变化，请重新核对');
+    if (crossTransferCompare || crossTransferDetail) {
+      try {
+        columnsMain.assertCapturedOwner(columns);
+        if (crossTransferCompare) {
+          connectionConfig.assertAvailable(input.source.connectionId);
+          connectionConfig.assertAvailable(input.target.connectionId);
+        }
+        if (shuttingDown || store.connectionRevision() !== input.connectionRevision) throw Error('核对期间连接已变化，请重新核对');
+      } catch (reason) {
+        const snapshotId = crossTransferCompare ? result.snapshotId : input.snapshotId;
+        if (snapshotId) await broker.request('mysql.dataTransfer.crossCompareRelease', { snapshotId, owner: input.owner }).catch(() => undefined);
+        throw reason;
+      }
     }
     if (command === 'mysql.dataTransfer.crossPreview' || sqliteMysqlPreview) {
       try {

@@ -14,3 +14,11 @@
 
 .schema-compare-preview textarea{width:100%;min-height:180px;resize:vertical;font-family:monospace}.schema-compare-preview li{overflow-wrap:anywhere}
 .schema-compare-content>*{flex-shrink:0}
+.cross-compare-details,.cross-compare-record{display:grid;gap:8px;min-width:0}
+.cross-compare-grid{max-height:32vh;border-color:var(--line)}.cross-compare-grid th{background:var(--surface-2)}
+.cross-compare-grid td{min-width:78px;max-width:220px;overflow-wrap:anywhere}
+.cross-compare-grid tr[data-selected=true] td,.cross-compare-grid tr[data-selected=true] th{background:var(--accent-bg)}
+.cross-compare-record{border:1px solid var(--line);padding:9px}
+.cross-compare-record dl,.cross-compare-record dd,.cross-compare-record pre{margin:0}
+.cross-compare-record dl{display:grid;gap:8px}.cross-compare-record dt{font-weight:600;overflow-wrap:anywhere}
+.cross-compare-record pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto}

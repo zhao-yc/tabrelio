@@ -102,9 +102,36 @@ export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransfer
 export interface CrossEngineTransferCompareTable {
   source: string;
   target: string;
+  fields: { source: string; target: string }[];
   equal: number;
   sourceOnly: number;
   targetOnly: number;
+}
+export interface CrossEngineTransferCompareResult {
+  snapshotId?: string;
+  tables: CrossEngineTransferCompareTable[];
+}
+export const crossEngineCompareReleaseSchema = z.object({ snapshotId: z.uuid() }).strict();
+const crossEngineCompareDetailSchema = crossEngineCompareReleaseSchema.extend({
+  tableIndex: z.number().int().min(0).max(limits.tables - 1), side: z.enum(['source', 'target']),
+});
+export const crossEngineComparePageSize = 20;
+export const crossEngineComparePageSchema = crossEngineCompareDetailSchema.extend({
+  page: z.number().int().min(0).max(Math.ceil(limits.rows / crossEngineComparePageSize) - 1),
+});
+export const crossEngineCompareRecordSchema = crossEngineCompareDetailSchema.extend({
+  rowIndex: z.number().int().min(0).max(limits.rows - 1),
+});
+export type CrossEngineComparePageInput = z.infer<typeof crossEngineComparePageSchema>;
+export type CrossEngineCompareRecordInput = z.infer<typeof crossEngineCompareRecordSchema>;
+export interface CrossEngineCompareRecord {
+  rowIndex: number;
+  copies: number;
+  values: (string | null)[];
+}
+export interface CrossEngineComparePage {
+  groups: number;
+  records: (CrossEngineCompareRecord & { shortened: number[] })[];
 }
 
 const sqliteEndpoint = sqlitePostgresSourceSchema.pick({ connectionId: true }).extend({ database: z.literal('main') });

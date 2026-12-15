@@ -54,7 +54,7 @@ function fixture(info: TestInfo) {
 for (const reverse of [false, true]) {
   test(`跨库核对${reverse ? ' PostgreSQL' : ' InnoDB'} 目标保留重复、双端筛选和精确映射值`, async ({}, info) => {
     test.setTimeout(120000);
-    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
     const postgres = pg(name), table = reverse ? 'check_reverse' : 'check_forward', qualified = `"public"."${table}"`;
     let mysql: Awaited<ReturnType<typeof network>> | undefined;
     try {
@@ -94,16 +94,47 @@ for (const reverse of [false, true]) {
       const counts = comparison.getByRole('row').nth(1).getByRole('cell');
       await check.click();
       await expect(comparison.getByRole('status')).toHaveText(text.comparisonDifferent);
-      await expect(counts).toHaveText(reverse ? ['2', '1', '2'] : ['2', '2', '1']);
+      await expect(counts).toHaveText(reverse ? ['2', '1', '2', text.openDifferences] : ['2', '2', '1', text.openDifferences]);
       expect(await snapshot()).toEqual(before);
+
+      const openDifferences = comparison.getByRole('button', { name: text.openDifferences, exact: true });
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      const differences = details.getByRole('table', { name: text.differenceRows, exact: true });
+      const pgSide = reverse ? 'target' : 'source';
+      await openDifferences.click();
+      await details.getByLabel(text.differenceSide).selectOption(pgSide);
+      const precise = differences.getByRole('row').filter({ has: page.getByRole('cell', { name: '9007199254740993.125', exact: true }) });
+      await precise.getByRole('button').click();
+      const record = details.locator('.cross-compare-record');
+      await expect(record).toContainText('9007199254740993.125');
+      await expect(record).toContainText(reverse ? '\\x00ff' : '0x00ff');
+      await expect(record).toContainText('重复');
+      await details.getByLabel(text.differenceSide).selectOption(reverse ? 'source' : 'target');
+      await expect(differences.getByRole('row')).toHaveCount(2);
+      await expect(record).toHaveCount(0);
 
       await mysql.query(`INSERT INTO ${table} SELECT * FROM ${table} WHERE tag = 1`);
       await mysql.query(`UPDATE ${table} SET memo = '' WHERE tag = 3`);
       await check.click();
       await expect(comparison.getByRole('status')).toHaveText(text.comparisonEqual);
       await expect(counts).toHaveText(['4', '0', '0']);
+      await expect(details).toHaveCount(0);
+
+      const longValue = '汉😀'.repeat(75);
+      await postgres.query(`INSERT INTO ${qualified} SELECT id, id, NULL, $1, '核对' FROM generate_series(10, 30) id`, [longValue]);
+      await check.click();
+      await openDifferences.click();
+      await expect(details.getByText(text.differencePage(1, 2, 21), { exact: true })).toBeVisible();
+      // 数据此时已变化。第二页及完整值仍来自核对任务封存的结果。
+      await postgres.query(`DELETE FROM ${qualified} WHERE tag BETWEEN 10 AND 30`);
+      await details.getByRole('button', { name: text.nextDifferences, exact: true }).click();
+      await expect(details.getByText(text.differencePage(2, 2, 21), { exact: true })).toBeVisible();
+      await expect(differences.getByText(/…/)).toBeVisible();
+      await details.getByRole('button', { name: text.openRecord(21), exact: true }).click();
+      await expect(record).toContainText(longValue);
       await dialog.getByLabel(`${target} scope ${text.targetField}`, { exact: true }).selectOption('scope');
       await expect(comparison).toHaveCount(0);
+      await expect(details).toHaveCount(0);
       expect(pageErrors).toEqual([]);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }

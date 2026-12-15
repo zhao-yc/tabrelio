@@ -5,9 +5,10 @@ import { postgresDdlLiteral } from '../shared/postgresCreateTable';
 import { postgresIdentifier as quote } from '../shared/postgresSql';
 import type { PostgresAdvancedTableFilter } from '../shared/postgresTable';
 import { postgresTableCondition } from '../shared/postgresTableReadSql';
-import type { CrossEngineTransferCompareInput, CrossEngineTransferCompareTable } from '../shared/postgresMysqlTransfer';
+import type { CrossEngineTransferCompareInput } from '../shared/postgresMysqlTransfer';
+import { countComparedRow, type CompareValueFormat, type CompletedCrossEngineCompare, type PackedCompareRow } from './crossEngineCompareSnapshots';
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
-  type TransferContext, type TransferTable } from './mysqlDataTransfer';
+  type TransferContext, type TransferTable, type TransferValues } from './mysqlDataTransfer';
 import { mysqlPostgresColumn } from './mysqlPostgresTransferRows';
 import type { PostgresConnection } from './postgres/connection';
 import { openPostgresMysqlRows, readLockedPostgresTransferRelation, streamPostgresTransferRows, withPostgresMysqlSource } from './postgresMysqlTransferRows';
@@ -17,7 +18,11 @@ import { transferRowFingerprint } from './transferRowDigest';
 
 type Reader = ReturnType<typeof streamPostgresTransferRows>;
 type Pair = CrossEngineTransferCompareInput['tables'][number];
+type CompareReader = (budget: Parameters<Reader>[0], key: Buffer, accept: (compare: TransferValues, view: TransferValues) => void) => ReturnType<Reader>;
+interface CompareSide { read: CompareReader; formats: CompareValueFormat[]; }
 const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex');
+
+const sameValues = (reader: Reader): CompareReader => (budget, key, accept) => reader(budget, key, async values => accept(values, values));
 
 async function lockedMysqlTable(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: string) {
   // 固定 InnoDB 表的元数据后，再按同一只读事务读取定义和原始值。
@@ -37,14 +42,17 @@ function mysqlProjection(table: TransferTable, columns: string[]) {
 }
 
 function mysqlReader(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferTable,
-  projection: ReturnType<typeof mysqlProjection>, filter?: PostgresAdvancedTableFilter): Reader {
+  projection: ReturnType<typeof mysqlProjection>, filter?: PostgresAdvancedTableFilter) {
   assertTransferJsonVersion(table.version, [projection]);
   const where = filter && transferRowsWhere(table, { table: table.name, filterMode: filter.mode, filters: filter.rules });
-  return (budget, key, accept) => readTransferRows(context, endpoint, projection, budget, key, { where, accept });
+  const read: Reader = (budget, key, accept) => readTransferRows(context, endpoint, projection, budget, key, { where, accept });
+  const formats = projection.columns.map<CompareValueFormat>(column =>
+    column.binary ? 'mysql-binary' : column.typeName === 'FLOAT' || column.typeName === 'DOUBLE' ? 'mysql-float' : 'text');
+  return { read, formats };
 }
 
 async function postgresTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair,
-  mysql: Reader, mysqlColumns: ReturnType<typeof mysqlProjection>['columns']): Promise<[Reader, Reader]> {
+  mysql: ReturnType<typeof mysqlReader>, mysqlColumns: ReturnType<typeof mysqlProjection>['columns']): Promise<[CompareSide, CompareSide]> {
   const relation = await readLockedPostgresTransferRelation(connection, pair.target);
   const indexes = new Map(relation.columns.map((column, index) => [column.name, index]));
   const pgField = (name: string) => {
@@ -59,19 +67,20 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
   const target = streamPostgresTransferRows(connection, fields.map(field => ({
     sql: `pg_catalog.encode(pg_catalog.convert_to((${field.actual()}), 'UTF8'), 'hex')`, convert: value => value,
   })), from, context.checkCancelled);
-  const source: Reader = (budget, key, accept) => mysql(budget, key, async (values, bytes) => {
-    await accept?.(values.map((value, index) => {
+  const source: CompareReader = (budget, key, accept) => mysql.read(budget, key, async values => {
+    accept(values.map((value, index) => {
       if (value === null) return null;
       const converted = fields[index].convert(value);
       return hex(converted.proof ?? converted.input);
-    }), bytes);
+    }), values);
   });
-  return [source, target];
+  return [{ read: source, formats: mysql.formats },
+    { read: sameValues(target), formats: fields.map(field => field.floating ? 'postgres-float' : 'text') }];
 }
 
-/** 两端各自固定只读快照。内存只保留逐行指纹的出现次数，比较不依赖主键或读取顺序。 */
+/** 两端在各自的只读快照中按映射值进行多重集合比较，保留未配对记录及出现次数。 */
 export async function compareCrossEngineTransfer(context: TransferContext, input: CrossEngineTransferCompareInput,
-  postgres: PostgresConnectionProfile): Promise<CrossEngineTransferCompareTable[]> {
+  postgres: PostgresConnectionProfile): Promise<CompletedCrossEngineCompare> {
   const reverse = 'direction' in input, pg = reverse ? input.target : input.source, my = reverse ? input.source : input.target;
   const remaining = { rows: Number(limits.rows), bytes: Number(limits.bytes) };
   const key = randomBytes(32);
@@ -79,34 +88,35 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
     await beginMysqlTransferSource(context);
     const results = await withPostgresMysqlSource(context, pg, postgres, async connection => {
       if (reverse) await connection.query("SET LOCAL bytea_output = 'hex'", undefined, { rows: 0, bytes: 0 });
-      const tables: CrossEngineTransferCompareTable[] = [];
+      const result: CompletedCrossEngineCompare = { tables: [], details: [] };
       for (const pair of input.tables) {
         context.checkCancelled();
         const table = await lockedMysqlTable(context, my, reverse ? pair.source : pair.target);
         const projection = mysqlProjection(table, pair.fields.map(field => reverse ? field.source : field.target));
         const mysql = mysqlReader(context, my, table, projection, reverse ? pair.filter : pair.targetFilter);
-        const [readSource, readTarget] = reverse ? await postgresTargetReaders(connection, context, pair, mysql, projection.columns) :
-          [(await openPostgresMysqlRows(connection, pair, projection, context.checkCancelled)).read, mysql];
-        const counts = new Map<string, number>();
-        const source = await readSource(remaining, key, async values => {
-          const id = transferRowFingerprint(key, values);
-          counts.set(id, (counts.get(id) ?? 0) + 1);
-        });
+        const [from, to] = reverse ? await postgresTargetReaders(connection, context, pair, mysql, projection.columns) : [
+          { read: sameValues((await openPostgresMysqlRows(connection, pair, projection, context.checkCancelled)).read), formats: mysql.formats },
+          { read: sameValues(mysql.read), formats: mysql.formats },
+        ];
+        const unmatchedSource = new Map<string, PackedCompareRow>(), unmatchedTarget = new Map<string, PackedCompareRow>();
+        const source = await from.read(remaining, key, (values, view) => countComparedRow(unmatchedSource, transferRowFingerprint(key, values), view));
         remaining.rows -= source.records;
         remaining.bytes -= source.bytes;
         let equal = 0;
-        const target = await readTarget(remaining, key, async values => {
-          const id = transferRowFingerprint(key, values), count = counts.get(id);
-          if (!count) return;
-          if (count === 1) counts.delete(id);
-          else counts.set(id, count - 1);
+        const target = await to.read(remaining, key, (values, view) => {
+          const id = transferRowFingerprint(key, values), source = unmatchedSource.get(id);
+          if (!source) { countComparedRow(unmatchedTarget, id, view); return; }
+          if (--source.copies === 0) unmatchedSource.delete(id);
           equal++;
         });
         remaining.rows -= target.records;
         remaining.bytes -= target.bytes;
-        tables.push({ source: pair.source, target: pair.target, equal, sourceOnly: source.records - equal, targetOnly: target.records - equal });
+        result.tables.push({ source: pair.source, target: pair.target, fields: pair.fields, equal,
+          sourceOnly: source.records - equal, targetOnly: target.records - equal });
+        result.details.push({ source: { formats: from.formats, rows: [...unmatchedSource.values()] },
+          target: { formats: to.formats, rows: [...unmatchedTarget.values()] } });
       }
-      return tables;
+      return result;
     });
     await structureTaskQuery(context, 'COMMIT');
     return results;
