@@ -138,16 +138,16 @@ export class CrossEngineCompareSnapshots {
     let bytes = 0;
     for (const { tableIndex, side, rowIndex } of request.selection.rows) {
       const table = snapshot.details[tableIndex], pair = sync.input.tables[tableIndex];
-      if (!table?.sync || !pair?.compareKey) throw Error('所选表须按键核对完整的目标范围并能确认目标身份');
-      if (side === 'target' && pair.filter) throw Error('删除目标独有记录前须按完整来源范围核对');
+      if (!table?.sync || !pair?.compareKey) throw Error('所选表须按键核对并能确认目标身份');
       const changed = side === 'changed' ? table.changed?.[rowIndex] : undefined;
       const row = side === 'changed' ? changed?.source : table[side].rows[rowIndex];
       if (!row) throw Error('所选差异记录不存在，请重新核对');
-      bytes += row.bytes.length;
+      const before = table.sync.targetFilter ? changed?.target : undefined;
+      bytes += row.bytes.length + (before?.bytes.length ?? 0);
       if (bytes > 1024 * 1024) throw Error('所选差异超过 1 MiB，请分批同步');
       let choice = choices.get(tableIndex);
       if (!choice) {
-        choice = { ...table.sync, keys: pair.compareKey, changedFields: [], inserted: 0, rows: [], deletions: [] };
+        choice = { ...table.sync, keys: pair.compareKey, changedFields: [], inserted: 0, rows: [], before: [], deletions: [] };
         choices.set(tableIndex, choice);
       }
       if (changed) {
@@ -158,6 +158,7 @@ export class CrossEngineCompareSnapshots {
       } else if (side === 'source') choice.inserted++;
       const values = unpackCompareHex(row, pair.fields.length).map(value => value?.toUpperCase() ?? null);
       (side === 'target' ? choice.deletions : choice.rows).push(values);
+      if (before) choice.before.push(unpackCompareHex(before, pair.fields.length).map(value => value?.toUpperCase() ?? null));
     }
     const selection: CrossSyncSelection = { targetKey: sync.targetKey, tables: [...choices.values()] };
     const tables = [...choices.keys()].map(index => {

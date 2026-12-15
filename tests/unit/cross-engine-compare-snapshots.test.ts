@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { countComparedRow, CrossEngineCompareSnapshots, packCompareRow, type CompletedCrossEngineCompare, type PackedCompareRow } from '../../src/engine/crossEngineCompareSnapshots';
+import { verifyFilteredCrossSyncResult, type CrossSyncTable } from '../../src/engine/crossEngineCompareSync';
+import { addTransferRowDigest } from '../../src/engine/transferRowDigest';
 import { crossEngineComparePageSize, crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema } from '../../src/shared/postgresMysqlTransfer';
 
 const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex');
@@ -20,6 +22,24 @@ function compared(): CompletedCrossEngineCompare {
 afterEach(() => vi.useRealTimers());
 
 describe('跨库数据核对快照', () => {
+  it('筛选范围回读校验原值，即使越界后行数和字节数恰好一样也会拒绝', async () => {
+    const key = Buffer.alloc(32, 7);
+    const old = ['31', 'AA'], removed = ['32', null], kept = ['33', 'CC'];
+    const updated = ['31', 'BB'], inserted = ['34', null], unexpected = ['35', null];
+    const summary = (rows: (string | null)[][]) => ({
+      records: rows.length,
+      bytes: rows.reduce((sum, values) => sum + values.reduce((bytes, value) => bytes + 8 + (value?.length ?? 0), 0), 0),
+      digest: rows.reduce((sum, values) => addTransferRowDigest(sum, key, values), 0n).toString(16),
+    });
+    const table: CrossSyncTable = { stamp: '目标身份', sourceStamp: '来源身份', target: summary([old, removed, kept]),
+      keys: ['id'], inserted: 1, changedFields: ['memo'], rows: [updated, inserted], before: [old], deletions: [removed] };
+    const valid = summary([kept, inserted, updated]), invalid = summary([kept, unexpected, updated]);
+    expect(invalid.records).toBe(valid.records);
+    expect(invalid.bytes).toBe(valid.bytes);
+    await expect(verifyFilteredCrossSyncResult(table, key.toString('hex'), async () => valid)).resolves.toBeUndefined();
+    await expect(verifyFilteredCrossSyncResult(table, key.toString('hex'), async () => invalid)).rejects.toThrow('与目标筛选范围不一致');
+  });
+
   it('只有同键值不同的记录时仍可分页并读取两端完整字段', async () => {
     const store = new CrossEngineCompareSnapshots();
     const { snapshotId } = await store.capture('窗口一', 4, async () => ({
@@ -93,7 +113,7 @@ describe('跨库数据核对快照', () => {
     expect(store.syncSelection(request, '窗口一', 4)).toEqual({
       input: { ...route, tables: [{ source: 'feed', target: '"public"."archive"', fields, mode: 'merge' }] },
       selection: { targetKey: '证明密钥', tables: [{ ...targetProof, keys: ['id'], rows: [['32', '00FF'], ['31', null]],
-        deletions: [['33', hex('旧').toUpperCase()]], inserted: 1, changedFields: ['memo'] }] },
+        before: [], deletions: [['33', hex('旧').toUpperCase()]], inserted: 1, changedFields: ['memo'] }] },
     });
     expect(() => store.syncSelection(request, '窗口二', 4)).toThrow('快照已失效');
     expect(() => store.syncSelection({ ...request, target: { ...request.target, database: '另一目标' } }, '窗口一', 4)).toThrow('快照已失效');
@@ -102,14 +122,16 @@ describe('跨库数据核对快照', () => {
     store.release(snapshotId!, '窗口一');
     expect(() => store.syncSelection(request, '窗口一', 4)).toThrow('快照已失效');
 
-    const filtered = crossEngineTransferCompareSchema.parse({
-      ...route, tables: [{ ...input.tables[0], filter: { mode: 'all', rules: [{ column: 'id', operator: '=', value: '2' }] } }],
-    });
-    const filteredId = (await store.capture('窗口一', 4, async () => ({ ...completed, sync: { input: filtered, targetKey: '证明密钥' } }))).snapshotId!;
+    const filter = { mode: 'all' as const, rules: [{ column: 'id', operator: '=' as const, value: '2' }] };
+    const filtered = crossEngineTransferCompareSchema.parse({ ...route, tables: [{ ...input.tables[0], filter, targetFilter: filter }] });
+    const filteredId = (await store.capture('窗口一', 4, async () => ({ ...completed, sync: { input: filtered, targetKey: '证明密钥' },
+      details: [{ ...completed.details[0], sync: { ...targetProof, targetFilter: filter } }] }))).snapshotId!;
     const onlySource = { ...request, selection: { snapshotId: filteredId, rows: [{ ...choice, side: 'source' as const }] } };
     expect(store.syncSelection(onlySource, '窗口一', 4).selection.tables[0].inserted).toBe(1);
-    expect(() => store.syncSelection({ ...request, selection: { ...request.selection, snapshotId: filteredId } }, '窗口一', 4))
-      .toThrow('删除目标独有记录前须按完整来源范围核对');
+    const table = store.syncSelection({ ...request, selection: { ...request.selection, snapshotId: filteredId } }, '窗口一', 4).selection.tables[0];
+    expect(table.targetFilter).toEqual(filter);
+    expect(table.before).toEqual([['31', hex('旧').toUpperCase()]]);
+    expect(table.deletions).toEqual([['33', hex('旧').toUpperCase()]]);
     store.clear();
   });
 });

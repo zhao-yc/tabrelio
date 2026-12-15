@@ -115,7 +115,6 @@ export interface CrossEngineTransferCompareTable {
   compareKey?: string[];
   changed?: number;
   canSync?: boolean;
-  canDelete?: boolean;
 }
 export interface CrossEngineTransferCompareResult {
   snapshotId?: string;

@@ -40,7 +40,7 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
 
   const pageCount = Math.max(1, Math.ceil((page?.groups ?? 0) / crossEngineComparePageSize));
   const deleting = side === 'target';
-  const selectable = deleting ? table.canDelete : table.canSync;
+  const selectable = table.canSync;
   return <section className="cross-compare-details" aria-label={text.differenceDetails}>
     <div className="schema-compare-pair-actions">
       <Field label={text.differenceSide}>
@@ -57,7 +57,6 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
       <button type="button" disabled={locked} onClick={onClose}>{text.closeDifferences}</button>
     </div>
     <ErrorBox message={error}/>
-    {deleting && table.canSync && !table.canDelete && !!table.targetOnly && <p>{text.compareSyncDeleteUnavailable}</p>}
     {!page && !error && <p role="status">{text.working}</p>}
     {page && (!page.records.length ? <p>{text.noDifferencesOnSide}</p> : <>
       <div className="schema-compare-results cross-compare-grid">

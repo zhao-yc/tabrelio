@@ -31,10 +31,10 @@ type Connection = { id: string; name: string };
 type Key = { name: string; columns: string[] };
 type Replacement = { scope: PostgresReplacementScope; filters: FilterRule[]; mode: FilterMode };
 const emptyReplacement: Replacement = { scope: '', filters: [], mode: 'all' };
-type Pair = { source: string; target: string; fields: { source: string; target: string }[]; targets: { name: string; type: string }[];
+type Pair = { source: string; target: string; fields: { source: string; target: string }[]; targets: { name: string; type: string }[]; targetColumns: string[];
   filters: FilterRule[]; mode: FilterMode; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string; replacement: Replacement;
-  compareKey?: string[] };
-type PairSettings = Omit<Pair, 'targets' | 'keys' | 'selectedKey'> & { key?: Key };
+  compareKey?: string[]; compareTargetFilter?: { rules: FilterRule[]; mode: FilterMode } };
+type PairSettings = Omit<Pair, 'targets' | 'targetColumns' | 'keys' | 'selectedKey'> & { key?: Key };
 type Route = { source: Endpoint; target: Endpoint };
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
 const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.append, create: text.create, 'create-structure': text.createStructure,
@@ -84,9 +84,9 @@ async function readPairCatalogue(reverse: boolean, source: Endpoint, target: End
 
 /** 单张添加和同名批量添加使用同一份字段目录及默认同名映射。 */
 async function readNewPair(reverse: boolean, source: Endpoint, target: Endpoint, destination: MysqlPostgresTransferMode, taskId: string): Promise<Pair> {
-  const { fields, targets, keys } = await readPairCatalogue(reverse, source, target, destination, taskId);
+  const { fields, targets, keys, targetColumns } = await readPairCatalogue(reverse, source, target, destination, taskId);
   const names = new Set(targets.map(column => column.name)), creating = crossTransferCreatesTable(destination);
-  return { source: source.table, target: target.table, targets, destination, mode: 'all', filters: [], keys, replacement: emptyReplacement,
+  return { source: source.table, target: target.table, targets, targetColumns, destination, mode: 'all', filters: [], keys, replacement: emptyReplacement,
     fields: fields.map(field => ({ source: field, target: creating || names.has(field) ? field : '' })) };
 }
 
@@ -102,12 +102,12 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
   if (!crossTransferCreatesTable(pair.destination)) {
     const writable = new Set(targets.map(column => column.name));
     for (const name of mapped.values()) if (!writable.has(name)) throw Error(profileText.targetFieldMissing(pair.target, name));
-    for (const { column } of pair.replacement.filters)
+    for (const { column } of [...pair.replacement.filters, ...(pair.compareTargetFilter?.rules ?? [])])
       if (!targetColumns.includes(column)) throw Error(profileText.targetFilterFieldMissing(pair.target, column));
     if (key && !keys.some(item => item.name === key.name && item.columns.length === key.columns.length &&
       item.columns.every((name, index) => name === key.columns[index]))) throw Error(profileText.keyChanged(pair.target, key.name));
   }
-  return { ...pair, targets, keys, selectedKey: key?.name, fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
+  return { ...pair, targets, targetColumns, keys, selectedKey: key?.name, fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
 }
 
 export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommitted, onBusy }: {
@@ -291,7 +291,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         }
       }
       const next: Pair[] = [];
-      for (const { selectedKey, keys, targets: _targets, ...pair } of pairs) {
+      for (const { selectedKey, keys, targets: _targets, targetColumns: _targetColumns, ...pair } of pairs) {
         const key = keys.find(item => item.name === selectedKey);
         next.push(await readConfiguredPair(reverse, route, { ...pair, key }, nextTaskId()));
         if (!current()) return false;
@@ -361,13 +361,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     const taskId = uid();
     const request = crossEngineTransferCompareSchema.safeParse({ source: scope(source), target: scope(target), taskId,
       ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
-      tables: existingPairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
-        ...(pair.compareKey?.length ? { compareKey: pair.compareKey } : {}),
-        ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}),
-        ...(pair.destination === 'replace' && pair.replacement.scope === 'filtered' ? {
-          targetFilter: { mode: pair.replacement.mode, rules: pair.replacement.filters },
-        } : {}),
-      })),
+      tables: existingPairs.map(pair => {
+        const compareFilter = pair.compareTargetFilter;
+        const targetFilter = pair.destination === 'replace' && pair.replacement.scope === 'filtered'
+          ? { mode: pair.replacement.mode, rules: pair.replacement.filters } : compareFilter?.rules.some(rule => rule.enabled !== false) ? compareFilter : undefined;
+        return { source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
+          ...(pair.compareKey?.length ? { compareKey: pair.compareKey } : {}),
+          ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}),
+          ...(targetFilter ? { targetFilter } : {}),
+        };
+      }),
     });
     if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
     if (syncPreview) { release(); setPreview(undefined); setSyncPreview(false); setResult(undefined); }
@@ -444,7 +447,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const hasKeyed = pairs.some(pair => crossTransferUsesKey(pair.destination));
   const hasReplacement = pairs.some(pair => pair.destination === 'replace');
   const comparisonHasKeys = comparison?.tables.some(table => table.compareKey);
-  const comparisonCanSync = comparison?.tables.some(table => table.canSync && (table.sourceOnly || table.changed || table.canDelete && table.targetOnly));
+  const comparisonCanSync = comparison?.tables.some(table => table.canSync && (table.sourceOnly || table.changed || table.targetOnly));
   const syncDeletes = !!syncPreview && !!preview?.tables.some(table => table.deleted);
   const showDeletionCount = syncDeletes || hasReplacement && !syncPreview;
   const resultDeleted = result?.status === 'committed' ? result.tables.reduce((sum, table) => sum + (table.deleted ?? 0), 0) : 0;
@@ -576,6 +579,11 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         </details>}
         {pair.destination !== 'create-structure' && <details><summary>{text.filter}</summary><TableFilterPanel columns={pair.fields.map(field => field.source)} filters={pair.filters} mode={pair.mode}
           disabled={locked} onFiltersChange={filters => updatePair(pair.target, { filters })} onModeChange={mode => updatePair(pair.target, { mode })}/></details>}
+        {!crossTransferCreatesTable(pair.destination) && pair.destination !== 'replace' && <details><summary>{text.compareTargetFilter}</summary>
+          <TableFilterPanel columns={pair.targetColumns} filters={pair.compareTargetFilter?.rules ?? []} mode={pair.compareTargetFilter?.mode ?? 'all'} disabled={locked}
+            onFiltersChange={rules => updatePair(pair.target, { compareTargetFilter: { mode: pair.compareTargetFilter?.mode ?? 'all', rules } })}
+            onModeChange={mode => updatePair(pair.target, { compareTargetFilter: { mode, rules: pair.compareTargetFilter?.rules ?? [] } })}/>
+        </details>}
         <button type="button" aria-label={text.remove + ' ' + pair.target} onClick={() => { invalidate(); setPairs(current => current.filter(item => item.target !== pair.target)); }}>{text.remove}</button>
       </details>)}
     </fieldset>}

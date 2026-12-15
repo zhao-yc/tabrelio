@@ -76,7 +76,12 @@ export function mysqlPostgresCompareValues(fields: MysqlPostgresField[], values:
 }
 
 export function openPostgresCompareTarget(connection: PostgresConnection, relation: PostgresCompareRelation,
-  fields: MysqlPostgresField[], check: () => void, where?: string) {
+  fields: MysqlPostgresField[], check: () => void, filter?: PostgresAdvancedTableFilter) {
+  const names = new Set(relation.columns.map(column => column.name));
+  const where = postgresTableCondition(filter, name => {
+    if (!names.has(name)) throw Error('PostgreSQL 筛选字段「' + name + '」已不存在');
+    return quote(name);
+  }, postgresDdlLiteral);
   const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
   // 浮点保留位模式，时间和 bytea 使用连接固定的输出格式。
   return streamPostgresTransferRows(connection, fields.map(field => ({
@@ -94,8 +99,7 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
     return index;
   };
   const fields = pair.fields.map(({ target }, index) => mysqlPostgresColumn(mysqlColumns[index], { name: target }, relation.typeOids[pgField(target)]));
-  const where = postgresTableCondition(pair.targetFilter, name => { pgField(name); return quote(name); }, postgresDdlLiteral);
-  const target = openPostgresCompareTarget(connection, relation, fields, context.checkCancelled, where);
+  const target = openPostgresCompareTarget(connection, relation, fields, context.checkCancelled, pair.targetFilter);
   const normalize = (values: TransferValues) => mysqlPostgresCompareValues(fields, values);
   const source: CompareReader = (budget, key, accept) => mysql.read(budget, key, async values => accept(normalize(values), values));
   const from: CompareSide = { read: source, formats: mysql.formats, normalize };
@@ -106,7 +110,7 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
 async function mysqlTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair, endpoint: MysqlDataTransferEndpoint,
   table: TransferTable, projection: ReturnType<typeof mysqlProjection>, mysql: ReturnType<typeof mysqlReader>) {
   let mysqlId: string | undefined;
-  if (pair.compareKey && !pair.targetFilter) {
+  if (pair.compareKey) {
     // InnoDB 物理目录权限只用于写入能力。权限不足时仍可取得只读核对结果。
     try { mysqlId = await readTransferTableId(context, endpoint, table.name); }
     catch { context.checkCancelled(); }
@@ -192,13 +196,13 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
         remaining.bytes -= target.bytes;
         const { equal, source: sourceRows, target: targetRows, changed } = matching.finish();
         const paired = equal + (changed?.length ?? 0);
-        const sync: CrossSyncProof | undefined = pair.compareKey && !pair.targetFilter && (reverse || mysqlId) ? {
-          stamp, mysqlId, target, sourceStamp: readers.sourceStamp ?? mysqlCompareTableStamp(table),
+        const sync: CrossSyncProof | undefined = pair.compareKey && (reverse || mysqlId) ? {
+          stamp, mysqlId, target, targetFilter: pair.targetFilter, sourceStamp: readers.sourceStamp ?? mysqlCompareTableStamp(table),
         } : undefined;
         result.tables.push({ source: pair.source, target: pair.target, fields: pair.fields, equal,
           sourceOnly: source.records - paired, targetOnly: target.records - paired,
           ...(pair.compareKey ? { compareKey: pair.compareKey, changed: changed?.length ?? 0,
-            ...(sync ? { canSync: true, ...(!pair.filter ? { canDelete: true } : {}) } : {}) } : {}) });
+            ...(sync ? { canSync: true } : {}) } : {}) });
         result.details.push({ source: { formats: from.formats, rows: sourceRows }, target: { formats: to.formats, rows: targetRows }, changed, sync });
       }
       return result;

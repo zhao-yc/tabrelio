@@ -4,7 +4,7 @@ import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } fro
 import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
   type PostgresMysqlTransferPreview, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, mysqlCompareTableStamp,
-  stageCrossSyncRows, type CrossSyncSelection } from './crossEngineCompareSync';
+  stageCrossSyncRows, verifyFilteredCrossSyncResult, type CrossSyncSelection } from './crossEngineCompareSync';
 import { mysqlPostgresCompareValues, openPostgresCompareTarget, postgresCompareStamp } from './crossEngineTransferCompare';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, MysqlPostgresTargetScopeError, stageMysqlPostgresRows } from './mysqlPostgresTransferRows';
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
@@ -192,6 +192,7 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
   sync?: CrossSyncSelection) {
   const commands: ((() => Promise<void>) | undefined)[] = [];
   const deletes: ((() => Promise<void>) | undefined)[] = [];
+  const verifyScopes: ((() => Promise<void>) | undefined)[] = [];
   let slot = 0;
   for (const [index, entry] of observed.entries()) {
     if (input.tables[index].mode === 'create-structure') continue;
@@ -203,8 +204,10 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
       const selection = sync?.tables[index];
       if (selection) {
         const relation = await readLockedPostgresTransferRelation(connection, input.tables[index].target);
-        await assertCrossSyncTarget(selection, postgresCompareStamp(connection, relation), sync.targetKey,
-          openPostgresCompareTarget(connection, relation, entry.fields, check));
+        const readScope = openPostgresCompareTarget(connection, relation, entry.fields, check, selection.targetFilter);
+        await assertCrossSyncTarget(selection, postgresCompareStamp(connection, relation), sync.targetKey, readScope);
+        if (plan && selection.targetFilter) verifyScopes[index] = () => verifyFilteredCrossSyncResult(selection, sync.targetKey, readScope,
+          row => mysqlPostgresCompareValues(entry.fields, row));
         if (selection.deletions.length) deletes[index] = await prepareMysqlPostgresSyncDelete(connection, keyed, entry.fields, selection.deletions, check);
         if (!rows.records) continue;
       }
@@ -218,7 +221,7 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
       commands[index] = await stageMysqlPostgresRows(connection, index, sql, entry.fields, batches, rows.records, check, replacement?.condition);
     }
   }
-  return { commands, deletes };
+  return { commands, deletes, verifyScopes };
 }
 
 export class MysqlPostgresTransferTasks {
@@ -300,7 +303,7 @@ export class MysqlPostgresTransferTasks {
             const { targets, order } = await prepareTargets(connection, plan.input, source, true, context.checkCancelled, plan.sync);
             if (order.some((index, position) => index !== plan.order[position])) throw Error('目标外键顺序已变化，请重新预览');
             const observed = await readSource(context, plan.input, source, targets, staging.digestKey, plan, staging, plan.sync);
-            const { commands, deletes } = await prepareWrites(connection, plan.input, targets, observed, staging, context.checkCancelled, plan, plan.sync);
+            const { commands, deletes, verifyScopes } = await prepareWrites(connection, plan.input, targets, observed, staging, context.checkCancelled, plan, plan.sync);
             await staging.dispose();
             disposed = true;
             // 先建全批表及索引，再绑定外键；新表校验、记录回读和最终提交位于同一事务。
@@ -346,6 +349,12 @@ export class MysqlPostgresTransferTasks {
             }
             stage = '核对目标约束失败';
             await connection.query('SET CONSTRAINTS ALL IMMEDIATE', undefined, noRows());
+            for (const index of order) {
+              const verify = verifyScopes[index];
+              if (!verify) continue;
+              stage = '核对目标表「' + plan.input.tables[index].target + '」的筛选范围失败';
+              await verify();
+            }
             context.checkCancelled();
             commitSubmitted = true;
             const reply = await connection.query('COMMIT', undefined, noRows());

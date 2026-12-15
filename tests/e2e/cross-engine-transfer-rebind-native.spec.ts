@@ -348,6 +348,121 @@ for (const reverse of [false, true]) {
   });
 }
 
+for (const reverse of [false, true]) {
+  test(`带双端筛选同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，保护筛选范围外的同键及其它记录`, async ({}, info) => {
+    test.setTimeout(180000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'scoped_reverse' : 'scoped_forward', qualified = `"public"."${table}"`;
+    const source = reverse ? table : qualified, target = reverse ? qualified : table;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified} (id bigint PRIMARY KEY, zone text, active int NOT NULL DEFAULT 0, amount numeric(24,3), payload bytea)`);
+      await mysql.query(`CREATE TABLE ${table} (id BIGINT PRIMARY KEY, zone VARCHAR(24), active INT NOT NULL DEFAULT 0,
+        amount DECIMAL(24,3), payload VARBINARY(24)) ENGINE=InnoDB`);
+      const sourceSql = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const binary = (pgSide: boolean, value: string) => pgSide ? `decode('${value}','hex')` : `X'${value}'`;
+      await sourceSql(`INSERT INTO ${source} VALUES
+        (9007199254740993,'范围内',1,9007199254740993.125,${binary(!reverse, '00FF')}),(2,'范围内',1,2,${binary(!reverse, 'A0')}),
+        (3,'范围内',1,30,NULL),(4,'范围内',0,40,NULL),(5,'范围外',1,50,NULL)`);
+      await targetSql(`INSERT INTO ${target} VALUES
+        (9007199254740993,'范围内',99,1,${binary(reverse, '01')}),(3,'范围外',99,3,NULL),
+        (4,'范围内',99,4,NULL),(5,'范围内',99,5,NULL),(6,'范围内',99,6,NULL),(7,'范围外',99,7,NULL)`);
+      const columns = reverse ? "id::text AS id, zone, active, amount::text AS amount, encode(payload,'hex') AS payload" :
+        'CAST(id AS CHAR) AS id, zone, active, CAST(amount AS CHAR) AS amount, LOWER(HEX(payload)) AS payload';
+      const readTarget = async () => reverse ? (await postgres.query(`SELECT ${columns} FROM ${target} ORDER BY ${qualified}.id`)).rows :
+        (await mysql!.query(`SELECT ${columns} FROM ${target} ORDER BY ${table}.id`))[0];
+      const original = await readTarget();
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${target} active ${text.targetField}`, { exact: true }).selectOption('');
+      await dialog.getByText(text.compareKey, { exact: true }).click();
+      await dialog.getByRole('checkbox', { name: 'id → id', exact: true }).check();
+      for (const [label, field, value] of [[text.filter, 'active', '1'], [text.compareTargetFilter, 'zone', '范围内']]) {
+        const heading = dialog.getByText(label, { exact: true });
+        await heading.click();
+        const form = heading.locator('..').locator('form.filter-rule-form');
+        await form.getByLabel(zh.table.text009).selectOption(field);
+        await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+        await form.getByLabel(zh.table.text011).fill(value);
+        await form.locator('button[type="submit"]').click();
+      }
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const compare = dialog.getByRole('button', { name: text.compareTarget, exact: true });
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      const rows = details.getByRole('table', { name: text.differenceRows, exact: true }).locator('tbody tr');
+      const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+      const review = comparison.getByRole('button', { name: text.compareSyncPreview, exact: true });
+      const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+      const alert = dialog.getByRole('alert');
+      const openDifferences = async () => {
+        await compare.click();
+        await comparison.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      };
+      const select = async (side: 'source' | 'target' | 'changed', id: string) => {
+        await details.getByLabel(text.differenceSide).selectOption(side);
+        await rows.filter({ has: page.getByRole('cell', { name: id, exact: true }) }).getByRole('checkbox').check();
+      };
+      await openDifferences();
+      await select('source', '3');
+      await review.click();
+      await expect(alert).toContainText('筛选范围外的匹配键');
+      expect(await readTarget()).toEqual(original);
+
+      await openDifferences();
+      await select('target', '4');
+      await review.click();
+      await expect(alert).toContainText('匹配键已出现在来源');
+      expect(await readTarget()).toEqual(original);
+
+      await openDifferences();
+      await select('changed', '5');
+      await select('source', '2');
+      await review.click();
+      await expect(preview).toContainText(text.keyCounts({ inserted: 1, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }));
+      await apply.click();
+      await expect(alert).toContainText(/筛选范围失败.*本批记录均已回滚/);
+      expect(await readTarget()).toEqual(original);
+
+      const reviewEligible = async () => {
+        await openDifferences();
+        await select('changed', '9007199254740993');
+        await select('source', '2');
+        await select('target', '6');
+        await review.click();
+        await expect(preview).toContainText(text.compareSyncDeleteHint);
+        await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
+      };
+      await reviewEligible();
+      await targetSql(`UPDATE ${target} SET zone='范围外' WHERE id=6`);
+      const moved = await readTarget();
+      await apply.click();
+      await expect(alert).toContainText('目标表或核对范围内的原值已变化');
+      expect(await readTarget()).toEqual(moved);
+      await targetSql(`UPDATE ${target} SET zone='范围内' WHERE id=6`);
+
+      await reviewEligible();
+      await targetSql(`UPDATE ${target} SET amount=70 WHERE id=7`);
+      await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(2, 1));
+      expect(await readTarget()).toEqual([
+        { id: '2', zone: '范围内', active: 0, amount: '2.000', payload: 'a0' },
+        { id: '3', zone: '范围外', active: 99, amount: '3.000', payload: null },
+        { id: '4', zone: '范围内', active: 99, amount: '4.000', payload: null },
+        { id: '5', zone: '范围内', active: 99, amount: '5.000', payload: null },
+        { id: '7', zone: '范围外', active: 99, amount: '70.000', payload: null },
+        { id: '9007199254740993', zone: '范围内', active: 99, amount: '9007199254740993.125', payload: '00ff' },
+      ]);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 test('更换跨引擎清单的两端数据库，保留异名字段、业务键和来源筛选', async ({}, info) => {
   test.setTimeout(120000);
   const { name, mysqlDb, pgAlt, mysqlAlt, pg, network, open } = fixture(info);

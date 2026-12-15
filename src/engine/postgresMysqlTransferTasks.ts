@@ -6,7 +6,7 @@ import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferA
   sqliteMysqlTransferApplySchema, sqliteMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferApplyInput, type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, mysqlCompareTableStamp, stageCrossSyncRows,
-  type CrossSyncSelection } from './crossEngineCompareSync';
+  verifyFilteredCrossSyncResult, type CrossSyncSelection } from './crossEngineCompareSync';
 import { orderTransferTables, readTransferRows, transferRowsWhere, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
   type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
@@ -36,6 +36,7 @@ interface Plan {
 interface TargetEntry {
   table: TransferTable; write: TransferRowTable; stamp: string; defaults: string[];
   id: string;
+  syncWhere?: string;
   keyed?: { columns: MergeColumns; name: string; required?: string };
   replacement?: { where?: string };
 }
@@ -92,6 +93,9 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
     }
     if (byKey) {
       const selection = sync?.tables[slot];
+      if (selection?.targetFilter) result.syncWhere = transferRowsWhere(table, {
+        table: table.name, filterMode: selection.targetFilter.mode, filters: selection.targetFilter.rules,
+      });
       const unique = selection && table.indexes.find(index => index.method === 'BTREE' && (index.kind === 'primary' || index.kind === 'unique') &&
         index.parts.length === selection.keys.length && index.parts.every(part => part.columnName &&
           part.prefixLength === undefined && selection.keys.includes(part.columnName)));
@@ -124,16 +128,17 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
   if (deleting.length) await assertTransferReplacementActions(context, endpoint, deleting.map(entry => entry.table));
   const observed = [];
   const plans: MergeColumns[] = [], facts: ReturnType<typeof transferMergeFacts>[] = [];
-  for (const [index, { keyed, table, write, replacement, id }] of entries.entries()) {
+  for (const [index, { keyed, table, write, replacement, id, syncWhere }] of entries.entries()) {
     if (keyed) {
       const rows = evidence[index].rows;
       const selection = sync?.tables[index];
       if (selection) await assertCrossSyncTarget(selection, mysqlCompareTableStamp(table), sync.targetKey,
-        (budget, key) => readTransferRows(context, endpoint, write, budget, key, { lock: expected ? 'update' : undefined }), id);
+        (budget, key) => readTransferRows(context, endpoint, write, budget, key, { lock: expected ? 'update' : undefined, where: syncWhere }), id);
       const matched = await readPostgresMysqlMatches(context, endpoint, keyed.columns,
         staging.read(index, write, rows, context.checkCancelled), rows.records, staging.digestKey, budget, !!expected);
       const match = transferMergeFacts(matched.state);
-      if (expected && JSON.stringify(match) !== JSON.stringify(expected[index]))
+      // 筛选同步已复核筛选内原值和完整目标键。筛选外未选记录使用本次锁内读取的状态做保留证据。
+      if (expected && !selection?.targetFilter && JSON.stringify(match) !== JSON.stringify(expected[index]))
         throw Error('目标表「' + table.name + '」的匹配记录或目标原值已变化，请重新预览');
       if (match.insertedRows && keyed.required) throw Error('目标表「' + table.name + '」将新增记录，字段「' + keyed.required + '」没有默认值，必须映射');
       if (match.before.records + match.insertedRows > limits.rows) throw Error('按键传输后的目标记录超过本批上限');
@@ -355,7 +360,7 @@ export class PostgresMysqlTransferTasks {
             }
           }
           const verifyBudget = { rows: limits.rows as number, bytes: limits.bytes as number };
-          for (const [index, { write, keyed, replacement }] of targets.entries.entries()) {
+          for (const [index, { write, keyed, replacement, syncWhere }] of targets.entries.entries()) {
             stage = replacement?.where ? '核对目标表「' + write.name + '」写入记录的目标筛选条件失败' : '回读目标表「' + write.name + '」失败';
             const { matched, baseline } = observed[index];
             if (keyed && matched) await verifyTransferMergeTarget(context, input.target, keyed.columns, matched.state, verifyBudget, staging.digestKey,
@@ -365,6 +370,11 @@ export class PostgresMysqlTransferTasks {
               const actual = await readTransferRows(context, input.target, write,
                 { rows: expected.records, bytes: expected.bytes }, staging.digestKey, { lock: 'share', where: replacement?.where });
               if (!sameRows(expected, actual)) throw Error('目标表「' + write.name + '」的回读记录与预览不一致');
+            }
+            if (syncWhere && plan.sync) {
+              stage = '核对目标表「' + write.name + '」的筛选范围失败';
+              await verifyFilteredCrossSyncResult(plan.sync.tables[index], plan.sync.targetKey, (budget, key) =>
+                readTransferRows(context, input.target, write, budget, key, { where: syncWhere, lock: 'share' }));
             }
           }
           const deleting = targets.entries.filter((entry, index) => entry.replacement || crossSyncDeleteCount(plan.sync, index));
