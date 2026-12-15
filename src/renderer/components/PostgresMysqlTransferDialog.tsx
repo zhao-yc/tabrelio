@@ -13,7 +13,8 @@ import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferT
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import { errorMessage, invoke, uid } from '../lib';
 import { crossEngineTransferProfilesZh as profileText, postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
-import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { TableFilterPanel } from './TableFilterPanel';
@@ -272,7 +273,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const canAdd = !!source.table && !!target.database && !!selectedTarget && !incompatible && pairs.length < limits.tables &&
     !pairs.some(pair => reverse ? pair.target === selectedTarget : pair.target.toLowerCase() === selectedTarget.toLowerCase());
   return <Modal title={reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle} wide onClose={close}><div className="modal-content schema-compare-content">
-    <NamedProfiles options={configuration.data} disabled={busy} limits={dataTransferProfileLimits} text={profileText}
+    <TransferNamedProfiles kind="cross_engine" options={configuration.data} disabled={busy} limits={dataTransferProfileLimits} text={profileText}
       list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
     <Field label={text.direction}><select aria-label={text.direction} value={reverse ? 'reverse' : 'forward'} disabled={busy} onChange={event => {
       if (active.current) return;

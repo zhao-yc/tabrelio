@@ -13,7 +13,8 @@ import { postgresDataTransferProfilesZh as profileText } from '../locales/postgr
 import { postgresTableTransferBatchZh as batchText } from '../locales/postgresTableTransferBatch.zh-CN';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
-import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { PostgresTableTransferBatchDialog } from './PostgresTableTransferBatchDialog';
 import { PostgresTransferParents } from './PostgresTransferParents';
 import { PostgresTransferFilter, PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
@@ -184,7 +185,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
       {!fromComparison && <button type="button" disabled={disabled} onClick={() => edit(() => setBatch(true))}>{batchText.open}</button>}
-      {!fromComparison && <NamedProfiles options={configuration.success && targetReady ? configuration.data : undefined} disabled={disabled}
+      {!fromComparison && <TransferNamedProfiles kind="postgres" options={configuration.success && targetReady ? configuration.data : undefined} disabled={disabled}
         limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>}
       {fromComparison ? <div className="form-grid">
         <div><strong>{text.source}</strong><p>{connectionName(source.connectionId)} / {source.database}.{source.table}</p></div>

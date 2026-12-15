@@ -8,5 +8,6 @@ export const crossEngineTransferProfileConfigurationSchema = crossEngineTransfer
   '跨库传输方案仅支持“全部”或“任一”条件组合');
 const profiles = dataTransferProfileSchemas(crossEngineTransferProfileConfigurationSchema);
 export const crossEngineTransferProfileMutationSchema = profiles.mutation;
+export const crossEngineTransferProfileSchema = profiles.profile;
 export const readCrossEngineTransferProfiles = profiles.read;
 export type CrossEngineTransferProfileMutation = DataTransferProfileMutation<CrossEngineTransferConfiguration>;

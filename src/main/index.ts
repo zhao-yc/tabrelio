@@ -137,6 +137,8 @@ import { PostgresRecordMatchPreviews } from './postgresRecordMatchPreviews';
 import { LocalStore } from './storage';
 import { ConnectionConfigManager } from './connectionConfig';
 import { ConnectionTransfer } from './connectionTransfer';
+import { DataTransferProfileFiles } from './dataTransferProfileFiles';
+import { transferProfileFileZh } from '../shared/dataTransferProfileFile';
 import { SnippetTransfers } from './snippetTransfer';
 import { snippetTransferZh } from '../shared/snippetTransfer';
 import { assertConnectionReady } from '../shared/connectionTransfer';
@@ -193,6 +195,7 @@ let broker: EngineBroker;
 let tableApplyReceipts: TableApplyReceipts;
 let connectionConfig: ConnectionConfigManager;
 let connectionTransfer: ConnectionTransfer;
+let transferProfileFiles: DataTransferProfileFiles;
 let snippetTransfers: SnippetTransfers;
 let queryFileSources: QueryFileSources;
 let externalSqlEditor: ExternalSqlEditor;
@@ -2673,6 +2676,32 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     if (command === 'snippets.transferCancel') return snippetTransfers.cancel(input.scopeId, owner, input.close);
     throw Error(snippetTransferZh.stale);
   }
+  if (command.startsWith('dataTransferProfileFiles.')) {
+    const assertCurrent = () => {
+      columnsMain.assertCapturedOwner(columns);
+      if (shuttingDown) throw Error('客户端正在退出，不能导入或另存传输方案');
+    };
+    assertCurrent();
+    const { document, window: ownerWindow } = columns!.owner;
+    const owner = { document, assertCurrent };
+    const filters = [{ name: '传输方案 JSON', extensions: ['json'] }];
+    if (command === 'dataTransferProfileFiles.export') return queryFileOperation(() => transferProfileFiles.export(owner, input, async () => {
+      const result = await dialog.showSaveDialog(ownerWindow, { title: transferProfileFileZh.export, defaultPath: transferProfileFileZh.defaultName, filters });
+      return result.canceled ? undefined : result.filePath;
+    }, async (path, bytes, check) => {
+      const release = await exportReservations.acquire(path);
+      try {
+        check(); await assertSqliteExportDestination(path, store.connections());
+        await writeQueryFileBytes(path, bytes, check);
+      } finally { release(); }
+    }));
+    if (command === 'dataTransferProfileFiles.inspect') return queryFileOperation(() => transferProfileFiles.inspect(owner, input.kind, async () => {
+      const result = await dialog.showOpenDialog(ownerWindow, { title: transferProfileFileZh.import, filters, properties: ['openFile'] });
+      return result.canceled ? undefined : result.filePaths[0];
+    }));
+    if (command === 'dataTransferProfileFiles.apply') return transferProfileFiles.apply(owner, input);
+    return transferProfileFiles.release(owner, input);
+  }
   if (command.startsWith('schema.databaseDrop.') && columns?.databaseDropRequest?.pendingCleanup) await columns.databaseDropRequest.pendingCleanup;
   if (command === 'schema.databaseDrop.release') return broker.request(command, input);
   if (command.startsWith('schema.databaseDrop.')) assertDatabaseDropBeforeSend(columns!);
@@ -4503,6 +4532,7 @@ else {
       const result = await dialog.showSaveDialog(window, { title: '另存SQL文件', defaultPath: name ?? '查询.sql', filters }); return result.canceled ? undefined : result.filePath;
     } });
     connectionTransfer = new ConnectionTransfer(store, Date.now, undefined, connectionConfig);
+    transferProfileFiles = new DataTransferProfileFiles(store);
     tableDraftFiles = new TableDraftFiles({ reserve: path => exportReservations.acquire(path), choose: async mode => {
       const ownerWindow = window;
       if (!ownerWindow) throw Error('表格草稿所属窗口已关闭');
@@ -4574,7 +4604,7 @@ else {
         if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame || event.senderFrame?.url !== rendererURL) throw new Error('不允许的请求来源');
         if (!payload || typeof payload !== 'object' || !('command' in payload) || !('input' in payload) || typeof payload.command !== 'string') throw new Error('请求格式无效');
         const fileCancel = Boolean(payload.command === 'query.cancel' && payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && tasks.get(payload.input.taskId)?.kind.startsWith('queryFileSources.'));
-        if (payload.command.startsWith('externalSqlEditor.')) columns = columnsMain.capture(event);
+        if (payload.command.startsWith('externalSqlEditor.') || payload.command.startsWith('dataTransferProfileFiles.')) columns = columnsMain.capture(event);
         if (payload.command === 'dataCompare.report.save' || payload.command === 'structureCompare.report.save' ||
             payload.command === 'dataSync.exportSqlReview') columns = columnsMain.capture(event);
         if (payload.command.startsWith('queries.external')) columns = columnsMain.capture(event);
@@ -4702,7 +4732,8 @@ else {
             try { columnsMain.assertReply(columns); }
             catch (error) { await columnsMain.rejectReply(columns, error); }
           }
-          if (payload.command.startsWith('queryFileSources.') || payload.command.startsWith('externalSqlEditor.') || fileCancel || payload.command.startsWith('snippets.transfer')) columnsMain.assertCapturedOwner(columns);
+          if (payload.command.startsWith('queryFileSources.') || payload.command.startsWith('externalSqlEditor.') || fileCancel ||
+              payload.command.startsWith('snippets.transfer') || payload.command.startsWith('dataTransferProfileFiles.')) columnsMain.assertCapturedOwner(columns);
           if (payload.command === 'postgres.table.draft.save' || payload.command === 'postgres.table.draft.restore') {
             try { columnsMain.assertCapturedOwner(columns); }
             catch (error) {

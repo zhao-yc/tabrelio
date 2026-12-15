@@ -3,5 +3,6 @@ import { sqliteTableTransferConfigurationSchema, type SqliteTableTransferConfigu
 
 const profiles = dataTransferProfileSchemas(sqliteTableTransferConfigurationSchema);
 export const sqliteDataTransferProfileMutationSchema = profiles.mutation;
+export const sqliteDataTransferProfileSchema = profiles.profile;
 export const readSqliteDataTransferProfiles = profiles.read;
 export type SqliteDataTransferProfileMutation = DataTransferProfileMutation<SqliteTableTransferConfiguration>;

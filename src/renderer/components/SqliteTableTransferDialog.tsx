@@ -12,7 +12,8 @@ import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { assertSqliteTableMaintenanceTargetAvailable } from '../sqliteTableMaintenanceAvailability';
 import { useWorkspace } from '../store';
 import { ErrorBox, Field, Modal } from './ui';
-import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
 import type { SqliteForeignKeyDraft } from './SqliteTransferForeignKeys';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
@@ -349,7 +350,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     plan?.views ? text.confirmView : text.confirmTable;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content">
-      <NamedProfiles options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
+      <TransferNamedProfiles kind="sqlite" options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
         list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <fieldset disabled={disabled}>
         <div className="form-grid">

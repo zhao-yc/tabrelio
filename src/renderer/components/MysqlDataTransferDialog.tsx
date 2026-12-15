@@ -12,7 +12,8 @@ import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { errorMessage, invoke, uid } from '../lib';
 import { collectMysqlTransferDependencies } from '../mysqlDataTransferDependencies';
 import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
-import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
 import '../schemaCompare.css';
@@ -679,7 +680,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     </fieldset>}
     {filterOption && rowFilterFields('source')}
     {rangeReplace && !!tables.length && rowFilterFields('target')}
-    <NamedProfiles options={configuration.data} disabled={busy} limits={mysqlDataTransferProfileLimits} text={profileText}
+    <TransferNamedProfiles kind="mysql" options={configuration.data} disabled={busy} limits={mysqlDataTransferProfileLimits} text={profileText}
       list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
     </>}
     {!!creations.length && <fieldset disabled={busy} className="schema-compare-results">

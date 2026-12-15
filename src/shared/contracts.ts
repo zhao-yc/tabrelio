@@ -271,6 +271,10 @@ export interface CommandMap {
   'sqliteDataTransferProfiles.list': { input: Record<string, never>; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
   'sqliteDataTransferProfiles.read': { input: { selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: import('./sqliteTableCreate').SqliteTableTransferConfiguration };
   'sqliteDataTransferProfiles.mutate': { input: import('./sqliteDataTransferProfiles').SqliteDataTransferProfileMutation; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
+  'dataTransferProfileFiles.export': { input: { kind: import('./dataTransferProfileFile').TransferProfileKind; selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: { name: string } | null };
+  'dataTransferProfileFiles.inspect': { input: { kind: import('./dataTransferProfileFile').TransferProfileKind }; output: import('./dataTransferProfileFile').TransferProfileFilePreview | null };
+  'dataTransferProfileFiles.apply': { input: { token: string; name: string; sourceId: string; targetId: string }; output: import('./dataTransferProfileFile').TransferProfileFileImport };
+  'dataTransferProfileFiles.release': { input: { token: string }; output: void };
   'workbench.save': { input: WorkbenchSnapshot; output: WorkbenchSnapshot };
   'workbench.resolve': { input: WorkbenchTarget; output: WorkbenchTarget };
   'workbench.protocolReady': { input: Record<string, never>; output: import('./externalObjectUris').ExternalObjectUriState };

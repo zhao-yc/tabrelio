@@ -6,6 +6,7 @@ const profiles = dataTransferProfileSchemas(mysqlDataTransferConfigurationSchema
 export const mysqlDataTransferProfileLimits = dataTransferProfileLimits;
 export const mysqlDataTransferProfileReadSchema = dataTransferProfileReadSchema;
 export const mysqlDataTransferProfileMutationSchema = profiles.mutation;
+export const mysqlDataTransferProfileSchema = profiles.profile;
 export const readMysqlDataTransferProfiles = profiles.read;
 export type MysqlDataTransferProfileSummary = DataTransferProfileSummary;
 export type MysqlDataTransferProfileMutation = DataTransferProfileMutation<MysqlDataTransferConfiguration>;

@@ -41,6 +41,7 @@ import { fullQueryExportProfileMutation, fullQueryExportProfileScope } from './f
 import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope } from './dataCompareProfiles';
 import { mysqlDataTransferProfileMutationSchema, mysqlDataTransferProfileReadSchema } from './mysqlDataTransferProfiles';
 import { dataTransferProfileReadSchema } from './dataTransferProfiles';
+import { transferProfileFileApplySchema, transferProfileFileExportSchema, transferProfileFileInspectSchema, transferProfileFileReleaseSchema } from './dataTransferProfileFile';
 import { postgresBatchDataTransferProfileMutationSchema, postgresDataTransferProfileMutationSchema } from './postgresDataTransferProfiles';
 import { crossEngineTransferProfileMutationSchema } from './crossEngineTransferProfiles';
 import { sqliteDataTransferProfileMutationSchema } from './sqliteDataTransferProfiles';
@@ -624,6 +625,10 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'crossEngineTransferProfiles.mutate': crossEngineTransferProfileMutationSchema,
   'sqliteDataTransferProfiles.list': empty, 'sqliteDataTransferProfiles.read': dataTransferProfileReadSchema,
   'sqliteDataTransferProfiles.mutate': sqliteDataTransferProfileMutationSchema,
+  'dataTransferProfileFiles.export': transferProfileFileExportSchema,
+  'dataTransferProfileFiles.inspect': transferProfileFileInspectSchema,
+  'dataTransferProfileFiles.apply': transferProfileFileApplySchema,
+  'dataTransferProfileFiles.release': transferProfileFileReleaseSchema,
   'workbench.protocolReady': externalObjectUriEmptySchema, 'workbench.protocolTake': externalObjectUriEmptySchema,
   'workbench.protocolResolve': externalObjectUriIdSchema, 'workbench.protocolCommit': externalObjectUriIdSchema, 'workbench.protocolFinish': externalObjectUriIdSchema,
   'queries.create': queryCreateSchema, 'queries.updateSource': queryUpdateSourceSchema,

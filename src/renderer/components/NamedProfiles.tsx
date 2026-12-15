@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { errorMessage } from '../lib';
 import type { fullQueryExportProfilesZh } from '../locales/fullQueryExportProfiles.zh-CN';
 import { ErrorBox, Field } from './ui';
@@ -9,7 +9,7 @@ export type NamedProfileChange<Options> =
   | { kind: 'update'; selected: Selection; profile: { name: string; options: Options } }
   | { kind: 'delete'; selected: Selection };
 
-export function NamedProfiles<Options, Entry extends Selection>({ options, disabled, limits, text, list, mutate, onApply }: {
+export interface NamedProfilesProps<Options, Entry extends Selection> {
   options?: Options;
   disabled: boolean;
   limits: { count: number; name: number };
@@ -17,7 +17,10 @@ export function NamedProfiles<Options, Entry extends Selection>({ options, disab
   list(): Promise<Entry[]>;
   mutate(input: NamedProfileChange<Options>): Promise<Entry[]>;
   onApply(entry: Entry): boolean | Promise<boolean>;
-}) {
+  tools?(context: { selected?: Entry; disabled: boolean; begin(): boolean; finish(): void; onImported(name: string, profiles: Entry[]): void }): ReactNode;
+}
+
+export function NamedProfiles<Options, Entry extends Selection>({ options, disabled, limits, text, list, mutate, onApply, tools }: NamedProfilesProps<Options, Entry>) {
   const [profiles, setProfiles] = useState<Entry[]>();
   const [selection, setSelection] = useState('');
   const [name, setName] = useState('');
@@ -43,6 +46,15 @@ export function NamedProfiles<Options, Entry extends Selection>({ options, disab
   const blocked = disabled || saving || !profiles;
   const canSave = !blocked && !!options && !!name.trim();
 
+  /** 同一面板的本机写入、载入和导入共用操作门，避免列表回执互相覆盖。 */
+  function begin() {
+    if (blocked || writing.current) return false;
+    writing.current = true;
+    setSaving(true);
+    return true;
+  }
+  function finish() { writing.current = false; setSaving(false); }
+
   /** 只在主进程完成写盘后更新列表和回执，失败时保留方案及当前配置。 */
   async function change(kind: NamedProfileChange<Options>['kind']) {
     if (blocked || writing.current) return;
@@ -54,25 +66,24 @@ export function NamedProfiles<Options, Entry extends Selection>({ options, disab
     else if (kind === 'add' && profile?.name) input = { kind, profile };
     else return;
 
-    writing.current = true;
-    setSaving(true); setError(''); setNotice('');
+    if (!begin()) return;
+    setError(''); setNotice('');
     try {
       setProfiles(await mutate(input));
       const savedName = input.kind === 'delete' ? '' : input.profile.name;
       setSelection(savedName); setName(savedName);
       setNotice(input.kind === 'delete' ? text.deleted : text.saved);
     } catch (reason) { setError(errorMessage(reason)); }
-    finally { writing.current = false; setSaving(false); }
+    finally { finish(); }
   }
 
   async function apply() {
-    if (blocked || writing.current || !selected) return;
-    writing.current = true;
-    setSaving(true); setError(''); setNotice('');
+    if (!selected || !begin()) return;
+    setError(''); setNotice('');
     try {
       if (await onApply(selected)) setNotice(text.applied);
     } catch (reason) { setError(errorMessage(reason)); }
-    finally { writing.current = false; setSaving(false); }
+    finally { finish(); }
   }
 
   return <details onToggle={event => { if (event.currentTarget.open) setOpened(true); }}>
@@ -100,5 +111,9 @@ export function NamedProfiles<Options, Entry extends Selection>({ options, disab
     {error && <button disabled={disabled || saving} onClick={() => {
       setError(''); setProfiles(undefined); setSelection(''); setReload(value => value + 1);
     }}>{text.reload}</button>}
+    {tools?.({ selected, disabled: blocked, begin, finish, onImported(imported, next) {
+      setError(''); setNotice(''); setSelection(imported); setName(imported);
+      setProfiles(next);
+    } })}
   </details>;
 }

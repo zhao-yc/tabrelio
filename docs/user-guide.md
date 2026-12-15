@@ -90,6 +90,8 @@ PostgreSQL 数据传输切换目标连接或数据库时可沿用原配置。单
 
 经常重复的 PostgreSQL 数据传输可以另存为本机方案，保留两端、映射、匹配键、筛选和写入方式。载入后重新预览，再确认目标。[保存和复用传输方案](development/postgres-table-transfer-20261202.md#保存和复用传输方案)
 
+SQLite 批量、PostgreSQL 单表及批量、MySQL／MariaDB 和 PostgreSQL 与 MySQL／MariaDB 跨引擎的传输方案，都可在方案区域另存为 JSON。文件保存库表名、配置和原连接的显示名称。到另一台电脑打开对应的传输窗口，导入文件，分别选择本机已保存的来源与目标连接，再命名保存。载入导入的方案后，依照原流程重读目录、预览并确认。
+
 从「工具」选择「比较 SQLite 表数据」，可按主键核对同库或跨文件普通表，按差异类型翻页并查看左右字段原值。[SQLite 数据比较](development/sqlite-data-compare-20261106.md)
 
 在可写右侧表的比较中，勾选差异并预览同步，输入准确的目标名确认后提交。有筛选条件时，两侧匹配范围核对完整后才提供同步。[SQLite 差异同步](development/sqlite-data-sync-20261107.md)

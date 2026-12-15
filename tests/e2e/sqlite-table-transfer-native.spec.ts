@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
@@ -7,6 +7,7 @@ import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as t
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { dataTransferReceiptZh as receiptText } from '../../src/shared/dataTransferReceipt';
+import { transferProfileFileSchema, transferProfileFileSlots, transferProfileFileZh as fileText } from '../../src/shared/dataTransferProfileFile';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 批量传输专项');
@@ -35,6 +36,98 @@ async function openTransferConnections(sourcePath: string, targetPath: string, a
   }, ['transfer-source', 'transfer-target', ...(alternatePath ? ['transfer-alternate'] : [])]);
   await page.reload();
 }
+
+test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交所选数据', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const directory = realpathSync(dataDir);
+  const sourcePath = join(directory, '独占来源.sqlite');
+  const targetPath = join(directory, '原目标.sqlite');
+  const alternatePath = join(directory, '新目标.sqlite');
+  const source = new DatabaseSync(sourcePath);
+  try { source.exec("CREATE TABLE orders(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO orders VALUES(1,'选中'),(2,'排除')"); }
+  finally { source.close(); }
+  for (const path of [targetPath, alternatePath]) {
+    const db = new DatabaseSync(path);
+    try { db.exec("CREATE TABLE orders_archive(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO orders_archive VALUES(3,'原有')"); }
+    finally { db.close(); }
+  }
+  const oldBytes = readFileSync(targetPath), alternateBytes = readFileSync(alternatePath);
+  try {
+    await openTransferConnections(sourcePath, targetPath, alternatePath);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+    await dialog.getByLabel(text.source, { exact: true }).selectOption('transfer-source');
+    await dialog.getByLabel(text.target, { exact: true }).selectOption('transfer-target');
+    await dialog.getByLabel(text.tables, { exact: true }).selectOption('orders');
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('append');
+    await dialog.getByLabel(text.name('orders'), { exact: true }).selectOption('orders_archive');
+    await dialog.getByText(text.sourceFilter('orders'), { exact: true }).click();
+    const filter = dialog.getByRole('group', { name: text.sourceFilter('orders'), exact: true });
+    await filter.getByRole('button', { name: filters.addFilter, exact: true }).click();
+    await filter.getByLabel(filters.filterColumn(1), { exact: true }).selectOption('id');
+    await filter.getByLabel(filters.filterKind(1), { exact: true }).selectOption('integer');
+    await filter.getByLabel(filters.filterValue(1), { exact: true }).fill('1');
+    await dialog.getByText(profileText.title, { exact: true }).click();
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('筛选订单归档');
+    await dialog.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+
+    mkdirSync(info.outputDir, { recursive: true });
+    const filePath = info.outputPath('orders-transfer.json');
+    await desktop.evaluate(({ BrowserWindow, dialog: native }, input) => {
+      const { showSaveDialog, showOpenDialog } = native;
+      native.showSaveDialog = (async (...args: unknown[]) => {
+        native.showSaveDialog = showSaveDialog;
+        const options = args[1] as Electron.SaveDialogOptions;
+        if (args[0] !== BrowserWindow.getAllWindows()[0] || options.title !== input.export || options.defaultPath !== input.defaultName)
+          throw Error('非本例方案另存对话框');
+        return { canceled: false, filePath: input.filePath };
+      }) as typeof showSaveDialog;
+      native.showOpenDialog = (async (...args: unknown[]) => {
+        native.showOpenDialog = showOpenDialog;
+        if (args[0] !== BrowserWindow.getAllWindows()[0] || (args[1] as Electron.OpenDialogOptions).title !== input.import)
+          throw Error('非本例方案导入对话框');
+        return { canceled: false, filePaths: [input.filePath] };
+      }) as typeof showOpenDialog;
+    }, { filePath, export: fileText.export, import: fileText.import, defaultName: fileText.defaultName });
+    await dialog.getByRole('button', { name: fileText.export, exact: true }).click();
+    await expect(dialog.getByText(fileText.exported('筛选订单归档'), { exact: true })).toBeVisible();
+    const contents = readFileSync(filePath, 'utf8'), exported = transferProfileFileSchema.parse(JSON.parse(contents));
+    expect(exported).toMatchObject({ kind: 'sqlite', profile: { configuration: { targetConnectionId: transferProfileFileSlots[1],
+      copy: { sourceConnectionId: transferProfileFileSlots[0], mode: 'append', tables: [{ source: 'orders', name: 'orders_archive' }] },
+    } } });
+    expect(contents).not.toContain(directory);
+
+    await dialog.getByRole('button', { name: fileText.import, exact: true }).click();
+    const review = dialog.getByRole('group', { name: fileText.review, exact: true });
+    const save = review.getByRole('button', { name: fileText.save, exact: true });
+    await expect(save).toBeDisabled();
+    await review.getByLabel(fileText.source, { exact: true }).selectOption('transfer-source');
+    await review.getByLabel(fileText.target, { exact: true }).selectOption('transfer-alternate');
+    await save.click();
+    await expect(dialog.getByRole('alert')).toContainText('同名传输方案');
+    await review.getByLabel(fileText.name, { exact: true }).fill('新目标订单归档');
+    await save.click();
+    await expect(dialog.getByText(fileText.imported('新目标订单归档'), { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel(text.target, { exact: true })).toHaveValue('transfer-target');
+    expect(readFileSync(alternatePath)).toEqual(alternateBytes);
+
+    await expect(dialog.getByLabel(profileText.select, { exact: true })).toHaveValue('新目标订单归档');
+    await dialog.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(dialog.getByLabel(text.target, { exact: true })).toHaveValue('transfer-alternate');
+    await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+    await dialog.getByLabel(text.confirmTable, { exact: true }).fill('main.orders_archive');
+    await dialog.getByRole('button', { name: text.apply, exact: true }).click();
+    await expect(dialog.getByText('已向 1 张 SQLite 表追加 1 行', { exact: true })).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(oldBytes);
+    const verified = new DatabaseSync(alternatePath, { readOnly: true });
+    try { expect(verified.prepare('SELECT id, note FROM orders_archive ORDER BY id').all()).toEqual([{ id: 1, note: '选中' }, { id: 3, note: '原有' }]); }
+    finally { verified.close(); }
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+});
 
 test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)

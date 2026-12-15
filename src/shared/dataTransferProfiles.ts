@@ -1,7 +1,8 @@
 import { z } from 'zod';
 
 export const dataTransferProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
-const name = z.string().trim().min(1).max(dataTransferProfileLimits.name).refine(value => !/\p{Cc}/u.test(value));
+export const dataTransferProfileNameSchema = z.string().trim().min(1).max(dataTransferProfileLimits.name).refine(value => !/\p{Cc}/u.test(value));
+const name = dataTransferProfileNameSchema;
 const revision = z.uuid();
 const selection = z.object({ name, revision }).strict();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -27,6 +28,7 @@ export function dataTransferProfileSchemas<Configuration>(configuration: z.ZodTy
     dataTransferProfileReadSchema.extend({ kind: z.literal('delete') }).strict(),
   ]);
   return {
+    profile,
     mutation,
     read(data: string): StoredDataTransferProfile<Configuration>[] {
       if (new TextEncoder().encode(data).length > dataTransferProfileLimits.bytes) throw Error('传输方案总大小不能超过 2 MiB');

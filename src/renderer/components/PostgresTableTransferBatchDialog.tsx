@@ -14,7 +14,8 @@ import { errorMessage, invoke, uid } from '../lib';
 import { collectPostgresTransferDependencies } from '../postgresTransferDependencies';
 import { postgresBatchDataTransferProfilesZh as profileText } from '../locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../locales/postgresTableTransferBatch.zh-CN';
-import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
 import { PostgresTransferFilter, PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
@@ -353,7 +354,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
       {fromComparison && <p>{text.inheritParents}</p>}
-      {!fromComparison && <NamedProfiles options={ready ? configuration.data : undefined} disabled={busy || unknown}
+      {!fromComparison && <TransferNamedProfiles kind="postgres_batch" options={ready ? configuration.data : undefined} disabled={busy || unknown}
         limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>}
       {fromComparison ? <div className="form-grid">
         <div><strong>{text.source}</strong><p>{connectionName(source.connectionId)} / {source.database}</p></div>
