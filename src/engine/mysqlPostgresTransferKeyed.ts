@@ -24,18 +24,39 @@ export interface MysqlPostgresKeyEvidence {
 export async function prepareMysqlPostgresKey(connection: PostgresConnection,
   relation: Awaited<ReturnType<typeof readPostgresTransferRelation>>, columns: PostgresTableColumn[], mode: MysqlPostgresKeyMode,
   selection: { name: string; columns: string[] } | undefined, required: string | undefined,
-  compareKey?: string[]): Promise<MysqlPostgresKeyPlan> {
+  compareKey?: string[], deleteOnly = false): Promise<MysqlPostgresKeyPlan> {
   const keys = compareKey ?? selection?.columns ?? relation.keys;
   if (!keys.length || keys.some(name => !columns.some(column => column.name === name)))
     throw Error('请选择目标的完整匹配键，并映射键的全部字段');
   const selected = new Set(columns.filter(column => keys.includes(column.name)).map(column => column.key));
-  const allowed = await readPostgresImportKeys(connection, relation, mode === 'skip-existing' ? 'INSERT' : 'UPDATE');
+  const allowed = await readPostgresImportKeys(connection, relation, deleteOnly ? 'DELETE' : mode === 'skip-existing' ? 'INSERT' : 'UPDATE');
   const key = allowed.find(candidate => (!selection || candidate.name === selection.name) &&
     candidate.columns.length === selected.size && candidate.columns.every(column => selected.has(column)));
   if (!key) throw Error('按键传输需要当前写入方式允许的完整、非空、立即生效的唯一键');
   const updates = mode === 'skip-existing' ? [] : columns.filter(column => isPostgresImportUpdateColumn(column, key)).map(column => column.name);
   if (mode === 'update-existing' && !updates.length) throw Error('仅更新需要至少一个可更新的已映射非键字段');
   return { id: key.id, name: key.name, keys, columns, mode, updates, required, range: (relation.kind === 'p' ? '' : 'ONLY ') + relation.sql };
+}
+
+/** 匹配目标比较流中的原值。以字节相等核对键，避免目标排序规则合并不同的待删除键。 */
+export async function prepareMysqlPostgresSyncDelete(connection: PostgresConnection, plan: MysqlPostgresKeyPlan,
+  fields: MysqlPostgresField[], rows: TransferValues[], check: () => void) {
+  const indexes = plan.keys.map(name => fields.findIndex(field => field.target === name));
+  const keys = rows.map(row => indexes.map(index => row[index]));
+  const predicate = indexes.map((index, slot) => `pg_catalog.convert_to((${fields[index].actual('destination')}), 'UTF8') =
+    pg_catalog.decode(selected.encoded ->> ${slot}, 'hex')`).join(' AND ');
+  const params = [JSON.stringify(keys)];
+  const target = plan.range + ' AS destination', selected = 'pg_catalog.jsonb_array_elements($1::pg_catalog.jsonb) AS selected(encoded)';
+  check();
+  const found = await connection.query(`SELECT pg_catalog.count(*) FROM ${target} JOIN ${selected} ON ${predicate}`, params, budget());
+  if (found.truncated || found.rows[0]?.c0 !== String(rows.length)) throw Error('待删除记录的原始匹配键已变化，请重新核对');
+  return async () => {
+    check();
+    const deleted = await connection.query(`WITH deleted AS (
+      DELETE FROM ${target} USING ${selected} WHERE ${predicate} RETURNING 1
+    ) SELECT pg_catalog.count(*) FROM deleted`, params, budget());
+    if (deleted.truncated || deleted.rows[0]?.c0 !== String(rows.length)) throw Error('实际删除记录数与同步预览不一致');
+  };
 }
 
 /** 以带目标类型及排序规则的临时主键拒绝重复或 NULL，再绑定匹配目标的行版本。 */

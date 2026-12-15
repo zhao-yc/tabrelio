@@ -179,15 +179,16 @@ export async function readTransferMergeTarget(context: TransferContext, endpoint
 
 export const transferMergeFacts = ({ rows: _rows, nullKeyRows: _nullKeyRows, ...facts }: MergeTargetState): MergeFacts => facts;
 
-/** 用可索引的键条件定位记录，附加原值核对以防排序规则将不同字节视为同一记录。 */
-function mergeUpdate(plan: MergeColumns, endpoint: MysqlDataTransferEndpoint, rows: number) {
-  const { target, keys, update } = plan;
-  const keyColumns = keys.map(index => target.write.columns[index]);
-  const fields = update.map(index => target.write.columns[index]);
+function mergeKeyInput(keyColumns: TransferRowTable['columns'], fields: TransferRowTable['columns'], rows: number) {
   const projection = [...keyColumns.map((column, index) => (['DOUBLE', 'FLOAT'].includes(column.typeName) ? '?' : 'CAST(? AS CHAR CHARACTER SET ascii)') + ' AS k' + index),
     ...fields.map((column, index) => transferValuePlaceholder(column) + ' AS v' + index)].join(', ');
-  const identity = keyColumns.map((column, index) => {
-    const original = 'dest.' + identifier(column.name), incoming = 'incoming.k' + index;
+  return '(' + Array<string>(rows).fill('SELECT ' + projection).join(' UNION ALL ') + ') AS incoming';
+}
+
+/** 用可索引的键条件定位记录，附加原值核对以防排序规则将不同字节视为同一记录。 */
+function mergeKeyCondition(keyColumns: TransferRowTable['columns'], target: string) {
+  return keyColumns.map((column, index) => {
+    const original = target + '.' + identifier(column.name), incoming = 'incoming.k' + index;
     if (['DOUBLE', 'FLOAT'].includes(column.typeName)) return original + ' = ' + incoming;
     if (column.binary) return original + ' = UNHEX(' + incoming + ')';
     const exact = transferColumnExpression(original, column.typeName, column.binary) + ' = ' + incoming;
@@ -202,6 +203,12 @@ function mergeUpdate(plan: MergeColumns, endpoint: MysqlDataTransferEndpoint, ro
     }
     return exact;
   }).join(' AND ');
+}
+
+function mergeUpdate(plan: MergeColumns, endpoint: MysqlDataTransferEndpoint, rows: number) {
+  const { target, keys, update } = plan;
+  const keyColumns = keys.map(index => target.write.columns[index]);
+  const fields = update.map(index => target.write.columns[index]);
   const setters = fields.map((column, index) => 'dest.' + identifier(column.name) + ' = incoming.v' + index);
   const written = new Set(fields.map(column => column.name));
   // 自动更新时间也可能是主键。显式保留所有未写的自动时间，防止服务器移动匹配行的主键。
@@ -209,12 +216,38 @@ function mergeUpdate(plan: MergeColumns, endpoint: MysqlDataTransferEndpoint, ro
     const field = 'dest.' + identifier(column.name);
     setters.push(field + ' = ' + field);
   }
-  return 'UPDATE ' + qualified(endpoint.database, target.table.name) + ' AS dest JOIN (' +
-    Array<string>(rows).fill('SELECT ' + projection).join(' UNION ALL ') + ') AS incoming ON ' + identity + ' SET ' + setters.join(', ');
+  return 'UPDATE ' + qualified(endpoint.database, target.table.name) + ' AS dest JOIN ' + mergeKeyInput(keyColumns, fields, rows) +
+    ' ON ' + mergeKeyCondition(keyColumns, 'dest') + ' SET ' + setters.join(', ');
 }
 
 export function transferMergeUpdateSql(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns): string | undefined {
   return plan.update.length ? mergeUpdate(plan, endpoint, 1) : undefined;
+}
+
+export function verifyTransferMergeDeleteKeys(plan: MergeColumns, state: MergeTargetState, rows: TransferValues[], key: Buffer) {
+  const ids = rows.map(row => {
+    const id = transferMergeKey(key, row, plan.keys);
+    if (!id || !state.rows.has(id)) throw Error('待删除记录的原始匹配键已变化，请重新核对');
+    return id;
+  });
+  if (new Set(ids).size !== rows.length) throw Error('待删除记录的匹配键有重复值');
+  return ids;
+}
+
+/** 使用已核对的目标原始键删除，再将这些键从事务内的保留行证据中移除。 */
+export async function deleteTransferMergeRows(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
+  state: MergeTargetState, deletions: TransferValues[], key: Buffer, writing: () => void) {
+  const ids = verifyTransferMergeDeleteKeys(plan, state, deletions, key);
+  const columns = plan.keys.map(index => plan.target.write.columns[index]);
+  const params = deletions.flatMap(row => plan.keys.map((index, slot) => ['FLOAT', 'DOUBLE'].includes(columns[slot].typeName)
+    ? transferParameter(columns[slot], row[index]) : row[index]));
+  // 独立传输连接不使用默认库。单表 DELETE 的外层列直接限定库表，不依赖多表删除的别名解析。
+  const target = qualified(endpoint.database, plan.target.table.name);
+  const sql = 'DELETE FROM ' + target + ' WHERE EXISTS (SELECT 1 FROM ' + mergeKeyInput(columns, [], deletions.length) +
+    ' WHERE ' + mergeKeyCondition(columns, target) + ')';
+  const { rows } = await completionQuery<ResultSetHeader>(context.managed, context, sql, params, writing);
+  if (rows.warningStatus !== 0 || rows.affectedRows !== ids.length) throw Error('实际删除记录数与同步预览不一致');
+  for (const id of ids) state.rows.delete(id);
 }
 
 /** 先按已锁定的主键拆分 UPDATE 和 INSERT。其他唯一索引冲突由服务器拒绝。 */
@@ -252,9 +285,9 @@ export async function writeTransferMergeRows(context: StructureTaskContext, endp
 
 /** 验证新增行及更新字段，核对所有目标独有记录和匹配行未映射的普通字段。 */
 export async function verifyTransferMergeTarget(context: TransferContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
-  state: MergeTargetState, budget: Budget, key: Buffer): Promise<void> {
+  state: MergeTargetState, budget: Budget, key: Buffer, deleted = 0): Promise<void> {
   const { rows, nullKeyRows } = state;
-  const expected = state.before.records + state.insertedRows;
+  const expected = state.before.records + state.insertedRows - deleted;
   const result = await readTransferRows(context, endpoint, plan.target.table, budget, key, { lock: 'share', async accept(row) {
     const id = transferMergeKey(key, row, plan.targetKeys);
     if (id === undefined) {

@@ -2,12 +2,12 @@ import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import type { FileImportConflictCounts } from '../shared/fileImportConflict';
 import type { TransferRows, TransferTable, TransferValues } from './mysqlDataTransfer';
 import type { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
-import { addTransferRowDigest } from './transferRowDigest';
+import { addTransferRowDigest, transferRowFingerprint } from './transferRowDigest';
 
 export interface CrossSyncProof {
   stamp: string;
   mysqlId?: string;
-  mysqlSourceStamp?: string;
+  sourceStamp: string;
   target: TransferRows;
 }
 
@@ -16,9 +16,27 @@ export interface CrossSyncTable extends CrossSyncProof {
   changedFields: string[];
   inserted: number;
   rows: TransferValues[];
+  deletions: TransferValues[];
 }
 
 export interface CrossSyncSelection { targetKey: string; tables: CrossSyncTable[]; }
+
+/** 删除前再读一次未筛选的来源键。其它来源值变化仍沿用用户确认的核对快照。 */
+export async function assertCrossSyncSourceAbsence(selection: CrossSyncTable, stamp: string, key: Buffer, indexes: number[],
+  budget: { rows: number; bytes: number },
+  read: (budget: { rows: number; bytes: number }, key: Buffer, accept: (values: TransferValues) => Promise<void>) => Promise<TransferRows>) {
+  if (stamp !== selection.sourceStamp) throw Error('待删除记录的来源表定义已变化，请重新核对');
+  const fingerprint = (values: TransferValues) => transferRowFingerprint(key, values.map(value => value?.toUpperCase() ?? null));
+  const deleted = new Set(selection.deletions.map(row => fingerprint(indexes.map(index => row[index]))));
+  const current = await read(budget, key, async values => {
+    if (deleted.has(fingerprint(values))) throw Error('待删除记录的匹配键已出现在来源，请重新核对');
+  });
+  budget.rows -= current.records;
+  budget.bytes -= current.bytes;
+}
+
+export const crossSyncDeleteCount = (sync?: CrossSyncSelection, index?: number) =>
+  index === undefined ? sync?.tables.reduce((count, table) => count + table.deletions.length, 0) ?? 0 : sync?.tables[index].deletions.length ?? 0;
 
 export function mysqlCompareTableStamp(table: TransferTable) {
   return JSON.stringify([table.serverIdentity, table.version, table.definitionKey, table.checks, table.foreignKeys,

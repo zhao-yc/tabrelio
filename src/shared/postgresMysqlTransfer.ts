@@ -115,6 +115,7 @@ export interface CrossEngineTransferCompareTable {
   compareKey?: string[];
   changed?: number;
   canSync?: boolean;
+  canDelete?: boolean;
 }
 export interface CrossEngineTransferCompareResult {
   snapshotId?: string;
@@ -132,7 +133,7 @@ export const crossEngineCompareRecordSchema = crossEngineCompareDetailSchema.ext
   rowIndex: z.number().int().min(0).max(limits.rows - 1),
 });
 export const crossEngineSyncLimit = 100;
-const crossEngineSyncRow = crossEngineCompareRecordSchema.omit({ snapshotId: true }).extend({ side: z.enum(['source', 'changed']) });
+const crossEngineSyncRow = crossEngineCompareRecordSchema.omit({ snapshotId: true });
 const crossEngineSyncSelection = crossEngineCompareReleaseSchema.extend({
   rows: z.array(crossEngineSyncRow).min(1).max(crossEngineSyncLimit).refine(rows =>
     new Set(rows.map(row => `${row.tableIndex}/${row.side}/${row.rowIndex}`)).size === rows.length, '不能重复选择同一差异记录'),
@@ -185,7 +186,7 @@ export interface PostgresMysqlTransferPreview {
   expiresAt: string;
   tables: { source: string; target: string; records: number; defaultFields: string[];
     matching?: { key: string; counts: FileImportConflictCounts };
-    replacement?: { deleted: number };
+    replacement?: { deleted: number }; deleted?: number;
     creation?: { statements: string[]; notes: string[]; structureOnly: boolean } }[];
   records: number;
   confirmation?: string;

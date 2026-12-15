@@ -157,12 +157,16 @@ async function readTransferScopeVersion(connection: PostgresConnection, scope: s
 }
 
 /** 删除前拦截会改写其它记录的外键动作，普通约束仍由目标数据库验证。 */
-async function prepareReplacement(connection: PostgresConnection, target: Awaited<ReturnType<typeof relation>>,
-  replacement: PostgresTableReplacement) {
+export async function assertPostgresTransferDeleteActions(connection: PostgresConnection, members: readonly string[]) {
   const guard = await connection.query(`SELECT EXISTS (
     SELECT FROM pg_catalog.pg_constraint WHERE contype = 'f' AND confrelid = ANY($1::oid[]) AND confdeltype IN ('c', 'n', 'd')
-  )`, [target.partitions?.members ?? [target.oid]], budget());
+  )`, [members], budget());
   if (guard.truncated || guard.rows[0]?.c0 !== 'f') throw Error('目标存在可能级联删除、清空或重设引用列的外键');
+}
+
+async function prepareReplacement(connection: PostgresConnection, target: Awaited<ReturnType<typeof relation>>,
+  replacement: PostgresTableReplacement) {
+  await assertPostgresTransferDeleteActions(connection, target.partitions?.members ?? [target.oid]);
   const condition = transferCondition(target, replacement.scope === 'filtered' ? replacement.filter : undefined, '目标');
   if (replacement.scope === 'filtered' && !condition) throw Error('目标筛选未生成有效条件，无法替换');
   const scope = `FROM ${relationRange(target)}` + (condition ? ' WHERE ' + condition : '');

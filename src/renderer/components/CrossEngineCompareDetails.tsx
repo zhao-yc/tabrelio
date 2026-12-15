@@ -39,7 +39,8 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
   function choosePage(index: number) { chooseRecord(); setPage(undefined); setPageNumber(index); }
 
   const pageCount = Math.max(1, Math.ceil((page?.groups ?? 0) / crossEngineComparePageSize));
-  const selectable = table.canSync && side !== 'target';
+  const deleting = side === 'target';
+  const selectable = deleting ? table.canDelete : table.canSync;
   return <section className="cross-compare-details" aria-label={text.differenceDetails}>
     <div className="schema-compare-pair-actions">
       <Field label={text.differenceSide}>
@@ -56,18 +57,19 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
       <button type="button" disabled={locked} onClick={onClose}>{text.closeDifferences}</button>
     </div>
     <ErrorBox message={error}/>
+    {deleting && table.canSync && !table.canDelete && !!table.targetOnly && <p>{text.compareSyncDeleteUnavailable}</p>}
     {!page && !error && <p role="status">{text.working}</p>}
     {page && (!page.records.length ? <p>{text.noDifferencesOnSide}</p> : <>
       <div className="schema-compare-results cross-compare-grid">
         <table aria-label={text.differenceRows}><thead><tr><th>{text.rowNumber}</th><th>{text.occurrences}</th>
-          {selectable && <th>{text.compareSyncSelection}</th>}
+          {selectable && <th>{deleting ? text.compareSyncDeleteSelection : text.compareSyncSelection}</th>}
           {table.fields.map(field => <th key={field.target}>{field.source} → {field.target}</th>)}<th>{text.fieldValues}</th>
         </tr></thead><tbody>{page.records.map(row => {
           const choice = selectable ? { tableIndex, side, rowIndex: row.rowIndex } : undefined;
           const checked = !!choice && selected.has(crossEngineSyncRowId(choice));
           return <tr key={row.rowIndex} data-selected={rowIndex === row.rowIndex}>
             <th scope="row">{row.rowIndex + 1}</th><td>{row.copies}</td>
-            {choice && <td><input type="checkbox" aria-label={text.compareSyncRow(row.rowIndex + 1)} checked={checked}
+            {choice && <td><input type="checkbox" aria-label={deleting ? text.compareSyncDeleteRow(row.rowIndex + 1) : text.compareSyncRow(row.rowIndex + 1)} checked={checked}
               disabled={locked || !checked && selected.size >= crossEngineSyncLimit}
               onChange={event => onSelect(choice, event.target.checked)}/></td>}
             {row.values.map((value, index) => <td key={table.fields[index].target} data-changed={row.fieldIndexes?.includes(index)}>

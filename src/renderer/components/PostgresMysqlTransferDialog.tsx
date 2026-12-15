@@ -444,7 +444,10 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const hasKeyed = pairs.some(pair => crossTransferUsesKey(pair.destination));
   const hasReplacement = pairs.some(pair => pair.destination === 'replace');
   const comparisonHasKeys = comparison?.tables.some(table => table.compareKey);
-  const comparisonCanSync = comparison?.tables.some(table => table.canSync && (table.sourceOnly || table.changed));
+  const comparisonCanSync = comparison?.tables.some(table => table.canSync && (table.sourceOnly || table.changed || table.canDelete && table.targetOnly));
+  const syncDeletes = !!syncPreview && !!preview?.tables.some(table => table.deleted);
+  const showDeletionCount = syncDeletes || hasReplacement && !syncPreview;
+  const resultDeleted = result?.status === 'committed' ? result.tables.reduce((sum, table) => sum + (table.deleted ?? 0), 0) : 0;
   const generalTransfer = hasCreations || hasKeyed || hasReplacement;
   const incompatible = !reverse && pairs.length > 0 && hasCreations !== creating;
   const canAdd = !!source.table && !!target.database && !!selectedTarget && !incompatible && pairs.length < limits.tables &&
@@ -602,11 +605,12 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       selected={selectedChanges} onSelect={selectChange}
       onClose={() => setComparisonTable(undefined)}/>}
     {preview && <section className="schema-compare-results" aria-label={syncPreview ? text.compareSyncPreview : generalTransfer ? text.previewTransfer : text.previewTitle}>
-      <p>{syncPreview ? text.compareSyncScope(target.database) : generalTransfer ? text.sourceRows(preview.records) : text.totalRows(preview.records)}</p>
+      <p>{syncDeletes ? text.compareSyncDeleteScope(target.database) : syncPreview ? text.compareSyncScope(target.database) :
+        generalTransfer ? text.sourceRows(preview.records) : text.totalRows(preview.records)}</p>
       <table><thead><tr><th>{text.table}</th><th>{syncPreview || generalTransfer ? text.sourceCount : text.rows}</th><th>{text.defaults}</th>
-        {hasReplacement && !syncPreview && <th>{text.replacementTitle}</th>}{(hasKeyed || syncPreview) && <th>{text.keyPreview}</th>}</tr></thead><tbody>
+        {showDeletionCount && <th>{text.replacementTitle}</th>}{(hasKeyed || syncPreview) && <th>{text.keyPreview}</th>}</tr></thead><tbody>
         {preview.tables.map(table => <tr key={table.target}><td>{table.source} → {table.target}</td><td>{table.records}</td><td>{table.defaultFields.join('、')}</td>
-          {hasReplacement && !syncPreview && <td>{table.replacement?.deleted}</td>}
+          {showDeletionCount && <td>{table.deleted ?? table.replacement?.deleted}</td>}
           {(hasKeyed || syncPreview) && <td>{table.matching && `${table.matching.key} · ${text.keyCounts(table.matching.counts)}`}</td>}</tr>)}
       </tbody></table>
       {preview.tables.map(table => table.creation && <div key={table.target}>
@@ -614,12 +618,13 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         <details><summary>{text.creationPreview} · {table.target}</summary><pre>{table.creation.statements.join(';\n\n') + ';'}</pre></details>
       </div>)}
       {preview.confirmation && <Field label={text.replaceConfirmation}>
-        <p>{text.replaceConfirmationHint} <code>{preview.confirmation}</code></p>
+        <p>{syncDeletes ? text.compareSyncDeleteHint : text.replaceConfirmationHint} <code>{preview.confirmation}</code></p>
         <input aria-label={text.replaceConfirmation} value={confirmation} autoComplete="off" disabled={locked}
           onChange={event => setConfirmation(event.target.value)}/>
       </Field>}
     </section>}
-    {result?.status === 'committed' && <div role="status">{text.committed} · {result.tables.some(table => table.created) ?
+    {result?.status === 'committed' && <div role="status">{text.committed} · {syncPreview && resultDeleted ?
+      text.compareSyncWritten(result.tables.reduce((sum, item) => sum + item.records, 0), resultDeleted) : result.tables.some(table => table.created) ?
       text.created(result.tables.filter(table => table.created).length, result.tables.reduce((sum, item) => sum + item.records, 0)) : generalTransfer || syncPreview ?
       text.written(result.tables.reduce((sum, item) => sum + item.records, 0)) : text.totalRows(result.tables.reduce((sum, item) => sum + item.records, 0))}
       {result.tables.filter((table): table is typeof table & { counts: FileImportConflictCounts } => !!table.counts)
@@ -633,7 +638,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     {!!existingPairs.length && <button type="button" disabled={locked} onClick={compare}>{text.compareTarget}</button>}
     <button type="button" disabled={locked || !pairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>
     {preview && <button type="button" className="primary" disabled={locked || !!preview.confirmation && confirmation !== preview.confirmation ||
-      !preview.records && !hasCreations && !preview.tables.some(table => table.replacement?.deleted)}
+      !preview.records && !hasCreations && !preview.tables.some(table => table.replacement?.deleted || table.deleted)}
       onClick={apply}>{syncPreview ? text.compareSyncApply : preview.confirmation ? text.applyReplace : generalTransfer ? text.applyTransfer : text.apply}</button>}
   </footer></Modal>;
 }

@@ -215,8 +215,8 @@ for (const reverse of [false, true]) {
 }
 
 for (const reverse of [false, true]) {
-  test(`从核对快照勾选差异并同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，拒绝过期目标`, async ({}, info) => {
-    test.setTimeout(120000);
+  test(`从核对快照同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，复核双方、限制级联及整批回滚`, async ({}, info) => {
+    test.setTimeout(180000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);
     const postgres = pg(name), table = reverse ? 'sync_reverse' : 'sync_forward', qualified = `"public"."${table}"`;
     let mysql: Awaited<ReturnType<typeof network>> | undefined;
@@ -232,11 +232,16 @@ for (const reverse of [false, true]) {
         const values = source ? `('A',9007199254740993,9007199254740993.125,${bin('00FF')},NULL,'来源私有'),
           ('B',9007199254740993,2.125,${bin('A0')},'新增','来源私有'),
           ('C',9007199254740993,3.125,NULL,'未选择','来源私有')` :
-          `('A',9007199254740993,1,${bin('01')},'目标旧值','目标私有'),('D',9,4,NULL,'仅目标有','目标私有')`;
+          `('A',9007199254740993,1,${bin('01')},'目标旧值','目标私有'),('D',9,4,NULL,'仅目标有','待删除'),
+            ('E',10,5,NULL,'暂不选择','新记录默认值')`;
         const sql = `INSERT INTO ${dst} VALUES ${values}`;
         if (pgSide) await postgres.query(sql); else await mysql!.query(sql);
       };
       await setup(true); await setup(false);
+      const target = reverse ? qualified : table, source = reverse ? table : qualified;
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const sourceSql = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      await targetSql(`CREATE UNIQUE INDEX sync_local_note ON ${target} (local_note)`);
       const setSource = (value: string) => reverse ? mysql!.query(`UPDATE ${table} SET note = ? WHERE account = 'A'`, [value]) :
         postgres.query(`UPDATE ${qualified} SET note = $1 WHERE account = 'A'`, [value]);
       const setTarget = (value: string) => reverse ? postgres.query(`UPDATE ${qualified} SET note = $1 WHERE account = 'A'`, [value]) :
@@ -245,7 +250,7 @@ for (const reverse of [false, true]) {
         'account, CAST(id AS CHAR) AS id, CAST(amount AS CHAR) AS amount, LOWER(HEX(payload)) AS payload, note, local_note';
       const readTarget = async () => reverse ? (await postgres.query(`SELECT ${columnList} FROM ${qualified} ORDER BY account`)).rows :
         (await mysql!.query(`SELECT ${columnList} FROM ${table} ORDER BY account`))[0];
-      const dialog = await open(reverse), target = reverse ? qualified : table;
+      const dialog = await open(reverse);
       await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : qualified);
       await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
       await dialog.getByRole('button', { name: text.add, exact: true }).click();
@@ -258,36 +263,84 @@ for (const reverse of [false, true]) {
       const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
       const rows = details.getByRole('table', { name: text.differenceRows, exact: true }).locator('tbody tr');
       const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
-      const select = async () => {
+      const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+      const review = comparison.getByRole('button', { name: text.compareSyncPreview, exact: true });
+      const targetName = reverse ? name : mysqlDb;
+      const openDifferences = async () => {
         await compare.click();
         await comparison.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      };
+      const chooseTarget = async (account: string) => {
+        await details.getByLabel(text.differenceSide).selectOption('target');
+        await rows.filter({ has: page.getByRole('cell', { name: account, exact: true }) }).getByRole('checkbox').check();
+      };
+      const confirm = async () => {
+        await expect(apply).toBeDisabled();
+        await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(targetName);
+        await expect(apply).toBeEnabled();
+      };
+      const select = async () => {
+        await openDifferences();
         await expect(details.getByLabel(text.differenceSide)).toHaveValue('changed');
         await rows.getByRole('checkbox').check();
-        await details.getByLabel(text.differenceSide).selectOption('target');
-        await expect(rows).toHaveCount(1);
-        await expect(rows.getByRole('checkbox')).toHaveCount(0);
+        await chooseTarget('D');
         await details.getByLabel(text.differenceSide).selectOption('source');
         await rows.filter({ has: page.getByRole('cell', { name: 'B', exact: true }) }).getByRole('checkbox').check();
-        await expect(comparison.getByText(text.compareSyncSelected(2, 100), { exact: true })).toBeVisible();
-        await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+        await expect(comparison.getByText(text.compareSyncSelected(3, 100), { exact: true })).toBeVisible();
+        await review.click();
         await expect(preview).toContainText(text.keyCounts({ inserted: 1, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }), { timeout: 12000 });
+        await expect(preview.getByRole('cell', { name: '1', exact: true })).toBeVisible();
+        await confirm();
       };
-      const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
       await select();
       await setTarget('并发更改');
       const concurrent = await readTarget();
       await apply.click();
       await expect(dialog.getByRole('alert')).toContainText('目标表或核对范围内的原值已变化');
       expect(await readTarget()).toEqual(concurrent);
+
+      await select();
+      await sourceSql(`INSERT INTO ${source} VALUES ('D',9,4,NULL,'来源有此键','来源私有')`);
+      await apply.click();
+      await expect(dialog.getByRole('alert')).toContainText('待删除记录的匹配键已出现在来源');
+      expect(await readTarget()).toEqual(concurrent);
+      await sourceSql(`DELETE FROM ${source} WHERE account = 'D'`);
+
+      // B 的未映射默认值与 E 的唯一索引冲突。删除 D 和更新 A 都须随批次回滚。
+      await select();
+      await apply.click();
+      await expect(dialog.getByRole('alert')).toContainText(/写入.*本批记录均已回滚/);
+      expect(await readTarget()).toEqual(concurrent);
+
+      await targetSql(`UPDATE ${target} SET local_note = '目标保留' WHERE account = 'E'`);
       await select();
       await setSource('核对后来源已变');
       await apply.click();
-      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.written(2));
+      const committed = dialog.getByRole('status').filter({ hasText: text.committed });
+      await expect(committed).toContainText(text.compareSyncWritten(2, 1));
       expect(await readTarget()).toEqual([
         { account: 'A', id: '9007199254740993', amount: '9007199254740993.125', payload: '00ff', note: null, local_note: '目标私有' },
         { account: 'B', id: '9007199254740993', amount: '2.125', payload: 'a0', note: '新增', local_note: '新记录默认值' },
-        { account: 'D', id: '9', amount: '4.000', payload: null, note: '仅目标有', local_note: '目标私有' },
+        { account: 'E', id: '10', amount: '5.000', payload: null, note: '暂不选择', local_note: '目标保留' },
       ]);
+
+      const child = table + '_child';
+      await targetSql(`CREATE TABLE ${child} (account ${reverse ? 'text' : 'VARCHAR(24)'}, id BIGINT,
+        FOREIGN KEY (account,id) REFERENCES ${target}(account,id) ON DELETE CASCADE)${reverse ? '' : ' ENGINE=InnoDB'}`);
+      await targetSql(`INSERT INTO ${child} VALUES ('E',10)`);
+      await openDifferences();
+      await chooseTarget('E');
+      await review.click();
+      await expect(dialog.getByRole('alert')).toContainText(/可能级联删除/);
+      await targetSql(`DROP TABLE ${child}`);
+      await openDifferences();
+      await chooseTarget('E');
+      await review.click();
+      await expect(preview).toContainText(text.compareSyncDeleteHint);
+      await confirm();
+      await apply.click();
+      await expect(committed).toContainText(text.compareSyncWritten(0, 1));
+      expect((await readTarget() as { account: string }[]).map(row => row.account)).toEqual(['A', 'B']);
       expect(pageErrors).toEqual([]);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }

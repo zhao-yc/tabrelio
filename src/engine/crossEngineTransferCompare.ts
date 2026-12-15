@@ -66,6 +66,15 @@ export function postgresCompareStamp(connection: PostgresConnection, relation: P
   return JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint]);
 }
 
+/** 反向核对和删除前来源查验使用相同的 PostgreSQL 键值表示。 */
+export function mysqlPostgresCompareValues(fields: MysqlPostgresField[], values: TransferValues) {
+  return values.map((value, index) => {
+    if (value === null) return null;
+    const converted = fields[index].convert(value);
+    return hex(converted.proof ?? converted.input);
+  });
+}
+
 export function openPostgresCompareTarget(connection: PostgresConnection, relation: PostgresCompareRelation,
   fields: MysqlPostgresField[], check: () => void, where?: string) {
   const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
@@ -87,15 +96,11 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
   const fields = pair.fields.map(({ target }, index) => mysqlPostgresColumn(mysqlColumns[index], { name: target }, relation.typeOids[pgField(target)]));
   const where = postgresTableCondition(pair.targetFilter, name => { pgField(name); return quote(name); }, postgresDdlLiteral);
   const target = openPostgresCompareTarget(connection, relation, fields, context.checkCancelled, where);
-  const normalize = (values: TransferValues) => values.map((value, index) => {
-    if (value === null) return null;
-    const converted = fields[index].convert(value);
-    return hex(converted.proof ?? converted.input);
-  });
+  const normalize = (values: TransferValues) => mysqlPostgresCompareValues(fields, values);
   const source: CompareReader = (budget, key, accept) => mysql.read(budget, key, async values => accept(normalize(values), values));
   const from: CompareSide = { read: source, formats: mysql.formats, normalize };
   return { from, to: sameValues(target, fields.map(field => field.floating ? 'postgres-float' : 'text')),
-    stamp: postgresCompareStamp(connection, relation), mysqlId: undefined };
+    stamp: postgresCompareStamp(connection, relation), mysqlId: undefined, sourceStamp: undefined };
 }
 
 async function mysqlTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair, endpoint: MysqlDataTransferEndpoint,
@@ -106,8 +111,9 @@ async function mysqlTargetReaders(connection: PostgresConnection, context: Trans
     try { mysqlId = await readTransferTableId(context, endpoint, table.name); }
     catch { context.checkCancelled(); }
   }
-  return { from: sameValues((await openPostgresMysqlRows(connection, pair, projection, context.checkCancelled)).read, mysql.formats),
-    to: sameValues(mysql.read, mysql.formats), stamp: mysqlCompareTableStamp(table), mysqlId };
+  const source = await openPostgresMysqlRows(connection, pair, projection, context.checkCancelled);
+  return { from: sameValues(source.read, mysql.formats), to: sameValues(mysql.read, mysql.formats),
+    stamp: mysqlCompareTableStamp(table), mysqlId, sourceStamp: source.stamp };
 }
 
 function matchWholeRows(key: Buffer): MatchRows {
@@ -187,11 +193,12 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
         const { equal, source: sourceRows, target: targetRows, changed } = matching.finish();
         const paired = equal + (changed?.length ?? 0);
         const sync: CrossSyncProof | undefined = pair.compareKey && !pair.targetFilter && (reverse || mysqlId) ? {
-          stamp, mysqlId, target, ...(reverse ? { mysqlSourceStamp: mysqlCompareTableStamp(table) } : {}),
+          stamp, mysqlId, target, sourceStamp: readers.sourceStamp ?? mysqlCompareTableStamp(table),
         } : undefined;
         result.tables.push({ source: pair.source, target: pair.target, fields: pair.fields, equal,
           sourceOnly: source.records - paired, targetOnly: target.records - paired,
-          ...(pair.compareKey ? { compareKey: pair.compareKey, changed: changed?.length ?? 0, ...(sync ? { canSync: true } : {}) } : {}) });
+          ...(pair.compareKey ? { compareKey: pair.compareKey, changed: changed?.length ?? 0,
+            ...(sync ? { canSync: true, ...(!pair.filter ? { canDelete: true } : {}) } : {}) } : {}) });
         result.details.push({ source: { formats: from.formats, rows: sourceRows }, target: { formats: to.formats, rows: targetRows }, changed, sync });
       }
       return result;
