@@ -1,5 +1,5 @@
 import { sqliteColumnsActionsSchema, type SqliteColumnsAction, type SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
-import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema, type SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
+import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema, type SqliteTableCreateColumn, type SqliteTableCreateDefault } from '../shared/sqliteTableCreate';
 import { sqliteTableRebuildChangesSchema, sqliteTableRebuildGeneratedAdditionSchema,
   type SqliteTableRebuildAddition, type SqliteTableRebuildChange, type SqliteTableRebuildInspectOutput } from '../shared/sqliteTableRebuild';
 import { inspectSqliteColumnDefault, inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
@@ -18,6 +18,8 @@ export interface SqliteColumnDifference {
   requiredConstraints?: readonly string[];
   nativeNullable?: boolean;
   pairedNullable?: boolean;
+  comparableDefault?: SqliteTableCreateDefault;
+  pairedDefault?: SqliteTableCreateDefault;
 }
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
@@ -47,8 +49,10 @@ export function sqliteStructureColumnRenames(differences: readonly SqliteColumnD
     paired.add(targetName);
     const pairedNullable = item.nativeNullable !== undefined && target.nativeNullable !== undefined &&
       item.nativeNullable !== target.nativeNullable ? item.nativeNullable : undefined;
+    const pairedDefault = item.comparableDefault && target.comparableDefault &&
+      JSON.stringify(item.comparableDefault) !== JSON.stringify(target.comparableDefault) ? item.comparableDefault : undefined;
     return { name: item.name, source: item.source, target: target.target, action,
-      ...(pairedNullable !== undefined ? { pairedNullable } : {}) };
+      ...(pairedNullable !== undefined ? { pairedNullable } : {}), ...(pairedDefault ? { pairedDefault } : {}) };
   });
   return merged.filter(item => !paired.has(item.name));
 }
@@ -60,6 +64,17 @@ export function sqliteStructureColumnActions(change: SqliteColumnDifference, wit
   if (withNullability && action.kind === 'rename' && pairedNullable !== undefined)
     return [action, { kind: 'nullable', name: action.newName, nullable: pairedNullable }];
   return [action];
+}
+
+/** 重建和逐值核对使用目标原名，实际改名由计划末尾的原生 ALTER 完成。 */
+export function sqliteStructureColumnRebuildChanges(change: SqliteColumnDifference,
+  withDefault = false, withNullability = false): SqliteTableRebuildChange[] {
+  if (change.action?.kind !== 'rename') return change.rebuild ? [change.rebuild] : [];
+  const fallback = withDefault ? change.pairedDefault : undefined;
+  const nullable = withNullability ? change.pairedNullable : undefined;
+  if (!fallback && nullable === undefined) return [];
+  return [{ column: change.action.name, ...(fallback ? { default: fallback } : {}),
+    ...(nullable !== undefined ? { notNull: !nullable } : {}) }];
 }
 
 export function sqliteStructureColumnAdditions(changes: readonly SqliteColumnDifference[]): SqliteTableRebuildAddition[] {
@@ -229,12 +244,13 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue, allow
     const display = (value: typeof donor) => value?.declaration?.sql ?? (value && value.column.name + ' ' + value.column.declaredType +
       (value.column.notNull ? ' NOT NULL' : '') + (value.column.defaultSql === null ? '' : ' DEFAULT ' + value.column.defaultSql));
     const unmatched = donor && current ? undefined : donor ?? current;
-    // 只对原生可修改的普通列提供可空性选择，已有复合定义仍由原重建路径处理。
-    const nativeNullable = !target.readOnly && target.capabilities.alterNullability && unmatched?.declaration?.simple &&
-      unmatched.column.primaryKey === 0 && unmatched.column.hidden === 0 ? !unmatched.column.notNull : undefined;
+    const ordinary = !target.readOnly && unmatched?.declaration?.simple && unmatched.column.primaryKey === 0 && unmatched.column.hidden === 0;
+    const nativeNullable = ordinary && target.capabilities.alterNullability ? !unmatched.column.notNull : undefined;
+    const defaultValue = ordinary ? sqliteTableCreateDefaultSchema.safeParse(inspectSqliteColumnDefault(unmatched.column.defaultSql)) : undefined;
     differences.push({ name: donor?.column.name ?? current!.column.name, source: display(donor), target: display(current),
       action: target.readOnly ? undefined : action, rebuild: target.readOnly ? undefined : rebuild,
       ...(nativeNullable !== undefined ? { nativeNullable } : {}),
+      ...(defaultValue?.success ? { comparableDefault: defaultValue.data } : {}),
       ...(addition && !target.readOnly ? { addition, ...(requiredConstraints ? { requiredConstraints } : {}) } : {}) });
   }
   return differences;

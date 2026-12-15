@@ -47,9 +47,11 @@ const budget = z.unknown().superRefine((value, context) => { if (!withinBudget(v
 const addColumn = sqliteTableCreateColumnSchema.superRefine((column, context) => {
   if (column.default.kind.startsWith('current-') || column.default.kind === 'text' && column.default.value.includes('\0')) context.addIssue({ code: 'custom', message: 'SQLite原生ADD COLUMN不支持时钟常量或含NUL的表达式默认值；不会替换原值或重建表' });
 });
+export const sqliteColumnRenameActionSchema = z.object({ kind: z.literal('rename'), name, newName: sqliteTableCreateColumnSchema.shape.name }).strict();
+export type SqliteColumnRenameAction = z.infer<typeof sqliteColumnRenameActionSchema>;
 export const sqliteColumnsActionsSchema = budget.pipe(z.array(z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('add'), column: addColumn }).strict(),
-  z.object({ kind: z.literal('rename'), name, newName: sqliteTableCreateColumnSchema.shape.name }).strict(),
+  sqliteColumnRenameActionSchema,
   z.object({ kind: z.literal('drop'), name }).strict(),
   z.object({ kind: z.literal('nullable'), name, nullable: z.boolean() }).strict(),
 ])).min(1).max(sqliteColumnsLimits.actions).superRefine((actions, context) => {

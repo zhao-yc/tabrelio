@@ -15,7 +15,7 @@ import { sqliteStructureSyncObjectLimit } from '../../shared/sqliteStructureSync
 import { sqliteStructureBatchProfilesZh as profileText, sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
 import { compareSqliteIndexes, type SqliteIndexDifference } from '../sqliteStructureCompare';
 import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnActions, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
-  sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames, type SqliteColumnDifference } from '../sqliteStructureColumnsCompare';
+  sqliteStructureColumnRebuildChanges, sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames, type SqliteColumnDifference } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks, type SqliteCheckDifference } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques, type SqliteUniqueDifference } from '../sqliteStructureUniquesCompare';
 import { compareSqlitePrimaryKey, type SqlitePrimaryKeyDifference } from '../sqliteStructurePrimaryKeyCompare';
@@ -48,7 +48,8 @@ type TableWriter = 'indexes' | 'columns' | 'rebuild';
 type Writer = TableWriter | 'triggers';
 type SelectionWriter = typeof differenceWriters[number];
 type DifferenceFilter = SelectionWriter | 'all';
-type DifferenceSelection = Partial<Record<SelectionWriter | 'pairedNullability', Map<string, Set<string>>>>;
+type PairedAttributeWriter = 'pairedNullability' | 'pairedDefaults';
+type DifferenceSelection = Partial<Record<SelectionWriter | PairedAttributeWriter, Map<string, Set<string>>>>;
 type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[]; withData?: true } |
   { kind: 'indexes'; data: SqliteIndexesPreviewOutput; catalogues: string[] } |
   { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[] } |
@@ -168,16 +169,18 @@ type TableChanges = { pair: SqliteStructurePair; columns: SqliteColumnDifference
 const hasColumnSelection = (group: TableChanges) => !!(group.columnOrder || group.columns.length || group.checks.length || group.uniques.length || group.primary.length || group.foreign.length);
 const selectableColumn = (column: SqliteColumnDifference) => !!(column.action || column.rebuild || column.addition);
 
-/** 附带可空性仅随仍被勾选的重命名有效。重新配对或清除字段时一起清除。 */
-function retainPairedNullability(picked: DifferenceSelection, columns: DifferenceSelection['columns']) {
-  if (!picked.pairedNullability?.size) return;
-  const kept = new Map<string, Set<string>>();
-  for (const [table, fields] of picked.pairedNullability) {
-    const selected = columns?.get(table);
-    const names = new Set([...fields].filter(name => selected?.has(name)));
-    if (names.size) kept.set(table, names);
-  }
-  if (kept.size) return kept;
+/** 附带属性仅随仍被勾选的重命名有效。重新配对或清除字段时一起清除。 */
+function retainPairedAttributes(picked: DifferenceSelection, columns: DifferenceSelection['columns']) {
+  const retain = (writer: PairedAttributeWriter) => {
+    const kept = new Map<string, Set<string>>();
+    for (const [table, fields] of picked[writer] ?? []) {
+      const selected = columns?.get(table);
+      const names = new Set([...fields].filter(name => selected?.has(name)));
+      if (names.size) kept.set(table, names);
+    }
+    if (kept.size) return kept;
+  };
+  return { pairedNullability: retain('pairedNullability'), pairedDefaults: retain('pairedDefaults') };
 }
 
 /** 批选和重新比较都沿用逐项勾选的有效差异。 */
@@ -248,8 +251,7 @@ function retainSelections(picked: DifferenceSelection, previous: Map<string, Dif
     }
     if (tables.size) retained[writer] = tables;
   }
-  retained.pairedNullability = retainPairedNullability(picked, retained.columns);
-  return { retained, removed };
+  return { retained: { ...retained, ...retainPairedAttributes(picked, retained.columns) }, removed };
 }
 
 function sameSelectedChecks(chosen: readonly SqliteCheckDifference[], latest: readonly SqliteCheckDifference[]) {
@@ -334,26 +336,35 @@ async function previewSelected<Catalogue extends { catalogueId: string }, Change
 }
 
 /** 重新读取两侧所选差异与目标重建目录，预览成功前由当前请求负责释放能力。 */
-async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => string, create?: SqliteStructureCopy, parentTables?: ReadonlyMap<string, string>) {
+async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => string, create?: SqliteStructureCopy,
+  parentTables?: ReadonlyMap<string, string>, picked?: DifferenceSelection) {
   const catalogues: string[] = [], selections: NonNullable<SqliteTableRebuildPreviewInput['additional']> = [];
   const mappedParents = parentTables ?? new Map(groups.map(group => [fold(group.pair.source.table), group.pair.target.table]));
   const newParents = new Map((create ? 'tables' in create ? create.tables : [create] : []).map(({ source, name }) =>
     [fold(source), { source, target: name }]));
   let transferred = false;
   try {
-    const rebuilds = (group: TableChanges) => !!group.columnOrder || group.checks.length > 0 || group.uniques.length > 0 || group.primary.length > 0 || group.foreign.length > 0 || group.columns.some(change => change.action?.kind !== 'drop');
-    const ordered = [...groups.filter(rebuilds), ...groups.filter(group => !rebuilds(group))];
-    for (const { pair, columns, columnOrder, checks, uniques, primary, foreign, indexes, triggers } of ordered) {
+    const prepared = groups.map(group => {
+      const table = group.pair.source.table;
+      const changes = group.columns.flatMap(column => sqliteStructureColumnRebuildChanges(column,
+        picked?.pairedDefaults?.get(table)?.has(column.name), picked?.pairedNullability?.get(table)?.has(column.name)));
+      return { ...group, changes, additions: sqliteStructureColumnAdditions(group.columns) };
+    });
+    const rebuilds = (group: typeof prepared[number]) => !!(group.columnOrder || group.checks.length || group.uniques.length || group.primary.length ||
+      group.foreign.length || group.changes.length || group.additions.length);
+    const ordered = [...prepared.filter(rebuilds), ...prepared.filter(group => !rebuilds(group))];
+    for (const { pair, columns, columnOrder, checks, uniques, primary, foreign, indexes, triggers, changes, additions } of ordered) {
       const target = { ...pair.target, database: 'main' as const };
       assertSqliteTableRebuildTargetAvailable(target, useWorkspace.getState());
       let columnCatalogue: string | undefined, structureKey = '';
-      const additions = sqliteStructureColumnAdditions(columns);
+      const columnRenames = columns.flatMap(change => change.action?.kind === 'rename' ? [change.action] : []);
+      const pairs = new Map(columnRenames.map(action => [action.newName, action.name]));
       try {
         const fresh = await comparePair(pair, nextTask, catalogue => {
           columnCatalogue = catalogue.catalogueId;
           structureKey = sqliteColumnStructureKey(catalogue);
         }, mappedParents, newParents);
-        if (!sameSelectedChanges(columns, fresh.columns) || columnOrder && JSON.stringify(columnOrder) !== JSON.stringify(sqliteStructureColumnOrder(fresh.sourceOrder, fresh.targetOrder, additions)) ||
+        if (!sameSelectedChanges(columns, sqliteStructureColumnRenames(fresh.columns, pairs)) || columnOrder && JSON.stringify(columnOrder) !== JSON.stringify(sqliteStructureColumnOrder(fresh.sourceOrder, fresh.targetOrder, additions)) ||
           !sameSelectedChecks(checks, fresh.checks) || !sameSelectedUniques(uniques, fresh.uniques) || !sameSelectedPrimary(primary, fresh.primary) || !sameSelectedForeign(foreign, fresh.foreign) || !sameSelectedChanges(indexes, fresh.indexes) || !sameSelectedChanges(triggers, fresh.triggers))
           throw Error(indexes.length || triggers.length ? text.combinedChanged : text.columnChanged);
       } finally { if (columnCatalogue) await releaseCatalogue('columns', columnCatalogue); }
@@ -367,7 +378,8 @@ async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => st
           { name: change.source.name, table: pair.source.table }, { name: change.name, table: pair.target.table });
         return { action: change.action, name: change.name, ...(sql ? { sql } : {}) };
       });
-      selections.push({ catalogueId: catalogue.catalogueId, changes: columns.flatMap(change => change.rebuild ? [change.rebuild] : []),
+      selections.push({ catalogueId: catalogue.catalogueId, changes,
+        ...(columnRenames.length ? { columnRenames } : {}),
         ...(columnOrder ? { columnOrder } : {}),
         ...(checks.length ? { checkEdits: checks.flatMap(check => check.edit ? [check.edit] : []) } : {}),
         ...(uniques.length ? { uniqueEdits: uniques.flatMap(unique => unique.edit ? [unique.edit] : []) } : {}),
@@ -550,9 +562,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const indexGroups = selectedChanges.flatMap(({ pair, indexes }) => indexes.length ? [{ pair, changes: indexes }] : []);
   const columnGroups = selectedChanges.flatMap(({ pair, columns }) => columns.length ? [{ pair, changes: columns }] : []);
   const rebuildGroups = selectedChanges.filter(hasColumnSelection);
-  const needsRebuild = rebuildGroups.some(group => group.columnOrder || group.checks.length > 0 || group.uniques.length > 0 || group.primary.length > 0 || group.foreign.length > 0 || group.columns.some(change => !change.action && (change.rebuild || change.addition)));
+  const advancedEdits = (group: TableChanges) => !!(group.columnOrder || group.checks.length || group.uniques.length || group.primary.length || group.foreign.length);
+  const needsRebuild = rebuildGroups.some(group => advancedEdits(group) || group.columns.some(change => !change.action && (change.rebuild || change.addition) ||
+    change.pairedDefault && picked.pairedDefaults?.get(group.pair.source.table)?.has(change.name)));
   const renamesColumns = columnGroups.some(group => group.changes.some(change => change.action?.kind === 'rename'));
-  const renameConflict = renamesColumns && (needsRebuild || columnGroups.some(group => group.changes.some(change => change.action?.kind === 'drop')));
+  const renameConflict = renamesColumns && (rebuildGroups.some(advancedEdits) || columnGroups.some(group => group.changes.some(change => change.action?.kind === 'drop')));
   const requiredForeignParents = rebuildGroups.flatMap(group => group.foreign.flatMap(key => key.requiredParent ? [key.requiredParent] : []));
   const missingForeignParents = requiredForeignParents.some(parent => !missing.some(row => row.source === parent.source && row.createName === parent.target));
   const missingConstraintParts = rebuildGroups.some(({ columns, checks, uniques, primary, foreign }) => {
@@ -628,16 +642,16 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       chosen.delete(column);
       if (targetColumn) chosen.delete(targetColumn);
       tables.set(table, chosen);
-      return { ...previous, columns: tables, pairedNullability: retainPairedNullability(previous, tables) };
+      return { ...previous, columns: tables, ...retainPairedAttributes(previous, tables) };
     });
   }
-  function toggleDifference(writer: SelectionWriter | 'pairedNullability', table: string, name: string, checked: boolean) {
+  function toggleDifference(writer: SelectionWriter | PairedAttributeWriter, table: string, name: string, checked: boolean) {
     clearPlan(); setReceipt(''); setError('');
     setPicked(previous => {
       const tables = new Map(previous[writer]), current = new Set(tables.get(table));
       if (checked) current.add(name); else current.delete(name);
       tables.set(table, current);
-      return writer === 'columns' ? { ...previous, columns: tables, pairedNullability: retainPairedNullability(previous, tables) } :
+      return writer === 'columns' ? { ...previous, columns: tables, ...retainPairedAttributes(previous, tables) } :
         { ...previous, [writer]: tables };
     });
   }
@@ -665,7 +679,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       next[writer] = tables;
     }
     if (!changed) return;
-    clearPlan(); setError(''); setReceipt(''); setPicked({ ...next, pairedNullability: retainPairedNullability(next, next.columns) });
+    clearPlan(); setError(''); setReceipt(''); setPicked({ ...next, ...retainPairedAttributes(next, next.columns) });
   }
   /** 批量补建先核对表和视图的共享目标名及数量，失败时保留当前清单和预览。 */
   function choose(next: Set<string>, nextViews = selectedViews, bulkCreate = false) {
@@ -990,7 +1004,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         clearPlan();
         if (needsRebuild) {
           await publish(await previewSelectedRebuild(rebuildGroups.map(({ pair, columns, columnOrder, checks, uniques, primary, foreign }) =>
-            ({ pair, columns, columnOrder, checks, uniques, primary, foreign, indexes: [], triggers: [] })), nextTask, undefined, parentTables));
+            ({ pair, columns, columnOrder, checks, uniques, primary, foreign, indexes: [], triggers: [] })), nextTask, undefined, parentTables, picked));
           return;
         }
         const selected = await previewSelected(columnGroups, 'columns', nextTask, {
@@ -1274,6 +1288,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                       nullable: column.pairedNullable, checked: picked.pairedNullability?.get(row.source)?.has(column.name) ?? false,
                       disabled: !picked.columns?.get(row.source)?.has(column.name),
                       onChange: checked => toggleDifference('pairedNullability', row.source, column.name, checked),
+                    } : undefined}
+                    defaultValue={column.pairedDefault ? {
+                      checked: picked.pairedDefaults?.get(row.source)?.has(column.name) ?? false,
+                      disabled: !picked.columns?.get(row.source)?.has(column.name),
+                      onChange: checked => toggleDifference('pairedDefaults', row.source, column.name, checked),
                     } : undefined}
                     onToggle={() => setEditingColumnPair(previous => previous?.table === row.source && previous.column === column.name
                       ? undefined : { table: row.source, column: column.name })}

@@ -8,7 +8,7 @@ import { sqliteTableForeignKeyEditsSchema, sqliteTableForeignKeyLimits, type Sql
 import { sqliteTablePrimaryKeyEditSchema, type SqliteTablePrimaryKeyEdit } from './sqliteTablePrimaryKey';
 import { sqliteTableUniqueEditsSchema, sqliteTableUniqueLimits, type SqliteTableUniqueEdit } from './sqliteTableUnique';
 import { sqliteTableCheckEditsSchema, sqliteTableCheckLimits, type SqliteTableCheckEdit } from './sqliteTableChecks';
-import { buildSqliteColumnsPlan, sqliteColumnsConfirmation } from './sqliteColumns';
+import { buildSqliteColumnsPlan, sqliteColumnRenameActionSchema, sqliteColumnsConfirmation } from './sqliteColumns';
 import { sqliteTableCopyBatchLimit } from './sqliteTableCreate';
 
 export interface SqliteTableRebuildNames { candidate: string; ordinal: string; verificationCandidate: string; verificationOrdinal: string; }
@@ -18,7 +18,7 @@ const q = (value: string) => '"' + value.replaceAll('"', '""') + '"', fold = (va
 
 const retainedObjectsWarning = '原索引、触发器、外键及视图定义保持；复制不执行原表的数据修改触发器。';
 
-/** 重建并核验原行后执行原生删列，再依次安装索引、补建表与视图、安装触发器。 */
+/** 先重建并核验原行。联合改名保留原字段名复制，最后由 SQLite 改写依赖引用。 */
 export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   source: SqliteTableRebuildPlanSource; names: SqliteTableRebuildNames; edits: SqliteTableRebuildEdits;
 }[], createdObjects?: readonly string[]) {
@@ -31,6 +31,21 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
     allNames.length > sqliteTableCopyBatchLimit || new Set(allNames.map(fold)).size !== allNames.length || new Set(names).size !== names.length ||
     createdObjects?.some(name => names.includes(fold(name))))
     throw Error('SQLite重建批次须使用同一连接和不同目标表');
+  const columnRenames = selections.flatMap(({ source, edits }) => {
+    if (!edits.columnRenames) return [];
+    const actions = edits.columnRenames.map(action => sqliteColumnRenameActionSchema.parse(action));
+    const sourceNames = new Set(source.columns.map(column => column.name));
+    const occupied = new Set([...sourceNames, ...(edits.additions ?? []).map(column => column.name)].map(fold));
+    for (const { name, newName } of actions) {
+      if (!sourceNames.delete(name) || occupied.has(fold(newName))) throw Error('SQLite重建字段配对发生变化或新列名已被占用');
+      occupied.add(fold(newName));
+    }
+    return [{ table: source.target.table, actions, sql: buildSqliteColumnsPlan(source.target, actions).sql }];
+  });
+  if (columnRenames.length && (createdObjects?.length || selections.some(({ edits }) => edits.dropColumns || edits.columnOrder ||
+      edits.indexActions || edits.triggerActions || edits.checkEdits || edits.uniqueEdits || edits.primaryKeyEdit || edits.foreignKeyEdits)))
+    throw Error('SQLite改名与字段属性可同批同步，调整顺序及其它结构操作需单独预览');
+  const renamedColumns = columnRenames.reduce((total, entry) => total + entry.actions.length, 0);
   const columnDrops = selections.flatMap(({ source, edits }) => {
     if (!edits.dropColumns) return [];
     const columns = sqliteTableRebuildDropColumnsSchema.parse(edits.dropColumns), dropped = new Set(columns);
@@ -45,7 +60,7 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
     return [{ table: source.target.table, columns, sql: buildSqliteColumnsPlan(source.target, actions).sql }];
   });
   const removedColumns = columnDrops.reduce((total, entry) => total + entry.columns.length, 0);
-  if (removedColumns + selections.reduce((total, { edits }) => total + edits.changes.length + (edits.additions?.length ?? 0), 0) > sqliteTableRebuildLimits.changes)
+  if (removedColumns + renamedColumns + selections.reduce((total, { edits }) => total + edits.changes.length + (edits.additions?.length ?? 0), 0) > sqliteTableRebuildLimits.changes)
     throw Error('SQLite重建批次字段数量超过预算');
   const indexed = selections.flatMap(({ source, edits }) => {
     if (!edits.indexActions) return [];
@@ -67,7 +82,7 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   const compile = ({ source, names, edits }: (typeof selections)[number]) => {
     const { changes, additions, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits } = edits;
     const advanced = foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits;
-    if (!changes.length && !additions && !columnOrder && !advanced && (edits.indexActions || edits.triggerActions || edits.dropColumns)) return undefined;
+    if (!changes.length && !additions && !columnOrder && !advanced && (edits.indexActions || edits.triggerActions || edits.dropColumns || edits.columnRenames)) return undefined;
     const target = indexes || triggerPlan ? { ...source, relatedObjects: source.relatedObjects.filter(object =>
       !(object.type === 'index' && removed.has(fold(object.name)) || object.type === 'trigger' && removedTriggers.has(fold(object.name)))) } : source;
     return buildSqliteTableRebuildPlan(target, changes, names, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions);
@@ -80,7 +95,7 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   const sum = (count: (plan: TablePlan) => number) => plans.reduce((total, plan) => total + count(plan), 0);
   const dropSql = indexes?.sql.slice(0, indexes.removed) ?? [], createSql = indexes?.sql.slice(indexes.removed) ?? [];
   const sql = [...(triggerPlan?.dropSql ?? []), ...dropSql, ...plans.flatMap(plan => plan.sql), ...columnDrops.flatMap(plan => plan.sql), ...createSql,
-    ...(triggerPlan?.stored.map(trigger => trigger.sql) ?? [])];
+    ...(triggerPlan?.stored.map(trigger => trigger.sql) ?? []), ...columnRenames.flatMap(plan => plan.sql)];
   if (sql.length > sqliteTableRebuildLimits.statements ||
     new TextEncoder().encode(JSON.stringify(sql)).length > sqliteTableRebuildLimits.ddlBytes)
     throw Error('SQLite完整重建批次超过SQL预算');
@@ -99,20 +114,22 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
     ...(changedGenerated ? { changedGenerated } : {}),
     ...(addedColumns ? { addedColumns } : {}), ...(changedNotNull ? { changedNotNull } : {}),
     ...(removedColumns ? { removedColumns } : {}),
+    ...(renamedColumns ? { renamedColumns } : {}),
     ...(changedChecks ? { changedChecks } : {}), ...(changedUniques ? { changedUniques } : {}),
     ...(changedPrimaryKey ? { changedPrimaryKey: true as const } : {}), ...(changedOrder ? { changedOrder: true as const } : {}),
     ...(changedForeignKeys ? { changedForeignKeys } : {}),
     ...(indexes ? { indexes: { added: indexes.added, removed: indexes.removed } } : {}),
     ...(triggerPlan ? { triggers: triggerPlan.triggers, requiredAcknowledgements: triggerPlan.requiredAcknowledgements } : {}),
-    warnings: [...(createdObjects ? ['重建已有表及索引后补建所选对象。提交前核对外键、视图输出和触发器。'] : []),
+    warnings: [...(renamedColumns ? ['先按原字段名重建并核对记录，再原生重命名所选字段。请核对视图输出及隐式联接。'] : []),
+      ...(createdObjects ? ['重建已有表及索引后补建所选对象。提交前核对外键、视图输出和触发器。'] : []),
       ...(triggerPlan ? ['先移除所选旧触发器，字段及索引就位后安装所选触发器，并编译事件和正文。'] : []),
       ...(indexes ? ['同一事务先移除所选旧索引，再重建字段和创建所选索引，提交前复核最终外键。'] :
         tables ? ['按预览顺序重建所选表，同一事务提交或整批回滚。'] : []),
-      ...warnings.filter(warning => !(indexes || triggerPlan) || warning !== retainedObjectsWarning)],
+      ...warnings.filter(warning => !(indexes || triggerPlan || renamedColumns) || warning !== retainedObjectsWarning)],
   };
   const indexPlan = indexes ? { dropSql, createSql, selections: indexed, removed: [...removed],
     stored: indexes.plans.flatMap((plan, index) => plan.storedSql.map(item => ({ ...item, table: indexed[index].target.table }))) } : undefined;
-  return { compiled, summary, indexPlan, triggerPlan, columnDrops };
+  return { compiled, summary, indexPlan, triggerPlan, columnDrops, columnRenames };
 }
 
 /** 四个随机名称由Main签发，不从Runtime返回的SQL反推；严格复制不能透传任意能力。 */

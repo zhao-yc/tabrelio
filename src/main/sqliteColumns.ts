@@ -14,6 +14,7 @@ import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, sqliteStructure
   SqliteStructureViewVerificationError, verifySqliteStructureCreatedObjects,
   type SqliteStructureCopySnapshot as CopySnapshot } from './sqliteStructureCopy';
 import { verifySqliteCopyParents } from './sqliteTableCopyParents';
+import { expectedSqliteColumnRenameForeignKeys } from './sqliteColumnRenameFacts';
 import { assertSqliteColumnsAcknowledgements, buildSqliteColumnsGroupPlan, sqliteColumnsConfirmation, sqliteColumnsDefaultSql, sqliteColumnsInspectionSchema, sqliteColumnsLimits as limits, sqliteColumnsMessages as text, sqliteStructureCopyNames, type SqliteStructureCopy, type SqliteColumnsInspectInput, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewInput, type SqliteColumnsPreviewOutput, type SqliteColumnsApplyInput, type SqliteColumnsReleaseInput, type SqliteColumnsFact, type SqliteColumnsOutcome, type SqliteColumnsAction } from '../shared/sqliteColumns';
 
 export interface SqliteColumnsInspectRequest extends SqliteColumnsInspectInput { assertCurrent(): void; }
@@ -127,21 +128,6 @@ function expectedColumns(snapshot: SqliteColumnsSnapshot, actions: readonly Sqli
 export interface SqliteColumnsCatalogue extends SqliteColumnsSnapshot { id: string; expires: number; bytes: number; }
 interface ColumnChanges { catalogue: SqliteColumnsCatalogue; actions: SqliteColumnsAction[]; indexActions?: SqliteIndexesAction[]; triggerActions?: SqliteTriggerSyncAction[]; }
 export interface SqliteColumnsClaim { id: string; catalogue: SqliteColumnsCatalogue; changes: ColumnChanges[]; compiled: Compiled; copy?: CopySnapshot; confirmDrop?: true; expires: number; bytes: number; confirmed: boolean; }
-
-/** 外键两端可能都在本批改名。按实际执行顺序，从写锁内的同一份全库基线推导。 */
-function expectedForeignKeys(before: SqliteValue[][], changes: readonly ColumnChanges[]): SqliteValue[][] {
-  const renames = changes.flatMap(({ catalogue, actions }) => actions.flatMap(action => action.kind === 'rename'
-    ? [{ table: fold(catalogue.target.table), from: fold(action.name), to: action.newName }]
-    : []));
-  if (!renames.length) return before;
-  const foreignKeys = structuredClone(before);
-  const matches = (value: SqliteValue, name: string) => typeof value === 'string' && fold(value) === name;
-  for (const { table, from, to } of renames) for (const row of foreignKeys) {
-    if (matches(row[0], table) && matches(row[4], from)) row[4] = to;
-    if (matches(row[3], table) && matches(row[5], from)) row[5] = to;
-  }
-  return foreignKeys;
-}
 
 /** 预览和执行共用同一份受限 DDL 计划，核对字段和触发器归属。 */
 function compile(changes: readonly ColumnChanges[], confirmDrop?: true, copy?: CopySnapshot): Compiled {
@@ -311,7 +297,8 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
       existingObjects = existingObjects.filter(object => object.type !== 'table' || object.name !== 'sqlite_sequence' ||
         object.table !== 'sqlite_sequence' || object.sql !== 'CREATE TABLE sqlite_sequence(name,seq)');
     const existingForeignKeys = copy ? after.foreignKeys.filter(row => !createdNames.has(String(row[0]))) : after.foreignKeys;
-    if (!equal(expectedForeignKeys(before.foreignKeys, claim.changes), existingForeignKeys))
+    if (!equal(expectedSqliteColumnRenameForeignKeys(before.foreignKeys, claim.changes.map(({ catalogue, actions }) =>
+      ({ table: catalogue.target.table, actions }))), existingForeignKeys))
       throw new ColumnForeignKeyFailure('SQLite字段批次的外键定义与整批计划不一致');
     for (const { catalogue, actions } of claim.changes) {
       const actual = await readFacts(driver, catalogue.target.table, control, after);

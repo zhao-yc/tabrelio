@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compareSqliteColumns, sqliteStructureColumnActions, sqliteStructureColumnOrder, sqliteStructureColumnRenames } from '../../src/renderer/sqliteStructureColumnsCompare';
+import { compareSqliteColumns, sqliteStructureColumnActions, sqliteStructureColumnOrder, sqliteStructureColumnRebuildChanges, sqliteStructureColumnRenames } from '../../src/renderer/sqliteStructureColumnsCompare';
 import type { SqliteColumnsInspectOutput } from '../../src/shared/sqliteColumns';
 
 function catalogue(connectionId: string, table: string, generated: string, storage: 'VIRTUAL' | 'STORED' | 'ORDINARY'): SqliteColumnsInspectOutput {
@@ -110,6 +110,20 @@ describe('SQLite结构比较的手动异名字段配对', () => {
     expect(sqliteStructureColumnActions(paired(), true)).toEqual([rename, { kind: 'nullable', name: 'caption', nullable: false }]);
     target.capabilities.alterNullability = false;
     expect(sqliteStructureColumnActions(paired(), true)).toEqual([rename]);
+  });
+
+  it('异名字段可独立选择移除默认值，复制仍使用目标原名', () => {
+    const source = catalogue('source', 'source_table', '', 'ORDINARY');
+    const target = catalogue('target', 'target_table', '', 'ORDINARY');
+    source.columns[2] = { ...source.columns[2], name: 'caption', notNull: true };
+    source.tableSql = source.tableSql.replace('computed INTEGER', 'caption INTEGER NOT NULL');
+    target.columns[2] = { ...target.columns[2], defaultSql: '17' };
+    target.tableSql = target.tableSql.replace('computed INTEGER', 'computed INTEGER DEFAULT 17');
+    const pair = new Map([['caption', 'computed']]);
+    const row = sqliteStructureColumnRenames(compareSqliteColumns(source, target), pair).find(item => item.name === 'caption')!;
+    expect(sqliteStructureColumnRebuildChanges(row)).toEqual([]);
+    expect(sqliteStructureColumnRebuildChanges(row, true)).toEqual([{ column: 'computed', default: { kind: 'none' } }]);
+    expect(sqliteStructureColumnRebuildChanges(row, true, true)).toEqual([{ column: 'computed', default: { kind: 'none' }, notNull: true }]);
   });
 
   it('原生重命名加上的字段名引号不产生额外结构差异', () => {

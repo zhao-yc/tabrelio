@@ -8,12 +8,13 @@ interface Props {
   editing: boolean;
   disabled: boolean;
   nullability?: { nullable: boolean; checked: boolean; disabled: boolean; onChange(checked: boolean): void };
+  defaultValue?: { checked: boolean; disabled: boolean; onChange(checked: boolean): void };
   onToggle(): void;
   onChange(target: string): void;
 }
 
 /** 仅为正在编辑的字段渲染候选列表，避免宽表逐行重复创建全部选项。 */
-export function SqliteStructureColumnPair({ table, column, targets, pairs, editing, disabled, nullability, onToggle, onChange }: Props) {
+export function SqliteStructureColumnPair({ table, column, targets, pairs, editing, disabled, nullability, defaultValue, onToggle, onChange }: Props) {
   const selected = pairs?.get(column) ?? '';
   const used = editing ? new Set(pairs?.values()) : undefined;
   return <div>
@@ -28,6 +29,11 @@ export function SqliteStructureColumnPair({ table, column, targets, pairs, editi
       <input type="checkbox" aria-label={text.pairedNullabilityName(column, table)} checked={nullability.checked}
         disabled={disabled || nullability.disabled} onChange={event => nullability.onChange(event.target.checked)}/>
       {text.pairedNullability(nullability.nullable)}
+    </label>}
+    {selected && defaultValue && <label className="inline-field">
+      <input type="checkbox" aria-label={text.pairedDefaultName(column, table)} checked={defaultValue.checked}
+        disabled={disabled || defaultValue.disabled} onChange={event => defaultValue.onChange(event.target.checked)}/>
+      {text.pairedDefault}
     </label>}
   </div>;
 }

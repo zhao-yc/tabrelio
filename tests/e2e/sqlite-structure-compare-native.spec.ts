@@ -347,7 +347,7 @@ test('SQLite 结构比较手动配对异名字段，原位重命名并保留依�
   const sourcePath = join(realpathSync(dataDir), '字段配对来源.sqlite'), targetPath = join(realpathSync(dataDir), '字段配对目标.sqlite');
   const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
   try {
-    source.exec("CREATE TABLE inventory(id INTEGER PRIMARY KEY, sku TEXT UNIQUE, title TEXT NOT NULL DEFAULT '标题默认值', added TEXT DEFAULT '新增');");
+    source.exec("CREATE TABLE inventory(id INTEGER PRIMARY KEY, sku TEXT UNIQUE, title TEXT NOT NULL DEFAULT '来源默认值', added TEXT DEFAULT '新增');");
     target.exec(`CREATE TABLE inventory(id INTEGER PRIMARY KEY, code TEXT UNIQUE, label TEXT DEFAULT '标题默认值', retired BLOB);
       CREATE INDEX inventory_lookup ON inventory(code,label);
       CREATE VIEW inventory_read AS SELECT code AS current_code,label AS current_label FROM inventory;
@@ -452,16 +452,19 @@ test('SQLite 结构比较手动配对异名字段，原位重命名并保留依�
     await nullable.uncheck();
     await expect(single.locator('.pg-create-sql')).toHaveCount(0);
     await nullable.check();
+    await single.getByRole('checkbox', { name: text.pairedDefaultName('title'), exact: true }).check();
     await preview.click();
+    await expect(single.locator('.pg-create-sql')).toContainText("DEFAULT '来源默认值'");
+    await expect(single.locator('.pg-create-sql')).toContainText('RENAME COLUMN "label" TO "title"');
     await apply();
-    await expect(single.getByText(columnMessages.committed, { exact: true })).toBeVisible();
+    await expect(single.getByText(rebuild.committed, { exact: true })).toBeVisible();
     const db = new DatabaseSync(targetPath);
     try {
       expect(db.prepare('SELECT CAST(id AS TEXT) AS id,sku,title,hex(retired) AS raw,added FROM inventory INDEXED BY inventory_lookup').all())
         .toEqual([{ id: '9007199254740993', sku: '商品一', title: '原标题', raw: '00FF80', added: '新增' }]);
       expect(db.prepare('SELECT * FROM inventory_read').get()).toEqual({ current_code: '商品一', current_label: '原标题' });
       expect(db.prepare("SELECT \"notnull\" AS required,dflt_value AS defaultSql FROM pragma_table_xinfo('inventory') WHERE name='title'").get())
-        .toEqual({ required: 1, defaultSql: "'标题默认值'" });
+        .toEqual({ required: 1, defaultSql: "'来源默认值'" });
       expect(() => db.exec("INSERT INTO inventory(id,sku,title) VALUES(2,'拒绝空标题',NULL)")).toThrow(/NOT NULL constraint failed/);
       expect(db.prepare("SELECT \"to\" FROM pragma_foreign_key_list('child')").get()).toEqual({ to: 'sku' });
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
@@ -572,6 +575,80 @@ test('SQLite 多表异名字段配对同批修改外键两端，依赖歧义时�
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('SQLite 多表配对异名字段与默认值重建同批核验再提交', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '默认值改名来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '默认值改名目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE a_catalog(id INTEGER PRIMARY KEY, sku TEXT UNIQUE, memo TEXT DEFAULT '来源默认值');
+      CREATE TABLE z_items(id INTEGER PRIMARY KEY, parent_sku TEXT REFERENCES a_catalog(sku) ON DELETE CASCADE);`);
+    target.exec(`CREATE TABLE a_catalog(id INTEGER PRIMARY KEY, code TEXT UNIQUE, marker TEXT DEFAULT '目标默认值');
+      CREATE TABLE z_items(id INTEGER PRIMARY KEY, ref TEXT REFERENCES a_catalog(code) ON DELETE CASCADE);
+      CREATE INDEX memo_lookup ON a_catalog(marker);
+      CREATE TABLE lookup(parent_sku TEXT);
+      CREATE VIEW ambiguous_ref AS SELECT ref FROM z_items CROSS JOIN lookup;
+      CREATE TABLE audit(memo TEXT);
+      CREATE TRIGGER mark_edit AFTER UPDATE OF marker ON a_catalog BEGIN INSERT INTO audit VALUES(NEW.marker); END;
+      INSERT INTO lookup VALUES('联接');
+      INSERT INTO a_catalog VALUES(9007199254740993,'唯一键','原有记录');
+      INSERT INTO z_items VALUES(1,'唯一键');`);
+  } finally { source.close(); target.close(); }
+  const originalTarget = readFileSync(targetPath), originalSource = readFileSync(sourcePath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select(name), exact: true }) });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    for (const name of ['a_catalog', 'z_items']) await dialog.getByRole('checkbox', { name: batch.select(name), exact: true }).check();
+    await button(batch.compare).click();
+    for (const name of ['a_catalog', 'z_items']) await row(name).getByText(batch.columnChanges, { exact: true }).click();
+    for (const [table, column, old] of [['a_catalog', 'sku', 'code'], ['a_catalog', 'memo', 'marker'], ['z_items', 'parent_sku', 'ref']]) {
+      await row(table).getByRole('button', { name: batch.openColumnPair(table, column), exact: true }).click();
+      await row(table).getByLabel(batch.pairColumn(table, column), { exact: true }).selectOption(old);
+      await row(table).getByRole('checkbox', { name: batch.selectColumn(table, column), exact: true }).check();
+    }
+    const attr = row('a_catalog').getByRole('checkbox', { name: text.pairedDefaultName('memo', 'a_catalog'), exact: true });
+    await expect(attr).not.toBeChecked();
+    await attr.check();
+    const apply = async () => {
+      await button(batch.previewColumns).click();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText("marker TEXT DEFAULT '来源默认值'");
+      await expect(sql).toContainText('RENAME COLUMN "marker" TO "memo"');
+      await expect(sql).toContainText('RENAME COLUMN "ref" TO "parent_sku"');
+      await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('main');
+      await button(batch.applyColumns).click();
+    };
+    await apply();
+    await expect(dialog.getByText(/字段改名未能核验目标定义及依赖/)).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(originalTarget);
+    const repair = new DatabaseSync(targetPath);
+    try { repair.exec('DROP VIEW ambiguous_ref; CREATE VIEW ambiguous_ref AS SELECT z_items.ref AS parent_ref FROM z_items CROSS JOIN lookup'); }
+    finally { repair.close(); }
+    await apply();
+    await expect(dialog.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    const verify = new DatabaseSync(targetPath);
+    try {
+      expect(verify.prepare('SELECT CAST(id AS TEXT) AS id,memo FROM a_catalog INDEXED BY memo_lookup').all())
+        .toEqual([{ id: '9007199254740993', memo: '原有记录' }]);
+      expect(verify.prepare('SELECT parent_ref FROM ambiguous_ref').get()).toEqual({ parent_ref: '唯一键' });
+      expect(verify.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(() => verify.exec("INSERT INTO z_items VALUES(2,'缺少父键')")).toThrow(/FOREIGN KEY constraint failed/);
+      verify.exec("INSERT INTO a_catalog(id,sku) VALUES(2,'新键'); UPDATE a_catalog SET memo='修改记录' WHERE sku='唯一键';");
+      expect(verify.prepare("SELECT memo FROM a_catalog WHERE sku='新键'").get()).toEqual({ memo: '来源默认值' });
+      expect(verify.prepare('SELECT memo FROM audit').get()).toEqual({ memo: '修改记录' });
+    } finally { verify.close(); }
+    expect(readFileSync(sourcePath)).toEqual(originalSource);
+    expect(pageErrors).toEqual([]);
+    await button(text.close).click();
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);

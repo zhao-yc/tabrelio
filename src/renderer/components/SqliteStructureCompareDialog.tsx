@@ -8,7 +8,7 @@ import type { SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from 
 import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
 import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnActions, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
-  sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames } from '../sqliteStructureColumnsCompare';
+  sqliteStructureColumnRebuildChanges, sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques } from '../sqliteStructureUniquesCompare';
 import { compareSqlitePrimaryKey } from '../sqliteStructurePrimaryKeyCompare';
@@ -99,6 +99,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const [comparison, setComparison] = useState<Comparison>();
   const [columnRenames, setColumnRenames] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [pairedNullability, setPairedNullability] = useState<ReadonlySet<string>>(() => new Set());
+  const [pairedDefaults, setPairedDefaults] = useState<ReadonlySet<string>>(() => new Set());
   const [editingColumnPair, setEditingColumnPair] = useState('');
   const [foreignParentMappings, setForeignParentMappings] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [preview, setPreview] = useState<Preview>();
@@ -145,7 +146,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const indexActions = indexes.filter(item => selected.has(item.name)).flatMap(item => item.actions);
   const chosenColumns = columns.filter(item => selected.has(item.name));
   const columnActions = chosenColumns.flatMap(item => sqliteStructureColumnActions(item, pairedNullability.has(item.name)));
-  const rebuildChanges = chosenColumns.flatMap(item => item.rebuild ? [item.rebuild] : []);
+  const rebuildChanges = chosenColumns.flatMap(item => sqliteStructureColumnRebuildChanges(item, pairedDefaults.has(item.name), pairedNullability.has(item.name)));
   const chosenChecks = checks.filter(item => selected.has(item.key));
   const checkEdits = chosenChecks.flatMap(item => item.edit ? [item.edit] : []);
   const chosenUniques = uniques.filter(item => selected.has(item.key));
@@ -158,15 +159,19 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const proposedOrder = report?.scope === 'columns' ? sqliteStructureColumnOrder(report.source.columns.map(column => column.name),
     report.target.columns.map(column => column.name), additions) : undefined;
   const columnOrder = alignColumns ? proposedOrder : undefined;
-  const needsRebuild = !!columnOrder || chosenColumns.some(item => !item.action && (item.rebuild || item.addition)) || checkEdits.length > 0 || uniqueEdits.length > 0 || primaryKeyEdit !== undefined || foreignKeyEdits.length > 0;
+  const advancedEdits = !!columnOrder || !!(checkEdits.length || uniqueEdits.length || primaryKeyEdit || foreignKeyEdits.length);
+  const needsRebuild = advancedEdits || chosenColumns.some(item => !item.action && (item.rebuild || item.addition) ||
+    item.pairedDefault && pairedDefaults.has(item.name));
   const dropColumns = columnActions.flatMap(action => action.kind === 'drop' ? [action.name] : []);
   const dropsColumns = dropColumns.length > 0;
-  const renamesColumns = columnActions.some(action => action.kind === 'rename');
-  const renameConflict = renamesColumns && (needsRebuild || dropsColumns);
+  const columnRenameActions = columnActions.filter(action => action.kind === 'rename');
+  const renamesColumns = columnRenameActions.length > 0;
+  const renameConflict = renamesColumns && (advancedEdits || dropsColumns);
   const hasActions = !!(columnOrder || indexActions.length || columnActions.length || rebuildChanges.length || additions.length || checkEdits.length || uniqueEdits.length || primaryKeyEdit || foreignKeyEdits.length || selectedTrigger?.action && validTriggerName);
   const inspected = report && [tableStructure(report.source), tableStructure(report.target)];
   const rows = scope === 'columns' ? columns.map(item => ({
-    name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild || item.addition), pairedNullable: item.pairedNullable,
+    name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild || item.addition),
+    pairedNullable: item.pairedNullable, hasPairedDefault: !!item.pairedDefault,
     summary: item.addition && 'generation' in item.addition ? text.addGenerated(item.addition.generation.storage) :
       item.action?.kind === 'add' || item.addition ? text.create : item.action?.kind === 'drop' ? text.dropColumn :
         item.action?.kind === 'rename' ? text.renameColumn(item.action.name, item.action.newName) :
@@ -211,6 +216,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     setForeignParentMappings(new Map());
     setColumnRenames(new Map());
     setPairedNullability(new Set());
+    setPairedDefaults(new Set());
     setEditingColumnPair('');
     setAlignColumns(false);
     if (previous.catalogue) void release(previous.catalogue);
@@ -228,7 +234,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     if (targetName) next.set(name, targetName);
     else next.delete(name);
     setColumnRenames(next);
-    selectPairedNullability(name, false);
+    selectPairedAttribute('nullable', name, false);
+    selectPairedAttribute('default', name, false);
     // 配对改变写入动作，清除相应新增及删除，再让用户勾选重命名。
     setSelected(previous => {
       const chosen = new Set(previous);
@@ -237,8 +244,9 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
       return chosen;
     });
   }
-  function selectPairedNullability(name: string, checked: boolean) {
-    setPairedNullability(previous => {
+  function selectPairedAttribute(property: 'nullable' | 'default', name: string, checked: boolean) {
+    const set = property === 'default' ? setPairedDefaults : setPairedNullability;
+    set(previous => {
       const next = new Set(previous);
       if (checked) next.add(name); else next.delete(name);
       return next;
@@ -331,6 +339,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           if (sqliteColumnStructureKey(report.target) !== sqliteColumnStructureKey(fresh)) throw Error(text.targetChanged);
           job.taskId = uid();
           output = await invoke('sqlite.tableRebuild.preview', { catalogueId: fresh.catalogueId, changes: report.scope === 'checks' || report.scope === 'uniques' || report.scope === 'primary' || report.scope === 'foreign' ? [] : rebuildChanges,
+            ...(renamesColumns ? { columnRenames: columnRenameActions } : {}),
             ...(columnOrder ? { columnOrder } : {}), ...(additions.length ? { additions } : {}), ...(dropsColumns ? { dropColumns } : {}), ...(checkEdits.length ? { checkEdits } : {}), ...(uniqueEdits.length ? { uniqueEdits } : {}), ...(primaryKeyEdit ? { primaryKeyEdit } : {}), ...(foreignKeyEdits.length ? { foreignKeyEdits } : {}), taskId: job.taskId });
         } else {
           const input = { catalogueId: report.target.catalogueId, taskId: job.taskId };
@@ -430,7 +439,10 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           checked={selected.has(item.name)} onChange={event => {
             clearPlan();
             if (scope === 'triggers') { setSelected(new Set([item.name])); setTriggerName(item.name); return; }
-            if (scope === 'columns' && !event.target.checked) selectPairedNullability(item.name, false);
+            if (scope === 'columns' && !event.target.checked) {
+              selectPairedAttribute('nullable', item.name, false);
+              selectPairedAttribute('default', item.name, false);
+            }
             const next = new Set(selected); if (event.target.checked) next.add(item.name); else next.delete(item.name); setSelected(next);
           }}/>{item.name}</label><p>{item.summary}</p></th>
           <td>{item.source ? <pre>{item.source}</pre> : '—'}</td>
@@ -440,7 +452,11 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
                 editing={editingColumnPair === item.name} disabled={locked}
                 nullability={'pairedNullable' in item && typeof item.pairedNullable === 'boolean' ? {
                   nullable: item.pairedNullable, checked: pairedNullability.has(item.name), disabled: !selected.has(item.name),
-                  onChange: checked => { clearPlan(); selectPairedNullability(item.name, checked); },
+                  onChange: checked => { clearPlan(); selectPairedAttribute('nullable', item.name, checked); },
+                } : undefined}
+                defaultValue={'hasPairedDefault' in item && item.hasPairedDefault ? {
+                  checked: pairedDefaults.has(item.name), disabled: !selected.has(item.name),
+                  onChange: checked => { clearPlan(); selectPairedAttribute('default', item.name, checked); },
                 } : undefined}
                 onToggle={() => setEditingColumnPair(previous => previous === item.name ? '' : item.name)}
                 onChange={targetName => pairColumn(item.name, targetName)}/>}
