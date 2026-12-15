@@ -18,6 +18,8 @@ import { dataCompareMappingZh as mappingText } from '../locales/dataCompareMappi
 import { DataCompareBatchDialog } from './DataCompareBatchDialog';
 import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
 import { useWorkspace } from '../store';
+import { dataSyncSqlReviewZh } from '../../shared/dataSyncSqlReview';
+import { StructureScriptExport } from './StructureScriptExport';
 import { DataCompareResultControls, dataCompareDifferenceKinds as kinds, useDataCompareResultView } from './DataCompareResultControls';
 import { networkCompareFilterSchema, reverseCompareFilter, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { emptyNetworkCompareFilter, NetworkCompareFilterFields } from './DataCompareFilterFields';
@@ -275,6 +277,8 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     <footer className="modal-footer"><button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
       {busy && <button onClick={cancel}>{text.cancel}</button>}
       {preview ? <>
+        <StructureScriptExport key={preview.previewId} text={dataSyncSqlReviewZh} disabled={syncBusy}
+          save={() => invoke('dataSync.exportSqlReview', { mode: 'single', family: postgres ? 'postgres' : 'mysql', previewId: preview.previewId })}/>
         <button disabled={syncBusy} onClick={() => { setPreview(undefined); setConfirmation(''); }}>{sync.back}</button>
         <button className="danger" disabled={syncBusy || confirmation !== preview.confirmation} onClick={() => void applySync()}>{sync.apply}</button>
       </> : report?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{sync.preview}</button>}

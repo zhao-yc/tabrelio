@@ -1,9 +1,11 @@
 import { useRef, useState } from 'react';
-import { structureScriptExportZh as text, type StructureScriptExportResult } from '../../shared/structureScriptExport';
+import { structureScriptExportZh, type StructureScriptExportResult } from '../../shared/structureScriptExport';
 import { errorMessage } from '../lib';
 import { ErrorBox } from './ui';
 
-export function StructureScriptExport({ save, disabled }: { save(): Promise<StructureScriptExportResult>; disabled: boolean }) {
+export function StructureScriptExport({ save, disabled, text = structureScriptExportZh }: {
+  save(): Promise<StructureScriptExportResult>; disabled: boolean; text?: typeof structureScriptExportZh;
+}) {
   const active = useRef(false);
   const [saving, setSaving] = useState(false);
   const [name, setName] = useState('');

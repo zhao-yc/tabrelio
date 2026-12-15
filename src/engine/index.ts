@@ -47,6 +47,7 @@ import { auditDatabaseBackupTarget } from './databaseBackupTargetAudit';
 import { mysqlDataCompareSchema } from '../shared/mysqlDataCompare';
 import { mysqlBatchSyncPreviewSchema } from '../shared/mysqlBatchSync';
 import { batchSyncApplySchema } from '../shared/dataCompareBatchSync';
+import { dataSyncSqlReviewSchema } from '../shared/dataSyncSqlReview';
 import { MysqlDataTransferTasks, type MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { PostgresMysqlTransferTasks } from './postgresMysqlTransferTasks';
 import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
@@ -467,6 +468,13 @@ export class Engine {
           this.copySourceProfile({ connectionId: targetProfile.id, profile: targetProfile });
           return this.mysqlDataComparisons.applyBatch(request, { owner, connectionRevision }, targetProfile.id);
         });
+      }
+      case 'mysql.compareData.reviewSql': {
+        const { owner, connectionRevision, snapshotId, ...raw } = input;
+        const request = dataSyncSqlReviewSchema.parse(raw);
+        if (request.family !== 'mysql' || typeof owner !== 'string' || !Number.isSafeInteger(connectionRevision))
+          throw Error('同步缺少可信文档及连接修订');
+        return this.mysqlDataComparisons.reviewSql(request, { owner, connectionRevision }, snapshotId);
       }
       case 'mysql.compareData.syncPreview':
       case 'mysql.compareData.syncApply': {

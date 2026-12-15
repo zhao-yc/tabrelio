@@ -5,7 +5,9 @@ import { postgresResultOriginsSchema } from '../../shared/postgresResultOrigins'
 import { postgresColumnReferences, readPostgresResultOrigins } from './resultOrigins';
 import { postgresBatchSyncApplySchema, postgresBatchSyncPreviewSchema } from '../../shared/postgresBatchSync';
 import { preparePostgresBatchSync } from './batchSync';
-import { requireBatchSyncSelection } from '../../shared/dataCompareBatchSync';
+import { requireBatchSyncSelection, selectBatchSyncGroups } from '../../shared/dataCompareBatchSync';
+import { dataSyncSqlReviewSchema } from '../../shared/dataSyncSqlReview';
+import { dataSyncSqlReviewText } from '../../shared/dataSyncSqlReviewText';
 import { postgresSequenceTargets, postgresSequenceVisibleSql, readPostgresSequence } from './sequence';
 import { randomUUID } from 'node:crypto';
 import type {
@@ -1057,23 +1059,26 @@ export class PostgresEngine {
   private async applyBatchSync(raw: Input) {
     const { targetProfile, owner, connectionRevision, ...request } = raw;
     const input = postgresBatchSyncApplySchema.parse(request);
-    const record = this.batchSync, profile = targetProfile as PostgresConnectionProfile;
-    if (!record || record.preview.previewId !== input.previewId ||
-        record.owner !== owner || record.revision !== connectionRevision || record.expires <= Date.now() || this.stopping ||
-        this.closing.has(record.sourceId) || this.closing.has(record.target.connectionId) ||
-        profile?.dialect !== 'postgresql' || profile.id !== record.target.connectionId)
+    const record = this.requireBatchSync(raw, input.previewId), profile = targetProfile as PostgresConnectionProfile;
+    if (profile?.dialect !== 'postgresql' || profile.id !== record.target.connectionId)
       throw Error(postgresDataSyncZh.stale);
     const selection = requireBatchSyncSelection(record.preview.tables, input.selected);
     if (selection.confirmation !== input.confirmation) throw Error(postgresDataSyncZh.stale);
     if (this.ownsTask(input.taskId) || this.transfers.size >= 32) throw Error('PostgreSQL 同步任务编号已使用或已达并发上限');
     this.batchSync = undefined;
-    const groups = selection.groups.map(({ tableIndex, rows }) => {
-      const group = record.groups[tableIndex];
-      return { ...group, rows: rows.map(index => group.rows[index]) };
-    });
+    const groups = selectBatchSyncGroups(record.groups, selection);
     return this.runSyncWrite(input.taskId, profile, () => this.tables.synchronizeBatch(groups,
       (action, writing) => this.use(profile, record.target.database, action, false, false, writing),
       connection => configurePostgresCompare(connection, () => {})));
+  }
+
+  private requireBatchSync(raw: Input, previewId: string) {
+    const record = this.batchSync;
+    if (!record || record.preview.previewId !== previewId || record.owner !== raw.owner ||
+        record.revision !== raw.connectionRevision || record.expires <= Date.now() || this.stopping ||
+        this.closing.has(record.sourceId) || this.closing.has(record.target.connectionId))
+      throw Error(postgresDataSyncZh.stale);
+    return record;
   }
 
   private requireSyncSnapshot(raw: Input, id: string) {
@@ -1082,6 +1087,23 @@ export class PostgresEngine {
         record.expires <= Date.now() || this.stopping || this.closing.has(record.source.connectionId) || this.closing.has(record.target.connectionId))
       throw Error(postgresDataSyncZh.stale);
     return record;
+  }
+
+  /** 从同一冻结预览编译写入模板，保留提交仍需核对的行版本条件。 */
+  private reviewSyncSql(raw: Input) {
+    const { owner, connectionRevision, snapshotId, ...request } = raw;
+    const input = dataSyncSqlReviewSchema.parse(request);
+    if (input.family !== 'postgres') throw Error(postgresDataSyncZh.stale);
+    const scope = { owner, connectionRevision };
+    if (input.mode === 'batch') {
+      const record = this.requireBatchSync(scope, input.previewId);
+      const selection = requireBatchSyncSelection(record.preview.tables, input.selected);
+      const groups = selectBatchSyncGroups(record.groups, selection);
+      return dataSyncSqlReviewText(record.target.database, this.tables.reviewSyncGroups(groups));
+    }
+    const { evidence, target, preview } = this.requireSyncSnapshot(scope, snapshotId);
+    if (!preview || preview.report.previewId !== input.previewId) throw Error(postgresDataSyncZh.stale);
+    return dataSyncSqlReviewText(target.database, this.tables.reviewSyncGroups([{ evidence, table: target.table, rows: preview.rows }]));
   }
 
   /** 只接受原快照中行的编号。预览一次领取，网络错误也不能用旧令牌重放。 */
@@ -2020,6 +2042,7 @@ export class PostgresEngine {
       case 'postgres.compareData': return this.compareData(input);
       case 'postgres.compareData.batchPreview': return this.previewBatchSync(input);
       case 'postgres.compareData.batchApply': return this.applyBatchSync(input);
+      case 'postgres.compareData.reviewSql': return this.reviewSyncSql(input);
       case 'postgres.compareData.syncPreview': return this.previewSync(input);
       case 'postgres.compareData.syncApply': return this.applySync(input);
       case 'postgres.backup.catalogue': {

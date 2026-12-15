@@ -92,7 +92,8 @@ export type ConnectionProfile = NetworkConnectionProfile | PostgresConnectionPro
 export interface NetworkConnectionStatus { version: string; dialect: 'mysql' | 'mariadb'; connectionId?: number; }
 export type ConnectionStatus = NetworkConnectionStatus | { version: string; dialect: 'postgresql'; connectionId?: number } | { version: string; dialect: 'sqlite' };
 /** 内部配置检查仅由主进程调用，不加入渲染进程可访问的 CommandMap/参数白名单。 */
-export type EngineCommand = Command | '__connections.prepareSave' | 'postgres.table.draft.capture' | 'postgres.table.draft.restoreVerified' | 'postgres.table.importKeys' | 'schema.compareScript';
+export type EngineCommand = Command | '__connections.prepareSave' | 'postgres.table.draft.capture' | 'postgres.table.draft.restoreVerified' |
+  'postgres.table.importKeys' | 'schema.compareScript' | 'mysql.compareData.reviewSql' | 'postgres.compareData.reviewSql';
 export interface DatabaseObjectDetails {
   storage?: string;
   schema?: string;
@@ -579,6 +580,7 @@ export interface CommandMap {
   'postgres.compareData.syncApply': { input: import('./postgresDataCompare').PostgresDataSyncApplyInput; output: import('./postgresTable').PostgresTableOutcome };
   'mysql.compareData.syncPreview': { input: import('./postgresDataCompare').PostgresDataSyncPreviewInput; output: import('./postgresDataCompare').PostgresDataSyncPreview };
   'mysql.compareData.syncApply': { input: import('./postgresDataCompare').PostgresDataSyncApplyInput; output: import('./postgresTable').PostgresTableOutcome };
+  'dataSync.exportSqlReview': { input: import('./dataSyncSqlReview').DataSyncSqlReviewInput; output: import('./structureScriptExport').StructureScriptExportResult };
   'mysql.compareData': { input: import('./postgresDataCompare').PostgresDataCompareInput; output: import('./postgresDataCompare').PostgresDataCompareOutput };
   'mysql.view.dependencies': { input: import('./viewDependencies').MysqlViewDependenciesInput; output: import('./viewDependencies').ViewDependencies };
   'mysql.view.renamePreview': { input: import('./mysqlViewRename').MysqlViewRenameTarget; output: import('./mysqlViewRename').MysqlViewRenamePreview };

@@ -1,10 +1,12 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { Locator } from '@playwright/test';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import { Client } from 'pg';
 import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../src/shared/contracts';
 import { dataSyncReceiptZh as receiptText } from '../../src/shared/dataSyncReceipt';
+import { dataSyncSqlReviewZh as reviewText } from '../../src/shared/dataSyncSqlReview';
 import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
@@ -151,6 +153,32 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       await single.getByRole('button', { name: label, exact: true }).click();
       await expect(single.getByText(reportText.saved(count), { exact: true })).toBeVisible();
       return dataCompareReportSchema.parse(JSON.parse(await readFile(filePath, 'utf8')));
+    }
+    async function exportSqlReview(owner: Locator, fileName: string, cancelFirst = false) {
+      const filePath = info.outputPath(fileName);
+      await application.evaluate(({ dialog, BrowserWindow }, input) => {
+        const original = dialog.showSaveDialog;
+        let cancel = input.cancelFirst;
+        dialog.showSaveDialog = (async (...args: unknown[]) => {
+          if (args[0] !== BrowserWindow.getAllWindows()[0] ||
+              (args[1] as Electron.SaveDialogOptions).defaultPath !== '数据同步审阅.sql') throw Error('非本例数据同步 SQL 文件选择');
+          if (cancel) { cancel = false; return { canceled: true, filePath: '' }; }
+          dialog.showSaveDialog = original;
+          return { canceled: false, filePath: input.filePath };
+        }) as typeof original;
+      }, { filePath, cancelFirst });
+      const save = owner.getByRole('button', { name: reviewText.exportSql, exact: true });
+      if (cancelFirst) {
+        await save.click();
+        await expect(save).toBeEnabled();
+        await expect(readFile(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+      await save.click();
+      await expect(owner.getByText(reviewText.exportedSql(fileName), { exact: true })).toBeVisible();
+      const script = await readFile(filePath, 'utf8');
+      expect(script.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+      expect(script).toContain('-- 右侧数据库 ' + (sqlite ? 'main' : targetDb));
+      return script;
     }
     const relation = (name: string) => postgres ? '"public"."' + name + '"' : name;
     for (const [index, side] of [text.source, text.target].entries()) {
@@ -344,6 +372,18 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await prepare.click();
     // gamma 的筛选不支持写入。其删除动作未在批次启用，因此本次不读取该表的写入证据。
     await expect(preview).toContainText('插入 1 · 更新 1 · 删除 0');
+    const reviewTable = preview.getByLabel(sync.filterTable, { exact: true });
+    await reviewTable.selectOption({ label: sqlite ? first : postgres ? relation('alpha') : first });
+    await preview.getByRole('checkbox').uncheck();
+    await expect(overview.getByRole('button', { name: sync.apply, exact: true })).toBeDisabled();
+    const subsetScript = await exportSqlReview(overview, 'selected-data-sync.sql', true);
+    expect(subsetScript.match(/^-- INSERT (?:OR ABORT )?INTO /gm)).toHaveLength(1);
+    expect(subsetScript).toContain('左新增二');
+    expect(subsetScript).not.toContain('左更新');
+    expect(subsetScript).not.toMatch(/^-- (UPDATE|DELETE) /m);
+    expect(await data(right)).toEqual(targetSnapshot);
+    await preview.getByRole('checkbox').check();
+    await reviewTable.selectOption('');
     await apply();
     await expect(overview.getByRole('status')).toContainText(sync.confirmed);
     expect(await data(right)).toEqual([
@@ -361,6 +401,10 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await overview.getByRole('checkbox', { name: sqliteDataSyncZh.delete, exact: true }).check();
     await prepare.click();
     await expect(preview).toContainText('插入 2 · 更新 2 · 删除 2');
+    const fullScript = await exportSqlReview(overview, 'all-selected-data-sync.sql');
+    for (const action of ['INSERT', 'UPDATE', 'DELETE']) expect(fullScript.match(new RegExp('^-- ' + action + ' ', 'gm'))).toHaveLength(2);
+    if (postgres) expect(fullScript).toMatch(/ctid = \$\d+::tid AND xmin = \$\d+::xid/);
+    expect(await data(right)).toEqual(targetSnapshot);
     if (mysqlFamily) {
       await right.exec("INSERT INTO alpha(id,district,note) VALUES(1,0,'新增重复键')");
       const withDuplicate = await data(right);
@@ -561,6 +605,14 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     const singlePreview = single.getByRole('group', { name: singleSync.preview, exact: true });
     await expect(singlePreview.getByRole('listitem')).toHaveCount(10);
     await expect(singlePreview.getByRole('listitem').filter({ hasText: '23000' })).toHaveCount(0);
+    const singleScript = await exportSqlReview(single, 'single-data-sync.sql');
+    expect(singleScript.match(/^-- INSERT (?:OR ABORT )?INTO /gm)).toHaveLength(10);
+    const insertKeys = [...singleScript.matchAll(/^-- 绑定参数 (.+)$/gm)].map(([, json]) => {
+      const [key] = JSON.parse(json);
+      return Number(sqlite ? key.value : key);
+    });
+    expect(insertKeys.sort((left, right) => left - right)).toEqual(Array.from({ length: 10 }, (_, index) => 21990 + index));
+    expect(await right.read('SELECT id FROM beta WHERE id BETWEEN 21990 AND 21999')).toEqual([]);
     await singlePreview.getByLabel(singleSync.confirm, { exact: true }).fill(betaTarget);
     await single.getByRole('button', { name: singleSync.apply, exact: true }).click();
     await expect(singlePreview).toBeHidden();

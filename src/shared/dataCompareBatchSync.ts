@@ -122,9 +122,17 @@ export function requireBatchSyncSelection(tables: readonly BatchSyncTable<unknow
   return selection;
 }
 
-const selection = z.array(z.number().int().min(0).max(batchSyncLimits.candidates - 1)).min(1).max(batchSyncLimits.selected).refine(
+/** 按预览序号领取各表写入证据，保留预览中的表和行顺序。 */
+export function selectBatchSyncGroups<Group extends { rows: unknown[] }>(groups: readonly Group[], selection: ReturnType<typeof requireBatchSyncSelection>): Group[] {
+  return selection.groups.map(({ tableIndex, rows }) => {
+    const group = groups[tableIndex];
+    return { ...group, rows: rows.map(index => group.rows[index]) };
+  });
+}
+
+export const batchSyncSelectedSchema = z.array(z.number().int().min(0).max(batchSyncLimits.candidates - 1)).min(1).max(batchSyncLimits.selected).refine(
   rows => new Set(rows).size === rows.length, '同步选择不能重复');
 export const batchSyncApplySchema = z.object({
-  previewId: z.uuid(), taskId: z.uuid(), confirmation: z.string().min(1).max(1024), selected: selection.optional(),
+  previewId: z.uuid(), taskId: z.uuid(), confirmation: z.string().min(1).max(1024), selected: batchSyncSelectedSchema.optional(),
 }).strict();
 export type BatchSyncApplyInput = z.infer<typeof batchSyncApplySchema>;

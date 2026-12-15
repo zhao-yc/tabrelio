@@ -1,10 +1,11 @@
 import type { CellValue, DataRow, RowChange, TableInfo } from '../shared/contracts';
+import type { DataSyncSqlReviewGroup } from '../shared/dataSyncSqlReviewText';
 import type { PostgresDataCompareEndpoint as Target } from '../shared/postgresDataCompare';
 import type { PostgresTableOutcome } from '../shared/postgresTable';
 import { applyTableTransactionGroups, emptyTableApplyEvidence } from './tableApplyTransaction';
 import { command, header, readTarget } from './tableFilteredUpdateProtocol';
 import { configureTableFilteredDeleteForeignKeys } from './tableFilteredDeleteProtocol';
-import { identifier, qualified, deserializeCell, typedCellPlaceholder } from './sql';
+import { buildChanges, identifier, qualified, deserializeCell, typedCellPlaceholder } from './sql';
 import { validateLosslessImport } from './losslessImport';
 import { tableDataKey } from './tableDataDifferences';
 import { structureTaskQuery } from './structureDefinition';
@@ -33,8 +34,8 @@ export function mysqlMappedSyncSupported(info: TableInfo, names: string[]) {
 
 export interface MysqlSyncGroup { target: Target; evidence: MysqlSyncEvidence; rows: MysqlSyncRow[]; }
 
-/** 每张表使用冻结行生成写入计划，并在同一会话内验证旧值和写入后的完整行。 */
-function prepareGroup(context: MysqlCompareContext, { target, evidence, rows }: MysqlSyncGroup) {
+/** 审阅与提交共享冻结行的转换，映射键只用来定位目标行。 */
+function compileGroup({ evidence, rows }: MysqlSyncGroup, dialect: 'mysql' | 'mariadb') {
   const { mapped, columns } = evidence;
   const originals = mapped?.originals.map(column => column.name) ?? columns;
   const compileInfo = (base: TableInfo): TableInfo => mapped ? { ...base,
@@ -51,7 +52,7 @@ function prepareGroup(context: MysqlCompareContext, { target, evidence, rows }: 
     const writable = info.columns.filter(column => !column.generated && (!mapped || !before ||
       !mapped.keys.includes(column.name) && !same(before[column.name], after[column.name])));
     const values = Object.fromEntries(writable.map(column => {
-      validateLosslessImport(column, after[column.name], context.managed.status.dialect);
+      validateLosslessImport(column, after[column.name], dialect);
       return [column.name, after[column.name]];
     }));
     if (mapped && before) {
@@ -60,6 +61,20 @@ function prepareGroup(context: MysqlCompareContext, { target, evidence, rows }: 
     }
     return before ? { kind: 'update', before, values } : { kind: 'insert', values };
   });
+  return { info, compileInfo, selected, changes };
+}
+
+export function reviewMysqlSyncGroup(group: MysqlSyncGroup): DataSyncSqlReviewGroup {
+  const { info, changes } = compileGroup(group, group.evidence.metadata.context.dialect);
+  const { statements } = buildChanges(info, changes, { binaryText: 'cast' });
+  return { table: qualified(group.target.database, group.target.table),
+    statements: statements.map(({ sql, params }) => ({ sql, parameters: params })) };
+}
+
+/** 在提交会话内验证旧值和写入后的完整行。 */
+function prepareGroup(context: MysqlCompareContext, group: MysqlSyncGroup) {
+  const { target, evidence } = group, { mapped, columns } = evidence;
+  const { info, compileInfo, selected, changes } = compileGroup(group, context.managed.status.dialect);
   const table = qualified(target.database, target.table), projection = evidence.columns.map(identifier).join(', ');
   const reread = async (key: DataRow, expected: DataRow | undefined, locked: boolean) => {
     const keys = info.primaryKey.map(name => info.columns.find(column => column.name === name)!);

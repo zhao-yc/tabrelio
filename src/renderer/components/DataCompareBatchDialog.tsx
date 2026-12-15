@@ -19,6 +19,8 @@ import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
 import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
 import { useWorkspace } from '../store';
+import { dataSyncSqlReviewZh } from '../../shared/dataSyncSqlReview';
+import { StructureScriptExport } from './StructureScriptExport';
 import { emptyNetworkCompareFilter, emptySqliteCompareFilter, NetworkCompareFilterFields, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { errorMessage, invoke, uid } from '../lib';
 import { dataCompareBatchZh as text } from '../locales/dataCompareBatch.zh-CN';
@@ -693,6 +695,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       {running && <button onClick={stop}>{text.cancel}</button>}
       {syncPhase === 'preview' && <button onClick={stopSyncPreview}>{text.cancel}</button>}
       {syncPreview ? <>
+        <StructureScriptExport key={syncPreview.previewId + ':' + selected.join(',')} text={dataSyncSqlReviewZh}
+          disabled={!!syncPhase || !selection?.groups.length || !!selectionIssue}
+          save={() => invoke('dataSync.exportSqlReview', { mode: 'batch', family: family === 'sqlite' ? family : networkDialect,
+            previewId: syncPreview.previewId, selected })}/>
         <button disabled={!!syncPhase} onClick={() => { setSyncPreview(undefined); setConfirmation(''); }}>{batchSyncText.back}</button>
         <button className="danger" disabled={!!syncPhase || !selection?.groups.length || !!selectionIssue || confirmation !== selection.confirmation}
           onClick={() => void applySync()}>{batchSyncText.apply}</button>

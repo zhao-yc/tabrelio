@@ -13,6 +13,7 @@ import type { CsvExportDelimiter } from '../../shared/csvExport';
 import { FILTER_LIMITS } from '../../shared/filtering';
 import { tableReadStatements, withTableReadTrace, type RecordTableRead } from '../../shared/tableReadStatements';
 import { TableWriteTraceCapture } from '../../shared/tableWriteTrace';
+import type { DataSyncSqlReviewGroup } from '../../shared/dataSyncSqlReviewText';
 import {
   assertPostgresValueDistribution, isPostgresSqlExportColumn, isPostgresSqlExportRelation, isPostgresFilteredUpdateColumn, isPostgresTableFiltered, postgresCountedWindow, postgresFilteredWriteMaxRows,
   postgresRecordMatchConfirmation, postgresRecordMatchPreviewSchema, type PostgresImportKey, type PostgresRecordMatchKeys, type PostgresRecordMatchPreviewInput,
@@ -1402,6 +1403,14 @@ export class PostgresTableWorkspace {
     writes.sort((a, b) => order[a.kind] - order[b.kind]);
     return { expected: relation, table, writes, partition,
       ...(keys ? { mapped: { columns: evidence.columns, keys: { columns: keys, selected } } } : {}) };
+  }
+
+  /** 审阅保留提交计划中的行版本条件和原始绑定值。 */
+  reviewSyncGroups(groups: readonly PostgresSyncGroup[]): DataSyncSqlReviewGroup[] {
+    return groups.map(group => {
+      const { expected, writes } = this.compileSyncGroup(group);
+      return { table: expected.sql, statements: writes.map(({ sql, values }) => ({ sql, parameters: values })) };
+    });
   }
 
   synchronize(evidence: PostgresSyncEvidence, table: string, rows: PostgresSyncRow[], connect: Connect,

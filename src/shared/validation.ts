@@ -14,6 +14,7 @@ import { mysqlViewDependenciesSchema, sqliteViewDependenciesSchema } from './vie
 import { mysqlViewRenameApplySchema, mysqlViewRenamePreviewSchema } from './mysqlViewRename';
 import { mysqlViewQueryInspectSchema } from './mysqlViewFile';
 import { batchSyncApplySchema } from './dataCompareBatchSync';
+import { dataSyncSqlReviewSchema } from './dataSyncSqlReview';
 import { mysqlBatchSyncPreviewSchema } from './mysqlBatchSync';
 import { postgresBatchSyncApplySchema, postgresBatchSyncPreviewSchema } from './postgresBatchSync';
 import { sqliteBatchSyncPreviewSchema } from './sqliteBatchSync';
@@ -501,6 +502,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'mysql.compareData.batchApply': batchSyncApplySchema,
   'mysql.compareData.syncPreview': postgresDataSyncPreviewSchema,
   'mysql.compareData.syncApply': postgresDataSyncApplySchema,
+  'dataSync.exportSqlReview': dataSyncSqlReviewSchema,
   'mysql.compareData': mysqlDataCompareSchema,
   'mysql.join.preview': mysqlJoinPreviewSchema,
   'mysql.join.previewCancel': z.object({ taskId: z.string().uuid() }).strict(),

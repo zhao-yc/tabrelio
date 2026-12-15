@@ -2,7 +2,9 @@ import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataC
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { randomUUID } from 'node:crypto';
 import type { CellValue, TaskEvent } from '../shared/contracts';
-import { batchSyncActionsForPair, batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, selectBatchSyncGroups, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import type { DataSyncSqlReviewInput } from '../shared/dataSyncSqlReview';
+import { dataSyncSqlReviewText } from '../shared/dataSyncSqlReviewText';
 import { displayServerCompareValue } from '../shared/dataCompareValues';
 import { mysqlBatchSyncPreviewSchema } from '../shared/mysqlBatchSync';
 import { mysqlDataCompareSchema, mysqlDataCompareZh as text, mysqlDataSyncZh } from '../shared/mysqlDataCompare';
@@ -13,7 +15,7 @@ import { identifier, qualified } from './sql';
 import { compareMappedTableData, compareTableData, tableCompareKeyScope, tableDataKey, type TableCompareKeyScope, type TableDataSnapshot } from './tableDataDifferences';
 import { MysqlCompareBudgetError, readMysqlCompareKeys, readMysqlCompareRows, type MysqlCompareContext } from './mysqlCompareRows';
 import { applyMysqlDataSyncGroups, mysqlMappedSyncSupported, mysqlSyncSupported, readMysqlSyncTarget,
-  type MysqlSyncEvidence, type MysqlSyncGroup, type MysqlSyncRow, type MysqlSyncTarget } from './mysqlDataSync';
+  reviewMysqlSyncGroup, type MysqlSyncEvidence, type MysqlSyncGroup, type MysqlSyncRow, type MysqlSyncTarget } from './mysqlDataSync';
 
 interface QueryContext {
   managed: ManagedConnection;
@@ -329,18 +331,33 @@ export class MysqlDataCompareTasks {
 
   /** 批次预览只能由原窗口对原连接领取一次，数据库与目标表均来自冻结快照。 */
   async applyBatch(raw: unknown, scope: Scope, targetConnectionId: string) {
-    const input = batchSyncApplySchema.parse(raw), record = this.batch;
-    if (!record || record.report.previewId !== input.previewId ||
-        record.owner !== scope.owner || record.connectionRevision !== scope.connectionRevision ||
-        record.expires <= Date.now() || this.active.size || record.groups[0].target.connectionId !== targetConnectionId)
-      throw Error(mysqlDataSyncZh.stale);
+    const input = batchSyncApplySchema.parse(raw), record = this.requireBatch(scope, input.previewId);
+    if (record.groups[0].target.connectionId !== targetConnectionId) throw Error(mysqlDataSyncZh.stale);
     const selection = requireBatchSyncSelection(record.report.tables, input.selected);
     if (selection.confirmation !== input.confirmation) throw Error(mysqlDataSyncZh.stale);
     this.batch = undefined;
-    return this.write(input.taskId, selection.groups.map(({ tableIndex, rows }) => {
-      const group = record.groups[tableIndex];
-      return { ...group, rows: rows.map(index => group.rows[index]) };
-    }));
+    return this.write(input.taskId, selectBatchSyncGroups(record.groups, selection));
+  }
+
+  private requireBatch(scope: Scope, previewId: string) {
+    const record = this.batch;
+    if (!record || record.report.previewId !== previewId || record.owner !== scope.owner ||
+        record.connectionRevision !== scope.connectionRevision || record.expires <= Date.now() || this.active.size)
+      throw Error(mysqlDataSyncZh.stale);
+    return record;
+  }
+
+  /** 只编译原窗口所选记录，预览仍可用于提交。 */
+  reviewSql(input: DataSyncSqlReviewInput, scope: Scope, snapshotId: string) {
+    if (input.mode === 'batch') {
+      const record = this.requireBatch(scope, input.previewId);
+      const selection = requireBatchSyncSelection(record.report.tables, input.selected);
+      const groups = selectBatchSyncGroups(record.groups, selection);
+      return dataSyncSqlReviewText(groups[0].target.database, groups.map(reviewMysqlSyncGroup));
+    }
+    const { target, evidence, preview } = this.requireSync(scope, snapshotId);
+    if (!preview || preview.report.previewId !== input.previewId) throw Error(mysqlDataSyncZh.stale);
+    return dataSyncSqlReviewText(target.database, [reviewMysqlSyncGroup({ target, evidence, rows: preview.rows })]);
   }
 
   private async write(taskId: string, groups: MysqlSyncGroup[]) {

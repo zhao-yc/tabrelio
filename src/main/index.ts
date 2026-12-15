@@ -12,6 +12,8 @@ import { inspectMysqlRestoreSql } from '../engine/mysqlSqlFileInspection';
 import type { PostgresBatchSyncPreview, PostgresBatchSyncPreviewInput } from '../shared/postgresBatchSync';
 import type { MysqlBatchSyncPreviewInput } from '../shared/mysqlBatchSync';
 import { requireBatchSyncSelection, type BatchSyncApplyInput } from '../shared/dataCompareBatchSync';
+import type { DataSyncSqlReviewInput } from '../shared/dataSyncSqlReview';
+import { dataSyncSqlReviewText } from '../shared/dataSyncSqlReviewText';
 import { createBatchSyncReceipt, createDataSyncReceipt, dataSyncReceiptMessage, dataSyncReceiptStatus, syncReceiptCount,
   type DataSyncReceipt, type DataSyncReceiptOutcome } from '../shared/dataSyncReceipt';
 import { advanceMysqlTransferReceipt, dataTransferReceiptSchema, dataTransferReceiptZh, dataTransferTaskStatus, finishDataTransferReceipt,
@@ -224,7 +226,7 @@ let choosingImportBatch = false;
 const resultSqlPreviews = new ResultSqlPreviews(files);
 const queryFileOperations = new Set<Promise<unknown>>();
 let networkSyncTarget: { dialect: 'postgres' | 'mysql'; snapshotId: string; owner: MainInvocation; revision: number; expires: number;
-  target: PostgresDataCompareInput['target']; preview?: { report?: PostgresDataSyncPreview } } | undefined;
+  sourceId: string; target: PostgresDataCompareInput['target']; preview?: { report?: PostgresDataSyncPreview } } | undefined;
 let networkBatchSyncTarget: { dialect: 'mysql' | 'postgres'; previewId: string; owner: MainInvocation; revision: number; expires: number;
   sourceId: string; target: PostgresBatchSyncPreviewInput['target']; tables: PostgresBatchSyncPreview['tables'] } | undefined;
 let networkDataComparison: { owner: MainInvocation; id: string; cancelled: boolean; done: Promise<unknown> } | undefined;
@@ -1337,7 +1339,8 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
 
 /** 文件位置只来自原窗口的原生对话框，前置校验与原子替换使用同一份预览约束。 */
 async function saveStructureScript(owner: MainInvocation, title: string,
-  assertCurrent: () => void, readSql: () => string | Promise<string>, validateDestination?: (path: string) => Promise<void>): Promise<StructureScriptExportResult> {
+  assertCurrent: () => void, readSql: () => string | Promise<string>, validateDestination?: (path: string) => Promise<void>,
+  defaultPath = '结构同步.sql'): Promise<StructureScriptExportResult> {
   const { document, window } = owner.owner;
   assertCurrent();
   if (structureScriptChoosing.has(document)) throw Error('正在另存同步 SQL');
@@ -1345,7 +1348,7 @@ async function saveStructureScript(owner: MainInvocation, title: string,
   try {
     return await queryFileOperation(async () => {
       const { canceled, filePath } = await dialog.showSaveDialog(window, {
-        title, defaultPath: '结构同步.sql', filters: [{ name: 'SQL 文件', extensions: ['sql'] }],
+        title, defaultPath, filters: [{ name: 'SQL 文件', extensions: ['sql'] }],
       });
       if (canceled || !filePath) return { status: 'cancelled' } as const;
       assertCurrent();
@@ -1469,7 +1472,8 @@ function compareNetworkData(command: 'mysql.compareData' | 'postgres.compareData
   return runNetworkDataComparison<import('../shared/postgresDataCompare').PostgresDataCompareOutput>(command, input, owner,
     scope => broker.request(command, { ...input, ...scope }), (result, revision) => {
       if (result.syncSnapshotId) networkSyncTarget = { dialect: command === 'postgres.compareData' ? 'postgres' : 'mysql',
-        snapshotId: result.syncSnapshotId, owner: owner!, revision, expires: Date.now() + postgresDataSyncLimits.lifetimeMs, target: input.target };
+        snapshotId: result.syncSnapshotId, owner: owner!, revision, expires: Date.now() + postgresDataSyncLimits.lifetimeMs,
+        sourceId: input.source.connectionId, target: input.target };
     });
 }
 
@@ -1520,17 +1524,23 @@ async function applyNetworkSync(dialect: 'postgres' | 'mysql', input: PostgresDa
   return runNetworkSyncWrite(command, input.taskId, () => broker.request(command, { ...input, ...scope, targetProfile }), receipt);
 }
 
-function applyNetworkBatchSync(dialect: 'postgres' | 'mysql', input: BatchSyncApplyInput, owner: MainInvocation | undefined) {
+function requireNetworkBatchSync(dialect: 'postgres' | 'mysql', previewId: string, owner: MainInvocation | undefined) {
   columnsMain.assertCapturedOwner(owner);
   const stale = dialect === 'postgres' ? postgresDataSyncZh.stale : mysqlDataSyncZh.stale;
   const record = networkBatchSyncTarget;
-  if (!record || record.dialect !== dialect || record.previewId !== input.previewId ||
+  if (!record || record.dialect !== dialect || record.previewId !== previewId ||
       record.revision !== store.connectionRevision() || record.expires <= Date.now() || networkDataComparison ||
       shuttingDown || !columnsMain.sharesDocumentOwner(record.owner, owner!)) throw Error(stale);
+  connectionConfig.assertAvailable(record.sourceId); connectionConfig.assertAvailable(record.target.connectionId);
+  return record;
+}
+
+function applyNetworkBatchSync(dialect: 'postgres' | 'mysql', input: BatchSyncApplyInput, owner: MainInvocation | undefined) {
+  const stale = dialect === 'postgres' ? postgresDataSyncZh.stale : mysqlDataSyncZh.stale;
+  const record = requireNetworkBatchSync(dialect, input.previewId, owner);
   const selection = requireBatchSyncSelection(record.tables, input.selected);
   if (selection.confirmation !== input.confirmation) throw Error(stale);
   assertNewSyncTask(input.taskId);
-  connectionConfig.assertAvailable(record.sourceId); connectionConfig.assertAvailable(record.target.connectionId);
   const targetProfile = store.resolveConnection(record.target.connectionId);
   const engine = targetProfile.dialect;
   if (!(dialect === 'postgres' && engine === 'postgresql' || dialect === 'mysql' && (engine === 'mysql' || engine === 'mariadb'))) throw Error(stale);
@@ -1651,6 +1661,60 @@ function assertSqliteSyncOwner<Scope extends SqliteSyncScope>(record: Scope | un
   if (!record || shuttingDown || record.revision !== store.connectionRevision() || record.expires <= Date.now() || !columnsMain.sharesDocumentOwner(record.owner, owner!))
     throw Error(sqliteDataSyncZh.stale);
   connectionConfig.assertAvailable(record.targetConnectionId);
+}
+
+/** 导出只使用 Main 持有的同步证据，原窗口和预览必须一直有效到文件替换前。 */
+function exportDataSyncSqlReview(input: DataSyncSqlReviewInput, owner: MainInvocation | undefined) {
+  const save = (assertCurrent: () => void, readSql: () => string | Promise<string>) => saveStructureScript(owner!,
+    '另存数据同步 SQL 审阅稿', assertCurrent, readSql, path => assertSqliteExportDestination(path, store.connections()), '数据同步审阅.sql');
+  if (input.family === 'sqlite') {
+    if (input.mode === 'batch') {
+      const record = sqliteBatchSync;
+      assertSqliteSyncOwner(record, owner);
+      if (record.id !== input.previewId) throw Error(sqliteDataSyncZh.stale);
+      const selection = requireBatchSyncSelection(record.tables, input.selected);
+      return save(() => {
+        assertSqliteSyncOwner(record, owner);
+        if (sqliteBatchSync !== record) throw Error(sqliteDataSyncZh.stale);
+      }, () => {
+        const profile = store.resolveConnection(record.targetConnectionId);
+        if (profile.dialect !== 'sqlite') throw Error(sqliteDataSyncZh.stale);
+        return sqliteDataSyncReviewText(selectSqliteBatchSyncClaim(record.groups, selection, profile));
+      });
+    }
+    const record = sqliteSynchronization;
+    assertSqliteSyncOwner(record, owner);
+    const preview = record.preview;
+    if (!preview || preview.id !== input.previewId) throw Error(sqliteDataSyncZh.stale);
+    return save(() => {
+      assertSqliteSyncOwner(record, owner);
+      if (sqliteSynchronization !== record || record.preview !== preview) throw Error(sqliteDataSyncZh.stale);
+    }, () => sqliteDataSyncReviewText(preview.claim));
+  }
+  const { family, previewId } = input;
+  const stale = family === 'postgres' ? postgresDataSyncZh.stale : mysqlDataSyncZh.stale;
+  const command = family + '.compareData.reviewSql';
+  if (input.mode === 'batch') {
+    const record = requireNetworkBatchSync(family, previewId, owner);
+    requireBatchSyncSelection(record.tables, input.selected);
+    return save(() => {
+      if (requireNetworkBatchSync(family, previewId, owner) !== record) throw Error(stale);
+    }, () => broker.request(command, { ...input, owner: networkCompareOwner(owner!), connectionRevision: record.revision }));
+  }
+  const snapshotId = networkSyncTarget?.snapshotId ?? '';
+  const { record, scope } = networkSyncScope(family, snapshotId, owner);
+  const preview = record.preview?.report;
+  if (!preview || preview.previewId !== previewId) throw Error(stale);
+  return save(() => {
+    if (networkSyncScope(family, snapshotId, owner).record !== record || record.preview?.report !== preview) throw Error(stale);
+    connectionConfig.assertAvailable(record.sourceId);
+  }, () => broker.request(command, { ...input, snapshotId, owner: scope.owner, connectionRevision: scope.connectionRevision }));
+}
+
+function sqliteDataSyncReviewText(claim: SqliteEditClaim) {
+  return dataSyncSqlReviewText(claim.snapshot.target.database, (claim.batch ?? [claim]).map(group => ({
+    table: group.snapshot.target.table, statements: group.statements,
+  })));
 }
 
 /** 预览的行值来自比较快照。提交领取一次预览并沿现有 SQLite 写回执登记。 */
@@ -3521,6 +3585,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgres.compareData.batchApply': return applyNetworkBatchSync('postgres', input, columns);
     case 'mysql.compareData.batchPreview': return previewNetworkBatchSync('mysql', input, columns);
     case 'mysql.compareData.batchApply': return applyNetworkBatchSync('mysql', input, columns);
+    case 'dataSync.exportSqlReview': return exportDataSyncSqlReview(input, columns);
     case 'postgres.compareData.syncPreview': return previewNetworkSync('postgres', input, columns);
     case 'postgres.compareData.syncApply': return applyNetworkSync('postgres', input, columns);
     case 'mysql.compareData.cancel':
@@ -4340,6 +4405,8 @@ app.on('window-all-closed', () => app.quit());
 
 /** 进程退出使所有尚未投递的准备请求失效，迟到的文件检查不能启动新进程继续写入。 */
 function engineExited(): void {
+  networkSyncTarget = undefined;
+  networkBatchSyncTarget = undefined;
   resultInserts.engineExited();
   filteredUpdates.engineExited();
   filteredDeletes.engineExited();
@@ -4508,7 +4575,8 @@ else {
         if (!payload || typeof payload !== 'object' || !('command' in payload) || !('input' in payload) || typeof payload.command !== 'string') throw new Error('请求格式无效');
         const fileCancel = Boolean(payload.command === 'query.cancel' && payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && tasks.get(payload.input.taskId)?.kind.startsWith('queryFileSources.'));
         if (payload.command.startsWith('externalSqlEditor.')) columns = columnsMain.capture(event);
-        if (payload.command === 'dataCompare.report.save' || payload.command === 'structureCompare.report.save') columns = columnsMain.capture(event);
+        if (payload.command === 'dataCompare.report.save' || payload.command === 'structureCompare.report.save' ||
+            payload.command === 'dataSync.exportSqlReview') columns = columnsMain.capture(event);
         if (payload.command.startsWith('queries.external')) columns = columnsMain.capture(event);
         const sqliteImportRequest = payload.command.startsWith('sqlite.tableImport.') || payload.command.startsWith('sqlite.importSource.') || payload.command === 'query.cancel' && !!payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && (!!tasks.get(payload.input.taskId)?.kind.startsWith('sqlite.tableImport.') || tasks.get(payload.input.taskId)?.kind === 'sqlite.importSource.inspect') && sqliteTableImports.owns(payload.input.taskId);
         if (sqliteImportRequest) columns = columnsMain.capture(event);
