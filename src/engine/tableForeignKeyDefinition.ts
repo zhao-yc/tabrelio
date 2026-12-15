@@ -15,6 +15,8 @@ export interface TableForeignKeyDefinitionRead {
 }
 export interface ForeignKeyActionProof {
   parentTarget: { database: string; table: string }; onUpdate: ForeignKeyAction; onDelete: ForeignKeyAction;
+  /** 目录与 SHOW CREATE 的父表拼写规则已实测时，调用方可校验指向同一目标的别名。 */
+  matchesParent?: (database: string, table: string) => boolean;
 }
 
 /** 原定义已识别父表但缺少动作时，可用实际目录补证。其它原片段仍由完整性检查约束。 */
@@ -108,7 +110,9 @@ function parseForeignKey(document: TableColumnDefinitionDocument, range: Definit
   }
   if (proof) {
     const actual = name ? proof.get(name) : undefined;
-    if (!actual || actual.parentTarget.database !== parentDatabase || actual.parentTarget.table !== parentTable ||
+    const parentMatches = actual?.matchesParent?.(parentDatabase, parentTable) ??
+      (actual?.parentTarget.database === parentDatabase && actual.parentTarget.table === parentTable);
+    if (!actual || !parentMatches ||
       result.onUpdate && result.onUpdate !== actual.onUpdate || result.onDelete && result.onDelete !== actual.onDelete)
       return fail('外键原定义与服务器动作目录不一致');
     result.onUpdate = actual.onUpdate;

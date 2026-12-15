@@ -91,16 +91,21 @@ test('MySQL 和 MariaDB 多表同步按外键插入、改绑及删除，阻止�
     }, profiles);
     for (const [sourceIndex, targetIndex] of [[0, 1], [1, 0]]) {
       const source = clients[sourceIndex], target = clients[targetIndex];
-      const pairs = [{ source: 'fk_source_child', target: 'a_sync_child' }, { source: 'fk_source_parent', target: 'z_sync_parent' }];
+      const [settings] = await target.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
+      const preservesCase = Number(settings[0].nameMode) === 2;
+      const pairs = [{ source: 'fk_source_child', target: 'a_sync_child' },
+        { source: 'fk_source_parent', target: preservesCase ? 'z_Sync_Parent' : 'z_sync_parent' }];
       const fromChild = `${database}.${pairs[0].source}`, fromParent = `${database}.${pairs[1].source}`;
       const toChild = `${database}.${pairs[0].target}`, toParent = `${database}.${pairs[1].target}`;
+      // 目录可保留 REFERENCES 的拼写，外键实际指向保留原名的同一父表。
+      const alias = preservesCase ? toParent.toUpperCase() : toParent;
       const parentFields = 'zone INT, id INT, code VARCHAR(32) NOT NULL UNIQUE, note VARCHAR(32), PRIMARY KEY(zone,id)';
       const childFields = 'id INT PRIMARY KEY, zone INT NOT NULL, parent INT NOT NULL';
       await source.query(`CREATE TABLE ${fromParent}(${parentFields}) ENGINE=InnoDB`);
       await source.query(`CREATE TABLE ${fromChild}(${childFields}) ENGINE=InnoDB`);
       await target.query(`CREATE TABLE ${toParent}(${parentFields}) ENGINE=InnoDB`);
       await target.query(`CREATE TABLE ${toChild}(${childFields}, CONSTRAINT follows_parent
-        FOREIGN KEY (zone,parent) REFERENCES ${toParent}(zone,id) ON DELETE RESTRICT) ENGINE=InnoDB`);
+        FOREIGN KEY (zone,parent) REFERENCES ${alias}(zone,id) ON DELETE RESTRICT) ENGINE=InnoDB`);
       await source.query(`INSERT INTO ${fromParent} VALUES (1,3,'new','new'),(1,4,'keep','keep')`);
       await source.query(`INSERT INTO ${fromChild} VALUES (10,1,3),(30,1,3),(40,1,4)`);
       await target.query(`INSERT INTO ${toParent} VALUES (1,1,'old','old'),(1,2,'remove','remove'),(1,4,'keep','keep')`);
@@ -132,7 +137,7 @@ test('MySQL 和 MariaDB 多表同步按外键插入、改绑及删除，阻止�
       ]);
 
       const restrict = `${overflow}.outside_restrict`, cascade = `${overflow}.outside_cascade`;
-      await target.query(`CREATE TABLE ${restrict}(zone INT, parent INT, FOREIGN KEY(zone,parent) REFERENCES ${toParent}(zone,id)) ENGINE=InnoDB`);
+      await target.query(`CREATE TABLE ${restrict}(zone INT, parent INT, FOREIGN KEY(zone,parent) REFERENCES ${alias}(zone,id)) ENGINE=InnoDB`);
       await target.query(`INSERT INTO ${restrict} VALUES(1,3)`);
       await source.query(`DELETE FROM ${fromChild} WHERE parent=3`);
       await source.query(`DELETE FROM ${fromParent} WHERE id=3`);
@@ -140,7 +145,7 @@ test('MySQL 和 MariaDB 多表同步按外键插入、改绑及删除，阻止�
         .toMatchObject({ outcome: 'rolledBack', message: expect.stringContaining('目标外键约束冲突') });
       expect(await snapshot()).toEqual(committed);
 
-      await target.query(`CREATE TABLE ${cascade}(code VARCHAR(32), FOREIGN KEY(code) REFERENCES ${toParent}(code)
+      await target.query(`CREATE TABLE ${cascade}(code VARCHAR(32), FOREIGN KEY(code) REFERENCES ${alias}(code)
         ON UPDATE CASCADE ON DELETE SET NULL) ENGINE=InnoDB`);
       await target.query(`INSERT INTO ${cascade} VALUES('keep')`);
       await source.query(`UPDATE ${fromParent} SET note='note only' WHERE id=4`);

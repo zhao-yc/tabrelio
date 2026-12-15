@@ -9,15 +9,19 @@ import { parseTableColumnDefinition, tableDefinitionTokens } from './tableColumn
 import { readProvenTableForeignKeyDefinition, readTableForeignKeyDefinition, type ParsedForeignKey } from './tableForeignKeyDefinition';
 import type { ForeignKeyAction } from '../shared/tableForeignKeyPatches';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import { foreignKeyNamespaceRelationKey, hasVerifiedMacMode2InnoDbCatalog, type ForeignKeyNamespaceFacts } from './tableForeignKeyNamespaceEvidence';
 
 type Tuple = { database: string; table: string; foreignKeyName: string };
 type Row = Record<string, string | number | null>;
+type ParentMatch = (database: unknown, table: unknown) => boolean;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const literal = (value: string) => `CONVERT(X'${Buffer.from(value, 'utf8').toString('hex')}' USING utf8mb4)`;
 const equal = (field: string, value: string) => `CAST(${field} AS BINARY)=CAST(${literal(value)} AS BINARY)`;
 const key = (value: Tuple) => JSON.stringify([value.database, value.table, value.foreignKeyName]);
 const validName = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 64 && !value.includes('\0') && !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/u.test(value);
 const ruleFields = ['databaseName', 'tableName', 'foreignKeyName', 'parentDatabase', 'parentTable', 'uniqueName', 'matchOption', 'onUpdate', 'onDelete'] as const;
+const partFields = ['databaseName', 'tableName', 'foreignKeyName', 'constraintSchema', 'columnName', 'ordinal', 'parentPosition', 'parentDatabase', 'parentTable', 'parentColumn'] as const;
+const exactParent = (source: TableInfo): ParentMatch => (database, table) => database === source.database && table === source.name;
 const foreignKeyAction = (value: unknown): value is ForeignKeyAction =>
   typeof value === 'string' && ['RESTRICT', 'CASCADE', 'SET NULL', 'NO ACTION'].includes(value);
 /** 目录名以实际UTF8二进制序比较，不使用本机语言排序或数组位置作为身份。 */
@@ -103,8 +107,8 @@ export function incomingReferenceRulesSql(selected: Tuple[]): string {
 }
 /** 两套真实目录必须一一对应，复合列完整有序，缺规则或未知动作不能被当成不存在。 */
 export function assembleIncomingReferenceRelations(source: TableInfo, sourceDigest: string, selected: Tuple[], partsValue: unknown, rulesValue: unknown,
-  definitions: ReadonlyMap<string, ParsedForeignKey> = new Map()): IncomingReferenceRelation[] {
-  const parts = rows(partsValue, ['databaseName', 'tableName', 'foreignKeyName', 'constraintSchema', 'columnName', 'ordinal', 'parentPosition', 'parentDatabase', 'parentTable', 'parentColumn'], limits.rows);
+  definitions: ReadonlyMap<string, ParsedForeignKey> = new Map(), matchesParent = exactParent(source)): IncomingReferenceRelation[] {
+  const parts = rows(partsValue, partFields, limits.rows);
   const rules = rows(rulesValue, ruleFields, limits.relations);
   if (Buffer.byteLength(JSON.stringify([source, parts, rules])) > limits.bytes || new Set(selected.map(key)).size !== selected.length) throw Error(text.budget);
   const selectedKeys = new Set(selected.map(key)), grouped = new Map<string, Row[]>(), ruleMap = new Map<string, Row>();
@@ -114,10 +118,10 @@ export function assembleIncomingReferenceRelations(source: TableInfo, sourceDige
   return selected.map(item => {
     const values = grouped.get(key(item)), rule = ruleMap.get(key(item)), definition = definitions.get(key(item));
     if (!values?.length || values.length > limits.parts) throw Error(text.invalid);
-    if (rule && (rule.parentDatabase !== source.database || (rule.parentTable !== null && rule.parentTable !== source.name) ||
+    if (rule && (!matchesParent(rule.parentDatabase, rule.parentTable === null ? source.name : rule.parentTable) ||
         !validName(rule.uniqueName) || !['NONE', 'SIMPLE'].includes(String(rule.matchOption)))) throw Error(text.invalid);
     if ((!rule || rule.parentTable === null) && (!definition || definition.opaqueReasons.length || definition.name !== item.foreignKeyName ||
-        definition.parentTarget?.database !== source.database || definition.parentTarget?.table !== source.name ||
+        !matchesParent(definition.parentTarget?.database, definition.parentTarget?.table) ||
         definition.childColumnNames.length !== values.length || definition.parentColumnNames.length !== values.length ||
         values.some((row, index) => row.columnName !== definition.childColumnNames[index] || row.parentColumn !== definition.parentColumnNames[index])))
       throw Error(text.invalid);
@@ -126,7 +130,7 @@ export function assembleIncomingReferenceRelations(source: TableInfo, sourceDige
     if (rule?.parentTable === null && (definition?.onUpdate !== onUpdate || definition?.onDelete !== onDelete)) throw Error(text.invalid);
     const positions = new Set<number>(), childColumns = new Set<string>(), parentColumns = new Set<string>();
     for (const [index, row] of values.entries()) {
-      if (row.constraintSchema !== item.database || row.parentDatabase !== source.database || row.parentTable !== source.name || !validName(row.columnName) || !validName(row.parentColumn) || !/^[1-9]\d*$/.test(String(row.ordinal)) || Number(row.ordinal) !== index + 1 || !/^[1-9]\d*$/.test(String(row.parentPosition)) || Number(row.parentPosition) > limits.parts || positions.has(Number(row.parentPosition)) || childColumns.has(row.columnName) || parentColumns.has(row.parentColumn) || !source.columns.some(column => column.name === row.parentColumn)) throw Error(text.invalid);
+      if (row.constraintSchema !== item.database || !matchesParent(row.parentDatabase, row.parentTable) || !validName(row.columnName) || !validName(row.parentColumn) || !/^[1-9]\d*$/.test(String(row.ordinal)) || Number(row.ordinal) !== index + 1 || !/^[1-9]\d*$/.test(String(row.parentPosition)) || Number(row.parentPosition) > limits.parts || positions.has(Number(row.parentPosition)) || childColumns.has(row.columnName) || parentColumns.has(row.parentColumn) || !source.columns.some(column => column.name === row.parentColumn)) throw Error(text.invalid);
       positions.add(Number(row.parentPosition)); childColumns.add(row.columnName); parentColumns.add(row.parentColumn);
     }
     const foreignKey: ForeignKeyInfo = { name: item.foreignKeyName, columns: values.map(row => row.columnName as string), referencedDatabase: source.database, referencedTable: source.name, referencedColumns: values.map(row => row.parentColumn as string), onUpdate, onDelete };
@@ -134,7 +138,8 @@ export function assembleIncomingReferenceRelations(source: TableInfo, sourceDige
   });
 }
 /** 关系读取不隐式遍历子表数据，权限范围永远是visible-only。 */
-export async function readIncomingRelations(context: StructureTaskContext, source: TableInfo, sourceDigest: string, selected: Tuple[]): Promise<IncomingReferenceRelation[]> {
+export async function readIncomingRelations(context: StructureTaskContext, source: TableInfo, sourceDigest: string, selected: Tuple[],
+  matchesParent = exactParent(source)): Promise<IncomingReferenceRelation[]> {
   if (!selected.length) return [];
   const parts = (await structureTaskQuery(context, incomingReferencePartsSql(selected))).rows; active(context);
   const rules = rows((await structureTaskQuery(context, incomingReferenceRulesSql(selected))).rows, ruleFields, limits.relations);
@@ -164,8 +169,9 @@ export async function readIncomingRelations(context: StructureTaskContext, sourc
       let definition: ParsedForeignKey | undefined;
       if (rule) {
         if (!foreignKeyAction(rule.onUpdate) || !foreignKeyAction(rule.onDelete)) throw Error(text.invalid);
+        // MariaDB 的 SHOW CREATE 可省略同库前缀，目录则可能保留 REFERENCES 中的库别名。
         definition = readProvenTableForeignKeyDefinition(document, item.database, item.foreignKeyName, {
-          parentTarget: { database: source.database, table: source.name }, onUpdate: rule.onUpdate, onDelete: rule.onDelete,
+          parentTarget: { database: source.database, table: source.name }, matchesParent, onUpdate: rule.onUpdate, onDelete: rule.onDelete,
         });
       } else {
         const parsed = readTableForeignKeyDefinition(document, item.database, context.managed.status.version);
@@ -175,7 +181,7 @@ export async function readIncomingRelations(context: StructureTaskContext, sourc
       if (definition) definitions.set(key(item), definition);
     }
   }
-  return assembleIncomingReferenceRelations(source, sourceDigest, selected, parts, rules, definitions);
+  return assembleIncomingReferenceRelations(source, sourceDigest, selected, parts, rules, definitions, matchesParent);
 }
 async function readIncomingReferenceCandidates(context: StructureTaskContext, parent: { database: string; table: string }, after?: Tuple, foldParent = false) {
   const candidates = rows((await structureTaskQuery(context, incomingReferenceCandidatesSql(parent, after, foldParent))).rows, ['databaseName', 'tableName', 'foreignKeyName'], limits.relations + 1);
@@ -185,14 +191,20 @@ async function readIncomingReferenceCandidates(context: StructureTaskContext, pa
 }
 
 /** 调用方已锁定父表并保证目录全局可见。读到 EOF 才返回；宽松名称查询发现无法匹配的定义时拒绝写入。 */
-export async function readAllIncomingReferenceRelations(context: StructureTaskContext, source: TableInfo, sourceDigest: string, foldParent: boolean) {
+export async function readAllIncomingReferenceRelations(context: StructureTaskContext, source: TableInfo, sourceDigest: string, facts: ForeignKeyNamespaceFacts) {
+  const exact = exactParent(source);
+  const macMode2 = hasVerifiedMacMode2InnoDbCatalog(facts);
+  // 仅在已实测的目录规则下接受 ASCII 大小写别名。原名可以精确匹配 Unicode。
+  const matchesParent: ParentMatch = (database, table) => exact(database, table) ||
+    (macMode2 && validName(database) && validName(table) && foreignKeyNamespaceRelationKey(facts, { database, table }) ===
+      foreignKeyNamespaceRelationKey(facts, { database: source.database, table: source.name }));
   const relations: IncomingReferenceRelation[] = [];
   let after: Tuple | undefined, totalBytes = 0;
   for (;;) {
-    const selected = await readIncomingReferenceCandidates(context, { database: source.database, table: source.name }, after, foldParent);
+    const selected = await readIncomingReferenceCandidates(context, { database: source.database, table: source.name }, after, facts.lowerCaseTableNames !== 0);
     const page = selected.slice(0, limits.relations);
     if (relations.length + page.length > limits.rows) throw Error(text.budget);
-    const result = await readIncomingRelations(context, source, sourceDigest, page);
+    const result = await readIncomingRelations(context, source, sourceDigest, page, matchesParent);
     totalBytes += Buffer.byteLength(JSON.stringify(result));
     if (totalBytes > limits.bytes) throw Error(text.budget);
     relations.push(...result);

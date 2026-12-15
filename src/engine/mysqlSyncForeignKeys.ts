@@ -1,11 +1,12 @@
 import type { RowChange } from '../shared/contracts';
 import { orderTablesByForeignKey } from '../shared/tableForeignKeyOrder';
 import { readAllIncomingReferenceRelations } from './incomingReferences';
-import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import type { StructureTaskContext } from './structureDefinition';
 import type { TableApplyStep } from './tableApplyTransaction';
 import { parseTableColumnDefinition } from './tableColumnDefinition';
 import { assertTableFilteredDeleteGlobalVisibility } from './tableFilteredDeleteProtocol';
 import type { MysqlSyncTarget } from './mysqlDataSync';
+import { readForeignKeyNamespaceFacts } from './tableForeignKeyNamespaceRead';
 
 interface Group { metadata: MysqlSyncTarget; changes: readonly RowChange[]; }
 const writesChildRows = (action: string) => action !== 'RESTRICT' && action !== 'NO ACTION';
@@ -27,10 +28,8 @@ function updatedColumns({ metadata, changes }: Group): Set<string> {
 
 /** 所有选中表已取得原事务的元数据锁。跨库引用需有完整目录，任何可能越出选择的写入均在 DML 前拦截。 */
 export async function orderMysqlSyncWrites(context: StructureTaskContext, groups: Group[], steps: readonly TableApplyStep[]) {
-  const { rows } = await structureTaskQuery<{ nameMode: unknown }[]>(context, 'SELECT @@lower_case_table_names AS nameMode');
-  const mode = rows[0]?.nameMode;
-  if (rows.length !== 1 || ![0, 1, 2, '0', '1', '2'].includes(mode as number)) throw Error('无法确认同步目标的标识符大小写规则');
-  const fold = Number(mode) !== 0;
+  const facts = await readForeignKeyNamespaceFacts(context);
+  const fold = facts.lowerCaseTableNames !== 0;
   const identity = (database: string, table: string) => JSON.stringify(fold ? [database.toLowerCase(), table.toLowerCase()] : [database, table]);
   const slots = new Map(groups.map(({ metadata: { source } }, index) => [identity(source.database, source.name), index]));
   if (slots.size !== groups.length) throw Error('同步计划含重复的实际目标表');
@@ -41,7 +40,7 @@ export async function orderMysqlSyncWrites(context: StructureTaskContext, groups
   });
   if (guarded.length) await assertTableFilteredDeleteGlobalVisibility(context, guarded[0].context);
   for (const { source, definitionDigest, deleting, fields } of guarded) {
-    const incoming = await readAllIncomingReferenceRelations(context, source, definitionDigest, fold);
+    const incoming = await readAllIncomingReferenceRelations(context, source, definitionDigest, facts);
     for (const { foreignKey } of incoming) {
       const changesReference = foreignKey.referencedColumns.some(name => fields.has(name.toLowerCase()));
       if (deleting && writesChildRows(foreignKey.onDelete) || changesReference && writesChildRows(foreignKey.onUpdate))
