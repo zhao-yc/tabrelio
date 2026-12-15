@@ -102,11 +102,12 @@ import { sqliteHeaderSortFromGrid, sqliteHeaderSortToGrid, type SqliteHeaderSort
 import { parsePageJump, parseTablePageSize } from '../tableFilters';
 import { prepareSqliteDuplicate, sqliteDuplicateSourceCurrent, type SqliteDuplicateSource } from '../sqliteTableDuplicate';
 import type { SqliteCheckedRows } from '../sqliteTableSelection';
-import { prepareSqliteFill, sqliteFillSourceCurrent, sqliteRangeFillConstant, stageSqliteIntegerSequence, stageSqliteNullFill, stageSqliteUuidFill, type SqliteFillSource, type SqliteFillField } from '../sqliteTableFill';
+import { prepareSqliteFill, sqliteFillSourceCurrent, sqliteFilteredUpdateField, sqliteRangeFillConstant, stageSqliteIntegerSequence, stageSqliteNullFill, stageSqliteUuidFill, type SqliteFillSource, type SqliteFillField } from '../sqliteTableFill';
 import { SqliteTableFillDialog } from './SqliteTableFillDialog';
 import { sqliteTableFillZh as fillText } from '../locales/sqliteTableFill.zh-CN';
 import { SqliteFilteredSelectIntent, type SqliteFilteredSelectPlan } from '../sqliteFilteredSelectUi';
 import { sqliteFilteredDeleteZh as filteredDeleteText } from '../locales/sqliteFilteredDelete.zh-CN';
+import { sqliteFilteredUpdateZh as filteredUpdateText } from '../locales/sqliteFilteredUpdate.zh-CN';
 import { SqliteSearchRecordEditDialog } from './SqliteSearchRecordEditDialog';
 import { SqliteFilteredSelectDialog } from './SqliteFilteredSelectDialog';
 import { sqliteFilteredSelectZh as filteredSelectText } from '../locales/sqliteFilteredSelect.zh-CN';
@@ -173,8 +174,8 @@ type FillInputTicket = { id: string; editor: SqliteTableEditor; valid: boolean; 
   ({ mode: 'fill'; source: SqliteFillSource } | { mode: 'records'; source: SqliteFillSource } |
     { mode: 'workspace'; plan: SqliteWorkspaceFill } | { mode: 'workspace-records'; plan: SqliteWorkspaceRecordEdit });
 interface FilteredSelectOwner { id: string; intent: SqliteFilteredSelectIntent; page: SqliteTablePage; query: SqliteTableQuery; editor: SqliteTableEditor | null; rows?: SqliteDraftRow[]; attached: boolean; }
-interface FilteredDeleteOwner {
-  id: string; page: SqliteTablePage; draft: { query: SqliteTableQuery; schemaKey: string; acquire(): WorkspaceBusyLease };
+interface FilteredWriteOwner {
+  id: string; page: SqliteTablePage; draft: { kind: 'delete' | 'update'; query: SqliteTableQuery; schemaKey: string; acquire(): WorkspaceBusyLease };
   dirty: boolean; current(): boolean;
 }
 
@@ -232,7 +233,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
   const [, updateDrafts] = useState(0);
   const [drafts] = useState(() => new SqliteEditWorkspace({ now: Date.now, changed: () => updateDrafts(value => value + 1), forgotten: page => controller.forget(page) }));
   /** 标签dirty包含全部保留页；后台页清理不能覆盖另一页或布局的未保存状态。 */
-  function syncDraftDirty(): void { const now = useWorkspace.getState(), current = latest.current.tab; if (now.settings.tabs.find(item => item.id === current.id) === current) { const dirty = drafts.dirty || drafts.busy || layoutDirtyRef.current || !!importRef.current?.dirty || !!filteredDeleteRef.current?.dirty; if (!!now.dirtyTabs[current.id] !== dirty) now.setDirty(current.id, dirty); } }
+  function syncDraftDirty(): void { const now = useWorkspace.getState(), current = latest.current.tab; if (now.settings.tabs.find(item => item.id === current.id) === current) { const dirty = drafts.dirty || drafts.busy || layoutDirtyRef.current || !!importRef.current?.dirty || !!filteredWriteRef.current?.dirty; if (!!now.dirtyTabs[current.id] !== dirty) now.setDirty(current.id, dirty); } }
   type TemplateDialog = { lease: RecordTemplateLease; editor: SqliteTableEditor; candidate?: RecordTemplateCandidate; columns: RecordTemplateColumn[] };
   const templateRef = useRef<TemplateDialog | undefined>(undefined), [templateDialog, setTemplateDialog] = useState<TemplateDialog>(), [templateNotice, setTemplateNotice] = useState('');
   useEffect(() => { const stop = useWorkspace.subscribe(() => { templateRef.current?.lease.current(); }); return () => { stop(); templateRef.current?.lease.invalidate(); }; }, []);
@@ -246,7 +247,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
   const [layout] = useState(() => new SqliteTableLayoutController({
     scope: () => { if (!layoutScopeRef.current) throw Error(layoutText.stale); return layoutScopeRef.current; },
     get: input => invoke('sqlite.tableLayout.get', input), save: input => invoke('sqlite.tableLayout.save', input), reset: input => invoke('sqlite.tableLayout.reset', input), acquire: () => acquireWorkspaceBusy(latest.current.tab.id),
-    changed: next => { layoutDirtyRef.current = next.dirty; setLayoutView(next); const now = useWorkspace.getState(), current = latest.current.tab; if (now.settings.tabs.find(item => item.id === current.id) === current) now.setDirty(current.id, next.dirty || drafts.protected || !!importRef.current?.dirty || !!filteredDeleteRef.current?.dirty); },
+    changed: next => { layoutDirtyRef.current = next.dirty; setLayoutView(next); const now = useWorkspace.getState(), current = latest.current.tab; if (now.settings.tabs.find(item => item.id === current.id) === current) now.setDirty(current.id, next.dirty || drafts.protected || !!importRef.current?.dirty || !!filteredWriteRef.current?.dirty); },
   }));
   const [selectedRow, setSelectedRow] = useState<string>(), [cellInput, setCellInput] = useState<EditInputTicket | null>(null), inputRef = useRef<EditInputTicket | null>(null);
   const [rowDetails] = useState(() => new QueryRowDetails());
@@ -271,7 +272,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
   const [checkedReadRows, setCheckedReadRows] = useState<{ id: string; selection: ResultGridSelection }>(), checkedReadRef = useRef<typeof checkedReadRows>(undefined);
   const [fillOpen, setFillOpen] = useState<FillInputTicket | null>(null), fillRef = useRef<FillInputTicket | null>(null);
   const [filteredSelectOpen, setFilteredSelectOpen] = useState<FilteredSelectOwner | null>(null), filteredSelectRef = useRef<FilteredSelectOwner | null>(null);
-  const [filteredDeleteOpen, setFilteredDeleteOpen] = useState<FilteredDeleteOwner | null>(null), filteredDeleteRef = useRef<FilteredDeleteOwner | null>(null);
+  const [filteredWriteOpen, setFilteredWriteOpen] = useState<FilteredWriteOwner | null>(null), filteredWriteRef = useRef<FilteredWriteOwner | null>(null);
   type DiagramOwner = { id: string; page: SqliteTablePage; valid: boolean; acquiring: boolean; lease?: WorkspaceBusyLease; current(): boolean; activity(delta: 1 | -1): void; };
   type ReferenceOwner = DiagramOwner & { column?: string; values: readonly (SqliteOriginalValue | undefined)[]; stage?(choice: SqliteReferenceChoice): boolean; incoming?: boolean; navigation?: boolean; open?(output: SqliteIncomingOutput): boolean };
   const [referenceOpen, setReferenceOpen] = useState<ReferenceOwner>(), referenceRef = useRef<ReferenceOwner | undefined>(undefined);
@@ -513,7 +514,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     dropEditor(); automaticReads.current.blocked = false; return true;
   }
   /** 操作读取同步目标和占用，旧按钮与隐藏标签不得开始新读取。 */
-  function available(): boolean { if (related && !related.current()) return false; const workspace = useWorkspace.getState(); return active && !filteredSelectRef.current && !filteredDeleteRef.current && !fillRef.current && !invalidTarget && workspace.settings.tabs.find(item => item.id === tab.id) === tab && workspace.settings.activeTabId === tab.id && workspace.connections.find(item => item.id === tab.connectionId) === profile && (workspace.connectionVersions[tab.connectionId] ?? 0) === version && (!workspace.activeJobs[tab.id] || view.busy) && !document.querySelector('[role="dialog"], [role="alertdialog"]'); }
+  function available(): boolean { if (related && !related.current()) return false; const workspace = useWorkspace.getState(); return active && !filteredSelectRef.current && !filteredWriteRef.current && !fillRef.current && !invalidTarget && workspace.settings.tabs.find(item => item.id === tab.id) === tab && workspace.settings.activeTabId === tab.id && workspace.connections.find(item => item.id === tab.connectionId) === profile && (workspace.connectionVersions[tab.connectionId] ?? 0) === version && (!workspace.activeJobs[tab.id] || view.busy) && !document.querySelector('[role="dialog"], [role="alertdialog"]'); }
   /** 原页租约与连接身份决定动作是否过期，普通重绘不撤销同一页的菜单。 */
   function rowDetailsCurrent(binding: QueryRowDetailsBinding | undefined): binding is QueryRowDetailsBinding {
     return !!detailPage && controller.pageCurrent(detailPage) && available() && rowDetails.current(binding);
@@ -744,33 +745,34 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
       editRender.current === editRenderTicket && latest.current.refreshVersion === refreshVersion && available() &&
       !!browserViewRef.current.error && !editorRef.current);
   }
-  /** 使用表页已应用的筛选独立读取拟删除原行；未应用输入和本页勾选不参与。 */
-  function filteredDeleteReady(): boolean {
+  /** 批量写入的范围只来自表页已应用的筛选，按实际原行生成一次性计划。 */
+  function filteredWriteReady(kind: FilteredWriteOwner['draft']['kind']): boolean {
     return active && !related && page?.target.kind === 'table' && !!editView?.valid && !view.busy && !externalBusy &&
-      !drafts.protected && !drafts.busy && !automaticReads.current.blocked && !filteredDeleteRef.current &&
+      !drafts.protected && !drafts.busy && !automaticReads.current.blocked && !filteredWriteRef.current &&
+      (kind === 'delete' || page.edit?.kind === 'editable' && page.edit.columns.some(column => sqliteFilteredUpdateField(page, column))) &&
       applied.current.filters.some(rule => rule.enabled !== false);
   }
-  function openFilteredDelete(): void {
-    if (!page || !renderedEditor || !filteredDeleteReady() || !browseNavigationCurrent()) return;
+  function openFilteredWrite(kind: FilteredWriteOwner['draft']['kind']): void {
+    if (!page || !renderedEditor || !filteredWriteReady(kind) || !browseNavigationCurrent()) return;
     const source = page, query = applied.current, rows = renderedEditor.view.rows;
     let invalid = false;
-    const owner: FilteredDeleteOwner = {
-      id: uid(), page: source, draft: { query: structuredClone(query), schemaKey: source.schemaKey, acquire: () => acquireWorkspaceBusy(tab.id) }, dirty: false,
+    const owner: FilteredWriteOwner = {
+      id: uid(), page: source, draft: { kind, query: structuredClone(query), schemaKey: source.schemaKey, acquire: () => acquireWorkspaceBusy(tab.id) }, dirty: false,
       current: () => {
-        if (filteredDeleteRef.current !== owner || !controller.pageCurrent(source) || applied.current !== query ||
+        if (filteredWriteRef.current !== owner || !controller.pageCurrent(source) || applied.current !== query ||
             latest.current.refreshVersion !== refreshVersion || editorRef.current !== renderedEditor || editorRef.current?.view.rows !== rows ||
             drafts.protected || drafts.busy) invalid = true;
         return !invalid;
       },
     };
-    filteredDeleteRef.current = owner; setFilteredDeleteOpen(owner); setValidation('');
+    filteredWriteRef.current = owner; setFilteredWriteOpen(owner); setValidation('');
   }
-  function closeFilteredDelete(owner: FilteredDeleteOwner, committed: boolean, unknown = false): void {
-    if (filteredDeleteRef.current !== owner) return;
-    filteredDeleteRef.current = null; setFilteredDeleteOpen(null); syncDraftDirty();
+  function closeFilteredWrite(owner: FilteredWriteOwner, committed: boolean, unknown = false): void {
+    if (filteredWriteRef.current !== owner) return;
+    filteredWriteRef.current = null; setFilteredWriteOpen(null); syncDraftDirty();
     if (!committed && !unknown) return;
     checkedExport.clear(); dropEditor();
-    if (unknown) { automaticReads.current.blocked = true; setValidation(filteredDeleteText.unknown); }
+    if (unknown) { automaticReads.current.blocked = true; setValidation(owner.draft.kind === 'update' ? filteredUpdateText.unknown : filteredDeleteText.unknown); }
     else if (latest.current.active) void controller.load(applied.current, 0);
   }
   /** 暂停不带入未应用的筛选、排序及页长；成功回包才切换已应用配置和恢复来源。 */
@@ -2083,8 +2085,10 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
         { key: 'read-history', content: <button type="button" disabled={!active || view.busy || externalBusy} {...readHistory.toggleProps}>{tableReadHistoryZh.title}</button> },
         { key: 'stop', content: (<button aria-label={text.stop} disabled={!view.busy} onClick={() => void controller.stop()}>{text.stop}</button>) },
         { key: 'conditions', content: (<button aria-expanded={conditions && !presetNeedsOpen} disabled={presetNeedsOpen} onClick={() => setConditions(value => !value)}>{text.conditions}</button>) },
-        ...(!related && page?.target.kind === 'table' && renderedEditor ? [{ key: 'filtered-delete', content: <button type="button" aria-label={filteredDeleteText.entry}
-          disabled={!filteredDeleteReady()} onClick={openFilteredDelete}>{filteredDeleteText.entry}</button> }] : []),
+        ...(!related && page?.target.kind === 'table' && renderedEditor ? [{ key: 'filtered-update', content: <button type="button" aria-label={filteredUpdateText.entry}
+          disabled={!filteredWriteReady('update')} onClick={() => openFilteredWrite('update')}>{filteredUpdateText.entry}</button> },
+        { key: 'filtered-delete', content: <button type="button" aria-label={filteredDeleteText.entry}
+          disabled={!filteredWriteReady('delete')} onClick={() => openFilteredWrite('delete')}>{filteredDeleteText.entry}</button> }] : []),
         ...(page?.target.kind === 'table' ? [{ key: 'import', content: (<button aria-label={importText.entry} title={editView?.dirty || editView?.busy || editView?.unknown || externalBusy ? importText.busyDraft : undefined} disabled={!active || invalidTarget || view.busy || externalBusy || !!fullExport || !!exportData || !!tableImport || drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen} onClick={openImport}>{importText.entry}</button>) }] : []),
         ...(onCopyTable && !related && page?.target.kind === 'table' ? [{ key: 'copy-table', content: (
           <button aria-label={copyText.copyTitle} disabled={!active || invalidTarget || view.busy || externalBusy || drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData}
@@ -2204,10 +2208,10 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
       current={() => pasteCurrent(pasteOpen)} onStage={plan => stagePaste(pasteOpen, plan)} onClose={() => closePaste(pasteOpen)}/>
       : <SqlitePasteInsertDialog key={pasteOpen.id} page={pasteOpen.page} initial={pasteOpen.source} current={() => pasteCurrent(pasteOpen)} onStage={plan => stagePaste(pasteOpen, plan)} onClose={() => closePaste(pasteOpen)}/>)}
     {filteredSelectOpen && <SqliteFilteredSelectDialog intent={filteredSelectOpen.intent} ownerId={filteredSelectOpen.id} onOpen={plan => openFilteredSelectQuery(filteredSelectOpen, plan)} onClose={() => closeFilteredSelect(filteredSelectOpen)}/>}
-    {filteredDeleteOpen && <SqliteSearchRecordEditDialog key={filteredDeleteOpen.id} connectionId={filteredDeleteOpen.page.target.connectionId}
-      table={filteredDeleteOpen.page.target.table} filteredDelete={filteredDeleteOpen.draft} isCurrent={filteredDeleteOpen.current}
-      onDirty={dirty => { if (filteredDeleteRef.current === filteredDeleteOpen) { filteredDeleteOpen.dirty = dirty; syncDraftDirty(); } }}
-      onDone={(committed, unknown) => closeFilteredDelete(filteredDeleteOpen, committed, unknown)}/>}
+    {filteredWriteOpen && <SqliteSearchRecordEditDialog key={filteredWriteOpen.id} connectionId={filteredWriteOpen.page.target.connectionId}
+      table={filteredWriteOpen.page.target.table} filteredWrite={filteredWriteOpen.draft} isCurrent={filteredWriteOpen.current}
+      onDirty={dirty => { if (filteredWriteRef.current === filteredWriteOpen) { filteredWriteOpen.dirty = dirty; syncDraftDirty(); } }}
+      onDone={(committed, unknown) => closeFilteredWrite(filteredWriteOpen, committed, unknown)}/>}
     {templateDialog && <RecordTemplatesDialog key={templateDialog.lease.id} lease={templateDialog.lease} target={{ connectionId: tab.connectionId, database: 'main', table: tab.table ?? '' }} dialect="sqlite" columns={templateDialog.columns} candidate={templateDialog.candidate} onStage={(content, count) => stageRecordTemplate(templateDialog, content, count)} onClose={() => closeRecordTemplates(templateDialog)}/>}
     {(fillOpen?.mode === 'records' || fillOpen?.mode === 'workspace-records') && <SqliteRecordBatchDialog key={fillOpen.id}
       ticket={fillOpen} ownerId={fillOpen.id} source={fillOpen.mode === 'records' ? fillOpen.source : fillOpen.plan.sources}

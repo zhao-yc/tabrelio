@@ -8,10 +8,14 @@ import { dataSearchRecordsZh as text } from '../locales/dataSearchRecords.zh-CN'
 import { SqliteTablePreviewDialog, SqliteTableValueDialog } from './SqliteTableEditDialog';
 import { sqliteQueryRecordIndices, type SqliteQueryRecordInput } from '../../shared/sqliteTableBrowse';
 import type { SqliteTableQuery } from '../sqliteTableBrowser';
-import { sqliteFilteredDeleteZh as filteredText } from '../locales/sqliteFilteredDelete.zh-CN';
+import type { SqliteEditBatch } from '../sqliteEditWorkspace';
+import { sqliteFilteredUpdateField, type SqliteFillField } from '../sqliteTableFill';
+import { SqliteTableFillDialog } from './SqliteTableFillDialog';
+import { sqliteFilteredDeleteZh as filteredDeleteText } from '../locales/sqliteFilteredDelete.zh-CN';
+import { sqliteFilteredUpdateZh as filteredUpdateText } from '../locales/sqliteFilteredUpdate.zh-CN';
 import { stageSqliteQueryRangeFill, type SqliteQueryRangeFill } from '../sqliteQueryRangeFill';
 import { stageSqliteQueryReplace, type SqliteQueryReplacePlan } from '../sqliteQueryReplace';
-import { sqliteTableEditLimits, type SqliteOriginalValue } from '../../shared/sqliteTableEdit';
+import { sqliteEditValueSchema, sqliteTableEditLimits, sqliteTableEditPreviewSchema, type SqliteOriginalValue, type SqliteTableChange } from '../../shared/sqliteTableEdit';
 import { SqliteQueryInlineCellEditor, type SqliteQueryInlineCell } from './SqliteQueryInlineCellEditor';
 import { SqlitePasteRangeDialog } from './SqlitePasteRangeDialog';
 import { sqliteRangePastePlanValues, type SqlitePasteAnchor } from '../sqliteTableRangePaste';
@@ -35,15 +39,17 @@ export interface SqliteQueryRangePaste {
   source: SqliteClipboardSource;
 }
 
-type Props = BaseProps & ({ recordRef: string; queryRecord?: never; filteredDelete?: never; isCurrent?: never } |
-  { recordRef?: never; queryRecord?: never; filteredDelete: { query: SqliteTableQuery; schemaKey: string; acquire(): { owns(): boolean; release(): boolean } }; isCurrent(): boolean } |
-  { recordRef?: never; queryRecord: SqliteQueryRecordInput; filteredDelete?: never; isCurrent(): boolean; cell?: SqliteQueryInlineCell; rangeFill?: SqliteQueryRangeFill;
+type Props = BaseProps & ({ recordRef: string; queryRecord?: never; filteredWrite?: never; isCurrent?: never } |
+  { recordRef?: never; queryRecord?: never; filteredWrite: { kind: 'delete' | 'update'; query: SqliteTableQuery; schemaKey: string; acquire(): { owns(): boolean; release(): boolean } }; isCurrent(): boolean } |
+  { recordRef?: never; queryRecord: SqliteQueryRecordInput; filteredWrite?: never; isCurrent(): boolean; cell?: SqliteQueryInlineCell; rangeFill?: SqliteQueryRangeFill;
     rangePaste?: SqliteQueryRangePaste; rangeReplace?: SqliteQueryReplacePlan;
     deletePositions?: readonly number[]; duplicatePositions?: readonly number[]; visible?: boolean });
 
 /** 只编辑已核验的原行，沿用表页签发的编辑快照和原有预览提交链。 */
 export function SqliteSearchRecordEditDialog(props: Props) {
-  const { connectionId, table, recordRef, queryRecord, filteredDelete, focusColumn } = props;
+  const { connectionId, table, recordRef, queryRecord, filteredWrite, focusColumn } = props;
+  const filteredUpdate = filteredWrite?.kind === 'update';
+  const filteredText = filteredUpdate ? filteredUpdateText : filteredDeleteText;
   const operation = queryRecord && 'operation' in queryRecord ? queryRecord.operation : undefined;
   const inserting = operation === 'insert', duplicating = operation === 'duplicate';
   const cell = props.queryRecord ? props.cell : undefined;
@@ -54,7 +60,7 @@ export function SqliteSearchRecordEditDialog(props: Props) {
   const duplicatePositions = props.queryRecord ? props.duplicatePositions : undefined;
   const [pasteAnchor, setPasteAnchor] = useState<SqlitePasteAnchor>();
   const typedConsumed = useRef(false);
-  const labels = filteredDelete ? { title: filteredText.title, hint: filteredText.hint, discard: queryText.rangeDiscard, back: filteredText.cancel, stale: filteredText.stale }
+  const labels = filteredWrite ? { title: filteredText.title, hint: filteredText.hint, discard: queryText.rangeDiscard, back: filteredText.cancel, stale: filteredText.stale }
     : inserting ? { title: queryText.insertOpen, hint: queryText.insertHint, discard: queryText.rangeDiscard, back: queryText.editBack, stale: queryText.editStale }
     : duplicating ? { title: queryText.duplicateTitle, hint: queryText.duplicateHint, discard: queryText.duplicateDiscard, back: queryText.editBack, stale: queryText.editStale }
     : deletePositions ? { title: queryText.deleteTitle, hint: queryText.deleteHint, discard: queryText.rangeDiscard, back: queryText.editBack, stale: queryText.editStale }
@@ -64,11 +70,14 @@ export function SqliteSearchRecordEditDialog(props: Props) {
     : { title: text.edit, hint: text.editHint, discard: text.editDiscard, back: text.editBack, stale: text.editStale };
   const callbacks = useRef(props); callbacks.current = props;
   const editor = useRef<SqliteTableEditor | undefined>(undefined);
+  const filteredBatch = useRef<SqliteEditBatch | undefined>(undefined);
+  const retainedFields = useRef<readonly SqliteFillField[] | undefined>(undefined);
   const [view, setView] = useState<SqliteEditView>(), [error, setError] = useState('');
   const [insertDraft, setInsertDraft] = useState<SqliteDraftRow>();
   const [copies, setCopies] = useState<{ rows: SqliteDraftRow[]; index: number; edited: boolean }>();
   const [loading, setLoading] = useState(true), [closing, setClosing] = useState(false);
   const [preview, setPreview] = useState(false);
+  const [applyAttempted, setApplyAttempted] = useState(false);
   const saved = useRef(false), closingRef = useRef(false), closeWork = useRef<Promise<void> | undefined>(undefined);
   const load = useRef<{ id: string; sent: boolean; pending: boolean; done: Promise<void> } | undefined>(undefined);
   const ticket = useRef({}).current;
@@ -93,10 +102,10 @@ export function SqliteSearchRecordEditDialog(props: Props) {
         if (!live || closingRef.current) return;
         if (!current()) throw Error(labels.stale);
         const expectedCount = queryRecord ? sqliteQueryRecordIndices(queryRecord).length : 1;
-        const limit = filteredDelete ? sqliteTableEditLimits.changes : Math.max(1, expectedCount);
-        const query = filteredDelete?.query ?? { mode: 'and' as const, filters: [], sort: [] };
-        if (filteredDelete && !query.filters.some(rule => rule.enabled !== false)) throw Error(labels.stale);
-        const lease = filteredDelete?.acquire();
+        const limit = filteredWrite ? sqliteTableEditLimits.changes : Math.max(1, expectedCount);
+        const query = filteredWrite?.query ?? { mode: 'and' as const, filters: [], sort: [] };
+        if (filteredWrite && !query.filters.some(rule => rule.enabled !== false)) throw Error(labels.stale);
+        const lease = filteredWrite?.acquire();
         const page = await (async () => {
           try {
             if (!current() || lease?.owns() === false) throw Error(labels.stale);
@@ -116,15 +125,15 @@ export function SqliteSearchRecordEditDialog(props: Props) {
               page.target.table !== table || page.target.kind !== 'table' || page.edit.rows.length !== count ||
               (inserting ? !!page.edit.locator : !page.edit.locator))
             throw Error(labels.stale);
-          if (filteredDelete) {
-            if (page.schemaKey !== filteredDelete.schemaKey || page.offset !== 0 || page.limit !== limit) throw Error(labels.stale);
+          if (filteredWrite) {
+            if (page.schemaKey !== filteredWrite.schemaKey || page.offset !== 0 || page.limit !== limit) throw Error(labels.stale);
             if (page.hasMore || count > limit) throw Error(filteredText.limit);
             if (!count) throw Error(filteredText.empty);
           } else if (count !== expectedCount || page.hasMore) throw Error(labels.stale);
           const instance: SqliteTableEditor = new SqliteTableEditor(page, {
             current, active: () => editor.current === instance, available: () => !busy,
             acquire: () => {
-              if (filteredDelete) return filteredDelete.acquire();
+              if (filteredWrite) return filteredWrite.acquire();
               if (busy) throw Error(text.editBusy);
               const owner = {}; busy = owner;
               return { owns: () => busy === owner, release: () => {
@@ -133,7 +142,8 @@ export function SqliteSearchRecordEditDialog(props: Props) {
               } };
             },
             id: uid, now: Date.now, changed: next => { if (live) setView(next); },
-            dirty: value => { if (live) callbacks.current.onDirty(value); },
+            dirty: value => { if (live) callbacks.current.onDirty(value || !!retainedFields.current); },
+            batch: () => filteredBatch.current,
             preview: input => invoke('sqlite.tableEdit.preview', input), apply: input => invoke('sqlite.tableEdit.apply', input),
             release: input => invoke('sqlite.tableEdit.release', input), cancel: taskId => invoke('query.cancel', { taskId }),
             committed: () => {
@@ -143,8 +153,11 @@ export function SqliteSearchRecordEditDialog(props: Props) {
             },
           });
           editor.current = instance;
-          if (rangeFill || deletePositions || filteredDelete || rangeReplace) {
-            if (deletePositions || filteredDelete) {
+          if (filteredUpdate) {
+            accepted = true;
+            setView(instance.view);
+          } else if (rangeFill || deletePositions || filteredWrite || rangeReplace) {
+            if (deletePositions || filteredWrite) {
               // 先暂存已核验的整批原行。预览和明确确认沿用编辑器的事务入口。
               if (deletePositions && deletePositions.length !== count || instance.removeRows(instance.view.rows.map(row => row.id)) !== count)
                 throw Error(labels.stale);
@@ -185,15 +198,16 @@ export function SqliteSearchRecordEditDialog(props: Props) {
       if (load.current === read) {
         if (read.sent && read.pending && !closingRef.current) void invoke('query.cancel', { taskId: read.id }).catch(report);
         editor.current?.dispose(); editor.current = undefined;
+        filteredBatch.current = undefined; retainedFields.current = undefined;
         callbacks.current.onDirty(false);
       }
     };
-  }, [connectionId, table, recordRef, queryRecord, filteredDelete, rangeFill, rangePaste, rangeReplace, deletePositions, duplicatePositions, inserting, duplicating]);
+  }, [connectionId, table, recordRef, queryRecord, filteredWrite, filteredUpdate, rangeFill, rangePaste, rangeReplace, deletePositions, duplicatePositions, inserting, duplicating]);
 
   function close() {
     if (closeWork.current || editor.current?.busy) return;
     const instance = editor.current;
-    if (instance && (instance.view.unknown || copies?.edited || !deletePositions && !filteredDelete && instance.changes.length) && !window.confirm(labels.discard)) return;
+    if (instance && (instance.view.unknown || copies?.edited || !deletePositions && !filteredWrite && instance.changes.length) && !window.confirm(labels.discard)) return;
     const read = load.current;
     closingRef.current = true; setClosing(true);
     const work = (async () => {
@@ -223,9 +237,35 @@ export function SqliteSearchRecordEditDialog(props: Props) {
     return true;
   }
 
+  /** 筛选更新按确认的完整原行集合赋值，同值行也由原事务复核并执行。 */
+  function stageFilteredUpdate(fields: readonly SqliteFillField[]): boolean {
+    if (!filteredUpdate || !instance || !instance.canEdit()) return false;
+    const { page: source, rows } = instance.view;
+    const edit = source.edit;
+    if (edit?.kind !== 'editable' || rows.length !== edit.rows.length || rows.some((row, index) => row.index !== index || row.deleted)) return false;
+    const values = fields.map(({ column, value }) => {
+      const field = edit.columns[column];
+      if (!field || !sqliteFilteredUpdateField(source, field)) throw Error(labels.stale);
+      return { column: field.name, value: sqliteEditValueSchema.parse(value) };
+    });
+    const changes = rows.map<SqliteTableChange>((_, row) => ({ kind: 'update', row, values }));
+    const input = sqliteTableEditPreviewSchema.parse({ snapshotId: edit.snapshotId, taskId: 'sqlite-filtered-update', changes });
+    const batch: SqliteEditBatch = {
+      input: { snapshotId: input.snapshotId, changes: input.changes },
+      current: () => filteredBatch.current === batch && editor.current === instance && instance.view.rows === rows && callbacks.current.isCurrent?.() === true,
+    };
+    retainedFields.current = fields;
+    filteredBatch.current = batch;
+    setApplyAttempted(false);
+    setPreview(true);
+    void instance.preview();
+    return true;
+  }
+
   if (view && instance && preview) return <SqliteTablePreviewDialog key={view.preview?.previewId ?? 'pending'} ticket={ticket} view={view}
-    review={filteredDelete ? { title: labels.title, hint: labels.hint, details: filteredText.details,
-      confirmation: filteredText.count, submit: filteredText.apply, close: labels.back, danger: true, confirmDeleteCount: true }
+    review={filteredWrite ? { title: labels.title, hint: labels.hint, details: filteredText.details,
+      confirmation: filteredText.count, submit: filteredText.apply, close: filteredUpdate && !applyAttempted ? filteredUpdateText.editFields : labels.back,
+      danger: filteredUpdate ? undefined : true, confirmCount: filteredWrite.kind }
       : deletePositions ? { title: labels.title, hint: labels.hint, details: queryText.deleteRows(deletePositions),
       confirmation: queryText.deleteConfirm, submit: queryText.deleteApply, danger: true }
       : duplicatePositions ? { title: labels.title, hint: labels.hint, details: queryText.duplicateRows(duplicatePositions),
@@ -233,14 +273,26 @@ export function SqliteSearchRecordEditDialog(props: Props) {
       : rangeReplace ? { title: labels.title, hint: labels.hint, details: queryText.replaceRows(rangeReplace.positions),
         confirmation: queryText.replaceConfirm, submit: queryText.replaceApply } : undefined}
     current={() => editor.current === instance && !closingRef.current}
-    onApply={() => void instance.apply()} onStop={() => instance.stop()}
+    onApply={() => { if (filteredUpdate) setApplyAttempted(true); void instance.apply(); }} onStop={() => instance.stop()}
     onClose={() => {
-      if (rangeFill || rangePaste || rangeReplace || deletePositions || filteredDelete || !instance.view.valid || instance.view.unknown) { close(); return; }
+      if (filteredUpdate && !applyAttempted && instance.canEdit()) {
+        filteredBatch.current = undefined;
+        instance.closePreview();
+        setPreview(false);
+        return;
+      }
+      if (rangeFill || rangePaste || rangeReplace || deletePositions || filteredWrite || !instance.view.valid || instance.view.unknown) { close(); return; }
       instance.closePreview();
       // 副本作为一次追加暂存。退回表单时撤销这一步，表单继续保留各条副本输入。
       if (copies) instance.undo();
       instance.inputOpen(true); saved.current = false; setPreview(false);
     }}/>;
+  if (view && instance && filteredUpdate) return <SqliteTableFillDialog ticket={ticket} ownerId="sqlite-filtered-update"
+    page={view.page} count={view.rows.length} allNew={false}
+    review={{ title: filteredUpdateText.fieldsTitle, count: filteredUpdateText.fieldsCount(view.rows.length), hint: filteredUpdateText.fieldsHint,
+      submit: filteredUpdateText.preview, initial: retainedFields.current }}
+    current={() => editor.current === instance && !closingRef.current && instance.canEdit()}
+    onSave={stageFilteredUpdate} onClose={() => { if (!filteredBatch.current) close(); }}/>;
   if (view && instance && copies && duplicatePositions) {
     const { rows, index } = copies, row = rows[index];
     const current = () => editor.current === instance && !closingRef.current && instance.canEdit();

@@ -66,6 +66,10 @@ export function stageSqliteNullFill(editor: SqliteTableEditor, selected: readonl
 }
 
 export interface SqliteFillField { column: number; value: SqliteOriginalValue | undefined; }
+/** 批量更新保持主键和实际定位键，统一赋值可作用于其余普通字段。 */
+export function sqliteFilteredUpdateField(page: SqliteTablePage, column: SqliteEditColumn): boolean {
+  return page.edit?.kind === 'editable' && !!page.edit.locator && !column.generated && !column.primary && !page.edit.locator.columns.includes(column.name);
+}
 export interface SqliteFillSource {
   readonly page: SqliteTablePage; readonly rows: readonly SqliteDraftRow[]; readonly selected: readonly SqliteDraftRow[];
   readonly columns: readonly number[]; readonly allNew: boolean;
