@@ -19,6 +19,7 @@ vi.mock('../../src/engine/structureDefinition', async original => ({
     }
     if (sql === 'SHOW WARNINGS LIMIT 20') return { rows: [{ Code: 999, Message: '合成服务器警告' }] };
     if (sql === 'SELECT @@SESSION.sql_mode AS mode') return { rows: [{ mode: 'NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES' }] };
+    if (sql.startsWith('SELECT WORD AS word FROM information_schema.KEYWORDS')) return { rows: [{ word: 'NULL' }, { word: 'SELECT' }] };
     if (sql.startsWith('SET SESSION ') || sql === 'LOCK TABLES `fixture`.`subject` WRITE') return { rows: {} };
     throw Error('意外结构SQL');
   }),
@@ -62,12 +63,12 @@ describe('CHECK任务真实缓存和一次性提交生命周期（无数据库�
     await expect(f.tasks.apply(f.input(preview), 1)).rejects.toThrow(text.stale); expect(port.ddl).toHaveLength(1);
   });
 
-  it('已验证的复制路径在写锁内复核、提交和读回，原表编号改变仍完整核验', async () => {
+  it('在写锁内复核复制后的表编号和服务器为字段补写的引号', async () => {
     const f = harness(), before = { ...read(false), canVerifyLockedRebuild: true };
     port.queue.push(before, before);
     const original = await f.tasks.get({ ...target, taskId: 'get' }, 1);
     const preview = await f.tasks.preview({ snapshotId: original.snapshotId, taskId: 'preview',
-      change: { op: 'add', name: 'positive', expression: '`id` > 0', enforced: true } }, 1);
+      change: { op: 'add', name: 'positive', expression: 'Id > 0', enforced: true } }, 1);
     expect(port.commands).toEqual([]);
     expect(preview.warnings.join('\n')).toContain('LOCK TABLES');
     port.queue.push(before, { ...read(), tableId: '202', canVerifyLockedRebuild: true });
@@ -77,6 +78,7 @@ describe('CHECK任务真实缓存和一次性提交生命周期（无数据库�
     const locks = ['SET SESSION lock_wait_timeout = 10', 'LOCK TABLES `fixture`.`subject` WRITE'];
     expect(reads).toEqual([locks, [...locks, "SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO'",
       'SELECT @@SESSION.sql_mode AS mode', preview.sql, "SET SESSION sql_mode = ''"]]);
+    expect(port.commands.at(-1)).toContain('information_schema.KEYWORDS');
     expect(port.ddl).toEqual([preview.sql]);
   });
 

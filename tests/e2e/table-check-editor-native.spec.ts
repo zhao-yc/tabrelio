@@ -94,7 +94,7 @@ for (const dialect of ['mysql', 'mariadb'] as const) {
       await dialog.getByRole('button', { name: text.read, exact: true }).click();
       await dialog.getByRole('button', { name: text.add, exact: true }).click();
       await dialog.getByLabel(text.name, { exact: true }).fill('Ck_Amount');
-      await dialog.getByLabel(text.expression, { exact: true }).fill('`amount` >= 0');
+      await dialog.getByLabel(text.expression, { exact: true }).fill('AmOuNt >= 0');
       await dialog.getByRole('button', { name: text.preview, exact: true }).click();
       await expect(dialog.getByRole('heading', { name: text.fixedSql, exact: true })).toBeVisible();
       expect(await ddl()).toBe(original);
@@ -122,7 +122,7 @@ for (const dialect of ['mysql', 'mariadb'] as const) {
       expect(await rows()).toEqual(baseline);
 
       const current = await read();
-      await applyVerified(await plan(current, { op: 'replace', checkRef: check(current, 'Ck_Amount').checkRef, name: 'Ck_Amount_V2', expression: '`amount` >= 2', enforced: true }));
+      await applyVerified(await plan(current, { op: 'replace', checkRef: check(current, 'Ck_Amount').checkRef, name: 'Ck_Amount_V2', expression: 'amount >= 2', enforced: true }));
       await expect(sql.query(`INSERT INTO ${subject} VALUES (3,1,1)`)).rejects.toThrow(violation);
       const enforcement = async (enforced: boolean) => {
         const snapshot = await read();

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import { StructurePatchCache, structureCacheLimits, type StructureCacheScope } from './structurePatchCache';
 import { structureTaskQuery, type StructureTaskContext, type StructureTaskHost } from './structureDefinition';
-import { readTableChecks, assertTableChecksUnchanged, verifyTableCheckBase, tableCheckHash, type TableCheckRead } from './tableCheckRead';
+import { readTableChecks, readTableCheckKeywords, assertTableChecksUnchanged, verifyTableCheckBase, tableCheckHash, type TableCheckRead } from './tableCheckRead';
 import { planTableCheckChange, verifyTableCheckPlan, type TableCheckPlan } from './tableCheckPlan';
 import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql';
 import { qualified, stringLiteral } from './sql';
@@ -110,7 +110,15 @@ export class TableCheckTasks {
         try {
           if (preview.lockedRebuild) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(current.normalizedMode));
           const after = await readTableChecks(context, snapshot.target, checkReadOptions); answer.after = { ddlHash: tableCheckHash(after.source), checks: [...after.checks.values()].map(item => view(item.view)) };
-          answer.definitionVerified = progress.definitionVerified = warningKnown && result.warningStatus === 0 && verifyTableCheckBase(snapshot, after, preview.lockedRebuild) && verifyTableCheckPlan(preview.plan, snapshot, { ...after, target: snapshot.target });
+          if (warningKnown && result.warningStatus === 0 && verifyTableCheckBase(snapshot, after, preview.lockedRebuild)) {
+            const actual = { ...after, target: snapshot.target }, { plan } = preview;
+            let verified = verifyTableCheckPlan(plan, snapshot, actual);
+            if (!verified && (plan.change.op === 'add' || plan.change.op === 'replace')) {
+              // 原文未能直接匹配时才读服务器关键字表，核对普通字段的引号补写。
+              verified = verifyTableCheckPlan(plan, snapshot, actual, await readTableCheckKeywords(context));
+            }
+            answer.definitionVerified = progress.definitionVerified = verified;
+          }
           if (!answer.definitionVerified) answer.verificationError = text.verify;
         } catch { answer.verificationError = text.verify; }
         context.report(); return answer;

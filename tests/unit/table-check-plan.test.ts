@@ -100,6 +100,35 @@ describe('DDL后核验只排除目标CHECK，其他约束和原字段仍核原�
     expect(verifyTableCheckPlan(plan, before, after)).toBe(true);
   });
 
+  it('只认服务器给真实普通字段补写的引号', () => {
+    const before = snapshot(), plan = planTableCheckChange(before, add('A >= 1'));
+    const keywords = new Set(['NULL', 'CURRENT_DATE', 'AS', 'COLLATE', 'USING']);
+    const after = (expression: string) => snapshot(base.replace(') ENGINE', ',CONSTRAINT `新``约束` CHECK (' + expression + ')) ENGINE'));
+    const quoted = after('(`a` >= 1)');
+    expect(verifyTableCheckPlan(plan, before, quoted)).toBe(false);
+    expect(verifyTableCheckPlan(plan, before, quoted, keywords)).toBe(true);
+    expect(verifyTableCheckPlan(plan, before, after('`A` >= 1'), keywords)).toBe(true);
+    for (const expression of ['`a` > 1', '`a` >= 2', '`b` >= 1', '`a` >= \'1\'']) {
+      expect(verifyTableCheckPlan(plan, before, after(expression), keywords)).toBe(false);
+    }
+    expect(verifyTableCheckPlan(plan, before, snapshot(quoted.definition.source.replace('length(b)', 'length(`b`)')), keywords)).toBe(false);
+  });
+
+  it.each([
+    ['a >= NULL', 'a >= `NULL`'],
+    ['a >= CURRENT_DATE', 'a >= `CURRENT_DATE`'],
+    ['a(1) > 0', '`a`(1) > 0'],
+    ['CAST(a AS b) > 0', 'CAST(a AS `b`) > 0'],
+    ['a COLLATE b = \'1\'', 'a COLLATE `b` = \'1\''],
+    ['p.a > 0', 'p.`a` > 0'],
+    ['a\'1\' = b', '`a`\'1\' = b'],
+  ])('关键字和其他语法位置保留原义：%s', (requested, observed) => {
+    const source = 'CREATE TABLE t (a int,b int,`NULL` int,`CURRENT_DATE` int) ENGINE=InnoDB';
+    const before = snapshot(source), plan = planTableCheckChange(before, add(requested));
+    const after = snapshot(source.replace(') ENGINE', ',CONSTRAINT `新``约束` CHECK (' + observed + ')) ENGINE'));
+    expect(verifyTableCheckPlan(plan, before, after, new Set(['NULL', 'CURRENT_DATE', 'AS', 'COLLATE', 'USING']))).toBe(false);
+  });
+
   it('删除、替换和开关各自要求最终完整约束集合，不接受缺其它约束或相似名字', () => {
     const before = snapshot(), drop = planTableCheckChange(before, { op: 'drop', checkRef: entry(before).view.checkRef });
     const dropped = snapshot(base.replace('CONSTRAINT ck_a CHECK (a>=0),', '')); expect(verifyTableCheckPlan(drop, before, dropped)).toBe(true);

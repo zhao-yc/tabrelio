@@ -43,6 +43,18 @@ function reader(context: StructureTaskContext) {
   };
 }
 
+/** 读取服务器完整的关键字表。条数超限或目录为空时，不能据此确认裸词是字段引用。 */
+export async function readTableCheckKeywords(context: StructureTaskContext): Promise<ReadonlySet<string>> {
+  const rows = await reader(context)('SELECT WORD AS word FROM information_schema.KEYWORDS LIMIT 4097', ['word'], 4096);
+  const keywords = new Set<string>();
+  for (const { word } of rows) {
+    if (typeof word !== 'string' || !word || word.length > 128) throw Error(text.incomplete);
+    keywords.add(word.toUpperCase());
+  }
+  if (!keywords.size) throw Error(text.incomplete);
+  return keywords;
+}
+
 /** 读取约束归属、启用状态和独立表达式目录，供编辑与传输共同核对。 */
 export async function readTableCheckCatalog(context: StructureTaskContext, target: TableCheckTarget,
   dialect: 'mysql' | 'mariadb', read = reader(context)) {

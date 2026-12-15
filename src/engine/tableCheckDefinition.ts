@@ -10,7 +10,8 @@ export interface ParsedTableCheck {
 export interface TableCheckDefinitionRead {
   source: string; checks: ParsedTableCheck[]; coverage: 'complete' | 'unknown'; reasons: string[]; preserved: string;
 }
-export interface TableCheckExpression { sql: string; key: string; }
+type TableCheckToken = readonly [kind: TableDefinitionToken['kind'], value: string];
+export interface TableCheckExpression { sql: string; key: string; tokens: readonly TableCheckToken[]; }
 type Token = TableDefinitionToken;
 const word = (token: Token | undefined) => token?.kind === 'word' ? token.value.toUpperCase() : '';
 const symbol = (token: Token | undefined, value: string) => token?.kind === 'symbol' && token.value === value;
@@ -55,8 +56,9 @@ export function assertTableCheckExpression(expression: string, context: TableDef
     if (!all) break; start++; end--;
   }
   if (start === end) throw Error(text.expression);
-  const key = JSON.stringify(tokens.slice(start, end).map(token => [token.kind, token.kind === 'word' ? token.value.toUpperCase() : token.value]));
-  return { sql: expression, key };
+  const parts: TableCheckToken[] = tokens.slice(start, end).map(token => [token.kind, token.value]);
+  const key = JSON.stringify(parts.map(([kind, value]) => [kind, kind === 'word' ? value.toUpperCase() : value]));
+  return { sql: expression, key, tokens: parts };
 }
 
 /** 仅列出本批明确支持的版本族；不能把5.7“接受语法但忽略”当作可实施约束。 */

@@ -99,15 +99,39 @@ export function planTableCheckChange(snapshot: TableCheckPlanSnapshot, supplied:
   return { target, sql, change, ...(old ? { before: structuredClone(old.view) } : {}), ...(after ? { after } : {}), warnings: [], requiredAcknowledgements: tableCheckRequiredAcknowledgements(change), verification: { preserved: snapshot.checkDefinition.preserved, beforeSignature: signature(snapshot), expected, dialect: definition.context.dialect, serverVersion: snapshot.serverVersion, mode: JSON.stringify(definition.context.mode) } };
 }
 
+/** 只认服务器补写的普通列引用。限定名、函数、类型、排序规则和字面量引导符仍逐项比较。 */
+function matchesQuotedCheckColumns(expected: string, observed: string, definition: TableColumnDefinitionDocument, keywords: ReadonlySet<string>): boolean {
+  const requested = assertTableCheckExpression(expected, definition.context).tokens;
+  const actual = assertTableCheckExpression(observed, definition.context).tokens;
+  if (requested.length !== actual.length) return false;
+  const plainName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const columns = new Set(definition.columns.filter(column => plainName.test(column.name)).map(column => column.name.toUpperCase()));
+  return requested.every(([kind, value], index) => {
+    const [actualKind, actualValue] = actual[index];
+    if (kind === actualKind) return kind === 'word' ? value.toUpperCase() === actualValue.toUpperCase() : value === actualValue;
+    const name = value.toUpperCase();
+    if (kind !== 'word' || actualKind !== 'identifier' || !plainName.test(value) || !plainName.test(actualValue) ||
+        !columns.has(name) || name !== actualValue.toUpperCase() || keywords.has(name)) return false;
+    const previous = requested[index - 1], next = requested[index + 1];
+    return !(previous?.[0] === 'symbol' && ['.', '@'].includes(previous[1])) &&
+      !(previous?.[0] === 'word' && ['AS', 'COLLATE', 'USING'].includes(previous[1].toUpperCase())) &&
+      !(next?.[0] === 'symbol' && ['.', '('].includes(next[1])) && next?.[0] !== 'string';
+  });
+}
+
 /** 只核约束及排除真实CHECK范围后的原定义；物理表身份/模式/编码由reader的base verifier另核。 */
-export function verifyTableCheckPlan(plan: TableCheckPlan, before: TableCheckPlanSnapshot, after: TableCheckPlanSnapshot): boolean {
+export function verifyTableCheckPlan(plan: TableCheckPlan, before: TableCheckPlanSnapshot, after: TableCheckPlanSnapshot, keywords?: ReadonlySet<string>): boolean {
   try {
     if (!sameTarget(plan.target, before.target) || !sameTarget(plan.target, after.target) || plan.verification.beforeSignature !== signature(before) || before.checkDefinition.preserved !== plan.verification.preserved || after.checkDefinition.preserved !== plan.verification.preserved || after.definition.context.dialect !== plan.verification.dialect || after.serverVersion !== plan.verification.serverVersion || JSON.stringify(after.definition.context.mode) !== plan.verification.mode) return false;
-    const actual = entries(after).map(([, value]) => ({ ...expectation(after, value, false), rawSql: comparisonSql(value.parsed) }));
+    const actual = entries(after).map(([, value]) => ({ ...expectation(after, value, false), rawSql: comparisonSql(value.parsed), expression: value.view.expression }));
     if (actual.length !== plan.verification.expected.length) return false;
     return plan.verification.expected.every(expected => {
-      const matches = actual.filter(value => value.name === expected.name);
-      return matches.length === 1 && matches[0].key === expected.key && matches[0].enforced === expected.enforced && matches[0].location === expected.location && matches[0].columnName === expected.columnName && (expected.rawSql === undefined || matches[0].rawSql === expected.rawSql);
+      const match = actual.find(value => value.name === expected.name);
+      if (!match || match.enforced !== expected.enforced || match.location !== expected.location || match.columnName !== expected.columnName ||
+          (expected.rawSql !== undefined && match.rawSql !== expected.rawSql)) return false;
+      if (match.key === expected.key) return true;
+      return !!keywords?.size && plan.after?.name === expected.name && (plan.change.op === 'add' || plan.change.op === 'replace') &&
+        matchesQuotedCheckColumns(plan.after.expression, match.expression, after.definition, keywords);
     });
   } catch { return false; }
 }
