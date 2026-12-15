@@ -22,3 +22,10 @@
 .cross-compare-record dl,.cross-compare-record dd,.cross-compare-record pre{margin:0}
 .cross-compare-record dl{display:grid;gap:8px}.cross-compare-record dt{font-weight:600;overflow-wrap:anywhere}
 .cross-compare-record pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto}
+.cross-compare-key-fields{display:flex;flex-wrap:wrap;gap:6px 16px;padding-block:6px}
+.cross-compare-key-fields label{display:inline-flex;align-items:center;gap:4px;overflow-wrap:anywhere}
+.cross-compare-grid td[data-changed=true],.cross-compare-grid tr[data-selected=true] td[data-changed=true]{background:var(--accent-bg);color:var(--accent-strong)}
+.cross-compare-record dl>div[data-changed=true]{border-inline-start:3px solid var(--accent);padding-inline-start:8px}
+.cross-compare-record dt small{margin-inline-start:8px;color:var(--accent)}
+.cross-compare-values{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.cross-compare-values span{color:var(--muted)}

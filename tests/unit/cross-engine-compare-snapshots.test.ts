@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { countComparedRow, CrossEngineCompareSnapshots, type CompletedCrossEngineCompare, type PackedCompareRow } from '../../src/engine/crossEngineCompareSnapshots';
+import { countComparedRow, CrossEngineCompareSnapshots, packCompareRow, type CompletedCrossEngineCompare, type PackedCompareRow } from '../../src/engine/crossEngineCompareSnapshots';
 import { crossEngineComparePageSize } from '../../src/shared/postgresMysqlTransfer';
 
 const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex');
@@ -20,6 +20,22 @@ function compared(): CompletedCrossEngineCompare {
 afterEach(() => vi.useRealTimers());
 
 describe('跨库数据核对快照', () => {
+  it('只有同键值不同的记录时仍可分页并读取两端完整字段', async () => {
+    const store = new CrossEngineCompareSnapshots();
+    const { snapshotId } = await store.capture('窗口一', 4, async () => ({
+      tables: [{ source: '来自', target: '目标', fields: [{ source: 'id', target: 'id' }, { source: 'note', target: 'memo' }],
+        compareKey: ['id'], equal: 0, sourceOnly: 0, targetOnly: 0, changed: 1 }],
+      details: [{ source: { rows: [], formats: ['text', 'text'] }, target: { rows: [], formats: ['text', 'text'] },
+        changed: [{ source: packCompareRow([hex('419'), null]), target: packCompareRow([hex('419'), hex(large)]), fieldIndexes: Uint8Array.of(1) }] }],
+    }));
+    const input = { ...first, snapshotId: snapshotId!, side: 'changed' as const };
+    expect(store.page(input, '窗口一', 4)).toEqual({ groups: 1,
+      records: [{ rowIndex: 0, copies: 1, values: ['419', null], shortened: [], fieldIndexes: [1] }] });
+    expect(store.record({ ...input, rowIndex: 0 }, '窗口一', 4)).toEqual({ rowIndex: 0, copies: 1, values: ['419', null],
+      change: { targetValues: ['419', large], fieldIndexes: [1] } });
+    store.clear();
+  });
+
   it('按差异组合分页，完整字段仍保留长文本、NULL、空串、二进制与重复次数', async () => {
     const store = new CrossEngineCompareSnapshots();
     const { snapshotId } = await store.capture('窗口一', 4, async () => compared());

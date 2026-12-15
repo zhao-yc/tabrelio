@@ -7,7 +7,8 @@ import type { TransferValues } from './mysqlDataTransfer';
 export type CompareValueFormat = 'text' | 'mysql-binary' | 'mysql-float' | 'postgres-float';
 export interface PackedCompareRow { bytes: Buffer; copies: number; }
 export interface CompareSideSnapshot { rows: PackedCompareRow[]; formats: CompareValueFormat[]; }
-type CompareTableSnapshot = { source: CompareSideSnapshot; target: CompareSideSnapshot };
+export interface PackedChangedRow { source: PackedCompareRow; target: PackedCompareRow; fieldIndexes: Uint8Array; }
+type CompareTableSnapshot = { source: CompareSideSnapshot; target: CompareSideSnapshot; changed?: PackedChangedRow[]; }
 export interface CompletedCrossEngineCompare { tables: CrossEngineTransferCompareTable[]; details: CompareTableSnapshot[]; }
 
 const expired = '核对快照已失效，请重新核对';
@@ -16,9 +17,7 @@ const idleTime = 300_000;
 const snapshotLimit = 2;
 
 /** 十六进制转为原字节，每格四字节长度头。快照占用的字节数受原有读流预算约束。 */
-export function countComparedRow(rows: Map<string, PackedCompareRow>, id: string, values: TransferValues) {
-  const previous = rows.get(id);
-  if (previous) { previous.copies++; return; }
+export function packCompareRow(values: TransferValues): PackedCompareRow {
   const buffer = Buffer.allocUnsafeSlow(values.reduce((total, value) => total + 4 + (value?.length ?? 0) / 2, 0));
   let offset = 0;
   for (const value of values) {
@@ -26,7 +25,30 @@ export function countComparedRow(rows: Map<string, PackedCompareRow>, id: string
     offset = buffer.writeInt32LE(length, offset);
     if (value !== null) offset += buffer.write(value, offset, length, 'hex');
   }
-  rows.set(id, { bytes: buffer, copies: 1 });
+  return { bytes: buffer, copies: 1 };
+}
+
+export function countComparedRow(rows: Map<string, PackedCompareRow>, id: string, values: TransferValues) {
+  const previous = rows.get(id);
+  if (previous) previous.copies++;
+  else rows.set(id, packCompareRow(values));
+}
+
+function packedCells(row: PackedCompareRow, width: number) {
+  let offset = 0;
+  return Array.from({ length: width }, () => {
+    const length = row.bytes.readInt32LE(offset);
+    offset += 4;
+    if (length < 0) return null;
+    const cell = row.bytes.subarray(offset, offset + length);
+    offset += length;
+    return cell;
+  });
+}
+
+/** 同键时才回读来源字段的比较值，避免为全部记录重复保存规范值。 */
+export function unpackCompareHex(row: PackedCompareRow, width: number): TransferValues {
+  return packedCells(row, width).map(cell => cell === null ? null : cell.toString('hex'));
 }
 
 function decodeValue(value: Buffer, format: CompareValueFormat): string {
@@ -39,17 +61,11 @@ function decodeValue(value: Buffer, format: CompareValueFormat): string {
   return value.toString('utf8');
 }
 
-function record({ rows, formats }: CompareSideSnapshot, rowIndex: number, preview: boolean) {
-  const row = rows[rowIndex];
-  if (!row) throw Error('此页的差异记录不存在');
-  let offset = 0;
+function displayRow(row: PackedCompareRow, formats: CompareValueFormat[], rowIndex: number, preview: boolean) {
   const shortened: number[] = [];
-  const values = formats.map((format, field) => {
-    const length = row.bytes.readInt32LE(offset);
-    offset += 4;
-    if (length < 0) return null;
-    const value = decodeValue(row.bytes.subarray(offset, offset + length), format);
-    offset += length;
+  const values = packedCells(row, formats.length).map((cell, field) => {
+    if (cell === null) return null;
+    const value = decodeValue(cell, formats[field]);
     if (!preview || value.length <= previewLength) return value;
     shortened.push(field);
     // 窄栏预览保留完整的 Unicode 字符。详情从同一条记录解码完整字段值。
@@ -79,7 +95,7 @@ export class CrossEngineCompareSnapshots {
       // 给本次两端读流预留内存。命中空闲上限时释放最早的其他快照。
       if (this.snapshots.size >= snapshotLimit) this.remove(this.snapshots.keys().next().value!);
       const { tables, details } = await read();
-      if (tables.every(table => !table.sourceOnly && !table.targetOnly)) return { tables };
+      if (tables.every(table => !table.sourceOnly && !table.targetOnly && !table.changed)) return { tables };
       const id = randomUUID(), timer = setTimeout(() => this.remove(id), idleTime).unref();
       this.snapshots.set(id, { owner, revision, details, timer });
       return { snapshotId: id, tables };
@@ -87,15 +103,25 @@ export class CrossEngineCompareSnapshots {
   }
 
   page(input: CrossEngineComparePageInput, owner: string, revision: number): CrossEngineComparePage {
-    const side = this.side(input, owner, revision);
+    const { table, rows, formats } = this.selection(input, owner, revision);
     const start = input.page * crossEngineComparePageSize;
-    if (start >= side.rows.length && input.page !== 0) throw Error('差异记录页超出范围');
-    return { groups: side.rows.length, records: side.rows.slice(start, start + crossEngineComparePageSize)
-      .map((_, index) => record(side, start + index, true)) };
+    if (start >= rows.length && input.page !== 0) throw Error('差异记录页超出范围');
+    return { groups: rows.length, records: rows.slice(start, start + crossEngineComparePageSize)
+      .map((row, index) => 'fieldIndexes' in row ? {
+        ...displayRow(row.source, table.source.formats, start + index, true), fieldIndexes: [...row.fieldIndexes],
+      } : displayRow(row, formats, start + index, true)) };
   }
 
   record(input: CrossEngineCompareRecordInput, owner: string, revision: number): CrossEngineCompareRecord {
-    const { rowIndex, copies, values } = record(this.side(input, owner, revision), input.rowIndex, false);
+    const { table, rows, formats } = this.selection(input, owner, revision);
+    const row = rows[input.rowIndex];
+    if (!row) throw Error('此页的差异记录不存在');
+    if ('fieldIndexes' in row) {
+      const { rowIndex, copies, values } = displayRow(row.source, table.source.formats, input.rowIndex, false);
+      const target = displayRow(row.target, table.target.formats, input.rowIndex, false);
+      return { rowIndex, copies, values, change: { targetValues: target.values, fieldIndexes: [...row.fieldIndexes] } };
+    }
+    const { rowIndex, copies, values } = displayRow(row, formats, input.rowIndex, false);
     return { rowIndex, copies, values };
   }
 
@@ -107,14 +133,15 @@ export class CrossEngineCompareSnapshots {
     for (const id of this.snapshots.keys()) this.remove(id);
   }
 
-  private side(input: Pick<CrossEngineComparePageInput, 'snapshotId' | 'tableIndex' | 'side'>, owner: string, revision: number) {
+  private selection(input: Pick<CrossEngineComparePageInput, 'snapshotId' | 'tableIndex' | 'side'>, owner: string, revision: number) {
     const snapshot = this.snapshots.get(input.snapshotId);
     if (!snapshot || snapshot.owner !== owner) throw Error(expired);
     if (snapshot.revision !== revision) { this.remove(input.snapshotId); throw Error(expired); }
-    const side = snapshot.details[input.tableIndex]?.[input.side];
-    if (!side) throw Error('核对表配对已变化，请重新核对');
+    const table = snapshot.details[input.tableIndex];
+    if (!table) throw Error('核对表配对已变化，请重新核对');
+    const side = input.side === 'target' ? table.target : table.source;
     snapshot.timer.refresh();
-    return side;
+    return { table, rows: input.side === 'changed' ? table.changed ?? [] : side.rows, formats: side.formats };
   }
 
   private remove(id: string) {

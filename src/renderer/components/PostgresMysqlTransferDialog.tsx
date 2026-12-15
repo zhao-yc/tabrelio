@@ -31,7 +31,8 @@ type Key = { name: string; columns: string[] };
 type Replacement = { scope: PostgresReplacementScope; filters: FilterRule[]; mode: FilterMode };
 const emptyReplacement: Replacement = { scope: '', filters: [], mode: 'all' };
 type Pair = { source: string; target: string; fields: { source: string; target: string }[]; targets: { name: string; type: string }[];
-  filters: FilterRule[]; mode: FilterMode; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string; replacement: Replacement };
+  filters: FilterRule[]; mode: FilterMode; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string; replacement: Replacement;
+  compareKey?: string[] };
 type PairSettings = Omit<Pair, 'targets' | 'keys' | 'selectedKey'> & { key?: Key };
 type Route = { source: Endpoint; target: Endpoint };
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
@@ -200,7 +201,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   function updatePair(targetName: string, change: Partial<Pair>) {
     if (active.current) return false;
     invalidate();
-    setPairs(current => current.map(pair => pair.target === targetName ? { ...pair, ...change } : pair));
+    setPairs(current => current.map(pair => {
+      if (pair.target !== targetName) return pair;
+      const updated = { ...pair, ...change };
+      const fields = change.fields;
+      // 键字段换绑时清空整组，防止复合键只剩部分字段后继续配对。
+      if (fields && pair.compareKey?.some(target =>
+        pair.fields.find(field => field.target === target)?.source !== fields.find(field => field.target === target)?.source))
+        updated.compareKey = undefined;
+      return updated;
+    }));
     return true;
   }
   function addPair() {
@@ -349,6 +359,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     const request = crossEngineTransferCompareSchema.safeParse({ source: scope(source), target: scope(target), taskId,
       ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
       tables: existingPairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
+        ...(pair.compareKey?.length ? { compareKey: pair.compareKey } : {}),
         ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}),
         ...(pair.destination === 'replace' && pair.replacement.scope === 'filtered' ? {
           targetFilter: { mode: pair.replacement.mode, rules: pair.replacement.filters },
@@ -404,6 +415,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const existingPairs = pairs.filter(pair => !crossTransferCreatesTable(pair.destination));
   const hasKeyed = pairs.some(pair => crossTransferUsesKey(pair.destination));
   const hasReplacement = pairs.some(pair => pair.destination === 'replace');
+  const comparisonHasKeys = comparison?.tables.some(table => table.compareKey);
   const generalTransfer = hasCreations || hasKeyed || hasReplacement;
   const incompatible = !reverse && pairs.length > 0 && hasCreations !== creating;
   const canAdd = !!source.table && !!target.database && !!selectedTarget && !incompatible && pairs.length < limits.tables &&
@@ -520,6 +532,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
               disabled={field.target !== column.name && pair.fields.some(item => item.target === column.name)}>{column.name} ({column.type})</option>)}</select>}
           </td></tr>)}
         </tbody></table>
+        {!crossTransferCreatesTable(pair.destination) && pair.fields.some(field => field.target) && <details>
+          <summary>{pair.compareKey?.length ? text.selectedCompareKey(pair.compareKey) : text.compareKey}</summary>
+          <p>{text.compareKeyHint}</p>
+          <div className="cross-compare-key-fields">{pair.fields.filter(field => field.target).map(({ source, target }) => <label key={target}>
+            <input type="checkbox" checked={pair.compareKey?.includes(target) ?? false} onChange={event => {
+              const previous = pair.compareKey ?? [];
+              updatePair(pair.target, { compareKey: event.target.checked ? [...previous, target] : previous.filter(name => name !== target) });
+            }}/>{source} → {target}
+          </label>)}</div>
+        </details>}
         {pair.destination !== 'create-structure' && <details><summary>{text.filter}</summary><TableFilterPanel columns={pair.fields.map(field => field.source)} filters={pair.filters} mode={pair.mode}
           disabled={locked} onFiltersChange={filters => updatePair(pair.target, { filters })} onModeChange={mode => updatePair(pair.target, { mode })}/></details>}
         <button type="button" aria-label={text.remove + ' ' + pair.target} onClick={() => { invalidate(); setPairs(current => current.filter(item => item.target !== pair.target)); }}>{text.remove}</button>
@@ -529,10 +551,13 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       <p role="status">{comparison.snapshotId ? text.comparisonDifferent : text.comparisonEqual}</p>
       <p>{text.comparisonScope}</p>
       <table><thead><tr><th>{text.table}</th><th>{text.equalRows}</th><th>{text.sourceOnlyRows}</th><th>{text.targetOnlyRows}</th>
+        {comparisonHasKeys && <th>{text.changedRows}</th>}
         {comparison.snapshotId && <th>{text.differenceDetails}</th>}</tr></thead><tbody>
-        {comparison.tables.map((table, index) => <tr key={table.target}><th scope="row">{table.source} → {table.target}</th>
+        {comparison.tables.map((table, index) => <tr key={table.target}><th scope="row">{table.source} → {table.target}
+          {table.compareKey && <div>{text.selectedCompareKey(table.compareKey)}</div>}</th>
           <td>{table.equal}</td><td>{table.sourceOnly}</td><td>{table.targetOnly}</td>
-          {comparison.snapshotId && <td>{!!(table.sourceOnly || table.targetOnly) && <button type="button" disabled={locked}
+          {comparisonHasKeys && <td>{table.changed ?? '—'}</td>}
+          {comparison.snapshotId && <td>{!!(table.sourceOnly || table.targetOnly || table.changed) && <button type="button" disabled={locked}
             aria-expanded={comparisonTable === index} onClick={() => setComparisonTable(comparisonTable === index ? undefined : index)}>
             {text.openDifferences}</button>}</td>}</tr>)}
       </tbody></table>

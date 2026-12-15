@@ -14,7 +14,7 @@ function CompareValue({ value, shortened = false }: { value: string | null; shor
 export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, onClose }: {
   snapshotId: string; tableIndex: number; table: CrossEngineTransferCompareTable; locked: boolean; onClose(): void;
 }) {
-  const [side, setSide] = useState<CrossEngineComparePageInput['side']>(table.sourceOnly ? 'source' : 'target');
+  const [side, setSide] = useState<CrossEngineComparePageInput['side']>(table.changed ? 'changed' : table.sourceOnly ? 'source' : 'target');
   const [pageNumber, setPageNumber] = useState(0);
   const [page, setPage] = useState<CrossEngineComparePage>();
   const [rowIndex, setRowIndex] = useState<number>();
@@ -48,6 +48,7 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
         }}>
           <option value="source">{text.sourceOnlyRows}（{table.sourceOnly}）</option>
           <option value="target">{text.targetOnlyRows}（{table.targetOnly}）</option>
+          {table.compareKey && <option value="changed">{text.changedRows}（{table.changed ?? 0}）</option>}
         </select>
       </Field>
       <button type="button" disabled={locked} onClick={onClose}>{text.closeDifferences}</button>
@@ -60,7 +61,7 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
           {table.fields.map(field => <th key={field.target}>{field.source} → {field.target}</th>)}<th>{text.fieldValues}</th>
         </tr></thead><tbody>{page.records.map(row => <tr key={row.rowIndex} data-selected={rowIndex === row.rowIndex}>
           <th scope="row">{row.rowIndex + 1}</th><td>{row.copies}</td>
-          {row.values.map((value, index) => <td key={table.fields[index].target}>
+          {row.values.map((value, index) => <td key={table.fields[index].target} data-changed={row.fieldIndexes?.includes(index)}>
             <CompareValue value={value} shortened={row.shortened.includes(index)}/>
           </td>)}
           <td><button type="button" disabled={locked} aria-expanded={rowIndex === row.rowIndex}
@@ -76,9 +77,13 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
     </>)}
     {rowIndex !== undefined && !record && !error && <p role="status">{text.working}</p>}
     {record && <section className="cross-compare-record" aria-label={text.openRecord(record.rowIndex + 1)}>
-      <p>{text.recordCopies(record.rowIndex + 1, record.copies)}</p>
-      <dl>{table.fields.map((field, index) => <div key={field.target}>
-        <dt>{field.source} → {field.target}</dt><dd><pre><CompareValue value={record.values[index]}/></pre></dd>
+      <p>{record.change ? text.changedRecord(record.rowIndex + 1, record.change.fieldIndexes.length) : text.recordCopies(record.rowIndex + 1, record.copies)}</p>
+      <dl>{table.fields.map((field, index) => <div key={field.target} data-changed={record.change?.fieldIndexes.includes(index)}>
+        <dt>{field.source} → {field.target}{record.change?.fieldIndexes.includes(index) && <small>{text.changedField}</small>}</dt>
+        {record.change ? <dd className="cross-compare-values">
+          <div><span>{text.sourceValue}</span><pre aria-label={`${field.source} ${text.sourceValue}`}><CompareValue value={record.values[index]}/></pre></div>
+          <div><span>{text.targetValue}</span><pre aria-label={`${field.target} ${text.targetValue}`}><CompareValue value={record.change.targetValues[index]}/></pre></div>
+        </dd> : <dd><pre><CompareValue value={record.values[index]}/></pre></dd>}
       </div>)}</dl>
     </section>}
   </section>;

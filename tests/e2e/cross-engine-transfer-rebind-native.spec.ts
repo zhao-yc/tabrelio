@@ -142,6 +142,78 @@ for (const reverse of [false, true]) {
   });
 }
 
+for (const reverse of [false, true]) {
+  test(`按复合键核对${reverse ? ' PostgreSQL' : ' InnoDB'} 目标，逐字段查看同键差异并验证键`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'key_check_reverse' : 'key_check_forward', qualified = `"public"."${table}"`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified} (account text, id bigint, note text, amount numeric(24,3))`);
+      await mysql.query(`CREATE TABLE ${table} (account VARCHAR(24) COLLATE utf8mb4_unicode_ci, serial_id BIGINT,
+        memo VARCHAR(64), amount DECIMAL(24,3)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+      await postgres.query(`INSERT INTO ${qualified} VALUES
+        ('North',9007199254740993,'甲',1.125),('South',9007199254740993,'稳定',1.125),('North',2,NULL,2.000),
+        ('Case',3,'大写',0),('pg-only',4,'来源侧',0)`);
+      await mysql.query(`INSERT INTO ${table} VALUES
+        ('North',9007199254740993,'乙',1.125),('South',9007199254740993,'稳定',1.125),('North',2,'',3.000),
+        ('case',3,'小写',0),('my-only',5,'目标侧',0)`);
+
+      const dialog = await open(reverse);
+      const sourceId = reverse ? 'serial_id' : 'id', targetId = reverse ? 'id' : 'serial_id';
+      const sourceNote = reverse ? 'memo' : 'note', targetNote = reverse ? 'note' : 'memo', target = reverse ? qualified : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : qualified);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${target} ${sourceId} ${text.targetField}`, { exact: true }).selectOption(targetId);
+      await dialog.getByLabel(`${target} ${sourceNote} ${text.targetField}`, { exact: true }).selectOption(targetNote);
+      await dialog.getByText(text.compareKey, { exact: true }).click();
+      await dialog.getByRole('checkbox', { name: 'account → account', exact: true }).check();
+      await dialog.getByRole('checkbox', { name: `${sourceId} → ${targetId}`, exact: true }).check();
+
+      const check = dialog.getByRole('button', { name: text.compareTarget, exact: true });
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      await check.click();
+      await expect(comparison.getByRole('row').nth(1).getByRole('cell')).toHaveText(['1', '2', '2', '2', text.openDifferences]);
+      await comparison.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      await expect(details.getByLabel(text.differenceSide)).toHaveValue('changed');
+      const rows = details.getByRole('table', { name: text.differenceRows, exact: true }).locator('tbody tr');
+      const large = rows.filter({ has: page.getByRole('cell', { name: '9007199254740993', exact: true }) });
+      await large.getByRole('button').click();
+      const record = details.locator('.cross-compare-record');
+      await expect(record.getByLabel(`${sourceNote} ${text.sourceValue}`, { exact: true })).toHaveText(reverse ? '乙' : '甲');
+      await expect(record.getByLabel(`${targetNote} ${text.targetValue}`, { exact: true })).toHaveText(reverse ? '甲' : '乙');
+      await expect(record.getByText(text.changedField, { exact: true })).toHaveCount(1);
+      await rows.filter({ has: page.getByRole('cell', { name: '2', exact: true }) }).getByRole('button').click();
+      await expect(record.getByLabel(`${sourceNote} ${text.sourceValue}`, { exact: true })).toHaveText(reverse ? text.emptyValue : text.nullValue);
+      await expect(record.getByLabel(`${targetNote} ${text.targetValue}`, { exact: true })).toHaveText(reverse ? text.nullValue : text.emptyValue);
+      await expect(record.getByText(text.changedField, { exact: true })).toHaveCount(2);
+
+      const alert = dialog.getByRole('alert');
+      await (reverse ? mysql.query(`INSERT INTO ${table} VALUES ('North',9007199254740993,'来源重复',1.125)`) :
+        postgres.query(`INSERT INTO ${qualified} VALUES ('North',9007199254740993,'来源重复',1.125)`));
+      await check.click();
+      await expect(alert).toContainText(/来源表.*的核对键有重复值/);
+      await (reverse ? mysql.query(`DELETE FROM ${table} WHERE memo='来源重复'`) : postgres.query(`DELETE FROM ${qualified} WHERE note='来源重复'`));
+      await (reverse ? postgres.query(`INSERT INTO ${qualified} VALUES ('North',9007199254740993,'目标重复',1.125)`) :
+        mysql.query(`INSERT INTO ${table} VALUES ('North',9007199254740993,'目标重复',1.125)`));
+      await check.click();
+      await expect(alert).toContainText(/目标表.*的核对键有重复值/);
+      await (reverse ? postgres.query(`DELETE FROM ${qualified} WHERE note='目标重复'`) : mysql.query(`DELETE FROM ${table} WHERE memo='目标重复'`));
+      await (reverse ? postgres.query(`INSERT INTO ${qualified} VALUES (NULL,17,'空键',1.125)`) :
+        mysql.query(`INSERT INTO ${table} VALUES (NULL,17,'空键',1.125)`));
+      await check.click();
+      await expect(alert).toContainText(/目标表.*的核对键含 NULL/);
+      await expect(comparison).toHaveCount(0);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 test('更换跨引擎清单的两端数据库，保留异名字段、业务键和来源筛选', async ({}, info) => {
   test.setTimeout(120000);
   const { name, mysqlDb, pgAlt, mysqlAlt, pg, network, open } = fixture(info);

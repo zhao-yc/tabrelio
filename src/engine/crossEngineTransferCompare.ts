@@ -6,7 +6,8 @@ import { postgresIdentifier as quote } from '../shared/postgresSql';
 import type { PostgresAdvancedTableFilter } from '../shared/postgresTable';
 import { postgresTableCondition } from '../shared/postgresTableReadSql';
 import type { CrossEngineTransferCompareInput } from '../shared/postgresMysqlTransfer';
-import { countComparedRow, type CompareValueFormat, type CompletedCrossEngineCompare, type PackedCompareRow } from './crossEngineCompareSnapshots';
+import { countComparedRow, packCompareRow, unpackCompareHex, type CompareValueFormat, type CompletedCrossEngineCompare,
+  type PackedChangedRow, type PackedCompareRow } from './crossEngineCompareSnapshots';
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferTable, type TransferValues } from './mysqlDataTransfer';
 import { mysqlPostgresColumn } from './mysqlPostgresTransferRows';
@@ -18,11 +19,17 @@ import { transferRowFingerprint } from './transferRowDigest';
 
 type Reader = ReturnType<typeof streamPostgresTransferRows>;
 type Pair = CrossEngineTransferCompareInput['tables'][number];
-type CompareReader = (budget: Parameters<Reader>[0], key: Buffer, accept: (compare: TransferValues, view: TransferValues) => void) => ReturnType<Reader>;
-interface CompareSide { read: CompareReader; formats: CompareValueFormat[]; }
+type CompareRow = (compare: TransferValues, view: TransferValues) => void;
+type CompareReader = (budget: Parameters<Reader>[0], key: Buffer, accept: CompareRow) => ReturnType<Reader>;
+interface CompareSide { read: CompareReader; formats: CompareValueFormat[]; normalize(raw: TransferValues): TransferValues; }
+interface MatchRows {
+  source: CompareRow; target: CompareRow;
+  finish(): { equal: number; source: PackedCompareRow[]; target: PackedCompareRow[]; changed?: PackedChangedRow[] };
+}
 const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex');
-
-const sameValues = (reader: Reader): CompareReader => (budget, key, accept) => reader(budget, key, async values => accept(values, values));
+const sameValues = (reader: Reader, formats: CompareValueFormat[]): CompareSide => ({
+  formats, normalize: values => values, read: (budget, key, accept) => reader(budget, key, async values => accept(values, values)),
+});
 
 async function lockedMysqlTable(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: string) {
   // 固定 InnoDB 表的元数据后，再按同一只读事务读取定义和原始值。
@@ -67,18 +74,64 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
   const target = streamPostgresTransferRows(connection, fields.map(field => ({
     sql: `pg_catalog.encode(pg_catalog.convert_to((${field.actual()}), 'UTF8'), 'hex')`, convert: value => value,
   })), from, context.checkCancelled);
-  const source: CompareReader = (budget, key, accept) => mysql.read(budget, key, async values => {
-    accept(values.map((value, index) => {
-      if (value === null) return null;
-      const converted = fields[index].convert(value);
-      return hex(converted.proof ?? converted.input);
-    }), values);
+  const normalize = (values: TransferValues) => values.map((value, index) => {
+    if (value === null) return null;
+    const converted = fields[index].convert(value);
+    return hex(converted.proof ?? converted.input);
   });
-  return [{ read: source, formats: mysql.formats },
-    { read: sameValues(target), formats: fields.map(field => field.floating ? 'postgres-float' : 'text') }];
+  const source: CompareReader = (budget, key, accept) => mysql.read(budget, key, async values => accept(normalize(values), values));
+  return [{ read: source, formats: mysql.formats, normalize }, sameValues(target, fields.map(field => field.floating ? 'postgres-float' : 'text'))];
 }
 
-/** 两端在各自的只读快照中按映射值进行多重集合比较，保留未配对记录及出现次数。 */
+function matchWholeRows(key: Buffer): MatchRows {
+  const source = new Map<string, PackedCompareRow>(), target = new Map<string, PackedCompareRow>();
+  let equal = 0;
+  return {
+    source: (values, view) => countComparedRow(source, transferRowFingerprint(key, values), view),
+    target: (values, view) => {
+      const id = transferRowFingerprint(key, values), row = source.get(id);
+      if (!row) { countComparedRow(target, id, view); return; }
+      if (--row.copies === 0) source.delete(id);
+      equal++;
+    },
+    finish: () => ({ equal, source: [...source.values()], target: [...target.values()] }),
+  };
+}
+
+/** 每侧在所选范围内验证键的唯一性。键使用转换后的精确字节，与整行核对的字段语义一致。 */
+function matchKeyedRows(pair: Pair, columns: string[], from: CompareSide, key: Buffer): MatchRows {
+  const indexes = columns.map(name => pair.fields.findIndex(field => field.target === name));
+  const source = new Map<string, PackedCompareRow>(), target: PackedCompareRow[] = [], seen = new Set<string>();
+  const changed: PackedChangedRow[] = [];
+  let equal = 0;
+  const identity = (values: TransferValues, label: string) => {
+    const fields = indexes.map(index => values[index]?.toLowerCase());
+    if (fields.some(value => value === undefined)) throw Error(`${label}的核对键含 NULL`);
+    return transferRowFingerprint(key, fields);
+  };
+  return {
+    source: (values, view) => {
+      const label = `来源表「${pair.source}」`, id = identity(values, label);
+      if (source.has(id)) throw Error(`${label}的核对键有重复值`);
+      source.set(id, packCompareRow(view));
+    },
+    target: (values, view) => {
+      const label = `目标表「${pair.target}」`, id = identity(values, label);
+      if (seen.has(id)) throw Error(`${label}的核对键有重复值`);
+      seen.add(id);
+      const left = source.get(id);
+      if (!left) { target.push(packCompareRow(view)); return; }
+      source.delete(id);
+      const normalized = from.normalize(unpackCompareHex(left, pair.fields.length));
+      const differing = values.flatMap((value, index) => normalized[index]?.toLowerCase() === value?.toLowerCase() ? [] : [index]);
+      if (differing.length) changed.push({ source: left, target: packCompareRow(view), fieldIndexes: Uint8Array.from(differing) });
+      else equal++;
+    },
+    finish: () => ({ equal, source: [...source.values()], target, changed }),
+  };
+}
+
+/** 两端在各自的只读快照中比较映射字段，并保留差异明细。 */
 export async function compareCrossEngineTransfer(context: TransferContext, input: CrossEngineTransferCompareInput,
   postgres: PostgresConnectionProfile): Promise<CompletedCrossEngineCompare> {
   const reverse = 'direction' in input, pg = reverse ? input.target : input.source, my = reverse ? input.source : input.target;
@@ -95,26 +148,22 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
         const projection = mysqlProjection(table, pair.fields.map(field => reverse ? field.source : field.target));
         const mysql = mysqlReader(context, my, table, projection, reverse ? pair.filter : pair.targetFilter);
         const [from, to] = reverse ? await postgresTargetReaders(connection, context, pair, mysql, projection.columns) : [
-          { read: sameValues((await openPostgresMysqlRows(connection, pair, projection, context.checkCancelled)).read), formats: mysql.formats },
-          { read: sameValues(mysql.read), formats: mysql.formats },
+          sameValues((await openPostgresMysqlRows(connection, pair, projection, context.checkCancelled)).read, mysql.formats),
+          sameValues(mysql.read, mysql.formats),
         ];
-        const unmatchedSource = new Map<string, PackedCompareRow>(), unmatchedTarget = new Map<string, PackedCompareRow>();
-        const source = await from.read(remaining, key, (values, view) => countComparedRow(unmatchedSource, transferRowFingerprint(key, values), view));
+        const matching = pair.compareKey ? matchKeyedRows(pair, pair.compareKey, from, key) : matchWholeRows(key);
+        const source = await from.read(remaining, key, matching.source);
         remaining.rows -= source.records;
         remaining.bytes -= source.bytes;
-        let equal = 0;
-        const target = await to.read(remaining, key, (values, view) => {
-          const id = transferRowFingerprint(key, values), source = unmatchedSource.get(id);
-          if (!source) { countComparedRow(unmatchedTarget, id, view); return; }
-          if (--source.copies === 0) unmatchedSource.delete(id);
-          equal++;
-        });
+        const target = await to.read(remaining, key, matching.target);
         remaining.rows -= target.records;
         remaining.bytes -= target.bytes;
+        const { equal, source: sourceRows, target: targetRows, changed } = matching.finish();
+        const paired = equal + (changed?.length ?? 0);
         result.tables.push({ source: pair.source, target: pair.target, fields: pair.fields, equal,
-          sourceOnly: source.records - equal, targetOnly: target.records - equal });
-        result.details.push({ source: { formats: from.formats, rows: [...unmatchedSource.values()] },
-          target: { formats: to.formats, rows: [...unmatchedTarget.values()] } });
+          sourceOnly: source.records - paired, targetOnly: target.records - paired,
+          ...(pair.compareKey ? { compareKey: pair.compareKey, changed: changed?.length ?? 0 } : {}) });
+        result.details.push({ source: { formats: from.formats, rows: sourceRows }, target: { formats: to.formats, rows: targetRows }, changed });
       }
       return result;
     });

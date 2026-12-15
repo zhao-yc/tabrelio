@@ -89,12 +89,19 @@ export const crossEngineTransferPreviewSchema = z.union([postgresMysqlTransferPr
 export const crossEngineTransferApplySchema = z.union([postgresMysqlTransferApplySchema, mysqlPostgresTransferApplySchema]);
 export const postgresMysqlTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
 
-// 核对只接收读取范围及映射，不接收写入方式、确认或预览令牌。
+const compareKey = z.array(column).min(1).max(limits.columns).optional();
+const mappedCompareKey = (pair: { compareKey?: string[]; fields: CrossFields }) => !pair.compareKey ||
+  new Set(pair.compareKey).size === pair.compareKey.length && pair.compareKey.every(name => pair.fields.some(field => field.target === name));
+const compareKeyError = '核对键须由不同的已映射字段组成';
+
+// 核对请求由读取范围、字段映射和可选的核对键组成。
 export const crossEngineTransferCompareSchema = z.union([
-  endpoints.extend({ ...task, tables: z.array(forwardReadTable.extend({ targetFilter: mysqlFilter.optional() })).min(1).max(limits.tables)
+  endpoints.extend({ ...task, tables: z.array(forwardReadTable.extend({ targetFilter: mysqlFilter.optional(), compareKey })
+    .refine(mappedCompareKey, compareKeyError)).min(1).max(limits.tables)
     .refine(tables => new Set(tables.map(table => table.target.toLowerCase())).size === tables.length, '本批目标表不能重复'),
   }).refine(filtersInBudget, '来源与目标筛选超过字节上限'),
-  reverseEndpoints.extend({ ...task, tables: z.array(reverseReadTable.extend({ targetFilter: filter.optional() })).min(1).max(limits.tables)
+  reverseEndpoints.extend({ ...task, tables: z.array(reverseReadTable.extend({ targetFilter: filter.optional(), compareKey })
+    .refine(mappedCompareKey, compareKeyError)).min(1).max(limits.tables)
     .refine(tables => new Set(tables.map(table => table.target)).size === tables.length, '本批目标表不能重复'),
   }).refine(filtersInBudget, '来源与目标筛选超过字节上限'),
 ]);
@@ -106,6 +113,8 @@ export interface CrossEngineTransferCompareTable {
   equal: number;
   sourceOnly: number;
   targetOnly: number;
+  compareKey?: string[];
+  changed?: number;
 }
 export interface CrossEngineTransferCompareResult {
   snapshotId?: string;
@@ -113,7 +122,7 @@ export interface CrossEngineTransferCompareResult {
 }
 export const crossEngineCompareReleaseSchema = z.object({ snapshotId: z.uuid() }).strict();
 const crossEngineCompareDetailSchema = crossEngineCompareReleaseSchema.extend({
-  tableIndex: z.number().int().min(0).max(limits.tables - 1), side: z.enum(['source', 'target']),
+  tableIndex: z.number().int().min(0).max(limits.tables - 1), side: z.enum(['source', 'target', 'changed']),
 });
 export const crossEngineComparePageSize = 20;
 export const crossEngineComparePageSchema = crossEngineCompareDetailSchema.extend({
@@ -124,14 +133,17 @@ export const crossEngineCompareRecordSchema = crossEngineCompareDetailSchema.ext
 });
 export type CrossEngineComparePageInput = z.infer<typeof crossEngineComparePageSchema>;
 export type CrossEngineCompareRecordInput = z.infer<typeof crossEngineCompareRecordSchema>;
-export interface CrossEngineCompareRecord {
+interface CrossEngineCompareRow {
   rowIndex: number;
   copies: number;
   values: (string | null)[];
 }
+export interface CrossEngineCompareRecord extends CrossEngineCompareRow {
+  change?: { targetValues: (string | null)[]; fieldIndexes: number[] };
+}
 export interface CrossEngineComparePage {
   groups: number;
-  records: (CrossEngineCompareRecord & { shortened: number[] })[];
+  records: (CrossEngineCompareRow & { shortened: number[]; fieldIndexes?: number[] })[];
 }
 
 const sqliteEndpoint = sqlitePostgresSourceSchema.pick({ connectionId: true }).extend({ database: z.literal('main') });
