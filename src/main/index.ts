@@ -129,7 +129,9 @@ import { mysqlViewRenameSql, type MysqlViewRenameTarget } from '../shared/mysqlV
 import { TableChecksMainCapabilities, tableChecksFailureProgress, type TableChecksInvocation } from './tableChecksMainCapabilities';
 import { ResultInsertOwners, type ResultInsertWriteBinding } from './resultInsertOwners';
 import { resultInsertApplyOutputSchema, type ResultInsertPreviewInput, type ResultInsertApplyInput, type ResultInsertProgress } from '../shared/resultInsert';
-import { advanceResultInsertReceipt, confirmResultInsertReceipt, resultInsertReceiptMessage, resultInsertReceiptSchema } from '../shared/resultInsertReceipt';
+import { advanceResultInsertReceipt, confirmResultInsertReceipt, finishPostgresRecordMatchReceipt, postgresRecordMatchTaskKind,
+  resultInsertReceiptMessage, resultInsertReceiptSchema, type ResultInsertReceipt } from '../shared/resultInsertReceipt';
+import { PostgresRecordMatchPreviews } from './postgresRecordMatchPreviews';
 import { LocalStore } from './storage';
 import { ConnectionConfigManager } from './connectionConfig';
 import { ConnectionTransfer } from './connectionTransfer';
@@ -772,7 +774,10 @@ function taskEvent(event: TaskEvent, deliverInsert=true): void {
     event = { ...event, dataTransferReceipt: transferReceipt, status, message: dataTransferReceiptZh[transferReceipt.outcome],
       progress: status === 'completed' ? 100 : status === 'running' ? Math.min(event.progress, 99) : 0 };
   }
-  const insertReceipt = current?.resultInsertReceipt && advanceResultInsertReceipt(current.resultInsertReceipt, nativeInsertProgress, event.status !== 'running');
+  const savedInsertReceipt = current?.resultInsertReceipt;
+  const insertReceipt = savedInsertReceipt?.dialect === 'postgresql'
+    ? event.status === 'running' ? savedInsertReceipt : finishPostgresRecordMatchReceipt(savedInsertReceipt, undefined)
+    : savedInsertReceipt && advanceResultInsertReceipt(savedInsertReceipt, nativeInsertProgress, event.status !== 'running');
   if (current && insertReceipt) {
     const status = insertReceipt.outcome === 'committed' && (event.status !== 'running' || current.status !== 'running') ? 'completed' :
       current.status !== 'running' ? current.status : event.status === 'completed' ? 'failed' : event.status;
@@ -1187,6 +1192,30 @@ async function runTableFilteredDelete(command: 'table.filteredDelete.preview' | 
 }
 
 const postgresTableOwners = new WeakMap<object, string>();
+const postgresRecordMatchPreviews = new PostgresRecordMatchPreviews();
+
+/** 先持久化由 Main 签发的任务，再提交原预览。在途连接断开时不公布猜测的结果。 */
+async function runPostgresRecordMatch(receipt: ResultInsertReceipt, apply: () => Promise<import('../shared/postgresTable').PostgresTableOutcome>) {
+  const taskId = randomUUID();
+  const task: TaskRecord = { id: taskId, kind: postgresRecordMatchTaskKind, status: 'running', progress: 0,
+    message: resultInsertReceiptMessage(receipt), startedAt: new Date().toISOString(), resultInsertReceipt: receipt };
+  try { store.saveTask(task); }
+  catch { return { outcome: 'notSent' as const, affected: 0, message: '任务回执未能保存，记录写入尚未发送' }; }
+  tasks.set(taskId, task);
+  try {
+    try { taskEvent({ taskId, status: 'running', progress: 0, message: task.message }); }
+    catch { /* 写入已登记，通知异常不改变写入授权。 */ }
+    const result = await apply();
+    const settled = finishPostgresRecordMatchReceipt(receipt, result);
+    tasks.set(taskId, { ...tasks.get(taskId)!, resultInsertReceipt: settled });
+    try { taskEvent({ taskId, status: settled.outcome === 'committed' ? 'completed' : 'failed', progress: 100, message: resultInsertReceiptMessage(settled) }); }
+    catch { /* 通知失败不能抹掉数据库已经返回的事务结果。 */ }
+    return result;
+  } catch (reason) {
+    taskEvent({ taskId, status: 'failed', progress: 0, message: 'PostgreSQL 记录写入未取得回执' });
+    throw reason;
+  }
+}
 const monitorSignals = new ServerMonitorSignals(id => {
   const epoch = tableValueOptionsConnectionOwners.get(id) ?? {};
   tableValueOptionsConnectionOwners.set(id, epoch);
@@ -2214,20 +2243,27 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         throw Error('PostgreSQL 查询记录的原窗口或会话已变化');
     };
     checkOriginalSession();
-    if (command === 'postgres.table.release' || (command === 'postgres.table.related' && input.operation === 'close'))
+    if (command === 'postgres.table.release' || (command === 'postgres.table.related' && input.operation === 'close')) {
+      if (command === 'postgres.table.release') postgresRecordMatchPreviews.release(document, input);
       return broker.request(command, request);
+    }
     if (shuttingDown) throw Error('客户端正在退出，不能开始PostgreSQL表页操作');
     connectionConfig.assertAvailable(input.connectionId);
     const connection = store.connections().find(profile => profile.id === input.connectionId);
     if (connection?.dialect !== 'postgresql') throw Error('表页需要已保存的PostgreSQL连接');
     const credentials = command === 'postgres.table.preview' ? {} : { profile: store.resolveConnection(input.connectionId) };
-    const result = await broker.request(command, { ...request, ...credentials });
+    const apply = () => broker.request(command, { ...request, ...credentials });
+    const binding = command === 'postgres.table.apply' && input.confirmedTarget !== undefined
+      ? postgresRecordMatchPreviews.take(document, request.connectionRevision, input) : undefined;
+    const result = binding ? await runPostgresRecordMatch(resultInsertReceiptSchema.parse({ connection: connection.name, dialect: connection.dialect,
+      database: binding.database, table: binding.table, rows: binding.rows, mode: binding.mode, outcome: 'pending' }), apply) : await apply();
     if (command !== 'postgres.table.apply' || result?.draftsRetained) {
       try {
         columnsMain.assertCapturedOwner(columns);
         checkOriginalSession();
         connectionConfig.assertAvailable(input.connectionId);
         if (shuttingDown || request.connectionRevision !== store.connectionRevision()) throw Error('PostgreSQL表页来源已变化');
+        if (command === 'postgres.table.recordMatchPreview') postgresRecordMatchPreviews.remember(document, request.connectionRevision, input, result);
       } catch (error) {
         if (command === 'postgres.table.references' && result?.opened) {
           const { connectionId, database, connectionRevision } = request;
@@ -3159,6 +3195,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       finally{completionTasks.delete(input.taskId);}
     }
     case 'query.cancel': {
+      if (tasks.get(input.taskId)?.kind === 'postgres.table.recordMatchApply') throw Error('PostgreSQL 记录写入正在核对事务结果');
       if (postgresScopedTaskOwners.has(input.taskId)) return cancelPostgresScopedTask(input.taskId, columns);
       const dependencyOwner = sqliteTransferDependencyOwners.get(input.taskId);
       if (dependencyOwner) {
@@ -4359,7 +4396,7 @@ else {
     const wasm = app.isPackaged ? join(process.resourcesPath, 'sql-wasm.wasm') : require.resolve('sql.js/dist/sql-wasm.wasm');
     store = await LocalStore.open(join(app.getPath('userData'), 'dbark.sqlite'), wasm, { available: () => safeStorage.isEncryptionAvailable(), encrypt: value => safeStorage.encryptString(value).toString('base64'), decrypt: value => safeStorage.decryptString(Buffer.from(value, 'base64')) });
     tableApplyReceipts = new TableApplyReceipts(store, () => persistAuxiliary(() => { throw Error('提交记录保存失败'); }));
-    broker = new EngineBroker(engineTaskEvent, engineExited, id => store.connections().find(profile => profile.id === id), ids => {
+    broker = new EngineBroker(engineTaskEvent, () => { postgresRecordMatchPreviews.clear(); engineExited(); }, id => store.connections().find(profile => profile.id === id), ids => {
       if (window && !window.isDestroyed()) window.webContents.send('dbark:connections-opened', ids);
     });
     connectionConfig = new ConnectionConfigManager(store, broker, {

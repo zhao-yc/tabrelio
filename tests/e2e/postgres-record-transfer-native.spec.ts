@@ -9,6 +9,7 @@ import { postgresZh } from '../../src/renderer/locales/postgres.zh-CN';
 import { postgresTableZh as tableText } from '../../src/renderer/locales/postgresTable.zh-CN';
 import { postgresRecordTransferZh as transferText } from '../../src/renderer/locales/postgresRecordTransfer.zh-CN';
 import { importMappingZh as mappingText } from '../../src/renderer/locales/importMapping.zh-CN';
+import { resultInsertZh } from '../../src/renderer/locales/resultInsert.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { sqliteRecordTransferZh as sqliteTransferText } from '../../src/renderer/locales/sqliteRecordTransfer.zh-CN';
 import { sqliteTableClipboardZh as clipboardText } from '../../src/renderer/locales/sqliteTableClipboard.zh-CN';
@@ -475,6 +476,16 @@ test('PostgreSQL 暂存记录按键写入普通表和分区表，支持单一写
       }
       if (table === 'match_update') expect((await sql.query('SELECT DISTINCT required_on_insert FROM public.match_update')).rows).toEqual([{ required_on_insert: '须保留' }]);
       evidence.push({ table, mode, rows: await read() });
+    }
+    await page.reload();
+    await (await navigationMenuItem(page, { name: zh.common.taskCenter, exact: true }, check)).click();
+    const receipts = page.getByRole('dialog', { name: zh.common.taskCenter, exact: true }).locator('.task-card').filter({ hasText: resultInsertZh.receiptTitle });
+    await expect(receipts).toHaveCount(cases.length);
+    for (const item of cases) {
+      const record = receipts.filter({ hasText: `${database}."public"."${item.table}"` });
+      if ('stale' in item) await expect(record).toContainText('写入未发送');
+      else if ('rolledBack' in item) await expect(record).toContainText('写入已回滚');
+      else await expect(record).toContainText(`新增 ${item.added} 行，匹配更新 ${item.updated} 行，跳过已有 ${item.existing} 行，跳过未匹配 ${item.missing} 行`);
     }
     expect(runtime.pageErrors).toEqual([]);
     await writeFile(info.outputPath('PostgreSQL暂存记录按键写入.json'), JSON.stringify({ platform: process.platform, evidence }, null, 2));

@@ -417,7 +417,7 @@ export interface PostgresTablePreview {
   counts: { insert: number; update: number; delete: number };
   filteredUpdate?: PostgresFilteredWriteScope & { fields: PostgresTableField[] };
   filteredDelete?: PostgresFilteredWriteScope;
-  recordMatch?: { rows: number; key: PostgresImportKey; mode: PostgresImportConflict['mode']; confirmation: string };
+  recordMatch?: { rows: number; key: PostgresImportKey; mode: PostgresImportConflict['mode']; confirmation: string; expiresAt: number };
 }
 
 /** 批量赋值保留主键，生成列仍由数据库维护。 */

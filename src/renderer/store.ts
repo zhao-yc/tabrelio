@@ -24,7 +24,7 @@ import { savedQueryPagesZh } from './locales/savedQueryPages.zh-CN';
 import { sqliteWriteFactMessage, sqliteWriteFactSchema } from '../shared/sqliteWriteFact';
 import { dataSyncReceiptSchema, dataSyncReceiptStatus, dataSyncReceiptTaskKind, dataSyncReceiptMessage } from '../shared/dataSyncReceipt';
 import { dataTransferReceiptSchema, dataTransferReceiptTaskKind, dataTransferReceiptZh, dataTransferTaskStatus } from '../shared/dataTransferReceipt';
-import { resultInsertReceiptSchema, resultInsertReceiptMessage } from '../shared/resultInsertReceipt';
+import { resultInsertReceiptSchema, resultInsertReceiptMessage, resultInsertReceiptTaskKind } from '../shared/resultInsertReceipt';
 import { structureSyncReceiptSchema, structureSyncReceiptZh, structureSyncTaskKind, structureSyncTaskStatus } from '../shared/structureSyncReceipt';
 import { sqliteImportWriteFactSchema, assertSqliteImportWriteFactTransition } from '../shared/sqliteTableImport';
 import { sqliteImportFactMessage, sqliteImportTaskMessage } from '../shared/sqliteTableImportFact';
@@ -521,7 +521,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       task.message = dataTransferReceiptZh[transferReceipt.outcome];
     }
     if (insertReceipt) {
-      task.kind = 'result.insertApply';
+      task.kind = resultInsertReceiptTaskKind(insertReceipt);
       task.resultInsertReceipt = insertReceipt;
       task.message = resultInsertReceiptMessage(insertReceipt);
     }

@@ -713,14 +713,14 @@ export class PostgresTableWorkspace {
         }
         return fieldExpression({ column: column.key, value }, relation, values).expression;
       }).join(', ') + ')').join(', ');
-      const token = randomUUID(), confirmation = postgresRecordMatchConfirmation(input);
-      snapshot.preview = { token, expires: Math.min(snapshot.expires, Date.now() + 5 * 60 * 1000), writes: [],
+      const token = randomUUID(), confirmation = postgresRecordMatchConfirmation(input), expiresAt = Math.min(snapshot.expires, Date.now() + 5 * 60_000);
+      snapshot.preview = { token, expires: expiresAt, writes: [],
         recordMatch: { key, mode, confirmation, columns, keys, values, tuples, rowCount: input.rows.length } };
       const statements = postgresImportConflictStatements({ target: only(relation), insertTarget: relation.sql,
         stage: 'pg_temp.' + postgresIdentifier('tabrelio_import_preview'), columns, key, keys, mode,
         ...(mode === 'skip-existing' ? { conflictColumns } : {}) });
       return { previewToken: token, statements: [statements.match, ...[statements.update, statements.insert].filter((sql): sql is string => !!sql)],
-        counts: { insert: 0, update: 0, delete: 0 }, recordMatch: { rows: input.rows.length, key, mode, confirmation } };
+        counts: { insert: 0, update: 0, delete: 0 }, recordMatch: { rows: input.rows.length, key, mode, confirmation, expiresAt } };
     } finally { this.active.delete(scope); }
   }
 
