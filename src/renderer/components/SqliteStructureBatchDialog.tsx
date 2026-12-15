@@ -10,6 +10,8 @@ import type { SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shar
 import { bindSqliteTriggerDefinition, sqliteTriggerBatchLimit, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
 import { errorMessage, invoke, uid } from '../lib';
+import { applySqliteStructureSync } from '../sqliteStructureSync';
+import { sqliteStructureSyncObjectLimit } from '../../shared/sqliteStructureSync';
 import { sqliteStructureBatchProfilesZh as profileText, sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
 import { compareSqliteIndexes, type SqliteIndexDifference } from '../sqliteStructureCompare';
 import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
@@ -1007,10 +1009,14 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         ownedPreview.current = undefined; setPreview(undefined); setConfirmation(''); setAcknowledgements([]);
         try {
           const input = { previewId: data.previewId, confirmation, taskId: nextTask() };
+          const syncPairs = [
+            ...chosen.flatMap(row => row.target || row.createName ? [{ kind: 'table' as const, source: row.source, target: row.target || row.createName }] : []),
+            ...views.map(view => ({ kind: 'view' as const, source: view.source, target: view.name })),
+          ].slice(0, sqliteStructureSyncObjectLimit);
           if (reviewed.kind === 'rebuild') {
             sentRebuild = reviewed.data;
-            const result = await invoke('sqlite.tableRebuild.apply', { ...input,
-              ...(reviewed.data.requiredAcknowledgements ? { acknowledgements } : {}) });
+            const result = await applySqliteStructureSync('sqlite.tableRebuild.apply', { ...input,
+              ...(reviewed.data.requiredAcknowledgements ? { acknowledgements } : {}) }, source, syncPairs);
             sentRebuild = undefined;
             if (!live.current) return;
             setReceipt(result.message); setUnknown(result.outcome === 'unknown');
@@ -1025,7 +1031,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           }
           if (reviewed.kind === 'triggers') {
             sentTriggers = reviewed.data;
-            const result = await invoke('sqlite.objects.apply', { ...input, acknowledgements });
+            const result = await applySqliteStructureSync('sqlite.objects.apply', { ...input, acknowledgements }, source);
             sentTriggers = undefined;
             if (!live.current) return;
             setReceipt(result.message); setUnknown(result.outcome === 'unknown');
@@ -1036,8 +1042,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           }
           if (reviewed.kind !== 'create') {
             if (reviewed.kind === 'columns' && (reviewed.data.triggers || reviewed.createdPairs || reviewed.data.renamed)) sentCombined = reviewed.data;
-            const result = reviewed.kind === 'indexes' ? await invoke('sqlite.indexes.apply', input) :
-              await invoke('sqlite.columns.apply', { ...input, ...(reviewed.data.requiredAcknowledgements ? { acknowledgements } : {}) });
+            const result = reviewed.kind === 'indexes' ? await applySqliteStructureSync('sqlite.indexes.apply', input, source, syncPairs) :
+              await applySqliteStructureSync('sqlite.columns.apply', { ...input, ...(reviewed.data.requiredAcknowledgements ? { acknowledgements } : {}) }, source, syncPairs);
             sentCombined = undefined;
             if (!live.current) return;
             setReceipt(result.message); setUnknown(result.outcome === 'unknown');
@@ -1053,7 +1059,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             }
             return;
           }
-          const result = await invoke('sqlite.tableCreate.apply', input);
+          const result = await applySqliteStructureSync('sqlite.tableCreate.apply', input, source, syncPairs);
           if (!live.current) return;
           setReceipt(result.message); setUnknown(result.outcome === 'unknown');
           if (result.outcome === 'committed' && result.fact.commitAcknowledged) {

@@ -21,6 +21,7 @@ import { useWorkspace } from '../store';
 import { sqliteStructureBatchZh as batchText, sqliteStructureCompareZh as text } from '../locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { errorMessage, invoke, uid } from '../lib';
+import { applySqliteStructureSync } from '../sqliteStructureSync';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteStructureEndpoint as Endpoint, type SqliteStructureSelection as Selection } from './SqliteStructureEndpoint';
 import { SqliteViewStructureCompareDialog } from './SqliteViewStructureCompareDialog';
@@ -340,7 +341,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         const input = { previewId: plan.previewId, confirmation, taskId: job.taskId };
         sent = true;
         if (reviewed.scope === 'objects') {
-          const result = await invoke('sqlite.objects.apply', { ...input, acknowledgements });
+          const result = await applySqliteStructureSync('sqlite.objects.apply', { ...input, acknowledgements }, source.connectionId);
           if (live.current) {
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
               clearReport(); setUnknown(result.outcome === 'unknown'); onObjectApplied(result, targetVersion);
@@ -349,7 +350,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           }
           return;
         }
-        const result = await invoke(applyCommands[reviewed.scope], input);
+        const result = await applySqliteStructureSync(applyCommands[reviewed.scope], input, source.connectionId,
+          [{ kind: 'table', source: source.table, target: target.table }]);
         if (live.current) {
           if (result.outcome === 'committed' || result.outcome === 'unknown') clearReport();
           committed(result, targetVersion, reviewed.scope);

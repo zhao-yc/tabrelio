@@ -128,6 +128,10 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     await sourceView.selectOption('formatted');
     await submit('existing', 'CREATE VIEW main."existing"(id,note)', 'replace', true);
     await expect(dialog.getByText(committed, { exact: true })).toBeVisible();
+    expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.objects.apply')?.structureSyncReceipt)).toMatchObject({
+      outcome: 'verified', tables: [{ table: 'existing', kind: 'view', source: { table: 'formatted' }, stage: 'verified' }],
+    });
     const updated = inspect();
     expect(updated.rows).toEqual([{ id: 7, note: 'ALPHA' }]);
     expect(updated.schema.filter(item => item.type === 'trigger')).toEqual(before.schema.filter(item => item.type === 'trigger'));
@@ -287,6 +291,14 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     const fact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.objects.apply')?.sqliteObjects);
     expect(fact).toMatchObject({ views: ['archive_history', 'archived_report', 'archive_extra'], commitAcknowledged: true });
+    expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.objects.apply')?.structureSyncReceipt)).toMatchObject({
+      outcome: 'verified', tables: [
+        { table: 'archive_history', kind: 'view', create: true, stage: 'verified' },
+        { table: 'archived_report', kind: 'view', stage: 'verified' },
+        { table: 'archive_extra', kind: 'view', create: true, stage: 'verified' },
+      ],
+    });
 
     await batchDialog.getByRole('button', { name: batch.back, exact: true }).click();
     await action.selectOption('replace');

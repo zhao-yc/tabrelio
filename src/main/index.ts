@@ -143,6 +143,10 @@ import { persistedQueryError, persistedTaskMessage } from './taskPrivacy';
 import { decodeQueryFile, encodeQueryFile, importedQueryName, readQueryFile, writeQueryFile, writeQueryFileBytes } from './queryFiles';
 import { PostgresStructureScripts, postgresStructureScript } from './postgresStructureScripts';
 import { SqliteStructureScripts, sqliteStructurePreviewKinds, sqliteStructureScript } from './sqliteStructureScripts';
+import { SqliteStructureSyncPlans, type SqliteStructurePublishedPreview } from './sqliteStructureSync';
+import { advanceSqliteStructureReceipt } from '../shared/sqliteStructureSyncFact';
+import type { SqliteStructureSyncApplyInput } from '../shared/sqliteStructureSync';
+import type { SqliteTableCreatePreviewInput } from '../shared/sqliteTableCreate';
 import type { SchemaCompareExportSqlInput, SchemaCompareScript } from '../shared/schemaCompare';
 import type { StructureScriptExportResult } from '../shared/structureScriptExport';
 import { writeQuerySqlArchive } from './querySqlArchive';
@@ -746,7 +750,9 @@ function taskEvent(event: TaskEvent, deliverInsert=true): void {
     event = { ...event, dataTransferReceipt: transferReceipt, status, message: dataTransferReceiptZh[transferReceipt.outcome],
       progress: status === 'completed' ? 100 : status === 'running' ? Math.min(event.progress, 99) : 0 };
   }
-  const structureSyncReceipt = current?.structureSyncReceipt;
+  const candidate = current?.structureSyncReceipt ?? sqliteStructureSyncTasks.get(event.taskId);
+  const structureSyncReceipt = current && candidate?.target.dialect === 'sqlite' && candidate.sqliteWriter === current.kind
+    ? advanceSqliteStructureReceipt(current, candidate, event.status) : current?.structureSyncReceipt;
   if (structureSyncReceipt) {
     const status = structureSyncTaskStatus(structureSyncReceipt, current?.status === 'cancelled' ? 'cancelled' : event.status);
     const verified = structureSyncReceipt.tables.filter(table => table.stage === 'verified').length;
@@ -759,9 +765,10 @@ function taskEvent(event: TaskEvent, deliverInsert=true): void {
     // 服务器错误可能回显已绑定值；参数查询的失败细节仅送给当前界面，不写入磁盘任务记录。
     const message = syncReceipt || transferReceipt || structureSyncReceipt ? event.message : current.kind === 'sqlite.tableRebuild.apply' && current.sqliteTableRebuild ? sqliteTableRebuildFactMessage(current.sqliteTableRebuild) : current.kind === 'sqlite.objects.apply' && current.sqliteObjects ? sqliteObjectsFactMessage(current.sqliteObjects) : current.kind === 'sqlite.tableMaintenance.apply' && current.sqliteTableMaintenance ? sqliteTableMaintenanceFactMessage(current.sqliteTableMaintenance) : current.kind === 'sqlite.tableRename.apply' && current.sqliteTableRename ? sqliteTableRenameFactMessage(current.sqliteTableRename) : current.kind === 'sqlite.columns.apply' && current.sqliteColumns ? sqliteColumnsFactMessage(current.sqliteColumns) : current.kind === 'sqlite.indexes.apply' && current.sqliteIndexes ? sqliteIndexesFactMessage(current.sqliteIndexes) : current.kind === 'sqlite.tableCreate.apply' && current.sqliteCreate ? sqliteCreateFactMessage(current.sqliteCreate) : current.kind === 'sqlite.tableImport.apply' && current.sqliteWrite ? sqliteImportFactMessage(current.sqliteWrite) : current.kind === 'sqlite.tableEdit.apply' && current.sqliteWrite ? sqliteWriteFactMessage(current.sqliteWrite) : persistedTaskMessage(current.kind, event);
     const record = { ...current, status: event.status, progress: event.progress, message,
+      ...(structureSyncReceipt && { structureSyncReceipt }),
       finishedAt: event.status === 'running' ? undefined : (syncReceipt || transferReceipt || structureSyncReceipt ? current.finishedAt : undefined) ?? new Date().toISOString() };
     tasks.set(event.taskId, record);
-    if (event.status !== 'running' || Date.now() - (lastPersist.get(event.taskId) ?? 0) > 1000) {
+    if (event.status !== 'running' || structureSyncReceipt !== current.structureSyncReceipt || Date.now() - (lastPersist.get(event.taskId) ?? 0) > 1000) {
       persistAuxiliary(() => store.saveTask(record)); lastPersist.set(event.taskId, Date.now());
     }
   }
@@ -1167,6 +1174,8 @@ const sqliteTransferDependencyOwners = new Map<string, MainInvocation>();
 const mysqlStagedTaskOwners = new Map<string, MainInvocation>();
 const postgresStructureScripts = new PostgresStructureScripts();
 const sqliteStructureScripts = new SqliteStructureScripts();
+const sqliteStructureSyncPlans = new SqliteStructureSyncPlans();
+const sqliteStructureSyncTasks = new Map<string, StructureSyncReceipt>();
 const structureScriptChoosing = new WeakSet<object>();
 const mysqlStructureScriptExports = new WeakMap<object, { invalidated: boolean }>();
 
@@ -2190,6 +2199,18 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       }
     }
     return result;
+  }
+  if (command === 'sqlite.structureCompare.apply') {
+    columnsMain.assertCapturedOwner(columns);
+    const request = input as SqliteStructureSyncApplyInput;
+    const { taskId } = request.input;
+    if (tasks.has(taskId) || sqliteStructureSyncTasks.has(taskId) || store.tasks().some(task => task.id === taskId))
+      throw Error('任务编号已使用，请重新发起操作');
+    const names = new Map(store.connections().filter(profile => profile.dialect === 'sqlite').map(profile => [profile.id, profile.name]));
+    const receipt = sqliteStructureSyncPlans.receipt(columns!.owner.document, request, id => names.get(id));
+    if (receipt) sqliteStructureSyncTasks.set(taskId, receipt);
+    try { return await dispatch(request.command, request.input, columns); }
+    finally { sqliteStructureSyncTasks.delete(taskId); }
   }
   if (command.startsWith('sqlite.objects.')) {
     const id = input.taskId;
@@ -4451,7 +4472,8 @@ else {
         if ((payload.command === 'connections.save' || payload.command === 'connections.test') && (input as ConnectionProfile).dialect === 'sqlite' || payload.command === 'files.choose' && (input as { purpose?: string }).purpose === 'sqlite-database' || payload.command === 'files.createSqlite') columns = columnsMain.capture(event);
         if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
         if (payload.command === 'sqlite.databaseCopy' || payload.command === 'query.cancel' && tasks.get((input as { taskId: string }).taskId)?.kind.startsWith('sqlite.databaseCopy.')) columns = columnsMain.capture(event);
-        if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') || payload.command === 'sqlite.structureCompare.exportSql' ||
+        if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') ||
+            payload.command === 'sqlite.structureCompare.exportSql' || payload.command === 'sqlite.structureCompare.apply' ||
             payload.command === 'sqlite.tableTransfer.dependencies' ||
             payload.command === 'query.cancel' && (postgresScopedTaskOwners.has((input as { taskId: string }).taskId) ||
               sqliteTransferDependencyOwners.has((input as { taskId: string }).taskId) || mysqlStagedTaskOwners.has((input as { taskId: string }).taskId))) columns = columnsMain.capture(event);
@@ -4574,6 +4596,8 @@ else {
           if (sqliteCreateRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableCreate.preview') sqlitePreviewGuard = sqliteTableCreates.assertPublication(columns!, result); }
           if (sqlitePreviewGuard && Object.hasOwn(sqliteStructurePreviewKinds, payload.command)) {
             const kind = sqliteStructurePreviewKinds[payload.command as keyof typeof sqliteStructurePreviewKinds];
+            sqliteStructureSyncPlans.remember(columns!.owner.document, kind, result as SqliteStructurePublishedPreview,
+              kind === 'create' ? input as SqliteTableCreatePreviewInput : undefined);
             if (kind !== 'create' || (input as { copy?: { mode: string } }).copy?.mode === 'structure')
               sqliteStructureScripts.remember(columns!.owner.document, kind, result as { previewId: string; sql: string[]; confirmDrop?: true; triggers?: unknown[]; triggerCount?: number; createdTables?: string[]; views?: string[] }, sqlitePreviewGuard);
           }

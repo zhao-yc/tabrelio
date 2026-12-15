@@ -10,6 +10,7 @@ import {
 import { foldSqliteCompletionName as fold } from '../../shared/sqliteCompletion';
 import type { SqliteTableCopyParentPair } from '../../shared/sqliteTableCreate';
 import { errorMessage, invoke, uid } from '../lib';
+import { applySqliteStructureSync } from '../sqliteStructureSync';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { sqliteStructureCompareZh as text, sqliteViewBatchZh as batch, sqliteViewBatchProfilesZh as profileText } from '../locales/sqliteStructureCompare.zh-CN';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
@@ -345,7 +346,8 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
       } else if (plan && plan.previewId === owned.current?.output.previewId) {
         assertSqliteObjectsTargetAvailable(plan.target, useWorkspace.getState());
         sending = takePlan();
-        const result = await invoke('sqlite.objects.apply', { previewId: plan.previewId, confirmation, acknowledgements: checks, taskId: job.taskId = uid() });
+        const result = await applySqliteStructureSync('sqlite.objects.apply', { previewId: plan.previewId, confirmation, acknowledgements: checks, taskId: job.taskId = uid() },
+          source, candidates.map(({ name, targetName }) => ({ kind: 'view', source: name, target: targetName })));
         if (!live.current) return;
         setReceipt(result.message);
         if (result.outcome === 'committed' || result.outcome === 'unknown') {

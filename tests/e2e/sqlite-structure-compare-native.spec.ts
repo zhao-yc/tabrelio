@@ -1,7 +1,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { saveSqliteStructureScript, setStructureScriptPath } from './structure-script-fixture';
 import { saveStructureBatchReport, saveStructureReport } from './structure-report-fixture';
@@ -10,6 +10,8 @@ import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN'
 import { structureScriptExportZh } from '../../src/shared/structureScriptExport';
 import { sqliteTableRebuildMessages as rebuild } from '../../src/shared/sqliteTableRebuild';
 import { sqliteColumnsMessages as columnMessages } from '../../src/shared/sqliteColumns';
+import { structureSyncReceiptZh as receiptText } from '../../src/shared/structureSyncReceipt';
+import { zh } from '../../src/renderer/locales/zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
@@ -97,6 +99,12 @@ test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回�
     await single.getByLabel(text.confirmation, { exact: true }).fill('main.single');
     await single.getByRole('button', { name: text.applyColumns, exact: true }).click();
     await expect(single.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    const committed = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.tableRebuild.apply'));
+    expect(committed).toMatchObject({ status: 'completed', sqliteTableRebuild: { commitAcknowledged: true },
+      structureSyncReceipt: { mode: 'single', outcome: 'verified',
+        target: { dialect: 'sqlite', connection: 'batch-target', database: 'main', table: 'single' },
+        tables: [{ table: 'single', stage: 'verified', source: { connection: 'batch-source', table: 'single' } }] } });
     read(db => {
       expect(names(db, 'single')).toEqual(['note', 'local', 'id', 'added', 'payload', 'stamp']);
       expect(db.prepare('SELECT CAST(id AS TEXT) AS id,local,note,added,hex(payload) AS raw,stamp FROM single').get())
@@ -137,9 +145,12 @@ test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回�
     await confirm();
     await expect(overview.getByText(/已确认.*回滚/)).toBeVisible();
     expect(readFileSync(targetPath)).toEqual(before);
-    const fact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
-      .find(task => task.sqliteTableRebuild?.phase === 'rolled-back')?.sqliteTableRebuild);
-    expect(fact).toMatchObject({ tables: ['alpha', 'beta'], verifiedRows: '1', rollbackAcknowledged: true });
+    const rolledBack = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.sqliteTableRebuild?.phase === 'rolled-back'));
+    expect(rolledBack).toMatchObject({ sqliteTableRebuild: { tables: ['alpha', 'beta'], verifiedRows: '1', rollbackAcknowledged: true },
+      structureSyncReceipt: { outcome: 'rolled-back', tables: [
+        { table: 'alpha', stage: 'rolled-back', verified: 0 }, { table: 'beta', stage: 'rolled-back', verified: 0 },
+      ] } });
 
     await exact.uncheck();
     await confirm();
@@ -155,6 +166,17 @@ test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回�
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await overview.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+    const taskPage = (await restartOwnedDesktop(info)).page;
+    const durable = await taskPage.evaluate(() => window.dbark.invoke('tasks.list', {}));
+    for (const task of [committed, rolledBack])
+      expect(durable.find(item => item.id === task?.id)?.structureSyncReceipt).toEqual(task?.structureSyncReceipt);
+    await (await navigationMenuItem(taskPage.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
+    const center = taskPage.getByRole('dialog', { name: zh.common.taskCenter, exact: true });
+    const entry = center.locator('article').filter({ hasText: receiptText['rolled-back'] });
+    await entry.getByText(receiptText.detail, { exact: true }).click();
+    await expect(entry.getByRole('row', { name: /alpha/ })).toContainText(receiptText.stages['rolled-back']);
+    await expect(entry.getByRole('columnheader', { name: receiptText.changes, exact: true })).toHaveCount(0);
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);
@@ -1143,6 +1165,10 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await dialog.getByLabel(batch.indexConfirmation, { exact: true }).fill('main');
     await applyIndexes.click();
     await expect(dialog.getByText('SQLite索引事务已确认提交。', { exact: true })).toBeVisible();
+    expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.indexes.apply')?.structureSyncReceipt)).toMatchObject({
+      outcome: 'verified', tables: expect.arrayContaining([expect.objectContaining({ table: 'SKU', stage: 'verified' })]),
+    });
     expect(inspect().objects.find(item => item.name === 'moved_lookup')?.tbl_name).toBe('lookup_ready');
     expect(inspect().objects.find(item => item.name === 'by_code')?.sql).toContain('DESC');
     await compare.click();
@@ -1251,6 +1277,10 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await acceptTriggerBatch();
     await expect(dialog.getByText(/SQLite对象事务已确认提交/)).toBeVisible();
     expect(await lastTriggerTask()).toMatchObject({ phase: 'committed', requestedStatements: 5, completedStatements: 5, commitAcknowledged: true });
+    expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.objects.apply')?.structureSyncReceipt)).toMatchObject({
+      outcome: 'verified', tables: expect.arrayContaining([expect.objectContaining({ table: 'lookup_trace', kind: 'trigger', create: true })]),
+    });
     const triggerCatalogue = inspect().objects;
     expect(triggerCatalogue.find(item => item.name === 'lookup_trace')?.tbl_name).toBe('lookup_ready');
     expect(triggerCatalogue.find(item => item.name === 'lookup_old')).toBeUndefined();
@@ -1747,6 +1777,13 @@ test('SQLite 从结构比较补建缺表并复制数据，按表配对核对依�
     await confirmation.fill('main');
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '已复制 2 行' })).toContainText('已确认创建 1 个 SQLite 视图');
+    expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.tableCreate.apply'))).toMatchObject({
+      dataTransferReceipt: { outcome: 'completed' }, structureSyncReceipt: { outcome: 'verified', tables: expect.arrayContaining([
+        expect.objectContaining({ table: 'records_archive', create: true, source: expect.objectContaining({ table: 'records' }) }),
+        expect.objectContaining({ table: 'summary', kind: 'view', create: true }),
+      ]) },
+    });
     await expect(button(batch.pair('records'))).toHaveText('records_archive');
     await expect(button(batch.pair('tags'))).toHaveText('tags_archive');
     const inspect = new DatabaseSync(targetPath);
@@ -1842,6 +1879,13 @@ test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建
     const columnFact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.columns.apply')?.sqliteColumns);
     expect(columnFact).toMatchObject({ createdViews: ['order_summary'], createdStatements: 1, completedStatements: 2, commitAcknowledged: true });
+    expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.columns.apply')?.structureSyncReceipt)).toMatchObject({
+      outcome: 'verified', tables: [
+        { table: 'orders_target', stage: 'verified', source: { table: 'orders' } },
+        { table: 'order_summary', stage: 'verified', kind: 'view', create: true },
+      ],
+    });
 
     await table('totals').check();
     await chooseColumn('totals', 'amount');

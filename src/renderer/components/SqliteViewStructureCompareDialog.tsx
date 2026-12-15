@@ -9,6 +9,7 @@ import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability
 import { useWorkspace } from '../store';
 import { bindSqliteComparedView, readSqliteViewRelations, sqliteViewDefinitionMatches, type SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { errorMessage, invoke, uid } from '../lib';
+import { applySqliteStructureSync } from '../sqliteStructureSync';
 import { SqliteStructureEndpoint, type SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteViewBatchSyncDialog } from './SqliteViewBatchSyncDialog';
@@ -139,7 +140,9 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
         consumed = plan.previewId;
         delete owned.current.previewId;
         setPreview(undefined); setChecks([]); setConfirmation('');
-        const result = await invoke('sqlite.objects.apply', { previewId: plan.previewId, taskId: job.id, confirmation, acknowledgements: checks });
+        const result = await applySqliteStructureSync('sqlite.objects.apply', { previewId: plan.previewId, taskId: job.id, confirmation, acknowledgements: checks },
+          action === 'drop' ? undefined : source.connectionId,
+          action === 'drop' ? undefined : [{ kind: 'view', source: source.table, target: plan.target.name }]);
         if (live.current) {
           if (result.outcome === 'committed' || result.outcome === 'unknown') { clearComparison(); setUnknown(result.outcome === 'unknown'); onApplied(result, targetVersion); }
           setReceipt(result.message);

@@ -6,6 +6,7 @@ import { postgresStructureSelectionLimit, type PostgresStructureBatchApplyInput,
 import type { PostgresViewBatchApplyInput, PostgresViewSyncApplyInput } from './postgresViewCompare';
 import type { PostgresTableOutcome } from './postgresTable';
 import { postgresIdentifier, postgresRelationName } from './postgresSql';
+import { sqliteStructureSyncCommands, sqliteStructureSyncObjectLimit } from './sqliteStructureSync';
 
 const name = schemaCompareTargetSchema.shape.table;
 const mysqlStage = z.enum(['not-sent', 'submitted', 'verified', 'rejected', 'unverified']);
@@ -24,9 +25,9 @@ const coherent = ({ stage, verified, selected, warnings }: z.infer<z.ZodObject<t
     : stage === 'unverified' || (verified === 0 && warnings === null));
 const progressTable = z.object({ ...facts, table: name, stage: mysqlStage, source: schemaCompareTargetSchema }).strict()
   .refine(value => coherent(value) && value.selected <= schemaCompareLimits.selections);
-const tableReceipt = z.object({ ...facts, source: z.object({
-  connection: z.string().min(1).max(1024).refine(value => !value.includes('\0')), database, table: relation,
-}).strict(), kind: z.literal('view').optional(), create: z.literal(true).optional() }).strict().refine(coherent);
+const connection = z.string().min(1).max(1024).refine(value => !value.includes('\0'));
+const tableReceipt = z.object({ ...facts, source: z.object({ connection, database, table: relation.optional() }).strict().optional(),
+  kind: z.enum(['view', 'trigger']).optional(), create: z.literal(true).optional() }).strict().refine(coherent);
 const uniqueTables = ({ tables }: { tables: readonly { table: string }[] }) =>
   new Set(tables.map(({ table }) => table.toLowerCase())).size === tables.length;
 
@@ -38,26 +39,35 @@ export type StructureSyncProgress = z.infer<typeof structureSyncProgressSchema>;
 
 const atomicStages = {
   pending: 'pending', verified: 'verified', unknown: 'unverified', 'not-committed': 'not-committed', 'rolled-back': 'rolled-back',
-  incomplete: undefined, 'not-sent': undefined,
+  incomplete: undefined, 'not-sent': 'not-sent',
 } as const;
 
 /** 持久化回执记录显示名及数量，不保存差异定义、说明原文或预览能力。 */
 export const structureSyncReceiptSchema = z.object({
-  mode: z.enum(['single', 'batch']), viewSync: z.literal(true).optional(),
-  target: z.object({ connection: tableReceipt.shape.source.shape.connection, database,
-    dialect: z.enum(['mysql', 'mariadb', 'postgresql']), table: relation.optional() }).strict(),
-  planned: z.number().int().min(1).max(batchPairLimit),
+  mode: z.enum(['single', 'batch']), viewSync: z.literal(true).optional(), sqliteWriter: z.enum(sqliteStructureSyncCommands).optional(),
+  target: z.object({ connection, database, dialect: z.enum(['mysql', 'mariadb', 'postgresql', 'sqlite']), table: relation.optional() }).strict(),
+  planned: z.number().int().min(1).max(sqliteStructureSyncObjectLimit),
   outcome: z.enum(['pending', 'verified', 'incomplete', 'unknown', 'not-sent', 'not-committed', 'rolled-back']),
-  tables: z.array(tableReceipt).max(batchPairLimit),
+  tables: z.array(tableReceipt).max(sqliteStructureSyncObjectLimit),
 }).strict().refine(receipt => {
   const single = receipt.mode === 'single';
   if (single ? receipt.planned !== 1 || !receipt.target.table || receipt.tables.some(table => table.table !== receipt.target.table) : receipt.target.table)
     return false;
+  if (receipt.target.dialect === 'sqlite') {
+    const expected = atomicStages[receipt.outcome];
+    const keys = receipt.tables.map(({ kind, table }) => (kind === 'trigger' ? 'trigger' : 'relation') + '\0' +
+      table.replace(/[A-Z]/g, char => char.toLowerCase()));
+    return !!receipt.sqliteWriter && !receipt.viewSync && receipt.target.database === 'main' && receipt.outcome !== 'not-committed' &&
+      !!expected && receipt.tables.length === receipt.planned && new Set(keys).size === keys.length &&
+      receipt.tables.every(table => table.stage === expected && table.warnings === null && table.selected === 1 &&
+        (!table.source || table.source.database === 'main') && (expected === 'verified' || table.verified === 0));
+  }
+  if (receipt.sqliteWriter || receipt.tables.some(table => !table.source?.table)) return false;
   if (receipt.target.dialect === 'postgresql') {
     const expected = atomicStages[receipt.outcome];
-    return !!expected && receipt.tables.length === receipt.planned &&
+    return !!expected && receipt.outcome !== 'not-sent' && receipt.planned <= batchPairLimit && receipt.tables.length === receipt.planned &&
       new Set(receipt.tables.map(table => table.table)).size === receipt.tables.length &&
-      receipt.tables.every(table => table.stage === expected && table.warnings === null &&
+      receipt.tables.every(table => table.stage === expected && table.warnings === null && table.kind !== 'trigger' &&
         (expected === 'verified' || table.verified === 0) && (!receipt.viewSync || table.kind === 'view'));
   }
   return !receipt.viewSync && (single || receipt.planned > 1) && receipt.planned <= schemaCompareLimits.snapshots &&
@@ -73,7 +83,7 @@ export type StructureSyncReceipt = z.infer<typeof structureSyncReceiptSchema>;
 export const structureSyncReceiptZh = {
   title: '结构同步', detail: '查看结构同步回执', target: '目标', source: '来源', table: '目标对象', state: '执行状态',
   changes: '已核验变更', warnings: '警告数', unavailable: '—',
-  view: '视图', create: '补建',
+  view: '视图', trigger: '触发器', create: '补建',
   pending: '正在同步并核对结构', verified: '结构同步已回读核验', incomplete: '结构同步未全部核验，请查看逐表结果',
   unknown: '结构同步结果待核对，请重新比较目标', 'not-sent': '结构同步尚未发送',
   'not-committed': '目标事务未提交', 'rolled-back': '目标事务已回滚',
@@ -92,6 +102,7 @@ export function isPostgresStructureSyncCommand(command: string): command is Post
 }
 
 export function structureSyncTaskKind(receipt: StructureSyncReceipt) {
+  if (receipt.sqliteWriter) return receipt.sqliteWriter;
   if (receipt.target.dialect === 'postgresql') return receipt.viewSync
     ? receipt.mode === 'single' ? 'postgres.structureCompare.view.apply' : 'postgres.structureCompare.view.batch.apply'
     : receipt.mode === 'single' ? 'postgres.structureCompare.apply' : 'postgres.structureCompare.batch.apply';
@@ -108,6 +119,7 @@ export function structureSyncTaskStatus(receipt: StructureSyncReceipt, status: T
 export function settleStructureSyncReceipt(receipt: StructureSyncReceipt, delivery: 'finished' | 'lost' | 'not-sent'): StructureSyncReceipt {
   if (receipt.outcome !== 'pending') return receipt;
   if (receipt.target.dialect === 'postgresql') return settlePostgresStructureReceipt(receipt, delivery === 'not-sent' ? 'notSent' : 'unknown');
+  if (receipt.target.dialect === 'sqlite') return settleSqliteStructureReceipt(receipt, delivery === 'not-sent' ? 'not-sent' : 'unknown');
   const tables = receipt.tables.map(table => table.stage === 'submitted' || delivery === 'lost' && table.stage === 'not-sent'
     ? { ...table, stage: 'unverified' as const } : table);
   const outcome = tables.length === receipt.planned && tables.every(table => table.stage === 'verified') ? 'verified'
@@ -154,6 +166,15 @@ export function settlePostgresStructureReceipt(receipt: StructureSyncReceipt, re
     ({ ...table, stage: atomicStages[outcome], verified: outcome === 'verified' ? table.selected : 0 })) };
 }
 
+/** SQLite 的对象结论来自原写事务 ACK。逐项摘要不使用语句数量冒充变更数。 */
+export function settleSqliteStructureReceipt(receipt: StructureSyncReceipt,
+  result: 'committed' | 'rolled-back' | 'not-sent' | 'unknown'): StructureSyncReceipt {
+  if (receipt.target.dialect !== 'sqlite' || receipt.outcome !== 'pending') return receipt;
+  const outcome = result === 'committed' ? 'verified' : result;
+  return { ...receipt, outcome, tables: receipt.tables.map(table =>
+    ({ ...table, stage: atomicStages[outcome], verified: result === 'committed' ? 1 : 0 })) };
+}
+
 /** 原计划固定后，只接受同一顺序和身份的结果，不让旧进度擦掉已核验事实。 */
 export function mergeStructureSyncProgress(receipt: StructureSyncReceipt, progress: StructureSyncProgress,
   displayName: (connectionId: string) => string): StructureSyncReceipt | undefined {
@@ -161,7 +182,7 @@ export function mergeStructureSyncProgress(receipt: StructureSyncReceipt, progre
   const tables = progress.tables.map(({ source, ...table }, index) => {
     const previous = receipt.tables[index];
     if (!previous) return { ...table, source: { connection: displayName(source.connectionId), database: source.database, table: source.table } };
-    if (previous.table !== table.table || previous.selected !== table.selected || previous.source.database !== source.database ||
+    if (previous.table !== table.table || previous.selected !== table.selected || previous.source?.database !== source.database ||
       previous.source.table !== source.table) return;
     if (previous.stage === 'verified' || previous.stage === 'rejected' || previous.stage === 'unverified') return previous;
     if (previous.stage === 'submitted' && table.stage === 'not-sent') return previous;

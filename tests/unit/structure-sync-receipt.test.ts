@@ -4,8 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { LocalStore } from '../../src/main/storage';
+import { SqliteStructureSyncPlans } from '../../src/main/sqliteStructureSync';
+import { publicCommands } from '../../src/shared/commands';
+import type { TaskRecord } from '../../src/shared/contracts';
+import { advanceSqliteStructureReceipt, restoreSqliteStructureSyncReceipt } from '../../src/shared/sqliteStructureSyncFact';
+import { recoverSqliteIndexesTask } from '../../src/shared/sqliteIndexesFact';
+import { validateCommand } from '../../src/shared/validation';
 import {
-  createPostgresStructureReceipt, mergeStructureSyncProgress, settlePostgresStructureReceipt, settleStructureSyncReceipt,
+  createPostgresStructureReceipt, mergeStructureSyncProgress, settlePostgresStructureReceipt, settleSqliteStructureReceipt, settleStructureSyncReceipt,
   structureSyncProgressSchema, structureSyncReceiptSchema, structureSyncTaskKind,
   type StructureSyncProgress, type StructureSyncReceipt,
 } from '../../src/shared/structureSyncReceipt';
@@ -29,6 +35,61 @@ const postgresPending = createPostgresStructureReceipt('postgres.structureCompar
   createTables: [{ source: '"源 区"."new_table"', target: '"目标 区"."case"' }],
   views: [{ source: '"源 区"."old_view"', target: '"目标 区"."new_view"', create: true, comparison: 'b'.repeat(64), selected: ['create'] }],
 }, 'PostgreSQL 来源连接', 'PostgreSQL 目标连接');
+
+it('SQLite 比较入口保留原生写命令白名单，只使用当前文档已发布的目标范围', () => {
+  const command = 'sqlite.structureCompare.apply';
+  const args = { command: 'sqlite.objects.apply' as const, input: { previewId: 'preview', taskId: 'task', confirmation: 'main',
+    acknowledgements: ['native-validation' as const] },
+    sourceConnectionId: 'source-id', pairs: [
+      { kind: 'view' as const, source: '历史汇总', target: 'Live_View' },
+      { kind: 'view' as const, source: '越界来源', target: '越界目标' },
+    ] };
+  expect(publicCommands[command]).toBe(true);
+  expect(validateCommand(command, args)).toEqual(args);
+  expect(() => validateCommand(command, { ...args, command: 'query.execute' })).toThrow();
+  expect(() => validateCommand(command, { ...args, input: { ...args.input, sql: '非预览语句' } })).toThrow();
+  const plans = new SqliteStructureSyncPlans(), document = {};
+  const preview = { previewId: 'preview', target: { kind: 'view' as const, connectionId: 'target-id', name: 'live_view' },
+    views: ['live_view', 'snapshot'], viewReplacements: [{ name: 'live_view' }], action: 'create' };
+  const display = (id: string) => id === 'source-id' ? '来源' : '目标';
+  plans.remember(document, 'objects', preview);
+  expect(plans.receipt({}, args, display)).toBeUndefined();
+  expect(plans.receipt(document, { ...args, command: 'sqlite.indexes.apply' }, display)).toBeUndefined();
+  const receipt = plans.receipt(document, args, display);
+  expect(receipt).toMatchObject({ outcome: 'pending', tables: [
+    { table: 'live_view', kind: 'view', source: { table: '历史汇总' } }, { table: 'snapshot', kind: 'view', create: true },
+  ] });
+  expect(receipt?.tables[0].create).toBeUndefined();
+  expect(receipt?.tables[1].source?.table).toBeUndefined();
+  expect(plans.receipt(document, args, display)).toBeUndefined();
+});
+
+it('SQLite 在途或缺失 ACK 时保留待核对，原生提交与回滚决定整批结论', () => {
+  const sqliteReceipt = structureSyncReceiptSchema.parse({
+    outcome: 'pending', mode: 'batch', planned: 2, sqliteWriter: 'sqlite.indexes.apply',
+    target: { dialect: 'sqlite', connection: '目标连接', database: 'main' },
+    tables: ['甲表', '乙表'].map(table => ({ table, stage: 'pending', selected: 1, verified: 0, warnings: null })),
+  });
+  const original: TaskRecord = { id: '任务', kind: 'sqlite.indexes.apply', status: 'running', progress: 0, message: '',
+    startedAt: '2026-12-15T00:00:00Z', structureSyncReceipt: sqliteReceipt };
+  const fact = { operationId: '操作', target: { connectionId: 'target-id', table: '甲表', database: 'main' as const },
+    tables: ['甲表', '乙表'], requestedStatements: 2, completedStatements: 0,
+    commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false };
+  const notSent: TaskRecord = { ...original, sqliteIndexes: { ...fact, phase: 'not-sent' } };
+  expect(advanceSqliteStructureReceipt(notSent, sqliteReceipt, 'running')).toBe(sqliteReceipt);
+  expect(advanceSqliteStructureReceipt(notSent, sqliteReceipt, 'cancelled').outcome).toBe('not-sent');
+  const writing: TaskRecord = { ...original, sqliteIndexes: { ...fact, phase: 'writing', completedStatements: 1 } };
+  const saved = { ...writing, structureSyncReceipt: settleSqliteStructureReceipt(sqliteReceipt, 'committed') };
+  expect(restoreSqliteStructureSyncReceipt(saved, recoverSqliteIndexesTask(saved)).structureSyncReceipt)
+    .toEqual(settleSqliteStructureReceipt(sqliteReceipt, 'unknown'));
+  const rolledBack: TaskRecord = { ...original, sqliteIndexes: { ...fact, phase: 'rolled-back', completedStatements: 1, rollbackAcknowledged: true } };
+  expect(advanceSqliteStructureReceipt(rolledBack, sqliteReceipt, 'failed'))
+    .toEqual(settleSqliteStructureReceipt(sqliteReceipt, 'rolled-back'));
+  const committed: TaskRecord = { ...original, sqliteIndexes: { ...fact, phase: 'committed', completedStatements: 2,
+    commitMayHaveBeenSent: true, commitAcknowledged: true } };
+  expect(restoreSqliteStructureSyncReceipt(committed, recoverSqliteIndexesTask(committed)).structureSyncReceipt)
+    .toEqual(settleSqliteStructureReceipt(sqliteReceipt, 'committed'));
+});
 
 it('保留已回读前缀，批次正常失败时区分已拒绝与后续尚未发送', () => {
   const started = mergeStructureSyncProgress(pending, planned, displayName)!;

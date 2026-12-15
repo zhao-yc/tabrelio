@@ -25,6 +25,7 @@ import { recoverDataSyncTask } from '../shared/dataSyncReceipt';
 import { isDataTransferApplyCommand, recoverDataTransferTask } from '../shared/dataTransferReceipt';
 import { isPostgresStructureSyncCommand, recoverStructureSyncTask } from '../shared/structureSyncReceipt';
 import { recoverSqliteTableCreateTask } from '../shared/sqliteTableCreateFact';
+import { restoreSqliteStructureSyncReceipt } from '../shared/sqliteStructureSyncFact';
 import { assertQueryTabPinWrite } from '../shared/queryTabPin';
 import { assertObjectBrowserTabs, readObjectBrowserTabs } from '../shared/objectBrowser';
 import { assertQueryFileSourceSettings, queryFileSourceRefSchema, sameQueryFileSource, type QueryFileSourceRef } from '../shared/queryFileSources';
@@ -283,12 +284,12 @@ export class LocalStore {
     }
     // 索引DDL按独立语句事实恢复；只读目录与能力、表达式和SQL均不随任务恢复。
     for (const task of this.tasks()) if (task.kind.startsWith('sqlite.indexes.')) {
-      const restored = recoverSqliteIndexesTask(task);
+      const restored = restoreSqliteStructureSyncReceipt(task, recoverSqliteIndexesTask(task));
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     // 对象定义仅恢复最小ACK，不恢复原SQL、预览目录或执行能力。
     for (const task of this.tasks()) if (task.kind.startsWith('sqlite.objects.')) {
-      const restored = recoverSqliteObjectsTask(task);
+      const restored = restoreSqliteStructureSyncReceipt(task, recoverSqliteObjectsTask(task));
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     // 表清空／删除仅恢复最小原生事务事实，不恢复预览、目录或写入能力。
@@ -303,16 +304,16 @@ export class LocalStore {
     }
     // 重建只恢复最小行数与事务ACK，草稿、完整SQL和临时候选能力不恢复。
     for (const task of this.tasks()) if (task.kind.startsWith('sqlite.tableRebuild.')) {
-      const restored = recoverSqliteTableRebuildTask(task);
+      const restored = restoreSqliteStructureSyncReceipt(task, recoverSqliteTableRebuildTask(task));
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     for (const task of this.tasks()) if (task.kind.startsWith('sqlite.columns.')) {
-      const restored = recoverSqliteColumnsTask(task);
+      const restored = restoreSqliteStructureSyncReceipt(task, recoverSqliteColumnsTask(task));
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     // 原生建表以独立事务回执恢复，不把MySQL隐式提交语义或行数套到DDL语句数上。
     for (const task of this.tasks()) if (task.kind === 'sqlite.tableCreate.apply') {
-      const restored = recoverSqliteTableCreateTask(task);
+      const restored = restoreSqliteStructureSyncReceipt(task, recoverSqliteTableCreateTask(task));
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     // 上次异常退出的长任务不自动重试，尤其不能重放写操作。

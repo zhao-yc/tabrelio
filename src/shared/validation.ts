@@ -84,6 +84,7 @@ import { sqliteIncomingInputSchema } from './sqliteIncoming';
 import { sqliteTablePresetTargetSchema, sqliteTablePresetSaveSchema, sqliteTablePresetSelectSchema } from './sqliteTablePresets';
 import { postgresLayoutSchemas, sqliteLayoutTargetSchema, sqliteLayoutSaveSchema, sqliteLayoutResetSchema } from './sqliteTableLayout';
 import { sqliteObjectsInspectSchema, sqliteObjectsPreviewSchema, sqliteObjectsApplySchema, sqliteObjectsReleaseSchema, sqliteViewQueryInspectSchema } from './sqliteObjects';
+import { sqliteStructureSyncApplySchema } from './sqliteStructureSync';
 import { sqliteTableMaintenanceInspectSchema, sqliteTableMaintenancePreviewSchema, sqliteTableMaintenanceApplySchema, sqliteTableMaintenanceReleaseSchema } from './sqliteTableMaintenance';
 import { sqliteTableRenameInspectSchema, sqliteTableRenamePreviewSchema, sqliteTableRenameApplySchema, sqliteTableRenameReleaseSchema } from './sqliteTableRename';
 import { sqliteTableRebuildInspectSchema, sqliteTableRebuildPreviewSchema, sqliteTableRebuildApplySchema, sqliteTableRebuildReleaseSchema } from './sqliteTableRebuild';
@@ -526,6 +527,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.structureCompare.view.batch.apply': postgresViewBatchApplySchema,
   'postgres.structureCompare.exportSql': z.object({ token: z.uuid() }).strict(),
   'sqlite.structureCompare.exportSql': z.object({ previewId: z.uuid() }).strict(),
+  'sqlite.structureCompare.apply': sqliteStructureSyncApplySchema,
   'postgres.compareData.cancel': z.object({ taskId: z.uuid() }).strict(),
   'sqlite.compareData': sqliteDataCompareSchema,
   'sqlite.compareData.cancel': z.object({ taskId: id }).strict(),
