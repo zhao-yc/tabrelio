@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { countComparedRow, CrossEngineCompareSnapshots, packCompareRow, type CompletedCrossEngineCompare, type PackedCompareRow } from '../../src/engine/crossEngineCompareSnapshots';
 import { verifyFilteredCrossSyncResult, type CrossSyncTable } from '../../src/engine/crossEngineCompareSync';
 import { addTransferRowDigest } from '../../src/engine/transferRowDigest';
-import { crossEngineComparePageSize, crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema } from '../../src/shared/postgresMysqlTransfer';
+import { canReverseCrossEngineCompareBatch, crossEngineComparePageSize, crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema,
+  reverseCrossEngineCompareRequest } from '../../src/shared/postgresMysqlTransfer';
 
 const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex');
 const first = { tableIndex: 0, side: 'source' as const, page: 0 };
@@ -20,6 +21,46 @@ function compared(): CompletedCrossEngineCompare {
 }
 
 afterEach(() => vi.useRealTimers());
+
+describe('跨库反向核对请求', () => {
+  const route = { source: { connectionId: 'postgres', database: 'pg_source' }, target: { connectionId: 'mysql', database: 'my_target' },
+    taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd' };
+  const newTaskId = '10356b5c-9bb6-4b32-83ce-32d0b936d169';
+  const pair = { source: '"public"."orders"', target: 'invoice',
+    fields: [{ source: 'pg_id', target: 'my_id' }, { source: 'account', target: 'customer' }] };
+
+  it('交换两端已有表及筛选，并按原顺序转换复合核对键', () => {
+    const filter = { mode: 'all', rules: [{ column: 'pg_scope', operator: '=', value: '甲' }] };
+    const targetFilter = { mode: 'any', rules: [{ column: 'my_scope', operator: '=', value: '乙' }] };
+    const request = crossEngineTransferCompareSchema.parse({
+      ...route, tables: [{ ...pair, compareKey: ['customer', 'my_id'], filter, targetFilter },
+        { source: '"archive"."logs"', target: 'history', fields: [{ source: 'message', target: 'memo' }] }],
+    });
+    const reversed = reverseCrossEngineCompareRequest(request, newTaskId);
+    if (!reversed.success) throw reversed.error;
+    expect(reversed.data).toEqual({
+      source: route.target, target: route.source, taskId: newTaskId, direction: 'mysql-to-postgres',
+      tables: [{ source: 'invoice', target: '"public"."orders"', compareKey: ['account', 'pg_id'],
+        fields: [{ source: 'my_id', target: 'pg_id' }, { source: 'customer', target: 'account' }],
+        filter: request.tables[0].targetFilter, targetFilter: request.tables[0].filter },
+      { source: 'history', target: '"archive"."logs"', fields: [{ source: 'memo', target: 'message' }] }],
+    });
+    expect(reverseCrossEngineCompareRequest(reversed.data, route.taskId)).toEqual({ success: true, data: request });
+  });
+
+  it('按两种引擎的表名规则识别换向冲突，仍可单独核对每个配对', () => {
+    const pg = crossEngineTransferCompareSchema.parse({ ...route,
+      tables: [pair, { ...pair, target: 'invoice_2' }] });
+    expect(canReverseCrossEngineCompareBatch(pg)).toBe(false);
+    expect(() => reverseCrossEngineCompareRequest(pg, newTaskId)).toThrow('请逐表反向核对');
+    expect(reverseCrossEngineCompareRequest(pg, newTaskId, 1)).toMatchObject({ success: true, data: { tables: [{ source: 'invoice_2', target: pair.source }] } });
+    const mysql = crossEngineTransferCompareSchema.parse({ ...route, source: route.target, target: route.source, direction: 'mysql-to-postgres',
+      tables: [{ ...pair, source: 'invoice', target: pair.source }, { ...pair, source: 'INVOICE', target: '"public"."orders_2"' }] });
+    expect(canReverseCrossEngineCompareBatch(mysql)).toBe(false);
+    expect(reverseCrossEngineCompareRequest(mysql, newTaskId, 0)).toMatchObject({ success: true, data: { tables: [{ target: 'invoice' }] } });
+    expect(reverseCrossEngineCompareRequest(mysql, newTaskId, 2).success).toBe(false);
+  });
+});
 
 describe('跨库数据核对快照', () => {
   it('筛选范围回读校验原值，即使越界后行数和字节数恰好一样也会拒绝', async () => {

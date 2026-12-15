@@ -120,6 +120,31 @@ export const crossEngineTransferCompareSchema = z.union([
   }).refine(filtersInBudget, '来源与目标筛选超过字节上限'),
 ]);
 export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransferCompareSchema>;
+
+/** 按原来源的标识符规则核对新目标，允许同一来源参与原批次的多个表配对。 */
+export function canReverseCrossEngineCompareBatch(input: CrossEngineTransferCompareInput) {
+  const mysqlSource = 'direction' in input;
+  const targets = input.tables.map(({ source }) => mysqlSource ? source.toLowerCase() : source);
+  return new Set(targets).size === targets.length;
+}
+
+/** 复用实际核对请求。筛选跟随原表，复合匹配键依次映射到另一端的字段名。 */
+export function reverseCrossEngineCompareRequest(input: CrossEngineTransferCompareInput, taskId: string, tableIndex?: number) {
+  if (tableIndex === undefined && !canReverseCrossEngineCompareBatch(input)) throw Error('同一来源表有多个配对，请逐表反向核对');
+  const tables = tableIndex === undefined ? input.tables : input.tables.filter((_, index) => index === tableIndex);
+  return crossEngineTransferCompareSchema.safeParse({
+    source: input.target, target: input.source, taskId,
+    ...('direction' in input ? {} : { direction: 'mysql-to-postgres' }),
+    tables: tables.map(pair => ({
+      source: pair.target, target: pair.source,
+      fields: pair.fields.map(({ source, target }) => ({ source: target, target: source })),
+      ...(pair.compareKey ? { compareKey: pair.compareKey.map(key => pair.fields.find(field => field.target === key)!.source) } : {}),
+      ...(pair.targetFilter ? { filter: pair.targetFilter } : {}),
+      ...(pair.filter ? { targetFilter: pair.filter } : {}),
+    })),
+  });
+}
+
 export interface CrossEngineTransferCompareTable {
   source: string;
   target: string;

@@ -52,6 +52,99 @@ function fixture(info: TestInfo) {
 }
 
 for (const reverse of [false, true]) {
+  test(`反向核对后只同步到${reverse ? ' InnoDB' : ' PostgreSQL'}，保留双端筛选和异名复合键`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'recompare_mysql_first' : 'recompare_postgres_first', qualified = `"public"."${table}"`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified} (account text, pid bigint, note text, pg_scope text, PRIMARY KEY (account, pid))`);
+      await mysql.query(`CREATE TABLE ${table} (customer VARCHAR(24), mid BIGINT, memo VARCHAR(60), my_scope VARCHAR(24),
+        PRIMARY KEY (customer, mid)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+      await postgres.query(`INSERT INTO ${qualified} VALUES
+        ('A',9007199254740993,'PG原值','PG范围'),('P',2,'PG独有','PG范围'),('O',3,'PG忽略','忽略')`);
+      await mysql.query(`INSERT INTO ${table} VALUES ('A',9007199254740993,'MySQL原值','MY范围'),
+        ('M',2,'MySQL独有','MY范围'),('N',5,'MySQL另一条','MY范围'),('O',4,'MySQL忽略','忽略')`);
+      const dialog = await open(reverse), target = reverse ? qualified : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : qualified);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const mapping = [['account', 'customer'], ['pid', 'mid'], ['note', 'memo']];
+      for (const [pgField, myField] of mapping) {
+        await dialog.getByLabel(`${target} ${reverse ? myField : pgField} ${text.targetField}`, { exact: true }).selectOption(reverse ? pgField : myField);
+      }
+      await dialog.getByText(text.compareKey, { exact: true }).click();
+      for (const [pgField, myField] of mapping.slice(0, 2)) {
+        await dialog.getByRole('checkbox', { name: reverse ? `${myField} → ${pgField}` : `${pgField} → ${myField}`, exact: true }).check();
+      }
+      for (const [label, pgSide] of [[text.filter, !reverse], [text.compareTargetFilter, reverse]] as const) {
+        const heading = dialog.getByText(label, { exact: true });
+        await heading.click();
+        const form = heading.locator('..').locator('form.filter-rule-form');
+        await form.getByLabel(zh.table.text009).selectOption(pgSide ? 'pg_scope' : 'my_scope');
+        await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+        await form.getByLabel(zh.table.text011).fill(pgSide ? 'PG范围' : 'MY范围');
+        await form.locator('button[type="submit"]').click();
+      }
+
+      const pgLabel = `隔离 PostgreSQL / ${name}`, mysqlLabel = `隔离 ${process.env.DBARK_TRANSFER_TARGET_DIALECT} / ${mysqlDb}`;
+      const [oldSource, oldTarget] = reverse ? [mysqlLabel, pgLabel] : [pgLabel, mysqlLabel];
+      const result = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      const visibleValues = details.getByRole('table', { name: text.differenceRows }).locator('tbody tr');
+      const check = dialog.getByRole('button', { name: text.compareTarget, exact: true });
+      const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+      const review = result.getByRole('button', { name: text.compareSyncPreview, exact: true });
+      await check.click();
+      await expect(result.getByText(text.comparisonDirection(oldSource, oldTarget), { exact: true })).toBeVisible();
+      const counts = result.getByRole('row').nth(1).getByRole('cell');
+      await expect(counts).toHaveText(reverse ? ['0', '2', '1', '1', text.openDifferences] : ['0', '1', '2', '1', text.openDifferences]);
+      await result.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      await visibleValues.getByRole('checkbox').check();
+      await review.click();
+      await expect(preview.getByText(text.compareSyncScope(oldTarget), { exact: true })).toBeVisible();
+
+      // 数据在首次核对后变化，换向必须重读且作废原方向的预览及所选差异。
+      const fresh = '重新读取的原目标值';
+      if (reverse) await postgres.query(`UPDATE ${qualified} SET note = $1 WHERE account = 'A'`, [fresh]);
+      else await mysql.query(`UPDATE ${table} SET memo = ? WHERE customer = 'A'`, [fresh]);
+      await result.getByRole('button', { name: text.reverseCompare, exact: true }).click();
+      await expect(result.getByText(text.comparisonDirection(oldTarget, oldSource), { exact: true })).toBeVisible();
+      await expect(counts).toHaveText(reverse ? ['0', '1', '2', '1', text.openDifferences] : ['0', '2', '1', '1', text.openDifferences]);
+      await expect(result.getByText(text.selectedCompareKey(reverse ? ['customer', 'mid'] : ['account', 'pid']), { exact: true })).toBeVisible();
+      await expect(review).toBeDisabled();
+      await expect(preview).toHaveCount(0);
+      await result.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      await visibleValues.getByRole('button').click();
+      await expect(details.getByLabel(`${reverse ? 'note' : 'memo'} ${text.sourceValue}`, { exact: true })).toHaveText(fresh);
+      await visibleValues.getByRole('checkbox').check();
+      await details.getByLabel(text.differenceSide).selectOption('target');
+      await visibleValues.filter({ has: page.getByRole('cell', { name: reverse ? 'M' : 'P', exact: true }) }).getByRole('checkbox').check();
+      await review.click();
+      await expect(preview.getByText(text.compareSyncDeleteScope(oldSource), { exact: true })).toBeVisible();
+      const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+      const confirmation = preview.getByLabel(text.replaceConfirmation, { exact: true });
+      await confirmation.fill(reverse ? name : mysqlDb);
+      await expect(apply).toBeDisabled();
+      await confirmation.fill(reverse ? mysqlDb : name);
+      await apply.click();
+      await expect(dialog.getByText(text.compareSyncWritten(1, 1), { exact: false })).toBeVisible();
+      const pgRows = (await postgres.query(`SELECT account, note FROM ${qualified} ORDER BY account`)).rows.map(row => [row.account, row.note]);
+      const [myRows] = await mysql.query<import('mysql2').RowDataPacket[]>(`SELECT customer, memo FROM ${table} ORDER BY customer`);
+      expect(pgRows).toEqual([['A', fresh], ['O', 'PG忽略'], ...(reverse ? [['P', 'PG独有']] : [])]);
+      expect(myRows.map(row => [row.customer, row.memo])).toEqual([['A', fresh], ...(!reverse ? [['M', 'MySQL独有']] : []),
+        ['N', 'MySQL另一条'], ['O', 'MySQL忽略']]);
+      await check.click();
+      await expect(result.getByText(text.comparisonDirection(oldSource, oldTarget), { exact: true })).toBeVisible();
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
+for (const reverse of [false, true]) {
   test(`跨库核对${reverse ? ' PostgreSQL' : ' InnoDB'} 目标保留重复、双端筛选和精确映射值`, async ({}, info) => {
     test.setTimeout(120000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);
