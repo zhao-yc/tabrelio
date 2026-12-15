@@ -1,7 +1,7 @@
 import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import { addTransferRowDigest, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
 import { postgresMysqlColumn } from './postgresMysqlTransferRows';
-import { readSqlitePostgresSnapshot, type PostgresSqliteImportSource } from './postgres/sqliteImportSnapshot';
+import { readSqlitePostgresSnapshot, sqliteSnapshotTypedJson, type PostgresSqliteImportSource } from './postgres/sqliteImportSnapshot';
 
 export interface SqliteMysqlSnapshot extends PostgresSqliteImportSource {
   schemaKey: string;
@@ -34,7 +34,7 @@ export function sqliteMysqlValue(raw: string, name: string, target: TransferRowT
 
 /** 按目标验证编码计算记录证据，读到文件末尾并校验原字节后才允许写入。 */
 export async function readSqliteMysqlRows(snapshot: SqliteMysqlSnapshot, names: readonly string[], target: TransferRowTable, key: Buffer,
-  check: () => void, accept?: (row: TransferValues, bytes: number) => Promise<void>): Promise<TransferRows> {
+  check: () => void, accept?: (row: TransferValues, bytes: number) => Promise<void>, typedJson?: readonly boolean[]): Promise<TransferRows> {
   const indices = names.map(name => {
     const index = snapshot.header.indexOf(name);
     if (index === -1) throw Error('SQLite 来源字段「' + name + '」已不存在');
@@ -43,7 +43,9 @@ export async function readSqliteMysqlRows(snapshot: SqliteMysqlSnapshot, names: 
   let records = 0, bytes = 0, sum = 0n;
   for await (const [row] of readSqlitePostgresSnapshot(snapshot, indices, check)) {
     check();
-    const values = row.map((raw, index) => raw === null ? null : sqliteMysqlValue(raw, names[index], target.columns[index]));
+    const values = row.map((raw, index) => raw === null ? null : typedJson?.[index]
+      ? Buffer.from(sqliteSnapshotTypedJson(raw), 'utf8').toString('hex').toUpperCase()
+      : sqliteMysqlValue(raw, names[index], target.columns[index]));
     const size = values.reduce((length, value) => length + (value?.length ?? 0) + 8, 0);
     bytes += size;
     if (++records > limits.rows || size > limits.rowBytes || bytes > limits.bytes) throw Error('SQLite 转换后的记录超过传输上限');

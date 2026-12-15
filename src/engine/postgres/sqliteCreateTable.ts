@@ -4,10 +4,9 @@ import { sqlitePostgresCreatePreviewSchema, sqlitePostgresCreateType } from '../
 import { mysqlPostgresProof, stageMysqlPostgresInput, verifyMysqlPostgresRows, type MysqlPostgresField } from '../mysqlPostgresTransferRows';
 import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './relationPreflight';
-import { readSqlitePostgresSnapshot, sqlitePostgresField, type PostgresSqliteImportSource } from './sqliteImportSnapshot';
+import { readSqlitePostgresSnapshot, sqlitePostgresField, sqliteSnapshotTypedJson, type PostgresSqliteImportSource } from './sqliteImportSnapshot';
 
 const oids = { bigint: '20', 'double precision': '701', text: '25', bytea: '17' };
-const kinds = { i: 'integer', r: 'real', t: 'text', b: 'binary' } as const;
 const budget = () => ({ rows: 2, bytes: 16 * 1024 });
 
 /** JSON 保留混合存储类别和 NUL 文本的转义形式，数值用文字保存原精度。 */
@@ -15,12 +14,7 @@ function jsonField(target: string): MysqlPostgresField {
   return {
     target, cast: 'pg_catalog.json', floating: false,
     actual: () => postgresIdentifier(target) + '::pg_catalog.text',
-    convert(raw) {
-      const type = kinds[raw[0] as keyof typeof kinds];
-      if (!type) throw Error('SQLite 快照含有未知的存储类别');
-      const value = raw.slice(1);
-      return { input: JSON.stringify(type === 'binary' ? { type, base64: value } : { type, value }) };
-    },
+    convert: raw => ({ input: sqliteSnapshotTypedJson(raw) }),
   };
 }
 

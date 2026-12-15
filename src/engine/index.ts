@@ -54,6 +54,7 @@ import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
 import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
 import { MysqlStagedTableTasks } from './mysqlStagedTable';
+import { SqliteMysqlCreateTasks } from './sqliteMysqlCreateTasks';
 import { readSchemaCompareCatalogue, readSchemaComparisonTarget } from './schemaCompare';
 import { open, rename, rm } from 'node:fs/promises';
 import { finished } from 'node:stream/promises';
@@ -264,6 +265,7 @@ export class Engine {
   private readonly postgresMysqlTransfers: PostgresMysqlTransferTasks;
   private readonly mysqlPostgresTransfers: MysqlPostgresTransferTasks;
   private readonly mysqlStagedTables: MysqlStagedTableTasks;
+  private readonly sqliteMysqlCreates: SqliteMysqlCreateTasks;
   /** 注入任务事件出口，使引擎既能在 utility process 中运行，也能独立测试。 */
   constructor(private readonly emit: (event: TaskEvent) => void = () => undefined,options?:{dataSearchAcknowledgementMs?:number}) {
     this.dataSearches=new DataSearchTasks(emit,options?.dataSearchAcknowledgementMs,this.dataSearchRecords);
@@ -314,6 +316,7 @@ export class Engine {
       }),
     });
     this.postgresMysqlTransfers = new PostgresMysqlTransferTasks({ target: transferTarget });
+    this.sqliteMysqlCreates = new SqliteMysqlCreateTasks({ target: transferTarget });
     this.mysqlPostgresTransfers = new MysqlPostgresTransferTasks({
       source: (endpoint, taskId, action, protectedFromCancel) => this.withIndependentTask(endpoint.connectionId, taskId,
         (managed, control) => action({ managed, ...control, stopRead: () => this.stopIndependentRead(taskId, '跨引擎数据传输', null) }),
@@ -701,6 +704,18 @@ export class Engine {
           : this.mysqlStagedTables.apply(request, owner, connectionRevision);
       }
       case 'mysql.stagedTable.release': return this.mysqlStagedTables.release(input.connectionId, input.token, input.owner, input.connectionRevision);
+      case 'mysql.createTable.sqlite.preview':
+      case 'mysql.createTable.sqlite.apply': {
+        const { profile, owner, connectionRevision, facts, snapshot, ...request } = input;
+        if ((profile?.dialect !== 'mysql' && profile?.dialect !== 'mariadb') || profile.id !== request.connectionId ||
+          !Number.isSafeInteger(connectionRevision)) throw Error('缺少可信的 MySQL／MariaDB 目标连接');
+        this.copySourceProfile({ connectionId: request.connectionId, profile });
+        return this.withConnectionUse(request.connectionId, async () => command === 'mysql.createTable.sqlite.preview'
+          ? this.sqliteMysqlCreates.preview(request, facts, owner, connectionRevision)
+          : this.sqliteMysqlCreates.apply(request, snapshot, owner, connectionRevision));
+      }
+      case 'mysql.createTable.sqlite.release':
+        return this.sqliteMysqlCreates.release(input.connectionId, input.database, input.token, input.owner, input.connectionRevision);
       case 'schema.compare': {
         for (const [profile, target] of [[input.sourceProfile, input.source], [input.targetProfile, input.target]]) {
           if (!profile || profile.id !== target.connectionId) throw new Error('主进程未提供有效结构比较连接配置');

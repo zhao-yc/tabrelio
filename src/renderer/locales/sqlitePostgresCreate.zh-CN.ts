@@ -1,5 +1,6 @@
 export const sqlitePostgresCreateZh = {
   entry: '从 SQLite 表创建', title: '从 SQLite 新建 PostgreSQL 表', design: '返回手动设计',
+  mysqlTitle: (dialect: 'mysql' | 'mariadb') => `从 SQLite 新建 ${dialect === 'mysql' ? 'MySQL' : 'MariaDB'} 表`,
   connection: 'SQLite 来源连接', table: 'SQLite 来源表', target: '目标表名',
   noTables: '此连接没有可传输的普通表', loadingTables: '正在读取 SQLite 表',
   loadingFields: '正在读取 SQLite 字段', mode: '传输内容',
@@ -10,6 +11,6 @@ export const sqlitePostgresCreateZh = {
   empty: '筛选范围内有 0 行，将创建空表。',
   schemaOnly: '将使用所选字段和主键定义创建空表。',
   key: '键入预览中的目标表名', apply: '确认新表传输', cancel: '取消任务', cancelling: '正在取消原任务',
-  reading: '正在核对 SQLite 来源和 PostgreSQL 目标', writing: '正在复核来源、创建新表并核对写入结果',
+  reading: '正在核对 SQLite 来源和目标库', writing: '正在复核来源、创建新表并核对写入结果',
   cancelled: '已经取消 SQLite 新表传输预览',
 } as const;

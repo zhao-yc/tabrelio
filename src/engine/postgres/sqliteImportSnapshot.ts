@@ -12,6 +12,15 @@ export interface PostgresSqliteImportSource extends PostgresRecordImportSource {
 
 export const sqlitePostgresImportOptions = { format: 'json', encoding: 'utf8' } as const;
 export const sqlitePostgresSnapshotColumn = (index: number) => 'c' + index;
+const sqliteSnapshotKinds = { i: 'integer', r: 'real', t: 'text', b: 'binary' } as const;
+
+/** 动态列使用明确类型与精确原文，避免目标 JSON 数字范围或转义改变原值。 */
+export function sqliteSnapshotTypedJson(raw: string): string {
+  const type = sqliteSnapshotKinds[raw[0] as keyof typeof sqliteSnapshotKinds];
+  if (!type) throw Error('SQLite 快照含有未知的存储类别');
+  const value = raw.slice(1);
+  return JSON.stringify(type === 'binary' ? { type, base64: value } : { type, value });
+}
 
 /** 原样区分 SQLite 的五种存储类别，尤其是大整数、BLOB 与形似数字的 TEXT。 */
 export function sqlitePostgresCell(value: SqliteValue): string | null {

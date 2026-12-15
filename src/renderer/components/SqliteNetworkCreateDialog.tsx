@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { PostgresCreateTableTarget } from '../../shared/postgresCreateTable';
 import { sqlitePostgresCreatePreviewSchema, type SqlitePostgresCreateInput,
   type SqlitePostgresCreatePreview } from '../../shared/sqlitePostgresTableCreate';
+import { sqliteMysqlCreatePreviewSchema } from '../../shared/sqliteMysqlTableCreate';
 import { errorMessage, invoke } from '../lib';
 import { postgresCreateTableZh as pg } from '../locales/postgresCreateTable.zh-CN';
 import { sqlitePostgresCreateZh as text } from '../locales/sqlitePostgresCreate.zh-CN';
@@ -10,18 +11,22 @@ import { useWorkspace } from '../store';
 import { movePostgresCreateKey, PostgresCreateKeyOrder } from './PostgresCreateKeyOrder';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
 import { ErrorBox, Field, Modal, Spinner } from './ui';
+import './PostgresCreateTableDialog.css';
 
 type Mapping = { source: string; name: string; enabled: boolean };
 type Active = { id: string; cancelled: boolean };
 const emptyFilter = (): SqliteTransferFilterDraft => ({ mode: 'and', filters: [] });
 
 /** 来源修改后释放旧令牌。确认时仍使用预览绑定的连接版本，不将记录加载到界面。 */
-export function SqlitePostgresCreateDialog({ target, schemas, initialSchema, initialName, parentDirty, invalidated, isParentCurrent,
+export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', schemas = [], initialSchema = '', initialName, parentDirty, invalidated, isParentCurrent,
   onCreated, onClose, onBack }: {
-  target: PostgresCreateTableTarget; schemas: readonly string[]; initialSchema: string; initialName: string; parentDirty: boolean;
+  target: PostgresCreateTableTarget; dialect?: 'postgresql' | 'mysql' | 'mariadb'; schemas?: readonly string[];
+  initialSchema?: string; initialName: string; parentDirty: boolean;
   invalidated: boolean; isParentCurrent?(): boolean; onCreated(table: string, version: number, message: string): void;
   onClose(): void; onBack(): void;
 }) {
+  const postgres = dialect === 'postgresql';
+  const family = postgres ? 'postgres' : 'mysql';
   const connections = useWorkspace(state => state.connections);
   const [connectionId, setConnectionId] = useState('');
   const [table, setTable] = useState('');
@@ -75,7 +80,7 @@ export function SqlitePostgresCreateDialog({ target, schemas, initialSchema, ini
   }, [selectedTable, connectionId, table, mappingKey]);
 
   function release(id: string) {
-    void invoke('postgres.createTable.sqlite.release', { ...target, token: id }).catch(() => undefined);
+    void invoke(`${family}.createTable.sqlite.release`, { ...target, token: id }).catch(() => undefined);
   }
 
   function dropPreview() {
@@ -115,15 +120,19 @@ export function SqlitePostgresCreateDialog({ target, schemas, initialSchema, ini
     const operation: Active = { id: crypto.randomUUID(), cancelled: false };
     try {
       const parsed = mode === 'data' ? sqliteTableDraft({ connectionId, database: 'main', table }, 1, filter.mode, filter.filters, []) : undefined;
-      const request = sqlitePostgresCreatePreviewSchema.parse({ ...target, schema: currentSchema, name, taskId: operation.id,
+      const request = { ...target, taskId: operation.id,
         source: { connectionId, table, mode: parsed?.mode ?? 'and', filters: parsed?.filters ?? [] }, mode,
         columns: design.fields.filter(field => field.enabled).map(({ source, name }) => ({ source, name })),
         primaryKey: design.keys.map(id => design.fields.find(field => field.source === id)!.name),
-      });
+      };
+      const input = postgres
+        ? sqlitePostgresCreatePreviewSchema.safeParse({ ...request, schema: currentSchema, name })
+        : sqliteMysqlCreatePreviewSchema.safeParse({ ...request, table: name });
+      if (!input.success) { setError(input.error.issues[0]?.message ?? pg.changed); return; }
       active.current = operation;
       setError('');
       setPhase('preview');
-      const result = await invoke('postgres.createTable.sqlite.preview', request);
+      const result = await invoke(`${family}.createTable.sqlite.preview`, input.data);
       if (active.current !== operation || operation.cancelled || latest.current !== scope || isParentCurrent?.() === false) {
         release(result.token);
         if (active.current === operation) setError(operation.cancelled ? text.cancelled : pg.changed);
@@ -147,7 +156,7 @@ export function SqlitePostgresCreateDialog({ target, schemas, initialSchema, ini
     setPhase('apply');
     setError('');
     try {
-      const result = await invoke('postgres.createTable.sqlite.apply', { ...target, token: preview.token, taskId: operation.id,
+      const result = await invoke(`${family}.createTable.sqlite.apply`, { ...target, token: preview.token, taskId: operation.id,
         confirmed: true, confirmation });
       if (result.outcome === 'committed' && result.table) {
         onCreated(result.table, targetVersion, result.message + (result.copiedRows === undefined ? '' : `，共 ${result.copiedRows} 行`));
@@ -155,7 +164,7 @@ export function SqlitePostgresCreateDialog({ target, schemas, initialSchema, ini
         return;
       }
       if (active.current === operation) {
-        setUnknown(result.outcome === 'unknown');
+        setUnknown(result.outcome === 'unknown' || result.outcome === 'publishedUnverified');
         setError(result.outcome === 'unknown' ? pg.unknown + ' ' + result.message : result.message);
       }
     } catch (reason) {
@@ -187,9 +196,10 @@ export function SqlitePostgresCreateDialog({ target, schemas, initialSchema, ini
     action();
   }
 
-  return <Modal title={text.title} wide onClose={() => leave(onClose, true)}>
+  const label = postgres ? 'PostgreSQL' : dialect === 'mysql' ? 'MySQL' : 'MariaDB';
+  return <Modal title={postgres ? text.title : text.mysqlTitle(dialect)} wide onClose={() => leave(onClose, true)}>
     <div className="modal-content pg-create-content">
-      <strong>PostgreSQL / {target.database}</strong>
+      <strong>{label} / {target.database}</strong>
       {invalidated || error ? <ErrorBox message={invalidated ? pg.changed : error}/> : null}
       {preview ? <>
         <p>{mode === 'structure' ? text.schemaOnly : preview.records ? text.count(preview.records) : text.empty}</p>
@@ -199,9 +209,9 @@ export function SqlitePostgresCreateDialog({ target, schemas, initialSchema, ini
         <code>{preview.confirmation}</code>
       </> : <fieldset disabled={disabled}>
         <div className="pg-create-target">
-          <Field label={pg.schema}><select value={currentSchema} aria-label={pg.schema} onChange={event => setSchema(event.target.value)}>
+          {postgres && <Field label={pg.schema}><select value={currentSchema} aria-label={pg.schema} onChange={event => setSchema(event.target.value)}>
             {schemas.map(item => <option key={item}>{item}</option>)}
-          </select></Field>
+          </select></Field>}
           <Field label={text.target}><input aria-label={text.target} value={name} onChange={event => setName(event.target.value)}/></Field>
           <Field label={text.mode}><select aria-label={text.mode} value={mode}
             onChange={event => setMode(event.target.value === 'data' ? 'data' : 'structure')}>
@@ -256,7 +266,7 @@ export function SqlitePostgresCreateDialog({ target, schemas, initialSchema, ini
           onClick={() => void apply()}>{text.apply}</button>
       </> : <>
         <button disabled={!!phase || unknown} onClick={() => leave(onBack)}>{text.design}</button>
-        <button className="primary" disabled={disabled || !currentSchema || !name || !design?.fields.some(field => field.enabled)}
+        <button className="primary" disabled={disabled || postgres && !currentSchema || !name || !design?.fields.some(field => field.enabled)}
           onClick={() => void prepare()}>{text.preview}</button>
       </>}
     </footer>

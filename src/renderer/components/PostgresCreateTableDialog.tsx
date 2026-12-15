@@ -18,7 +18,7 @@ import { ErrorBox, Field, Modal, Spinner } from './ui';
 import { PostgresColumnDefaultFields } from './PostgresColumnDefaultFields';
 import { PostgresColumnGenerationFields } from './PostgresColumnGenerationFields';
 import { compilePostgresPartition, PostgresPartitionFields, type PostgresPartitionDraft } from './PostgresPartitionFields';
-import { SqlitePostgresCreateDialog } from './SqlitePostgresCreateDialog';
+import { SqliteNetworkCreateDialog } from './SqliteNetworkCreateDialog';
 import './PostgresCreateTableDialog.css';
 
 type FieldDraft = PostgresCreateColumn & { id: string };
@@ -201,7 +201,7 @@ export function PostgresCreateTableDialog({ target, initialDesign, isParentCurre
   }
 
   const fieldFind = useDesignerFieldFind(fields, !fromSqlite && !preview && !busy && !loading && !unknown && !invalidated && !!schemas.length);
-  if (fromSqlite) return <SqlitePostgresCreateDialog target={target} schemas={schemas} initialSchema={schema}
+  if (fromSqlite) return <SqliteNetworkCreateDialog target={target} schemas={schemas} initialSchema={schema}
     initialName={table} parentDirty={dirty} invalidated={invalidated} isParentCurrent={isParentCurrent} onCreated={onCreated}
     onClose={onClose} onBack={() => setFromSqlite(false)}/>;
   return <Modal title={text.title} wide onClose={close}>

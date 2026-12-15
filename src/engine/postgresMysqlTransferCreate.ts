@@ -2,31 +2,27 @@ import { createHash } from 'node:crypto';
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import type { PostgresMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../shared/postgresStructure';
-import { transferColumnExpression, type TransferRowTable } from './mysqlDataTransfer';
+import { transferColumnExpression } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
 import { readPostgresTransferRelation } from './postgres/tableTransfer';
 import { readPostgresOwnedSequences } from './postgres/tableBackup';
-import { identifier, qualified, stringLiteral } from './sql';
+import { identifier, stringLiteral } from './sql';
+import type { CreateTargetFacts, MysqlTransferCreation } from './mysqlTransferNewTable';
 
 type Entry = PostgresMysqlTransferPreviewInput['tables'][number];
 type Column = PostgresStructureResult['columns'][number];
-type WireColumn = TransferRowTable['columns'][number];
-type Field = { source: string; column: WireColumn; nullable: boolean; sql: string; identity?: string; width: number };
-type Index = { kind: 'primary' | 'unique' | 'ordinary'; name: string; columns: string[]; sql: string };
+type Field = MysqlTransferCreation['fields'][number];
+type Index = MysqlTransferCreation['indexes'][number];
 const objects = { p: 'primary', u: 'unique' } as const;
 const kinds = { a: 'NO ACTION', r: 'RESTRICT', c: 'CASCADE', n: 'SET NULL' } as const;
 const intTypes = new Map([['20', ['BIGINT', 8]], ['21', ['SMALLINT', 2]], ['23', ['INT', 4]]]) as ReadonlyMap<string, readonly [string, number]>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const nameFor = (table: string, kind: string, name: string) => 'tabrelio_' + hash([table, kind, name]).slice(0, 28);
 const defaults = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
-const charset = ' ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin';
 
-export interface CreateTargetFacts { dialect: 'mysql' | 'mariadb'; noBackslashEscapes: boolean; pageSize: number; }
-export interface PostgresMysqlCreateTarget {
-  target: string; entry: Entry; write: TransferRowTable; fields: Field[]; indexes: Index[]; notes: string[];
-  comment?: string; foreign: { name: string; parent: string; columns: string[]; remote: string[]; onUpdate: string; onDelete: string }[];
-  sourceStamp: string;
+export interface PostgresMysqlCreateTarget extends MysqlTransferCreation {
+  entry: Entry; notes: string[]; sourceStamp: string;
 }
 
 /** 类型与长度参数来自限定的 PostgreSQL 内置类型和 typmod，不把源端类型定义直接送给目标。 */
@@ -191,16 +187,4 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
     }
   }
   return output;
-}
-
-export function postgresMysqlCreationSql(plan: PostgresMysqlCreateTarget, database: string, facts: CreateTargetFacts,
-  names: ReadonlyMap<string, string>, comment = plan.comment) {
-  const table = qualified(database, names.get(plan.target)!);
-  const identity = plan.fields.find(field => field.identity)?.identity;
-  const create = 'CREATE TABLE ' + table + ' (\n  ' + [...plan.fields.map(field => field.sql), ...plan.indexes.map(index => index.sql)].join(',\n  ') + '\n)' + charset +
-    (identity ? ' AUTO_INCREMENT=' + identity : '') + (comment ? ' COMMENT=' + stringLiteral(comment, facts.noBackslashEscapes) : '');
-  const foreign = plan.foreign.map(key => 'ALTER TABLE ' + table + ' ADD CONSTRAINT ' + identifier(key.name) +
-    ' FOREIGN KEY (' + key.columns.map(identifier).join(', ') + ') REFERENCES ' + qualified(database, names.get(key.parent)!) +
-    ' (' + key.remote.map(identifier).join(', ') + ') ON UPDATE ' + key.onUpdate + ' ON DELETE ' + key.onDelete);
-  return { create, foreign };
 }

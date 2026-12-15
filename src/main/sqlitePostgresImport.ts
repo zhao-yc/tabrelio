@@ -14,11 +14,22 @@ import { buildSqliteTableSelect, readSqliteTableCatalogue, sqliteExactTextProjec
 export interface SqlitePostgresPreview {
   schemaKey: string; header: string[]; records: number; bytes: number; sha256: string; sample: (string | null)[][];
   types?: SqlitePostgresCreateType[];
+  widths?: number[];
 }
-export interface SqlitePostgresSnapshotSelection { mode: 'structure' | 'data'; columns: readonly string[] }
+export interface SqlitePostgresSnapshotSelection { mode: 'structure' | 'data'; columns: readonly string[];
+  mysqlKeys?: readonly string[] }
 export type SqlitePostgresSnapshotWrite = (chunk: Buffer) => Promise<void>;
 const limits = { bytes: 256 * 1024 * 1024, rowBytes: 4 * 1024 * 1024, rows: 100_000 };
 const storageTypes = { i: 'bigint', r: 'double precision', t: 'text', b: 'bytea' } as const;
+const maxKeyWidth = 3073;
+
+/** 键宽只需识别 InnoDB 可完整索引的范围，超限后无需遍历剩余字符。 */
+function keyWidth(cell: string): number {
+  if (cell[0] === 'b') return Math.min(maxKeyWidth, (cell.length - 1) * 3 / 4 - Number(cell.endsWith('=')) - Number(cell.endsWith('==')));
+  let width = -1;
+  for (const _character of cell) if (++width === maxKeyWidth) break;
+  return width;
+}
 
 /** 无非空记录时使用声明亲和性。动态列和混合存储保留带类型标记的 JSON。 */
 function postgresType(declaredType: string, types: Set<SqlitePostgresCreateType>): SqlitePostgresCreateType {
@@ -45,9 +56,11 @@ export function readSqlitePostgresSource(driver: SqliteDriverSession, source: Sq
     const declarations = new Map(catalogue.columns.map(column => [column.name, column.declaredType]));
     if (!header.length || header.some(name => !declarations.has(name))) throw Error('SQLite 来源字段已变化，请重新读取字段');
     const storage = selection && header.map(() => new Set<SqlitePostgresCreateType>());
+    const widths = selection?.mysqlKeys && header.map(() => 0);
+    const keyFields = header.map(name => selection?.mysqlKeys?.includes(name));
     const readTypes = () => storage?.map((types, index) => postgresType(declarations.get(header[index])!, types));
     if (selection?.mode === 'structure')
-      return { schemaKey: catalogue.schemaKey, header, records: 0, bytes: 0, sha256: '', sample: [], types: readTypes() };
+      return { schemaKey: catalogue.schemaKey, header, records: 0, bytes: 0, sha256: '', sample: [], types: readTypes(), widths };
     const plan = buildSqliteTableSelect({ ...source, database: 'main', taskId, offset: 0, limit: 1, sort: [] },
       catalogue.columns, header, true, sqliteExactTextProjection);
     const hash = createHash('sha256'), sample: (string | null)[][] = [];
@@ -80,7 +93,13 @@ export function readSqlitePostgresSource(driver: SqliteDriverSession, source: Sq
           const cells = row.map(sqlitePostgresCell);
           storage?.forEach((types, index) => {
             const cell = cells[index];
-            if (cell !== null) types.add(cell[0] === 't' && cell.includes('\0') ? 'json' : storageTypes[cell[0] as keyof typeof storageTypes]);
+            if (cell === null) return;
+            const storage = cell[0] as keyof typeof storageTypes;
+            const real = widths && storage === 'r' ? Number(cell.slice(1)) : undefined;
+            types.add(storage === 't' && cell.includes('\0') || real !== undefined && (!Number.isFinite(real) || Object.is(real, -0))
+              ? 'json' : storageTypes[storage]);
+            if (widths && keyFields[index] && (storage === 't' || storage === 'b') && widths[index] < maxKeyWidth)
+              widths[index] = Math.max(widths[index], keyWidth(cell));
           });
           const encoded = Object.fromEntries(cells.map((value, index) => [sqlitePostgresSnapshotColumn(index), value]));
           const chunk = Buffer.from((records ? ',' : '') + JSON.stringify(encoded));
@@ -103,7 +122,8 @@ export function readSqlitePostgresSource(driver: SqliteDriverSession, source: Sq
       throw Error('SQLite 来源未取得完整读取回执');
     await push(Buffer.from(']'));
     if (!records && !selection) throw Error('SQLite 来源没有命中记录');
-    return { schemaKey: catalogue.schemaKey, header, records, bytes, sha256: hash.digest('hex'), sample, ...(selection ? { types: readTypes() } : {}) };
+    return { schemaKey: catalogue.schemaKey, header, records, bytes, sha256: hash.digest('hex'), sample,
+      ...(selection ? { types: readTypes(), widths } : {}) };
   });
 }
 

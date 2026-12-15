@@ -25,7 +25,7 @@ const transferCounters = ['rows', ...writeCounters] as const;
 
 /** 只保存已登记的两端显示名称、引擎确认的对象状态与计数，排除 SQL、映射和驱动错误。 */
 export const dataTransferReceiptSchema = z.object({
-  kind: z.enum(['mysql-family', 'cross-engine', 'postgresql-single', 'postgresql-batch', 'sqlite']), source: endpoint, target: endpoint,
+  kind: z.enum(['mysql-family', 'cross-engine', 'postgresql-single', 'postgresql-batch', 'sqlite', 'sqlite-mysql-create']), source: endpoint, target: endpoint,
   outcome: z.enum(['pending', 'completed', 'incomplete', 'unknown', 'rolled-back', 'not-published', 'published-unverified', 'not-sent', 'not-committed']),
   dataOutcome: mysqlTransferDataOutcomeSchema.optional(),
   ...objects,
@@ -37,7 +37,8 @@ export const dataTransferReceiptSchema = z.object({
   const postgres = receipt.kind === 'postgresql-single' || receipt.kind === 'postgresql-batch';
   const sqliteToNetwork = receipt.kind === 'cross-engine' && sourceSqlite && receipt.source.database === 'main' && !targetSqlite;
   const networkToSqlite = receipt.kind === 'cross-engine' && !sourceSqlite && targetSqlite && receipt.target.database === 'main';
-  const dialectsMatch = sqlite ? sourceSqlite && targetSqlite && receipt.source.database === 'main' && receipt.target.database === 'main'
+  const dialectsMatch = receipt.kind === 'sqlite-mysql-create' ? sourceSqlite && !targetSqlite && !targetPostgres && receipt.source.database === 'main'
+    : sqlite ? sourceSqlite && targetSqlite && receipt.source.database === 'main' && receipt.target.database === 'main'
     : sqliteToNetwork || networkToSqlite || !sourceSqlite && !targetSqlite && (postgres ? sourcePostgres && targetPostgres : mysqlFamily ? !sourcePostgres && !targetPostgres : sourcePostgres !== targetPostgres);
   return dialectsMatch && (mysqlFamily || !receipt.dataOutcome) && (mysqlFamily || sqlite || !receipt.triggers) &&
     (receipt.outcome !== 'pending' || (mysqlFamily && receipt.dataOutcome !== undefined && receipt.tables.length > 0 ||
@@ -67,6 +68,7 @@ const transferCommands = {
   'mysql-family': 'mysql.dataTransfer.apply', 'cross-engine': 'mysql.dataTransfer.crossApply',
   'postgresql-single': 'postgres.tableTransfer.apply', 'postgresql-batch': 'postgres.tableTransfer.batch.apply',
   sqlite: 'sqlite.tableCreate.apply',
+  'sqlite-mysql-create': 'mysql.createTable.sqlite.apply',
 } as const satisfies Record<DataTransferReceipt['kind'], string>;
 const sqliteMysqlApply = 'mysql.dataTransfer.sqliteApply';
 const sqlitePostgresApply = 'postgres.createTable.sqlite.apply';
@@ -145,7 +147,8 @@ export function interruptedDataTransferReceipt(receipt: DataTransferReceipt): Da
 }
 
 /** SQLite 传输的事务终态取自目标执行回执。逐表计数无法校验时仍保留真实提交确认。 */
-export function settleSqliteTransferReceipt(receipt: DataTransferReceipt, outcome: 'committed' | 'rolled-back' | 'not-sent' | 'unknown',
+export function settleSqliteTransferReceipt(receipt: DataTransferReceipt,
+  outcome: 'committed' | 'rolled-back' | 'not-sent' | 'unknown' | 'not-published' | 'published-unverified',
   objects?: DataTransferObjects): DataTransferReceipt {
   const terminal = outcome === 'committed' ? 'completed' : outcome;
   const parsed = dataTransferReceiptSchema.safeParse({ ...receipt, outcome: terminal,

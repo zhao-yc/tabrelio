@@ -455,6 +455,9 @@ export interface CommandMap {
   'postgres.createTable.sqlite.preview': { input: import('./sqlitePostgresTableCreate').SqlitePostgresCreateInput; output: import('./sqlitePostgresTableCreate').SqlitePostgresCreatePreview };
   'postgres.createTable.sqlite.apply': { input: import('./sqlitePostgresTableCreate').SqlitePostgresCreateApply; output: import('./postgresCreateTable').PostgresCreateTableOutcome };
   'postgres.createTable.sqlite.release': { input: import('./postgresCreateTable').PostgresCreateTableApply; output: void };
+  'mysql.createTable.sqlite.preview': { input: import('./sqliteMysqlTableCreate').SqliteMysqlCreateInput; output: import('./sqlitePostgresTableCreate').SqlitePostgresCreatePreview };
+  'mysql.createTable.sqlite.apply': { input: import('./sqliteMysqlTableCreate').SqliteMysqlCreateApply; output: import('./sqliteMysqlTableCreate').SqliteMysqlCreateOutcome };
+  'mysql.createTable.sqlite.release': { input: import('./postgresCreateTable').PostgresCreateTableApply; output: void };
   'postgres.createView.preview': { input: import('./postgresCreateView').PostgresCreateViewInput; output: import('./postgresCreateTable').PostgresCreateTablePreview };
   'postgres.createView.apply': { input: import('./postgresCreateTable').PostgresCreateTableApply; output: import('./postgresCreateTable').PostgresCreateTableOutcome };
   'postgres.createView.inspectQuery': { input: import('./postgresCreateView').PostgresViewQueryInspectInput; output: QueryOutcome };

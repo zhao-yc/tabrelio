@@ -25,7 +25,7 @@ it('原Main before-quit先被真实dirty提示阻塞，确认后仅沿原收尾�
   const f = fixture(), source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8'), tree = ts.createSourceFile('main.ts', source, ts.ScriptTarget.Latest, true);
   const statement = tree.statements.find(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(tree) === 'app.on' && node.expression.arguments[0]?.getText(tree) === "'before-quit'") as ts.ExpressionStatement;
   // 新文件长任务的退出取消沿同一生产AST执行，不能用空函数替代真实收尾分支。
-  const cancelNames = new Set(['cancelFileImportPreflights', 'cancelSqlitePostgresCreates']);
+  const cancelNames = new Set(['cancelFileImportPreflights', 'cancelSqliteNetworkCreates']);
   const cancellations = tree.statements.filter((node): node is ts.FunctionDeclaration =>
     ts.isFunctionDeclaration(node) && !!node.body && cancelNames.has(node.name?.text ?? ''));
   if (cancellations.length !== cancelNames.size) throw Error('生产Main缺少完整的导入或传输退出取消函数');
@@ -40,7 +40,7 @@ it('原Main before-quit先被真实dirty提示阻塞，确认后仅沿原收尾�
   const closeObjectUris = vi.spyOn(externalObjectUris, 'close');
   const callback = (statement.expression as ts.CallExpression).arguments[1], main: any = { sqliteTableRebuild: emptySqliteTableRebuildMain(), sqliteObjects: emptySqliteObjectsMain(), sqliteTableMaintenance: emptySqliteTableMaintenanceMain(), sqliteTableRename: emptySqliteTableRenameMain(), sqliteColumns: emptySqliteColumnsMain(), sqliteIndexes: emptySqliteIndexesMain(), sqliteTableCreates: emptySqliteTableCreateMain(), sqliteTableImports: emptySqliteTableImportMain(), sqliteCopyTask: undefined, postgresArchiveFiles: { cancelAll: vi.fn(() => { shutdownOrder.push('postgres-archive'); }) }, closeSqliteDatabaseCopies: emptySqliteCreateCleanup(), closeSqliteDatabaseCreates: emptySqliteCreateCleanup(), applicationMenu: applicationMenuRamPort().menu, externalObjectUris, filteredDeletes: emptyTableFilteredDeleteOwners(), filteredUpdates: emptyTableFilteredUpdateOwners(), resultInserts, shutdownComplete: false, shuttingDown: false, hasPendingEdits: true, tasks: new Map(), preparingTasks: new Map(), postgresImportChecks: new Map(), postgresPairOwners: new Map(), sqlFileInspections: new Map(), window: f.owner, dialog: f.dialog, rendererHasSettings: false, stateFlushed: undefined, savedQueryExternal: undefined, savedQuerySearches: undefined, savedQueryPages: undefined, historyPages: undefined, historyDelete: { close: vi.fn(async () => { await Promise.resolve(); shutdownOrder.push('history-delete'); }) }, localSearchOperations: [], queryFileOperations: [], broker: { close: vi.fn(async () => {}) }, tableApplyReceipts: undefined, store: { close: vi.fn(() => { shutdownOrder.push('store'); }) }, app: f.app, event: { preventDefault: vi.fn() }, setTimeout };
   const document = { sql: draftSql, dirty: true }, before = { ...document }; await installSqlFilesDirtyExitAnswer(f.application, f.choice);
-  main.sqlitePostgresCreating = new Map([['新表任务', f.contents]]);
+  main.sqliteNetworkCreating = new Map([['新表任务', f.contents]]);
   main.broker.request = vi.fn(async () => { shutdownOrder.push('sqlite-postgres-create'); });
   runInNewContext(ts.transpileModule(cancellations.map(node => node.getText(tree)).join('\n') + '\n(' + callback.getText(tree) + ')(event)',
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, main);

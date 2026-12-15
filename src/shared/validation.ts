@@ -77,6 +77,7 @@ import { postgresCreateTableApplySchema, postgresCreateTablePreviewSchema, postg
 import { postgresTableCopyApplySchema, postgresTableCopyPreviewSchema } from './postgresTableCopy';
 import { postgresStagedTablePreviewSchema, postgresStagedTableReleaseSchema } from './postgresStagedTable';
 import { sqlitePostgresCreatePreviewSchema, sqlitePostgresCreateApplySchema, sqlitePostgresCreateReleaseSchema } from './sqlitePostgresTableCreate';
+import { sqliteMysqlCreatePreviewSchema, sqliteMysqlCreateApplySchema, sqliteMysqlCreateReleaseSchema } from './sqliteMysqlTableCreate';
 import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
   postgresTableTransferPreviewSchema } from './postgresTableTransfer';
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCatalogueSchema, postgresStructureCompareSchema, postgresStructureDependenciesSchema,
@@ -388,6 +389,9 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.createTable.sqlite.preview': sqlitePostgresCreatePreviewSchema,
   'postgres.createTable.sqlite.apply': sqlitePostgresCreateApplySchema,
   'postgres.createTable.sqlite.release': sqlitePostgresCreateReleaseSchema,
+  'mysql.createTable.sqlite.preview': sqliteMysqlCreatePreviewSchema,
+  'mysql.createTable.sqlite.apply': sqliteMysqlCreateApplySchema,
+  'mysql.createTable.sqlite.release': sqliteMysqlCreateReleaseSchema,
   'postgres.createView.preview': postgresCreateViewPreviewSchema,
   'postgres.createView.apply': postgresCreateTableApplySchema,
   'postgres.createView.inspectQuery': postgresViewQueryInspectSchema,
