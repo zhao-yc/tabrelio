@@ -15,11 +15,13 @@ import { isPortableMariaExpression, readVerifiedGeneratedColumns } from './table
 import { readExistingTransferParents, type TransferParentProof } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
 import { identifier, mysqlUnsignedDecimalParameter, qualified, stringLiteral } from './sql';
-import { structureDocumentOf, structureTaskQuery, type StructureColumnEncoding, type StructureTaskContext } from './structureDefinition';
+import { assertStructureDefinitionUnchanged, readStructureDefinition, structureDocumentOf, structureTaskQuery, type StructureColumnEncoding, type StructureTaskContext } from './structureDefinition';
 import { readTableAutoIncrementNativeCounter } from './tableAutoIncrementCapabilities';
 import { tableCheckVersionCapabilities } from './tableCheckDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex, type ForeignKeyActionProof } from './tableForeignKeyDefinition';
+import { proveTableForeignKeyActions } from './tableForeignKeyMetadata';
+import { readOutgoingForeignKeyRows } from './tableForeignKeyRead';
 import { consumeQueryFrames } from './queryStreamProtocol';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding } from './schemaCompareTableOptions';
@@ -96,7 +98,7 @@ const query = <T>(context: StructureTaskContext, sql: string, values: (string | 
 
 /** 已有目标表处于元数据锁下时，原生目录可补齐 SHOW CREATE 省略的外键动作。 */
 async function readTransferForeignKeyActions(context: StructureTaskContext, database: string, table: string) {
-  const { rows } = await query<{ name: string; parentDatabase: string; parentTable: string; matchOption: string;
+  const { rows } = await query<{ name: string; parentDatabase: string; parentTable: string | null; matchOption: string;
     onUpdate: ForeignKeyAction; onDelete: ForeignKeyAction }[]>(context,
     'SELECT CONSTRAINT_NAME AS name, UNIQUE_CONSTRAINT_SCHEMA AS parentDatabase, REFERENCED_TABLE_NAME AS parentTable, ' +
     'MATCH_OPTION AS matchOption, UPDATE_RULE AS onUpdate, DELETE_RULE AS onDelete FROM information_schema.REFERENTIAL_CONSTRAINTS ' +
@@ -104,6 +106,7 @@ async function readTransferForeignKeyActions(context: StructureTaskContext, data
   const actions = new Set(['RESTRICT', 'NO ACTION', 'CASCADE', 'SET NULL']);
   const result = new Map<string, ForeignKeyActionProof>();
   if (rows.length > 256) throw Error('目标表外键动作目录超过传输上限');
+  if (context.managed.status.dialect === 'mariadb' && rows.some(row => row.parentTable === null)) return;
   for (const row of rows) {
     if (!row.name || result.has(row.name) || !row.parentDatabase || !row.parentTable || row.matchOption !== 'NONE' ||
       !actions.has(row.onUpdate) || !actions.has(row.onDelete)) throw Error('无法确认目标表「' + table + '」的原生外键动作');
@@ -136,7 +139,15 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   const checkRanges = verified.map(({ parsed }) => parsed.range);
   const tableChecks = new Set(verified.filter(({ parsed }) => parsed.location === 'table').map(({ parsed }) => parsed.range.start));
   const proof = lockedForeignKeys ? await readTransferForeignKeyActions(context, endpoint.database, name) : undefined;
-  const foreign = readTableForeignKeyDefinition(doc, endpoint.database, read.serverVersion, checkRanges, proof);
+  let foreign = readTableForeignKeyDefinition(doc, endpoint.database, read.serverVersion, checkRanges, proof);
+  const needsCatalog = lockedForeignKeys ? proof === undefined :
+    !foreign.complete && foreign.foreignKeys.some(key => key.name && key.parentTarget && (!key.onUpdate || !key.onDelete));
+  if (needsCatalog) {
+    // 缺省动作或父表缺失时复核完整规则和字段目录，再将本次证明与原定义绑定。
+    const { rc, kcu } = await readOutgoingForeignKeyRows(context, read.target, undefined, 'exact');
+    foreign = proveTableForeignKeyActions(doc, read.target, checkRanges, rc, kcu);
+    assertStructureDefinitionUnchanged({ ...read, originalMode: read.normalizedMode }, await readStructureDefinition(context, read.target, false));
+  }
   const classified = new Set([...tableChecks, ...indexes.indexes.map(item => item.range.start),
     ...foreign.foreignKeys.map(item => item.range.start)]);
   const encodings = new Map(read.encodings.map(encoding => [encoding.name, encoding]));

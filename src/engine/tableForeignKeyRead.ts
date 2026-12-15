@@ -66,8 +66,10 @@ function canRetainReadOnly(context: StructureTaskContext, error: unknown): boole
   return error instanceof Error;
 }
 /** 固定投影和 LIMIT+1 检测，不让被过滤掉的空目录冒充没有外键。 */
-export async function readOutgoingForeignKeyRows(context: StructureTaskContext, target: Target, io: Pick<ForeignKeyReadIO, 'query'> = productionIO): Promise<{ rc: Row[]; kcu: Row[]; bytes: number }> {
-  const where = `CONSTRAINT_SCHEMA = ${literal(target.database)} AND TABLE_NAME = ${literal(target.table)}`;
+export async function readOutgoingForeignKeyRows(context: StructureTaskContext, target: Target, io: Pick<ForeignKeyReadIO, 'query'> = productionIO,
+  scope: 'collation' | 'exact' = 'collation'): Promise<{ rc: Row[]; kcu: Row[]; bytes: number }> {
+  const binary = scope === 'exact' ? 'BINARY ' : '';
+  const where = `${binary}CONSTRAINT_SCHEMA = ${binary}${literal(target.database)} AND ${binary}TABLE_NAME = ${binary}${literal(target.table)}`;
   const rc = (await io.query<Row[]>(context, `SELECT CONSTRAINT_SCHEMA, CONSTRAINT_NAME, TABLE_NAME, UNIQUE_CONSTRAINT_SCHEMA, REFERENCED_TABLE_NAME, UNIQUE_CONSTRAINT_NAME, MATCH_OPTION, UPDATE_RULE, DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE ${where} ORDER BY CONSTRAINT_NAME LIMIT 257`)).rows;
   if (!Array.isArray(rc) || rc.length > limits.foreignKeys) throw new Error('外键规则目录超过 256 条预算');
   const kcu = (await io.query<Row[]>(context, `SELECT CONSTRAINT_SCHEMA, CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, POSITION_IN_UNIQUE_CONSTRAINT, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE ${where} AND REFERENCED_TABLE_NAME IS NOT NULL ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION LIMIT 8193`)).rows;

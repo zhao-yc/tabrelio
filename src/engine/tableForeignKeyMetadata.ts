@@ -1,7 +1,9 @@
-import type { ParsedForeignKey, TableForeignKeyDefinitionRead } from './tableForeignKeyDefinition';
+import { readTableForeignKeyDefinition, type ForeignKeyActionProof, type ParsedForeignKey, type TableForeignKeyDefinitionRead } from './tableForeignKeyDefinition';
 import type { ForeignKeyAction } from '../shared/tableForeignKeyPatches';
+import type { DefinitionRange, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 
 type Row = Record<string, unknown>;
+type Target = { database: string; table: string };
 export interface ForeignKeyCatalogEntry {
   name: string; parsed: ParsedForeignKey; parentTarget: { database: string; table: string };
   childColumnNames: string[]; parentColumnNames: string[]; onUpdate: ForeignKeyAction; onDelete: ForeignKeyAction;
@@ -21,14 +23,12 @@ function ordinal(value: unknown): number {
   return number;
 }
 /** 任何目录都必须精确属于同一子表；大小写和标识符编码能力由上层可信读取器确认。 */
-function assertChild(row: Row, target: { database: string; table: string }, kcu: boolean): void {
+function assertChild(row: Row, target: Target, kcu: boolean): void {
   if (text(row, 'CONSTRAINT_SCHEMA') !== target.database || text(row, 'TABLE_NAME') !== target.table || kcu && text(row, 'TABLE_SCHEMA') !== target.database) throw new Error('外键目录包含其他子表或数据库，不能合并为当前快照');
 }
 
-/** 将完整源定义与两套独立目录逐约束、逐有序字段交叉核对，不把权限空集当成无外键。 */
-export function crossCheckForeignKeyCatalog(source: TableForeignKeyDefinitionRead, target: { database: string; table: string }, rcRows: readonly Row[], kcuRows: readonly Row[]): ForeignKeyCatalogEntry[] {
-  if (!source.complete || source.unclassifiedConstraintRanges.length) throw new Error('源定义外键尚未完整识别');
-  if (source.foreignKeys.length > 256 || rcRows.length > 256 || kcuRows.length > 8192 || Buffer.byteLength(JSON.stringify([rcRows, kcuRows])) > 4 * 1024 * 1024) throw new Error('外键逻辑目录超过条目或字节预算');
+function readCatalog(target: Target, rcRows: readonly Row[], kcuRows: readonly Row[]) {
+  if (rcRows.length > 256 || kcuRows.length > 8192 || Buffer.byteLength(JSON.stringify([rcRows, kcuRows])) > 4 * 1024 * 1024) throw new Error('外键逻辑目录超过条目或字节预算');
   const rules = new Map<string, Row>(), parts = new Map<string, Row[]>();
   for (const row of rcRows) {
     assertChild(row, target, false);
@@ -42,6 +42,41 @@ export function crossCheckForeignKeyCatalog(source: TableForeignKeyDefinitionRea
     if (!rules.has(name)) throw new Error('外键字段目录没有对应规则，不能忽略多出约束');
     const values = parts.get(name) ?? []; values.push(row); parts.set(name, values);
   }
+  return { rules, parts };
+}
+
+function catalogAction(row: Row, key: 'UPDATE_RULE' | 'DELETE_RULE'): ForeignKeyAction {
+  const value = text(row, key);
+  if (value === 'RESTRICT' || value === 'NO ACTION' || value === 'CASCADE' || value === 'SET NULL') return value;
+  throw new Error('服务器外键目录动作尚未支持');
+}
+
+/** 从实际子表目录补全省略动作。仍须回核原 DDL 与两个目录的父表身份和有序字段。 */
+export function proveTableForeignKeyActions(document: TableColumnDefinitionDocument, target: Target,
+  verifiedChecks: readonly DefinitionRange[], rcRows: readonly Row[], kcuRows: readonly Row[]): TableForeignKeyDefinitionRead {
+  const catalog = readCatalog(target, rcRows, kcuRows);
+  const proof = new Map<string, ForeignKeyActionProof>();
+  for (const [name, row] of catalog.rules) {
+    // MariaDB 的规则目录可明确返回 NULL。此时从字段目录取得候选父表，随后按原定义核对全部字段和父表。
+    const parent = document.context.dialect === 'mariadb' && row.REFERENCED_TABLE_NAME === null
+      ? text(catalog.parts.get(name)?.[0] ?? {}, 'REFERENCED_TABLE_NAME') : text(row, 'REFERENCED_TABLE_NAME');
+    catalog.rules.set(name, { ...row, REFERENCED_TABLE_NAME: parent });
+    proof.set(name, { parentTarget: { database: text(row, 'UNIQUE_CONSTRAINT_SCHEMA'), table: parent },
+      onUpdate: catalogAction(row, 'UPDATE_RULE'), onDelete: catalogAction(row, 'DELETE_RULE') });
+  }
+  const source = readTableForeignKeyDefinition(document, target.database, '', verifiedChecks, proof);
+  validateCatalog(source, catalog);
+  return source;
+}
+
+/** 将完整源定义与两套独立目录逐约束、逐有序字段交叉核对，不把权限空集当成无外键。 */
+export function crossCheckForeignKeyCatalog(source: TableForeignKeyDefinitionRead, target: Target, rcRows: readonly Row[], kcuRows: readonly Row[]): ForeignKeyCatalogEntry[] {
+  return validateCatalog(source, readCatalog(target, rcRows, kcuRows));
+}
+
+function validateCatalog(source: TableForeignKeyDefinitionRead, { rules, parts }: ReturnType<typeof readCatalog>): ForeignKeyCatalogEntry[] {
+  if (!source.complete || source.unclassifiedConstraintRanges.length) throw new Error('源定义外键尚未完整识别');
+  if (source.foreignKeys.length > 256) throw new Error('源定义超过 256 个外键预算');
   if (rules.size !== source.foreignKeys.length || parts.size !== source.foreignKeys.length) throw new Error('源定义与外键目录数量不一致');
   const seen = new Set<string>(), result: ForeignKeyCatalogEntry[] = [];
   for (const key of source.foreignKeys) {

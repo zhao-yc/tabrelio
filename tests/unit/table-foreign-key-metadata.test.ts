@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import manifest from '../fixtures/table-foreign-key-patches/manifest.json';
 import { parseTableColumnDefinition } from '../../src/engine/tableColumnDefinition';
 import { readTableForeignKeyDefinition } from '../../src/engine/tableForeignKeyDefinition';
-import { crossCheckForeignKeyCatalog } from '../../src/engine/tableForeignKeyMetadata';
+import { crossCheckForeignKeyCatalog, proveTableForeignKeyActions } from '../../src/engine/tableForeignKeyMetadata';
 
 type Row = Record<string, unknown>;
 /** 夹具不保留真实库名；在白名单元数据上下文内装配与生产 SELECT 一致的限定身份字段。 */
@@ -66,5 +66,36 @@ describe('外键源定义与真实逻辑目录交叉证明', () => {
     for (const row of input.kcuRows) { row.ORDINAL_POSITION = String(row.ORDINAL_POSITION); row.POSITION_IN_UNIQUE_CONSTRAINT = String(row.POSITION_IN_UNIQUE_CONSTRAINT); }
     input.kcuRows.reverse(); const value = crossCheckForeignKeyCatalog(input.source, input.target, input.rcRows, input.kcuRows);
     expect(value[0].childColumnNames).toEqual(['ca', 'cb']); expect(value[0].parentColumnNames).toEqual(['pa', 'pb']);
+  });
+
+  it.each([
+    ['mysql', '8.4.13', 'NO ACTION'], ['mariadb', '11.4.14-MariaDB', 'RESTRICT'],
+  ] as const)('在 %s %s 用两套目录补全未登记的缺省动作，保留复合外键顺序', (dialect, version, action) => {
+    const target = { database: 'original_db', table: 'child' };
+    const context = { dialect, mode: { ansiQuotes: false, noBackslashEscapes: false } };
+    const ddl = 'CREATE TABLE child (id int, grp int, parent_id int, ' +
+      'CONSTRAINT fk_pair FOREIGN KEY (grp, parent_id) REFERENCES parent (grp, id)) ENGINE=InnoDB';
+    const definition = parseTableColumnDefinition(ddl, context);
+    const rc = [{ CONSTRAINT_SCHEMA: target.database, TABLE_NAME: target.table, CONSTRAINT_NAME: 'fk_pair',
+      UNIQUE_CONSTRAINT_SCHEMA: target.database, UNIQUE_CONSTRAINT_NAME: 'PRIMARY', REFERENCED_TABLE_NAME: dialect === 'mariadb' ? null : 'parent',
+      MATCH_OPTION: 'NONE', UPDATE_RULE: action, DELETE_RULE: action }];
+    const kcu = ['grp', 'parent_id'].map((column, index) => ({
+      CONSTRAINT_SCHEMA: target.database, TABLE_SCHEMA: target.database, TABLE_NAME: target.table, CONSTRAINT_NAME: 'fk_pair',
+      COLUMN_NAME: column, ORDINAL_POSITION: index + 1, POSITION_IN_UNIQUE_CONSTRAINT: index + 1,
+      REFERENCED_TABLE_SCHEMA: target.database, REFERENCED_TABLE_NAME: 'parent', REFERENCED_COLUMN_NAME: ['grp', 'id'][index],
+    }));
+    expect(readTableForeignKeyDefinition(definition, target.database, version).complete).toBe(false);
+    expect(proveTableForeignKeyActions(definition, target, [], rc, kcu)).toMatchObject({
+      complete: true, foreignKeys: [{ onUpdate: action, onDelete: action, childColumnNames: ['grp', 'parent_id'], parentColumnNames: ['grp', 'id'] }],
+    });
+    expect(() => proveTableForeignKeyActions(definition, target, [], rc, [])).toThrow();
+    expect(() => proveTableForeignKeyActions(definition, target, [], rc,
+      [{ ...kcu[0], REFERENCED_COLUMN_NAME: 'id' }, kcu[1]])).toThrow();
+    expect(() => proveTableForeignKeyActions(definition, target, [], rc,
+      [kcu[0], { ...kcu[1], REFERENCED_TABLE_NAME: 'other_parent' }])).toThrow();
+    if (dialect === 'mysql') expect(() => proveTableForeignKeyActions(definition, target, [],
+      [{ ...rc[0], REFERENCED_TABLE_NAME: null }], kcu)).toThrow();
+    const conflicting = parseTableColumnDefinition(ddl.replace('REFERENCES parent (grp, id)', 'REFERENCES parent (grp, id) ON UPDATE CASCADE'), context);
+    expect(() => proveTableForeignKeyActions(conflicting, target, [], rc, kcu)).toThrow();
   });
 });
