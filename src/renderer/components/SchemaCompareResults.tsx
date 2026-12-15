@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { schemaCompareLimits, type SchemaCompareColumnPair, type SchemaCompareDifference, type SchemaCompareResult } from '../../shared/schemaCompare';
+import { schemaCompareLimits, schemaCompareRenameAttributeChoices, type SchemaCompareColumnPair, type SchemaCompareDifference, type SchemaCompareRenameSelection, type SchemaCompareResult } from '../../shared/schemaCompare';
 import { schemaCompareZh as labels } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareResultsZh as text } from '../locales/schemaCompareResults.zh-CN';
 import { defaultEncodingSelection, defaultSchemaCompareResultsFilter, isSchemaCompareSelectable, projectSchemaCompareResults, schemaCompareResultsId, type SchemaCompareCollationChange, type SchemaCompareResultsFilter, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
@@ -17,11 +17,12 @@ export interface SchemaCompareResultsProps {
 /** 只提供当前比较中的两端独有字段，已配对字段从候选中移除。 */
 export function SchemaCompareColumnPairFields({ report, selection, disabled, onChange }: {
   report: SchemaCompareResult; selection: SchemaCompareSelection; disabled: boolean;
-  onChange(pairs: SchemaCompareColumnPair[]): void;
+  onChange(pairs: SchemaCompareColumnPair[], attributes: SchemaCompareRenameSelection[]): void;
 }) {
   const [sourceChoice, setSource] = useState(''), [targetChoice, setTarget] = useState('');
   if (!report.canRenameColumns) return null;
   const pairs = selection.columnPairs ?? [];
+  const attributes = selection.renameAttributes ?? [];
   const unmatched = report.rows.filter(row => row.category === 'columns');
   const sources = unmatched.filter(row => row.status === 'added' && !pairs.some(pair => pair.source === row.name));
   const targets = unmatched.filter(row => row.status === 'removed' && !pairs.some(pair => pair.target === row.name));
@@ -31,8 +32,20 @@ export function SchemaCompareColumnPairFields({ report, selection, disabled, onC
   return <fieldset disabled={disabled}>
     <legend>{labels.renameColumns}</legend>
     <p>{labels.renameDescription}</p>
-    {!!pairs.length && <ul>{pairs.map(pair => <li key={pair.source}>{pair.target} → {pair.source}{' '}
-      <button type="button" onClick={() => onChange(pairs.filter(item => item !== pair))}>{labels.removeColumnPair(pair.target)}</button></li>)}</ul>}
+    {!!pairs.length && <ul>{pairs.map(pair => {
+      const selected = attributes.find(item => item.name === pair.source)?.attributes ?? [];
+      const choices = schemaCompareRenameAttributeChoices(report.renameFacts, pair);
+      return <li key={pair.source}>{pair.target} → {pair.source}{' '}
+        <button type="button" onClick={() => onChange(pairs.filter(item => item !== pair), attributes)}>{labels.removeColumnPair(pair.target)}</button>
+        {!!choices.length && <div className="inline-field">{choices.map(attribute => <label key={attribute}>
+          <input type="checkbox" checked={selected.includes(attribute)} aria-label={labels.renameAttribute(pair.source, attribute)} onChange={event => {
+            const next = choices.filter(item => item === attribute ? event.currentTarget.checked : selected.includes(item));
+            const remaining = attributes.filter(item => item.name !== pair.source);
+            onChange(pairs, next.length ? [...remaining, { name: pair.source, attributes: next }] : remaining);
+          }}/>{labels.propertiesMap[attribute]}
+        </label>)}</div>}
+      </li>;
+    })}</ul>}
     {!!source && !!target && <div className="inline-field">
       <Field label={labels.renameSourceColumn}><select aria-label={labels.renameSourceColumn} value={source} onChange={event => setSource(event.currentTarget.value)}>
         {sources.map(row => <option key={row.name} value={row.name}>{row.name}</option>)}
@@ -41,7 +54,7 @@ export function SchemaCompareColumnPairFields({ report, selection, disabled, onC
         {targets.map(row => <option key={row.name} value={row.name}>{row.name}</option>)}
       </select></Field>
       <button type="button" disabled={pairs.length >= schemaCompareLimits.selections || selection.ids.length > 0 && !pairs.length}
-        onClick={() => onChange([...pairs, { source, target }])}>{labels.addColumnPair}</button>
+        onClick={() => onChange([...pairs, { source, target }], attributes)}>{labels.addColumnPair}</button>
     </div>}
   </fieldset>;
 }

@@ -1,4 +1,4 @@
-import { isSchemaPrimaryKeyChange, schemaCompareColumnPairsSchema, schemaCompareDefaultEncoding, schemaCompareLimits, schemaCompareTriggerChange, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareStatus } from '../shared/schemaCompare';
+import { isSchemaPrimaryKeyChange, schemaCompareColumnPairsSchema, schemaCompareDefaultEncoding, schemaCompareLimits, schemaCompareRenameAttributeChoices, schemaCompareTriggerChange, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareRenameSelection, type SchemaCompareResult, type SchemaCompareStatus } from '../shared/schemaCompare';
 import { schemaCompareZh as text } from './locales/schemaCompare.zh-CN';
 
 export interface SchemaCompareResultsFilter {
@@ -25,6 +25,7 @@ export const isSchemaCompareSelectable = (row: SchemaCompareDifference, syncTrig
 export interface SchemaCompareSelection {
   ids: string[];
   columnPairs?: SchemaCompareColumnPair[];
+  renameAttributes?: SchemaCompareRenameSelection[];
   targetDefaultCollation?: string;
   targetColumnCollations?: ReadonlyMap<string, string>;
 }
@@ -33,13 +34,19 @@ export const defaultEncodingSelection = schemaCompareResultsId({ category: 'tabl
 
 /** 配对需要独立预览。同一张表的其它结构差异在改名后重新比较。 */
 export function changeSchemaCompareColumnPairs(report: SchemaCompareResult, selection: SchemaCompareSelection,
-  pairs: SchemaCompareColumnPair[]): SchemaCompareSelection {
+  pairs: SchemaCompareColumnPair[], attributes: SchemaCompareRenameSelection[] = []): SchemaCompareSelection {
   if (!report.canRenameColumns) return selection;
   if (!pairs.length) return selection.columnPairs?.length ? { ids: [] } : selection;
   const parsed = schemaCompareColumnPairsSchema.safeParse(pairs);
   if (!parsed.success || pairs.some(pair => !report.rows.some(row => row.category === 'columns' && row.status === 'added' && row.name === pair.source) ||
       !report.rows.some(row => row.category === 'columns' && row.status === 'removed' && row.name === pair.target))) return selection;
-  return { ids: pairs.map(pair => schemaCompareResultsId({ category: 'columns', name: pair.source })), columnPairs: parsed.data };
+  const renameAttributes = pairs.flatMap(pair => {
+    const selected = attributes.find(item => item.name === pair.source)?.attributes;
+    const allowed = schemaCompareRenameAttributeChoices(report.renameFacts, pair).filter(attribute => selected?.includes(attribute));
+    return allowed.length ? [{ name: pair.source, attributes: allowed }] : [];
+  });
+  return { ids: pairs.map(pair => schemaCompareResultsId({ category: 'columns', name: pair.source })),
+    columnPairs: selection.columnPairs === pairs ? pairs : parsed.data, ...(renameAttributes.length ? { renameAttributes } : {}) };
 }
 
 /** 替代排序规则必须属于原报告的候选，且绑定当前选中的差异。 */
@@ -63,7 +70,8 @@ export function changeSchemaCompareCollation(report: SchemaCompareResult, select
 export function schemaComparePreviewInput(report: SchemaCompareResult, selection: SchemaCompareSelection): SchemaComparePreviewInput {
   const ids = new Set(selection.ids);
   const selections = report.rows.flatMap(row => ids.has(schemaCompareResultsId(row)) ? [{ category: row.category, name: row.name }] : []);
-  if (selection.columnPairs?.length) return { snapshotId: report.snapshotId, selections, columnPairs: selection.columnPairs };
+  if (selection.columnPairs?.length) return { snapshotId: report.snapshotId, selections, columnPairs: selection.columnPairs,
+    ...(selection.renameAttributes ? { renameAttributes: selection.renameAttributes } : {}) };
   const targetColumnCollations = selections.flatMap(({ category, name }) => {
     const collation = category === 'columns' ? selection.targetColumnCollations?.get(name) : undefined;
     return collation ? [{ name, collation }] : [];

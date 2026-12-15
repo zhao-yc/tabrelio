@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { batchPairLimit } from './dataCompareBatch';
 import type { TableEncodingPair } from './tableDefaultEncoding';
+import type { ColumnDefaultPatch } from './tableColumnPatches';
 
 export const schemaCompareDefaultEncoding = 'DEFAULT CHARACTER SET';
 export const schemaCompareRowFormat = 'ROW_FORMAT';
@@ -39,9 +40,17 @@ export function unavailableSchemaCompareColumnPair(pairs: readonly SchemaCompare
     rightNames.has(pair.source.toLowerCase()) || leftNames.has(pair.target.toLowerCase()));
 }
 const collationName = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
+const renameAttribute = z.enum(['default', 'nullable', 'comment']);
+const renameSelection = z.object({ name, attributes: z.array(renameAttribute).min(1).max(renameAttribute.options.length)
+  .refine(attributes => new Set(attributes).size === attributes.length) }).strict();
+export type SchemaCompareRenameSelection = z.infer<typeof renameSelection>;
+export interface SchemaCompareRenameFacts {
+  name: string; type: string; default: string; nullable: boolean; comment: string;
+}
 export const schemaComparePreviewSchema = z.object({ snapshotId: z.string().min(1).max(200),
   selections: z.array(schemaCompareSelectionSchema).min(1).max(schemaCompareLimits.selections),
   columnPairs: schemaCompareColumnPairsSchema.optional(),
+  renameAttributes: z.array(renameSelection).min(1).max(schemaCompareLimits.selections).optional(),
   targetDefaultCollation: collationName.optional(),
   targetColumnCollations: z.array(z.object({ name, collation: collationName }).strict()).min(1).max(schemaCompareLimits.selections).optional(),
 }).strict().superRefine((value, context) => {
@@ -55,6 +64,9 @@ export const schemaComparePreviewSchema = z.object({ snapshotId: z.string().min(
   if (value.columnPairs && (value.targetDefaultCollation || value.targetColumnCollations ||
       value.columnPairs.length !== value.selections.length || value.columnPairs.some(pair => !columnNames.has(pair.source))))
     context.addIssue({ code: 'custom', path: ['columnPairs'], message: '字段改名需单独核对，同表其它差异请在改名后重新比较' });
+  const names = value.renameAttributes?.map(item => item.name) ?? [];
+  if (new Set(names).size !== names.length || names.some(name => !value.columnPairs?.some(pair => pair.source === name)))
+    context.addIssue({ code: 'custom', path: ['renameAttributes'], message: '附带属性只能用于当前已配对的来源字段' });
 });
 export const schemaCompareReleaseSchema = z.object({ snapshotId: z.string().min(1).max(200) }).strict();
 export const schemaCompareApplySchema = z.object({
@@ -101,6 +113,7 @@ export interface SchemaCompareResult extends SchemaCompareReport {
   /** 供批量结果在释放快照后核对新读取，避免把旧选择套到变化后的定义。 */
   comparisonStamp: string;
   canRenameColumns?: true;
+  renameFacts?: { source: SchemaCompareRenameFacts[]; target: SchemaCompareRenameFacts[] };
   defaultCollationChoices?: { source: TableEncodingPair; targets: string[] };
   columnCollationChoices?: { columns: { name: string; source: TableEncodingPair; current: TableEncodingPair }[];
     targetsByCharset: Record<string, string[]> };
@@ -110,6 +123,7 @@ export interface SchemaComparePreview {
   statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
     nullability?: 'nullable' | 'required'; increasesCapacity?: true; reducesCapacity?: true; numericConversion?: true; columnMembers?: true;
     movesColumn?: true; renameColumnFrom?: string; indexChange?: 'add' | 'replace' | 'drop';
+    renameChanges?: { default?: ColumnDefaultPatch; nullable?: boolean; comment?: string };
     generatedColumn?: 'add' | 'modify'; columnCollation?: true; columnCharset?: true; targetColumnCollation?: string;
     foreignKeyReplacement?: { temporaryName: string; finalClause: string };
     checkChange?: 'add' | 'replace' | 'drop' | 'enforcement'; triggerChange?: SchemaCompareTriggerChange }[];
@@ -117,7 +131,13 @@ export interface SchemaComparePreview {
   tableDefaultEncoding?: TableEncodingPair;
   blocked: { category: SchemaCompareCategory; name: string; reasons: string[] }[];
   warnings: string[]; executable: false;
-  synchronization?: { previewId: string; sql: string };
+  synchronization?: { previewId: string; sql: string; requiresLiveForeignKeyCheck?: true };
+}
+
+/** 附带属性要求两侧已核验为相同值域，改名始终使用目标定义。 */
+export function schemaCompareRenameAttributeChoices(facts: SchemaCompareResult['renameFacts'], pair: SchemaCompareColumnPair) {
+  const source = facts?.source.find(column => column.name === pair.source), target = facts?.target.find(column => column.name === pair.target);
+  return source && target && source.type === target.type ? renameAttribute.options.filter(attribute => source[attribute] !== target[attribute]) : [];
 }
 export const isSchemaPrimaryKeyChange = (statement: SchemaComparePreview['statements'][number]): boolean =>
   statement.category === 'indexes' && statement.name === 'PRIMARY' && statement.indexChange !== undefined;

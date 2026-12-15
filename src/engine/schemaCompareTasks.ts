@@ -5,7 +5,7 @@ import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareB
 import { compareSchemaSnapshots } from './schemaCompareProjection';
 import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot, type SchemaEncodingSource } from './schemaCompare';
 import { buildSchemaComparePreview } from './schemaComparePreview';
-import { previewSchemaColumnRenames, schemaCanRenameColumns } from './schemaCompareColumnRenames';
+import { previewSchemaColumnRenames, schemaCanRenameColumns, schemaRenameFacts, schemaRenameRequiresForeignKeyCheck } from './schemaCompareColumnRenames';
 import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSynchronizationSql } from './schemaCompareApply';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
@@ -74,6 +74,8 @@ export class SchemaCompareTasks {
           new Set(source.parentPairs.map(pair => schemaForeignKeyTableNameKey(target, pair.target))).size !== source.parentPairs.length))
         throw Error('表配对在服务器名称规则下重复，请调整配对');
       const comparison = compareSchemaSnapshots(source, target);
+      const canRenameColumns = schemaCanRenameColumns(target);
+      const renameFacts = canRenameColumns ? schemaRenameFacts(source, target, comparison.rows) : undefined;
       const defaultCollationChoices = schemaCollationChoices(source.tableEncoding, target.defaultCollations, source.context.dialect !== target.context.dialect);
       const columnCollationChoices = schemaColumnCollationChoices(source, target, comparison);
       // 摘要绑定定义、目录和连接修订，保留引擎内的原始身份和执行期核对范围。
@@ -81,7 +83,7 @@ export class SchemaCompareTasks {
         .update(JSON.stringify([schemaCompareStampInput(source), schemaCompareStampInput(target), revision])).digest('hex');
       const report: SchemaCompareResult = { ...comparison, snapshotId: randomUUID(), expiresAt: new Date(this.now() + schemaCompareLimits.snapshotMs).toISOString(),
         comparisonStamp,
-        ...(schemaCanRenameColumns(target) ? { canRenameColumns: true } : {}),
+        ...(canRenameColumns ? { canRenameColumns: true } : {}), ...(renameFacts ? { renameFacts } : {}),
         ...(defaultCollationChoices ? { defaultCollationChoices } : {}), ...(columnCollationChoices ? { columnCollationChoices } : {}) };
       const bytes = Buffer.byteLength(JSON.stringify({ source, target, report }));
       if (Buffer.byteLength(JSON.stringify(report)) > schemaCompareLimits.reportBytes || [...this.snapshots.values()].reduce((sum, item) => sum + item.bytes, this.batchBytes + bytes) > schemaCompareLimits.cacheBytes || this.snapshots.size >= schemaCompareLimits.snapshots) throw new Error('结构比较结果超过内存预算，请缩小表结构');
@@ -123,13 +125,14 @@ export class SchemaCompareTasks {
         return { ...preview, blocked: input.selections.map(item => ({ ...item, reasons: [reason instanceof Error ? reason.message : '无法核对触发器补建计划。'] })) };
       }
     }
-    const preview = input.columnPairs ? previewSchemaColumnRenames(snapshot.source, snapshot.target, snapshot.report, input.columnPairs) :
+    const preview = input.columnPairs ? previewSchemaColumnRenames(snapshot.source, snapshot.target, snapshot.report, input.columnPairs, input.renameAttributes) :
       buildSchemaComparePreview(snapshot.source, snapshot.target, snapshot.report, input.selections, input.targetDefaultCollation, input.targetColumnCollations);
     const sql = owner && this.host.write ? schemaSynchronizationSql(snapshot.target, snapshot.report, preview) : undefined;
     if (!sql) return preview;
     const id = randomUUID();
     snapshot.plan = { id, preview, sql };
-    return { ...preview, synchronization: { previewId: id, sql } };
+    const requiresLiveForeignKeyCheck = schemaRenameRequiresForeignKeyCheck(snapshot.target, preview.statements);
+    return { ...preview, synchronization: { previewId: id, sql, ...(requiresLiveForeignKeyCheck ? { requiresLiveForeignKeyCheck: true as const } : {}) } };
   }
   private resolvePreview(checked: { snapshotId: string; previewId: string }, revision: number, owner: string) {
     this.prune();
@@ -144,10 +147,20 @@ export class SchemaCompareTasks {
     const renames = preview.statements.flatMap(({ name, renameColumnFrom }) => renameColumnFrom ? [{ name, from: renameColumnFrom.toLowerCase() }] : []);
     if (!renames.length) return;
     const current = await this.host.read(snapshot.source.target, randomUUID());
-    const names = new Set(structureDocumentOf(current).columns.map(column => column.name));
+    const document = structureDocumentOf(current);
+    const names = new Set(document.columnsByName.keys());
     const normalized = new Set([...names].map(name => name.toLowerCase()));
     if (current.identity !== snapshot.source.identity || renames.some(({ name, from }) => !names.has(name) || normalized.has(from)))
       throw Error('来源字段配对已变化，请重新比较。未发送 ALTER');
+    const restated = preview.statements.filter(statement => statement.renameChanges);
+    if (!restated.length) return;
+    const original = structureDocumentOf(snapshot.source);
+    if (current.normalizedMode !== snapshot.source.normalizedMode || restated.some(({ name }) => {
+      const previous = original.columnsByName.get(name), column = document.columnsByName.get(name);
+      const encoding = (value: SchemaComparisonSnapshot) => value.encodings.find(item => item.name === name);
+      return previous?.raw !== column?.raw || previous?.nullable !== column?.nullable ||
+        JSON.stringify(encoding(snapshot.source)) !== JSON.stringify(encoding(current));
+    })) throw Error('来源字段属性已变化，请重新比较。未发送 ALTER');
   }
 
   /** 每张表的发送与回读事实立即交给 Main，后续表失败或连接收尾不能抹掉已取得的结果。 */
@@ -266,6 +279,8 @@ export class SchemaCompareTasks {
       entries = batch.entries;
     } else entries = [this.resolvePreview(checked, revision, owner)];
     if (entries.some(({ plan }) => plan.triggers)) throw Error('触发器同步预览仅供审阅，请在比较窗口确认执行。');
+    if (entries.some(({ snapshot, plan }) => schemaRenameRequiresForeignKeyCheck(snapshot.target, plan.preview.statements)))
+      throw Error('MySQL 字段改名并同步属性需在比较窗口执行，以便锁内复核外键依赖。');
     return {
       sql: mysqlStructureScript(entries[0].snapshot.target, entries.map(({ plan }) => plan.sql),
         entries.some(({ snapshot, plan }) => usesPortableSchemaDefinitions(snapshot.source, snapshot.target) ||

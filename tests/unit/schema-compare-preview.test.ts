@@ -11,7 +11,7 @@ import { readSchemaCompareIndexes } from '../../src/engine/schemaCompareIndexes'
 import { structureDocumentOf } from '../../src/engine/structureDefinition';
 import { editableColumnType } from '../../src/engine/tableColumnDefinition';
 import { schemaColumnCollationChoices } from '../../src/engine/schemaCompareColumnCollation';
-import { previewSchemaColumnRenames, verifySchemaColumnRenames } from '../../src/engine/schemaCompareColumnRenames';
+import { previewSchemaColumnRenames, schemaRenameFacts, verifySchemaColumnRenames } from '../../src/engine/schemaCompareColumnRenames';
 
 /** 生成计划必须来自真实原定义，选择只传类别和名称。 */
 function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof snapshot>, names?: string[]) {
@@ -36,6 +36,41 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(build(snapshot('`old_code` int, `NEW_CODE` int', 'target')).blocked).toHaveLength(1);
     expect(schemaComparePreviewSchema.safeParse({ snapshotId: 'snapshot', columnPairs: pairs,
       selections: [{ category: 'columns', name: 'new_code' }, { category: 'indexes', name: 'uq' }] }).success).toBe(false);
+  });
+  it('改名只重述明确选择的属性，回读允许等价默认值并拒绝未勾选的变化', () => {
+    const source = snapshot("`new_code` decimal(12,2) NOT NULL DEFAULT '72.50'", 'source');
+    const target = snapshot("`old_code` decimal(12,2) DEFAULT 12.00 COMMENT '目标注释', KEY `ix` (`old_code`)", 'target');
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    target.renameForeignKeyColumns = [];
+    const pairs = [{ source: 'new_code', target: 'old_code' }];
+    const { rows } = compareSchemaSnapshots(source, target);
+    const report = { rows, expiresAt: '', renameFacts: schemaRenameFacts(source, target, rows) };
+    const selections = [{ category: 'columns', name: 'new_code' }];
+    const attributes = [{ name: 'new_code', attributes: ['default', 'nullable'] }] as const;
+    expect(schemaComparePreviewSchema.safeParse({ snapshotId: 'snapshot', selections, columnPairs: pairs, renameAttributes: attributes }).success).toBe(true);
+    expect(schemaComparePreviewSchema.safeParse({ snapshotId: 'snapshot', selections, renameAttributes: attributes }).success).toBe(false);
+    const draft = previewSchemaColumnRenames(source, target, report, pairs, [{ name: 'new_code', attributes: ['default', 'nullable'] }]);
+    expect(previewSchemaColumnRenames(source, { ...target, renameForeignKeyColumns: ['old_code'] }, report, pairs,
+      [{ name: 'new_code', attributes: ['nullable'] }]).blocked[0].reasons).toContain('MySQL 外键字段改名需独立执行，请取消本表附带属性，改名后重新比较');
+    expect(schemaSynchronizationSql(target, report, draft)).toBe("ALTER TABLE `db`.`target` CHANGE COLUMN `old_code` `new_code` decimal(12,2) NOT NULL DEFAULT 72.50 COMMENT '目标注释',\n  ALGORITHM=INPLACE;");
+    const after = snapshot("`new_code` decimal(12,2) NOT NULL DEFAULT '72.5' COMMENT '目标注释', KEY `ix` (`new_code`)", 'target');
+    expect(verifySchemaColumnRenames(target, after, draft.statements)).toBe(true);
+    expect(verifySchemaColumnRenames(target, { ...after, source: after.source.replace('目标注释', '错误注释') }, draft.statements)).toBe(false);
+    expect(verifySchemaColumnRenames(target, { ...after, source: after.source.replace('72.5', '72.6') }, draft.statements)).toBe(false);
+  });
+  it('改名回读允许服务端展开等价编码，同时核对实际字符集和排序规则', () => {
+    const source = snapshot("`new_note` varchar(32) NOT NULL COMMENT '来源'", 'source');
+    const target = snapshot("`old_note` varchar(32) COLLATE utf8mb4_bin DEFAULT '目标'", 'target');
+    target.renameForeignKeyColumns = [];
+    const { rows } = compareSchemaSnapshots(source, target);
+    const report = { rows, expiresAt: '', renameFacts: schemaRenameFacts(source, target, rows) };
+    const draft = previewSchemaColumnRenames(source, target, report, [{ source: 'new_note', target: 'old_note' }],
+      [{ name: 'new_note', attributes: ['nullable', 'comment'] }]);
+    const after = snapshot("`new_note` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '目标' COMMENT '来源'", 'target');
+    expect(draft.blocked).toEqual([]);
+    expect(verifySchemaColumnRenames(target, after, draft.statements)).toBe(true);
+    const encodings = [{ name: 'new_note', charset: 'utf8mb4', collation: 'utf8mb4_0900_ai_ci' }];
+    expect(verifySchemaColumnRenames(target, { ...after, encodings }, draft.statements)).toBe(false);
   });
   it('跨系列转码可与目标新索引前缀同批计划，未核对编码会撤回整批', () => {
     const source = snapshot('`code` varchar(240) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, KEY `ix` (`code`(96))', 'source');

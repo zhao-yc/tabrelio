@@ -42,6 +42,7 @@ export interface SchemaCompareSides { source: SchemaCompareTarget; target: Schem
 export interface SchemaCompareStagedPlan {
   snapshotId: string; previewId: string; target: SchemaCompareTarget; sql: string; expiresAt: string; warnings: string[];
   triggers?: true;
+  requiresLiveForeignKeyCheck?: true;
   columnPairs?: SchemaCompareColumnPair[];
 }
 /** 已接纳选择以同步引用为权威；React state 只负责投影，不能作为请求范围的同步屏障。 */
@@ -213,7 +214,8 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     const triggers = draft.value.statements.some(item => item.category === 'triggers');
     if (!onStage({ snapshotId: report.snapshotId, previewId: plan.previewId, target: draft.value.target, sql: plan.sql,
         expiresAt: draft.value.expiresAt, warnings: [...new Set([...draft.value.warnings, ...synchronizationWarnings(draft.value.statements)])],
-        ...(triggers ? { triggers: true } : {}), ...(draft.selection.columnPairs ? { columnPairs: draft.selection.columnPairs } : {}) })) return;
+        ...(triggers ? { triggers: true } : {}), ...(plan.requiresLiveForeignKeyCheck ? { requiresLiveForeignKeyCheck: true } : {}),
+        ...(draft.selection.columnPairs ? { columnPairs: draft.selection.columnPairs } : {}) })) return;
     snapshot.current = null;
     acceptedSelection.current = null; acceptedPreview.current = null;
     closeRequested.current = true;
@@ -236,15 +238,15 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     <div role="status">{closing ? text.closing : busy ? text.reading : report ? <>{Object.entries(report.counts).map(([status, count]) => <span className="schema-compare-count" key={status}>{text.statuses[status as keyof typeof text.statuses]}：{count}</span>)}{report.counts.unknown > 0 ? text.unknown : report.counts.added + report.counts.removed + report.counts.changed === 0 ? text.allSame : ''}</> : syncMessage || text.empty}</div>
     {report && <><p className="schema-compare-direction">{endpointName(report.source)}（{text.version} {report.sourceVersion}） → {endpointName(report.target)}（{text.version} {report.targetVersion}）</p>
       <StructureCompareReportExport key={report.snapshotId} disabled={endpointsDisabled} capture={() => captureMysqlStructureReport(report, connections)}/>
-      <SchemaCompareColumnPairFields key={report.snapshotId} report={report} selection={selection} disabled={endpointsDisabled} onChange={pairs => {
+      <SchemaCompareColumnPairFields key={report.snapshotId} report={report} selection={selection} disabled={endpointsDisabled} onChange={(pairs, attributes) => {
         const current = acceptedSelection.current;
         if (!alive.current || !current || current.report !== report || snapshot.current !== report.snapshotId ||
             selectionBlocked.current || active.current || closeRequested.current || current.ids.length && !current.columnPairs?.length) return;
-        const next = changeSchemaCompareColumnPairs(report, current, pairs);
+        const next = changeSchemaCompareColumnPairs(report, current, pairs, attributes);
         if (next === current) return;
         acceptedSelection.current = { ...next, report, revision: current.revision + 1 };
         acceptedPreview.current = null;
-        onColumnPairsChange?.(next.columnPairs ?? []);
+        if (next.columnPairs !== current.columnPairs) onColumnPairsChange?.(next.columnPairs ?? []);
         setSelection(next); setPreview(null); setSaved(false);
       }}/>
       {!selection.columnPairs?.length && <><SchemaCompareResults report={report} selectedIds={selected} disabled={endpointsDisabled} syncTriggers={!!services.apply} onSelectionChange={event => {
@@ -267,7 +269,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         {preview.blocked.length > 0 && <div><strong>{text.blocked}</strong><ul>{preview.blocked.map(item => <li key={JSON.stringify([item.category, item.name])}>{text.categories[item.category]} {JSON.stringify(item.name)}：{item.reasons.join('；')}</li>)}</ul></div>}{saved && <p role="status">{text.saved}</p>}</section>}
       {preview?.synchronization && services.apply && <fieldset disabled={closing || previewBusy} className="schema-compare-preview">
         <legend>{text.sync}</legend><Field label={triggerPreview ? text.triggerSyncSql : text.syncSql}><textarea readOnly value={preview.synchronization.sql}/></Field>
-        {services.exportSql && !triggerPreview && <StructureScriptExport key={preview.synchronization.previewId} disabled={closing || previewBusy}
+        {services.exportSql && !triggerPreview && !preview.synchronization.requiresLiveForeignKeyCheck && <StructureScriptExport key={preview.synchronization.previewId} disabled={closing || previewBusy}
           save={() => savePreview('script')}/>}
         {synchronizationWarnings(preview.statements).map(warning => <p key={warning} className="warning-text">{warning}</p>)}
         <Field label={text.syncTarget}><input type="text" aria-label={text.syncTarget} value={confirmation} onChange={event => setConfirmation(event.target.value)} placeholder={preview.target.database + '.' + preview.target.table}/></Field>

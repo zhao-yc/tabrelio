@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration, type SchemaCompareCreation } from '../../shared/dataCompareProfiles';
-import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, unavailableSchemaCompareColumnPair, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, unavailableSchemaCompareColumnPair, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareRenameSelection, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, type MysqlDataTransferResult, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
@@ -45,7 +45,7 @@ function SchemaCompareBatchReview({ pair, review, disabled, onSelect, onCollatio
   pair: ComparePair; review: Review; disabled: boolean;
   onSelect(event: SchemaCompareResultsSelection): void;
   onCollation(change: SchemaCompareCollationChange): void;
-  onColumnPairs(pairs: SchemaCompareColumnPair[]): void;
+  onColumnPairs(pairs: SchemaCompareColumnPair[], attributes: SchemaCompareRenameSelection[]): void;
 }) {
   const [expanded, setExpanded] = useState(false);
   return <section className="schema-compare-batch-review" aria-label={text.reviewLabel(pair.source, pair.target)}>
@@ -712,6 +712,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           expiresAt: preview.expiresAt, sql: preview.synchronization.sql,
           warnings: [...new Set([...preview.warnings, ...synchronizationWarnings(preview.statements)])],
           ...(preview.statements.some(item => item.category === 'triggers') ? { triggers: true } : {}),
+          ...(preview.synchronization.requiresLiveForeignKeyCheck ? { requiresLiveForeignKeyCheck: true } : {}),
           ...(selection.columnPairs ? { columnPairs: selection.columnPairs } : {}) });
       }
       const response = await plan({ target: targetScope.data, plans: entries.map(({ snapshotId, previewId }) => ({ snapshotId, previewId })) });
@@ -895,8 +896,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
               return { ...selection, ids };
             })}
             onCollation={change => changeReview(pair, review.report, selection => changeSchemaCompareCollation(review.report, selection, change))}
-            onColumnPairs={columnPairs => changeReview(pair, review.report, selection => selection.ids.length && !selection.columnPairs?.length ? selection :
-              changeSchemaCompareColumnPairs(review.report, selection, columnPairs))}/>;
+            onColumnPairs={(columnPairs, attributes) => changeReview(pair, review.report, selection => selection.ids.length && !selection.columnPairs?.length ? selection :
+              changeSchemaCompareColumnPairs(review.report, selection, columnPairs, attributes))}/>;
         })}
       </section>}
       {previewSize > 0 && <fieldset className="schema-compare-preview" disabled={busy}>
@@ -912,7 +913,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         </li>)}</ol>}
         <button disabled={previewSize < 2 || previewSize > schemaCompareLimits.snapshots || busy} onClick={() => void previewBatch()}>{planning ? text.planning : text.batchPlan}</button>
         {batchPreview && <>
-          {services.exportSql && targetScope.success && !batchPreview.ordered.some(item => item.triggers) && <StructureScriptExport
+          {services.exportSql && targetScope.success && !batchPreview.ordered.some(item => item.triggers || item.requiresLiveForeignKeyCheck) && <StructureScriptExport
             key={batchPreview.ordered.map(item => item.previewId).join(':')} disabled={busy}
             save={exportBatchScript}/>}
           <Field label={text.batchConfirm}><input type="text" aria-label={text.batchConfirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>

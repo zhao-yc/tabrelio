@@ -11,7 +11,9 @@ export const schemaCompareZh = {
   targetDefaultCollation: '目标表默认排序规则',
   targetColumnCollation: (name: string) => '字段「' + name + '」的目标排序规则',
   renameColumns: '配对异名字段',
-  renameDescription: '使用来源字段名重命名目标已有字段，保留目标值和属性。改名后可重新比较其它结构差异。',
+  renameDescription: '使用来源字段名重命名目标已有字段。配对后可勾选一并同步的字段属性。',
+  renameAttribute: (name: string, attribute: 'default' | 'nullable' | 'comment') =>
+    `同步字段「${name}」的${{ default: '默认值', nullable: '可空性', comment: '注释' }[attribute]}`,
   renameSourceColumn: '来源独有字段', renameTargetColumn: '目标已有字段',
   addColumnPair: '添加字段配对', removeColumnPair: (name: string) => `移除字段配对 ${name}`,
   chooseDefaultCollation: (source: string) => '选择替代规则（源为 ' + source + '）',

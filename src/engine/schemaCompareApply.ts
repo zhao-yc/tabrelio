@@ -1,6 +1,6 @@
 import type { ResultSetHeader } from 'mysql2';
 import { isSchemaPrimaryKeyChange, needsSchemaCapacityValueCheck, schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareApplyResult, type SchemaComparePreview, type SchemaCompareResult } from '../shared/schemaCompare';
-import { readSchemaCompareForeignKeys, readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
+import { readSchemaCompareForeignKeys, readSchemaComparisonTarget, readSchemaForeignKeyAvailability, readSchemaRenameForeignKeyColumns, type SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaCompareAlterOptions, schemaCompareNeedsCheckedCopy, schemaCompareSupportsColumnChange } from './schemaComparePreview';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
 import { usesPortableSchemaDefinitions } from './schemaComparePortable';
@@ -23,7 +23,7 @@ import { planTableDefaultEncoding, tableDefaultEncodingClause, tableDefaultEncod
 import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
 import { assertSchemaColumnCollationPlans } from './schemaCompareColumnCollation';
 import { assertInnoDbCompressionCatalog, isSchemaRowFormat, requireInnoDbCompressedWrites, requireInnoDbStrictMode, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
-import { schemaRenameSql, verifySchemaColumnRenames } from './schemaCompareColumnRenames';
+import { schemaRenamedColumns, schemaRenameForeignKeyReason, schemaRenameRequiresForeignKeyCheck, schemaRenameSql, verifySchemaColumnRenames } from './schemaCompareColumnRenames';
 
 /** 只合并引擎生成的变更。同名外键恢复原名时另发一条原子 ALTER。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: Pick<SchemaCompareResult, 'rows'>, preview: SchemaComparePreview): string | undefined {
@@ -134,6 +134,11 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
   if (generated && (!current.generatedColumns || JSON.stringify(current.generatedColumns) !== JSON.stringify(target.generatedColumns)))
     throw Error('目标生成列目录已变化，未发送结构同步');
   if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
+  if (schemaRenameRequiresForeignKeyCheck(current, preview.statements)) {
+    const columns = await readSchemaRenameForeignKeyColumns(context, current.target);
+    const reason = schemaRenameForeignKeyReason(columns, new Set(schemaRenamedColumns(preview.statements).keys()));
+    if (reason) throw Error(reason + '。未发送 ALTER');
+  }
   const mysqlVersion = current.serverVersion.match(/^8\.(0|4)\.(\d+)/);
   if (current.context.dialect === 'mysql' && mysqlVersion && (mysqlVersion[1] === '4' || Number(mysqlVersion[2]) >= 13) &&
       preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange === 'drop')) {
@@ -188,7 +193,7 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
     if (addedKeys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送结构同步');
     await assertPairedSchemaForeignKeyParents(context, source, current, preview.statements, plannedTables);
   }
-  const required = preview.statements.filter(statement => statement.nullability === 'required').map(statement => statement.name);
+  const required = preview.statements.filter(statement => statement.nullability === 'required').map(statement => statement.renameColumnFrom ?? statement.name);
   if (required.length) {
     // 一次读取返回第一个不满足的字段序号，不读取或传回目标记录。
     const predicates = required.map(name => identifier(name) + ' IS NULL');
@@ -244,11 +249,12 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   const changesGenerated = preview.statements.some(statement => statement.generatedColumn);
   const changesColumnCollation = preview.statements.some(statement => statement.columnCollation);
   const renamesColumns = preview.statements.some(statement => statement.renameColumnFrom);
+  const restatesRenamedColumns = preview.statements.some(statement => statement.renameChanges);
   const checksCapacityValues = preview.statements.some(needsSchemaCapacityValueCheck);
   const changesStorage = preview.statements.some(isSchemaRowFormat);
   const portableDefinitions = usesPortableSchemaDefinitions(source, target);
   const verifyGenerated = changesGenerated || changesColumnCollation && !!target.generatedColumns?.length;
-  const keepDataChecks = portableDefinitions || !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
+  const keepDataChecks = portableDefinitions || restatesRenamedColumns || !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
   if (keepDataChecks) {
     // 服务器复制表时以严格模式重新检查记录，包括预检后的并发写入，并保留自增字段原有的零值。
     const mode = [...new Set([...target.normalizedMode.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
@@ -270,13 +276,13 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       if (rows.length !== 1 || ![1, '1'].includes(rows[0].enabled as number | string)) throw Error('目标外键检查未启用，未发送结构同步');
     }
   }
-  if ((portableDefinitions || changesChecks || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues) && target.context.dialect === 'mariadb') {
+  if ((portableDefinitions || restatesRenamedColumns || changesChecks || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues) && target.context.dialect === 'mariadb') {
     await structureTaskQuery(context, 'SET SESSION check_constraint_checks = ON');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.check_constraint_checks AS enabled');
     if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
       throw Error('目标 CHECK 约束检查未启用，未发送结构同步');
   }
-  if (portableDefinitions || changesStorage) await requireInnoDbStrictMode(context);
+  if (portableDefinitions || restatesRenamedColumns || changesStorage) await requireInnoDbStrictMode(context);
   check();
   const changesIndexes = preview.statements.some(statement => statement.indexChange);
   let rows: ResultSetHeader;

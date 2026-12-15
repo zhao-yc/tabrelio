@@ -10,7 +10,7 @@ import { navigationMenuItem } from './navigation-menu';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_MYSQL_SCHEMA_RENAME_NATIVE !== '1', '仅使用本轮跨引擎独占实例');
 
-test('MySQL 与 MariaDB 原位同步异名字段，保留记录和索引', async ({}, info) => {
+test('MySQL 与 MariaDB 原位同步异名字段和所选属性，保留记录和索引', async ({}, info) => {
   test.setTimeout(120000);
   const e = process.env;
   const user = e.DBARK_TRANSFER_DATABASE ?? '', destination = e.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
@@ -31,7 +31,7 @@ test('MySQL 与 MariaDB 原位同步异名字段，保留记录和索引', async
     const versions = await Promise.all([source, right].map(async connection => (await connection.query<RowDataPacket[]>('SELECT VERSION() AS version'))[0][0].version));
     for (const [index, version] of versions.entries()) expect(version).toMatch(dialects[index] === 'mysql' ? /^8\.4\./ : /^11\.4\..*MariaDB/);
     console.log(versions.join(' → '));
-    const tables = ['rename_single', 'rename_bulk_a', 'rename_bulk_b'];
+    const tables = ['rename_single', 'rename_bulk_a', 'rename_bulk_b', 'rename_bulk_metadata'];
     for (const table of tables) {
       await source.query('CREATE TABLE ?? (id INT PRIMARY KEY, new_code INT, UNIQUE KEY uq_code (new_code)) ENGINE=InnoDB', [table]);
       await right.query('CREATE TABLE ?? (id INT PRIMARY KEY, old_code INT NOT NULL DEFAULT 17 COMMENT ?, UNIQUE KEY uq_code (old_code)) ENGINE=InnoDB', [table, '保留原属性']);
@@ -45,6 +45,10 @@ test('MySQL 与 MariaDB 原位同步异名字段，保留记录和索引', async
     await right.query('INSERT INTO rename_bulk_link VALUES (1,23)');
     await right.query('CREATE TABLE rename_child (id INT PRIMARY KEY, parent_code INT, CONSTRAINT fk_original FOREIGN KEY (parent_code) REFERENCES rename_single (old_code)) ENGINE=InnoDB');
     await right.query('INSERT INTO rename_child VALUES (1, 23)');
+    await source.query('ALTER TABLE rename_single ADD COLUMN new_note VARCHAR(32) NOT NULL DEFAULT ? COMMENT ?', ["来源'\\值", '来源注释']);
+    await right.query('ALTER TABLE rename_single ADD COLUMN old_note VARCHAR(32) DEFAULT ? COMMENT ?, ADD UNIQUE KEY uq_note (old_note)', ['目标默认值', '目标注释']);
+    await source.query('ALTER TABLE rename_bulk_metadata ADD COLUMN new_rank INT NOT NULL DEFAULT 53 COMMENT ?', ['来源等级']);
+    await right.query('ALTER TABLE rename_bulk_metadata ADD COLUMN old_rank INT NOT NULL DEFAULT 29 COMMENT ?', ['目标等级']);
     const profile = (index: number, database: string): NetworkConnectionProfile => ({
       id: '', dialect: dialects[index], name: '改名 ' + dialects[index], group: '', color: '#123456', host: '127.0.0.1',
       port: ports[index], database, user, password, rememberPassword: false,
@@ -65,28 +69,71 @@ test('MySQL 与 MariaDB 原位同步异名字段，保留记录和索引', async
       await button(dialog, side + ' ' + text.readTables).click();
       await dialog.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption(tables[0]);
     }
-    const pair = async (scope: Locator) => {
+    const pair = async (scope: Locator, name = 'code') => {
       await expect(scope.getByRole('group', { name: text.renameColumns, exact: true })).toBeVisible();
-      await scope.getByLabel(text.renameSourceColumn, { exact: true }).selectOption('new_code');
-      await scope.getByLabel(text.renameTargetColumn, { exact: true }).selectOption('old_code');
+      await scope.getByLabel(text.renameSourceColumn, { exact: true }).selectOption('new_' + name);
+      await scope.getByLabel(text.renameTargetColumn, { exact: true }).selectOption('old_' + name);
       await button(scope, text.addColumnPair).click();
     };
-    const plan = async () => {
+    const mysqlTarget = dialects[1] === 'mysql';
+    const draft = async (kind: 'code' | 'note' | 'both') => {
       await button(dialog, text.start).click();
-      await pair(dialog);
+      if (kind !== 'note') await pair(dialog);
+      if (kind !== 'code') {
+        await pair(dialog, 'note');
+        for (const attribute of ['default', 'nullable', 'comment'] as const)
+          await dialog.getByRole('checkbox', { name: text.renameAttribute('new_note', attribute), exact: true }).check();
+      }
       await button(dialog, text.preview).click();
-      await expect(dialog.getByRole('textbox', { name: text.syncSql, exact: true })).toHaveValue(/RENAME COLUMN `old_code` TO `new_code`/);
+    };
+    const plan = async (kind: 'code' | 'note' | 'both' = mysqlTarget ? 'note' : 'both') => {
+      await draft(kind);
+      const sql = dialog.getByRole('textbox', { name: text.syncSql, exact: true });
+      if (kind !== 'note') await expect(sql).toHaveValue(/RENAME COLUMN `old_code` TO `new_code`/);
+      if (kind !== 'code') await expect(sql).toHaveValue(/CHANGE COLUMN `old_note` `new_note` varchar\(32\) NOT NULL(?: COLLATE utf8mb4_bin)? DEFAULT .+ COMMENT '来源注释',\n  ALGORITHM=INPLACE;/i);
       await dialog.getByLabel(text.syncTarget, { exact: true }).fill(destination + '.' + tables[0]);
       await dialog.getByRole('checkbox', { name: text.syncRisk, exact: true }).check();
     };
+    if (mysqlTarget) {
+      await draft('both');
+      await expect(dialog.getByText(/MySQL 外键字段改名需独立执行/).first()).toBeVisible();
+      await expect(button(dialog, text.sync)).toHaveCount(0);
+      await expect(right.query('INSERT INTO rename_child VALUES (2,99)')).rejects.toMatchObject({ errno: 1452 });
+      await plan('code');
+      await button(dialog, text.sync).click();
+      await expect(dialog.getByText(text.syncSuccess(1), { exact: true })).toBeVisible();
+    }
+    const codeName = mysqlTarget ? 'new_code' : 'old_code';
     await plan();
     await right.query("ALTER TABLE rename_single COMMENT='预览后变化'");
     await button(dialog, text.sync).click();
     await expect(dialog.getByRole('alert')).toContainText(/变化|重新比较/);
-    expect((await right.query('SELECT old_code FROM rename_single'))[0]).toEqual([{ old_code: 23 }]);
+    expect((await right.query('SELECT ?? FROM rename_single', [codeName]))[0]).toEqual([{ [codeName]: 23 }]);
+    await plan();
+    await source.query('ALTER TABLE rename_single ALTER COLUMN new_note SET DEFAULT ?', ['预览后变化']);
+    await button(dialog, text.sync).click();
+    await expect(dialog.getByRole('alert')).toContainText('来源字段属性已变化');
+    await source.query('ALTER TABLE rename_single ALTER COLUMN new_note SET DEFAULT ?', ["来源'\\值"]);
+    await plan();
+    await right.query('UPDATE rename_single SET old_note=NULL');
+    await button(dialog, text.sync).click();
+    await expect(dialog.getByRole('alert')).toContainText('old_note」存在 NULL');
+    expect((await right.query('SELECT ??,old_note FROM rename_single', [codeName]))[0]).toEqual([{ [codeName]: 23, old_note: null }]);
+    await right.query('UPDATE rename_single SET old_note=?', ['目标记录']);
+    if (mysqlTarget) {
+      await plan();
+      await right.query('CREATE TABLE rename_late_child (note VARCHAR(32) COLLATE utf8mb4_bin, FOREIGN KEY (note) REFERENCES rename_single (old_note)) ENGINE=InnoDB');
+      await button(dialog, text.sync).click();
+      await expect(dialog.getByRole('alert')).toContainText('MySQL 外键字段改名需独立执行');
+      await expect(right.query('INSERT INTO rename_late_child VALUES (?)', ['孤儿记录'])).rejects.toMatchObject({ errno: 1452 });
+      await right.query('DROP TABLE rename_late_child');
+    }
     await plan();
     await button(dialog, text.sync).click();
-    await expect(dialog.getByText(text.syncSuccess(1), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(text.syncSuccess(mysqlTarget ? 1 : 2), { exact: true })).toBeVisible();
+    expect((await right.query('SELECT new_note FROM rename_single'))[0]).toEqual([{ new_note: '目标记录' }]);
+    expect((await right.query("SELECT IS_NULLABLE AS nullable,COLUMN_COMMENT AS comment FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='rename_single' AND COLUMN_NAME='new_note'"))[0])
+      .toEqual([{ nullable: 'NO', comment: '来源注释' }]);
     expect((await right.query("SELECT REFERENCED_COLUMN_NAME AS parent FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_NAME='fk_original'"))[0])
       .toEqual([{ parent: 'new_code' }]);
     await expect(right.query('INSERT INTO rename_child VALUES (2,99)')).rejects.toMatchObject({ errno: 1452 });
@@ -135,6 +182,12 @@ test('MySQL 与 MariaDB 原位同步异名字段，保留记录和索引', async
     await expect(button(batch, batchText.batchPlan)).toBeDisabled();
     await search.fill(tables[2]);
     await button(batch, batchText.useSavedColumnPairs).click();
+    await search.fill(tables[3]);
+    const rankLabel = batchText.reviewLabel(tables[3], tables[3]);
+    const rankReview = batch.getByRole('region', { name: rankLabel, exact: true });
+    await button(rankReview, rankLabel + ' · ' + batchText.reviewSelected(0)).click();
+    await pair(rankReview, 'rank');
+    await rankReview.getByRole('checkbox', { name: text.renameAttribute('new_rank', 'default'), exact: true }).check();
     await search.fill('rename_bulk_link');
     const linkLabel = batchText.reviewLabel('rename_bulk_link', 'rename_bulk_link');
     const linkReview = batch.getByRole('region', { name: linkLabel, exact: true });
@@ -151,7 +204,7 @@ test('MySQL 与 MariaDB 原位同步异名字段，保留记录和索引', async
     expect((await right.query("SELECT CONSTRAINT_NAME AS name,COLUMN_NAME AS localColumn,REFERENCED_COLUMN_NAME AS parentColumn FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_NAME IN ('fk_bulk_keep','fk_bulk_add') ORDER BY CONSTRAINT_NAME"))[0])
       .toEqual([{ name: 'fk_bulk_add', localColumn: 'parent_code', parentColumn: 'new_code' }, { name: 'fk_bulk_keep', localColumn: 'new_code', parentColumn: 'new_code' }]);
     await expect(right.query('INSERT INTO rename_bulk_link VALUES (2,99)')).rejects.toMatchObject({ errno: 1452 });
-    await expect(right.query('INSERT INTO rename_bulk_a VALUES (3,99)')).rejects.toMatchObject({ errno: 1452 });
+    await expect(right.query('INSERT INTO rename_bulk_a (id,new_code) VALUES (3,99)')).rejects.toMatchObject({ errno: 1452 });
     for (const table of [tables[0], tables[2], tables[1]]) {
       expect((await right.query('SELECT id,new_code FROM ??', [table]))[0]).toEqual([{ id: 1, new_code: 23 }]);
       const [indexes] = await right.query<RowDataPacket[]>("SHOW INDEX FROM ?? WHERE Key_name='uq_code'", [table]);
@@ -159,6 +212,11 @@ test('MySQL 与 MariaDB 原位同步异名字段，保留记录和索引', async
       await right.query('INSERT INTO ?? (id) VALUES (2)', [table]);
       expect((await right.query('SELECT new_code FROM ?? WHERE id=2', [table]))[0]).toEqual([{ new_code: 17 }]);
     }
+    expect((await right.query('SELECT new_note FROM rename_single WHERE id=2'))[0]).toEqual([{ new_note: "来源'\\值" }]);
+    await right.query('INSERT INTO rename_bulk_metadata (id) VALUES (2)');
+    expect((await right.query('SELECT new_rank FROM rename_bulk_metadata ORDER BY id'))[0]).toEqual([{ new_rank: 29 }, { new_rank: 53 }]);
+    expect((await right.query("SELECT COLUMN_COMMENT AS comment FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='rename_bulk_metadata' AND COLUMN_NAME='new_rank'"))[0])
+      .toEqual([{ comment: '目标等级' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (reason) {

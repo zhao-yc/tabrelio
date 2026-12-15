@@ -5,7 +5,7 @@ import { compareForeignKeyNames, readForeignKeyNamespace } from './tableForeignK
 import { needsForeignKeyActionCatalog, readTableForeignKeyDefinition, type TableForeignKeyDefinitionRead } from './tableForeignKeyDefinition';
 import { readProvenOutgoingForeignKeys } from './tableForeignKeyRead';
 import type { TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
-import { foreignKeyNamespaceLimits, type ForeignKeyNameAvailability } from './tableForeignKeyNamespaceEvidence';
+import { foreignKeyNamespaceLimits, foreignKeyNamespaceRelationKey, type ForeignKeyNameAvailability } from './tableForeignKeyNamespaceEvidence';
 import { readVerifiedGeneratedColumns, type VerifiedGeneratedColumn } from './tableGeneratedColumnCatalog';
 import { readSchemaRowStorage, type SchemaRowStorage } from './schemaCompareRowFormat';
 import { isMysql0900Collation, schemaCollationsForCharset, schemaNativeCollations } from './schemaCompareTableOptions';
@@ -24,6 +24,8 @@ export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   foreignKeyAvailability?: Record<string, ForeignKeyNameAvailability>;
   /** 仅在实际规则和有序列目录均与原定义一致时保留，以供预览和执行回读共用。 */
   provenForeignKeys?: TableForeignKeyDefinitionRead;
+  /** MySQL 改名并重述属性前核对的外键字段。缺失表示无法证明全局依赖。 */
+  renameForeignKeyColumns?: string[];
   generatedColumns?: VerifiedGeneratedColumn[];
   rowStorage?: SchemaRowStorage;
   /** 只缓存本次结构比较所需源字符集的目标排序规则。 */
@@ -66,6 +68,19 @@ export async function readSchemaForeignKeyAvailability(context: StructureTaskCon
   const availability = await compareForeignKeyNames(context, evidence, database, candidates);
   if (context.managed.broken || context.managed.signal?.aborted) throw Error('外键名称核验的结构会话已断开');
   return Object.fromEntries(availability);
+}
+
+export async function readSchemaRenameForeignKeyColumns(context: StructureTaskContext, target: SchemaCompareTarget) {
+  const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true });
+  context.checkCancelled();
+  if (context.managed.broken || context.managed.signal?.aborted) throw Error('外键核对的结构会话已中断');
+  if (evidence.kind !== 'complete') return;
+  const relation = foreignKeyNamespaceRelationKey(evidence.facts, target);
+  const columns = evidence.entries.flatMap(key => [
+    ...(foreignKeyNamespaceRelationKey(evidence.facts, key.parent) === relation ? key.parentColumns : []),
+    ...(foreignKeyNamespaceRelationKey(evidence.facts, key.child) === relation ? key.childColumns : []),
+  ]);
+  return [...new Set(columns.map(name => name.toLowerCase()))].sort();
 }
 
 /** 调用方必须提供私有结构短会话；所有 SET 仅规范该短会话，不能借用查询标签会话。 */
@@ -136,6 +151,11 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
     }
   }
   const triggerCatalogue = triggers ? await readSchemaCompareTriggers(context, target, read.context.dialect) : undefined;
+  const leftNames = new Set(encodingSource?.encodings.map(item => item.name)), rightNames = new Set(read.encodings.map(item => item.name));
+  // 普通比较不读取全局外键。仅在受支持的 MySQL 目标存在异名列配对候选时取证。
+  const renameForeignKeyColumns = read.context.dialect === 'mysql' && /^8\.[04]\./.test(read.serverVersion) &&
+    [...leftNames].some(name => !rightNames.has(name)) && [...rightNames].some(name => !leftNames.has(name))
+    ? await readSchemaRenameForeignKeyColumns(context, target) : undefined;
   context.checkCancelled();
   // SHOW CREATE 与目录不是原子快照；读取结束再核对，拒绝观察到的并发结构变化。
   const recheck = await readStructureDefinition(context, target, false);
@@ -159,6 +179,7 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
   context.checkCancelled();
   return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 }, foreignKeyAvailability, generatedColumns,
     ...(provenForeignKeys ? { provenForeignKeys } : {}),
+    ...(renameForeignKeyColumns ? { renameForeignKeyColumns } : {}),
     ...(rowStorage ? { rowStorage } : {}), ...(defaultCollations ? { defaultCollations } : {}),
     ...(columnCollations ? { columnCollations } : {}), ...(triggerCatalogue ? { triggers: triggerCatalogue } : {}) };
 }
