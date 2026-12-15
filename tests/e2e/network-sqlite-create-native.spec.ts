@@ -1,0 +1,165 @@
+import { test as base, expect } from '@playwright/test';
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import { createConnection } from 'mysql2/promise';
+import { Client } from 'pg';
+import { mysqlSqliteImportZh, postgresSqliteImportZh } from '../../src/renderer/locales/sqliteTableImport.zh-CN';
+import { sqliteTableCreateZh as text } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
+import { sidebarMenuItem } from './sidebar-menu';
+
+type Runtime = typeof import('./desktop-fixture');
+const enabled = !process.argv.includes('--list') && process.env.DBARK_NETWORK_SQLITE_CREATE_NATIVE === '1';
+const test: typeof base = enabled ? (require('./desktop-fixture') as Runtime).test : base;
+test.skip(!enabled, '需要本轮独占网络数据库与 SQLite 临时目标文件');
+test.use({ trace: 'off', video: 'off', screenshot: 'off', ...(enabled ? { preserveOnUnconfirmedExit: true } : {}) });
+test.describe.configure({ timeout: 150000, retries: 0 });
+
+test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源复核与原子回滚', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page, application } = runtime.ownedDesktopResources(info);
+  const dialect = process.env.DBARK_NETWORK_SQLITE_CREATE_DIALECT ?? '', pg = dialect === 'postgresql';
+  const database = (pg ? process.env.DBARK_POSTGRES_TEST_DATABASE : process.env.DBARK_TRANSFER_DATABASE) ?? '';
+  const user = pg ? process.env.DBARK_POSTGRES_TEST_USER ?? '' : database;
+  const password = (pg ? process.env.DBARK_POSTGRES_TEST_PASSWORD : process.env.DBARK_TRANSFER_PASSWORD) ?? '';
+  const port = Number(pg ? process.env.DBARK_POSTGRES_TEST_PORT : process.env.DBARK_TRANSFER_TARGET_PORT);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
+      !['darwin', 'win32'].includes(process.platform) || !['mysql', 'mariadb', 'postgresql'].includes(dialect) ||
+      info.config.workers !== 1 || info.retry || database !== user ||
+      !/^tabrelio_js_[a-f0-9]{12}$/.test(database) || !/^[a-f0-9]{64}$/.test(password) ||
+      !Number.isInteger(port) || port <= 1024 || port > 65535) throw Error('仅允许本轮独占网络数据库与原生源码窗口');
+  const host = '127.0.0.1', config = { host, database, user, password, port };
+  const postgres = pg ? new Client({ ...config, connectionTimeoutMillis: 5000 }) : undefined;
+  const mysql = pg ? undefined : await createConnection({ ...config, connectTimeout: 5000 });
+  const query = (sql: string) => postgres ? postgres.query(sql) : mysql!.query(sql);
+  const file = join(runtime.dataDir, '独占网络新表.sqlite');
+  const target = new DatabaseSync(file);
+  try { target.exec('CREATE TABLE seed(id INTEGER PRIMARY KEY); INSERT INTO seed VALUES(1)'); } finally { target.close(); }
+  function read(sql: string) {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return db.prepare(sql).all(); } finally { db.close(); }
+  }
+  const names = () => read("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").map(row => row.name);
+  try {
+    await postgres?.connect();
+    const shape = `(id BIGINT NOT NULL, memo VARCHAR(64), amount DECIMAL(30,12), payload ${pg ? 'BYTEA' : 'VARBINARY(16)'},
+      measure DOUBLE PRECISION,picked INTEGER)${pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'}`;
+    await query('CREATE TABLE payloads' + shape);
+    await query('CREATE TABLE duplicates' + shape);
+    await query('CREATE TABLE empty_source' + shape);
+    const seeds = Array.from({ length: 133 }, (_, index) => `(${9007199254740993n + BigInt(index)}, '来源 ${index + 1}',
+      ${index === 0 ? '1234567890123456.123456789012' : 'NULL'},
+      ${index === 0 ? pg ? "decode('00ff','hex')" : "X'00ff'" : 'NULL'}, ${(index + 1) / 2}, 1)`);
+    await query('INSERT INTO payloads VALUES ' + seeds.join(', ') + ", (1,'应排除',NULL,NULL,NULL,0)");
+    await query("INSERT INTO duplicates VALUES (1,'第一行',NULL,NULL,1.5,1), (1,'第二行',NULL,NULL,2.5,1)");
+
+    await application.evaluate(({ dialog }, path) => {
+      const original = dialog.showOpenDialog;
+      dialog.showOpenDialog = (async (...args: unknown[]) => {
+        dialog.showOpenDialog = original;
+        const options = args.at(-1) as Electron.OpenDialogOptions;
+        if (!options.filters?.[0]?.extensions.includes('sqlite')) throw Error('只允许授权本轮 SQLite 目标');
+        return { canceled: false, filePaths: [path] };
+      }) as typeof original;
+    }, file);
+    const targetName = 'SQLite 独占新表目标';
+    const sourceId = await page.evaluate(async ({ config, targetName, dialect }) => {
+      const id = 'network-sqlite-create-target';
+      const selected = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
+      if (!selected) throw Error('SQLite 临时文件未授权');
+      await window.dbark.invoke('connections.save', { id, name: targetName, group: '', color: '#123456', dialect: 'sqlite',
+        sqlite: { fileToken: selected.token, readOnly: false, busyTimeoutMs: 1000 } });
+      const source = await window.dbark.invoke('connections.save', { id: '', ...config, name: '独占网络来源',
+        group: '', color: '#123456', dialect, rememberPassword: false });
+      return source.id;
+    }, { config, targetName, dialect: dialect as 'mysql' | 'mariadb' | 'postgresql' });
+    await page.reload();
+    const connection = page.locator('.connection-node').filter({ has: page.locator('.connection-row .tree-label').filter({ hasText: targetName }) });
+    await connection.locator('.connection-row .tree-label').filter({ hasText: targetName }).click();
+    const main = connection.locator('.database-row').filter({ has: page.getByRole('button', { name: 'main', exact: true }) });
+    const dialog = page.getByRole('dialog', { name: text.title, exact: true }), sourceText = pg ? postgresSqliteImportZh : mysqlSqliteImportZh;
+    async function preview(name: string, table: string, mode: 'data' | 'structure' = 'data') {
+      await (await sidebarMenuItem(main, { name: zh.sidebar.text017, exact: true })).click();
+      await dialog.getByLabel(text.newTableSource, { exact: true }).selectOption(pg ? 'postgresql' : 'mysql');
+      await dialog.getByLabel(text.copyMode, { exact: true }).selectOption(mode);
+      await dialog.getByLabel(sourceText.source, { exact: true }).selectOption(sourceId);
+      await dialog.getByLabel(sourceText.database, { exact: true }).selectOption(database);
+      await dialog.getByLabel(sourceText.table, { exact: true }).selectOption(pg ? '"public"."' + table + '"' : table);
+      await dialog.getByLabel(text.name, { exact: true }).fill(name);
+      await dialog.getByLabel(text.databaseColumn('memo'), { exact: true }).fill('备注');
+      await dialog.getByLabel(text.databasePrimary('id'), { exact: true }).check();
+      await dialog.getByRole('checkbox', { name: 'picked', exact: true }).uncheck();
+      if (mode === 'data') {
+        await dialog.getByText(sourceText.filter, { exact: true }).click();
+        await dialog.getByLabel(zh.table.text009, { exact: true }).selectOption('picked');
+        await dialog.getByLabel(zh.table.filterOperatorLabel, { exact: true }).selectOption('=');
+        await dialog.getByLabel(zh.table.text011, { exact: true }).fill('1');
+        await dialog.getByRole('button', { name: zh.table.text013, exact: true }).click();
+      }
+      await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+      const expected = dialog.getByLabel(text.confirmation, { exact: true });
+      const sql = dialog.getByLabel(text.sql, { exact: true }).locator('pre');
+      const alert = dialog.getByRole('alert');
+      await expect(sql.or(alert).first()).toBeVisible({ timeout: 20000 });
+      if (!(await sql.isVisible())) throw Error(await alert.first().innerText());
+      await expect(sql).toContainText('STRICT');
+      if (mode === 'data') await expect(sql).toContainText('INSERT INTO');
+      else await expect(sql).not.toContainText('INSERT INTO');
+      await expected.fill('main.' + name);
+    }
+    async function apply() { await dialog.getByRole('button', { name: text.apply, exact: true }).click(); }
+    async function expectCreated(name: string) {
+      await expect.poll(async () => {
+        const actual = names();
+        const failure = dialog.getByRole('alert').or(dialog.getByRole('status').filter({ hasText: /未发送|未提交|回滚|未知/ })).first();
+        if (!actual.includes(name) && await failure.isVisible()) throw Error(await failure.innerText());
+        return actual;
+      }, { timeout: 25000 }).toContain(name);
+    }
+    async function close(discard = false) {
+      if (!await dialog.isVisible()) return;
+      await dialog.getByRole('button', { name: text.close, exact: true }).click();
+      if (discard) await dialog.getByRole('button', { name: text.discardClose, exact: true }).click();
+      await expect(dialog).toBeHidden();
+    }
+
+    await preview('complete_copy', 'payloads');
+    expect(names()).toEqual(['seed']);
+    await apply();
+    await expectCreated('complete_copy');
+    const rows = read('SELECT CAST(id AS TEXT) AS id, "备注" AS memo, amount, hex(payload) AS payload, typeof(measure) AS storage, measure FROM complete_copy ORDER BY id');
+    expect(rows).toHaveLength(133);
+    expect(rows[0]).toEqual({ id: '9007199254740993', memo: '来源 1', amount: '1234567890123456.123456789012', payload: '00FF', storage: 'real', measure: 0.5 });
+    expect(rows[1]).toMatchObject({ id: '9007199254740994', storage: 'real', measure: 1 });
+    expect(read("SELECT name FROM pragma_table_info('complete_copy')").map(row => row.name)).toEqual(['id', '备注', 'amount', 'payload', 'measure']);
+    await close();
+
+    await preview('structure_copy', 'empty_source', 'structure');
+    await apply();
+    await expectCreated('structure_copy');
+    expect(read('SELECT * FROM structure_copy')).toEqual([]);
+    await close();
+
+    await preview('empty_copy', 'empty_source');
+    await apply();
+    await expectCreated('empty_copy');
+    expect(read('SELECT * FROM empty_copy')).toEqual([]);
+    await close();
+
+    await preview('changed_copy', 'payloads');
+    await query("UPDATE payloads SET memo='预览后变化' WHERE id=9007199254740993");
+    await apply();
+    await expect(dialog.getByText(/来源结构或记录已变化/)).toBeVisible({ timeout: 25000 });
+    expect(names()).not.toContain('changed_copy');
+    await close(true);
+
+    await preview('duplicate_copy', 'duplicates');
+    await apply();
+    await expect(dialog.getByText(/整批事务已确认回滚/)).toBeVisible({ timeout: 25000 });
+    expect(names()).not.toContain('duplicate_copy');
+    await close(true);
+  } finally {
+    await postgres?.end();
+    await mysql?.end();
+  }
+});

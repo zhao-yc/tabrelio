@@ -5,7 +5,8 @@ import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import type { DataRow } from '../../shared/contracts';
 import type { PostgresConnection } from './connection';
 import { readRelation } from './tableWorkspace';
-import { openSqliteTransferSnapshot, type SqliteTransferDestination, type SqliteTransferSnapshot } from '../sqliteTransferSnapshot';
+import { emptySqliteTransferRows, openSqliteTransferSnapshot, type SqliteTransferDestination, type SqliteTransferReadMode,
+  type SqliteTransferSnapshot } from '../sqliteTransferSnapshot';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 // 连接按返回行扣减传入预算，每次查询必须取得自己的预算。
@@ -31,7 +32,7 @@ function sourceColumn(name: string, oid: string) {
 
 /** 开启单一只读快照，先核验普通表和分区树，再按背压流式写入 Main 的私有临时文件。 */
 export async function readPostgresSqliteSnapshot(connection: PostgresConnection, source: PostgresSqliteSource,
-  check: () => void, destination?: SqliteTransferDestination): Promise<SqliteTransferSnapshot> {
+  check: () => void, destination?: SqliteTransferDestination, mode?: SqliteTransferReadMode): Promise<SqliteTransferSnapshot> {
   let writer: Awaited<ReturnType<typeof openSqliteTransferSnapshot>> | undefined;
   try {
     check();
@@ -51,6 +52,13 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
     }
     const names = relation.columns.map(column => column.name);
     const fields = relation.columns.map((column, index) => sourceColumn(column.name, relation.typeOids[index]));
+    const definition = { sourceColumns: names, kinds: fields.map(field => field.kind),
+      schema: JSON.stringify([connection.serverIdentity, relation.fingerprint, partitions]) };
+    if (mode === 'structure') {
+      await connection.query('ROLLBACK', undefined, budget());
+      check();
+      return { ...emptySqliteTransferRows, ...definition };
+    }
     const namesSet = new Set(names);
     const where = postgresTableCondition(source.filter, name => {
       if (!namesSet.has(name)) throw Error('PostgreSQL 来源筛选列已不存在');
@@ -63,7 +71,7 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
     const expected = Number(sized.rows[0]?.c0), wireBytes = Number(sized.rows[0]?.c1), largest = Number(sized.rows[0]?.c2);
     if (sized.truncated || sized.rows.length !== 1 || ![expected, wireBytes, largest].every(value => Number.isSafeInteger(value) && value >= 0))
       throw Error('PostgreSQL 来源行数及大小的读取回执不完整');
-    if (!expected) throw Error('PostgreSQL 来源没有命中所选条件的记录');
+    if (!expected && mode !== 'data') throw Error('PostgreSQL 来源没有命中所选条件的记录');
     if (expected > limits.rows || largest > limits.wireRowBytes || wireBytes > limits.bytes * 2)
       throw Error('PostgreSQL 来源超过 10 万行或本次传输的单行或字节预算');
     const snapshot = writer = await openSqliteTransferSnapshot(check, destination);
@@ -95,8 +103,7 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
     check();
     await connection.query('ROLLBACK', undefined, budget());
     check();
-    return { ...result, sourceColumns: names, kinds: fields.map(field => field.kind),
-      schema: JSON.stringify([connection.serverIdentity, relation.fingerprint, partitions]) };
+    return { ...result, ...definition };
   } finally {
     await writer?.close();
     if (connection.state().transactionOpen) await connection.query('ROLLBACK', undefined, budget());

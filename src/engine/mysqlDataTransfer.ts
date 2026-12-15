@@ -1,4 +1,6 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { addTransferRowDigest } from './transferRowDigest';
+export { addTransferRowDigest } from './transferRowDigest';
 import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
   type MysqlDataTransferCollationMapping, type MysqlDataTransferPreviewInput, type MysqlDataTransferEndpoint, type MysqlDataTransferRowFilter,
@@ -59,11 +61,6 @@ export interface TransferTable {
 export type TransferRowTable = Pick<TransferTable, 'name' | 'columns' | 'dialect'>;
 export type TransferValues = (string | null)[];
 export interface TransferRows { records: number; digest: string; bytes: number; }
-/** 同一写入投影的源端和目标端使用相同摘要；模加保留相同记录的出现次数。 */
-export function addTransferRowDigest(sum: bigint, key: Buffer, values: TransferValues): bigint {
-  const fingerprint = createHmac('sha256', key).update(JSON.stringify(values)).digest('hex');
-  return BigInt.asUintN(256, sum + BigInt('0x' + fingerprint));
-}
 export interface TransferContext extends StructureTaskContext { stopRead(): Promise<void>; }
 
 /** 来源目录与行在同一 InnoDB 快照中读取。时间文本固定以 UTC 提取。 */

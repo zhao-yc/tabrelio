@@ -138,6 +138,8 @@ SQLite 普通表也可按整表或筛选范围直传已有 MySQL／MariaDB InnoD
 
 已有 SQLite 普通表可直接接收 MySQL／MariaDB InnoDB 整表或筛选数据，支持字段映射、追加、合并、仅更新和仅补入。保留二进制值、精确定点数及无符号大整数。确认后复核来源，SQLite 在同一事务内回读。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/mysql-sqlite-table-transfer-native.spec.ts)
 
+SQLite 新建表可直接选择 PostgreSQL 或 MySQL／MariaDB 来源。支持仅建结构或按整表、筛选范围复制记录，字段可选、可重命名并可指定主键。SQLite 在同一事务中建表、写入和核对整表值，失败时一并回滚。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/network-sqlite-create-native.spec.ts)
+
 MySQL／MariaDB 向已有 PostgreSQL 表批量传输时，每张表可选追加、按主键或非空唯一键合并、仅更新或仅补入。预览按表核对匹配范围，写入时复核源数据和目标行版本，并回读实际写入值。M01 继续为部分覆盖。[跨引擎按键传输](user-guide.md)
 
 PostgreSQL 向已有 MySQL／MariaDB 表批量传输时，也可逐表混用追加、按键合并、仅更新和仅补入。匹配与判重使用目标唯一键的类型及排序规则，更新保留目标原键和表内其他记录。M01 继续为部分覆盖。[跨引擎按键传输](user-guide.md)

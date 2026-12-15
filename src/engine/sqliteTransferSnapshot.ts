@@ -6,6 +6,9 @@ import { sqliteTableImportLimits, type SqliteTableImportMapping } from '../share
 import { postgresSqliteTransferLimits as limits } from '../shared/postgresSqliteTransfer';
 
 export interface SqliteTransferDestination { path: string; device: string; inode: string; }
+export type SqliteTransferReadMode = 'structure' | 'data';
+export const emptySqliteTransferRows = { records: 0, sample: [], sampleOmitted: false,
+  source: { bytes: 2, sha256: createHash('sha256').update('[]').digest('hex') } };
 export interface SqliteTransferSnapshot {
   sourceColumns: string[]; kinds: SqliteTableImportMapping['kind'][]; schema: string; source: { bytes: number; sha256: string };
   records: number; sample: DataRow[]; sampleOmitted: boolean; rowDigest?: string;

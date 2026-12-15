@@ -949,14 +949,15 @@ export class SqliteRuntime {
   private tableCreatePreview(source: unknown): Promise<SqliteTableCreatePreviewOutput> {
     const raw = source as SqliteTableCreatePreviewRequest;
     if (!raw || typeof raw.assertCurrent !== 'function') return Promise.reject(Error('SQLite建表预览缺少Main原文档能力'));
-    const { assertCurrent, ...publicInput } = raw, input = sqliteTableCreatePreviewSchema.parse(publicInput); assertCurrent();
+    const { assertCurrent, databasePlan, ...publicInput } = raw, input = sqliteTableCreatePreviewSchema.parse(publicInput); assertCurrent();
+    if ('fromDatabase' in input || databasePlan && !('design' in input)) throw Error('跨引擎建表须使用 Main 已核对的来源和设计');
     if (this.tasks.has(input.taskId)) return Promise.reject(Error('SQLite任务编号已经使用'));
     this.tasks.set(input.taskId, { kind: 'create-preview-finished' });
     const profile = this.profile(this.options.resolveProfile(input.connectionId), input.connectionId), connection = this.connection(profile.id); this.assertTarget(connection, profile);
     const sourceId = 'copy' in input ? input.copy.sourceConnectionId : undefined;
     const sourceProfile = sourceId ? this.profile(this.options.resolveProfile(sourceId), sourceId) : undefined;
     const attachment = sourceProfile ? { connection: this.connection(sourceProfile.id), profile: structuredClone(sourceProfile) } : undefined;
-    const task: CreatePreviewTask = { kind: 'create-preview', connection, input: { ...input, assertCurrent }, cancelled: false, boundaryCancelled: false, cleaning: false, attachment }; this.tasks.set(input.taskId, task);
+    const task: CreatePreviewTask = { kind: 'create-preview', connection, input: { ...input, assertCurrent, databasePlan }, cancelled: false, boundaryCancelled: false, cleaning: false, attachment }; this.tasks.set(input.taskId, task);
     const work = this.trackWithAttachment(task, () => this.createPreview(task, profile)); task.active = work; const done = () => { task.active = undefined; this.retireCreate(input.taskId, task); }; void work.then(done, done); return work;
   }
   /** 终态不永久保留设计、回调与utility；未知exit仍由原连接强持有准确句柄。 */
@@ -985,7 +986,7 @@ export class SqliteRuntime {
     try {
       this.options.emit({ taskId: task.input.taskId, status: 'running', progress: 0, message: '正在读取SQLite建表只读预览，概要不保存设计、SQL或路径' }); this.createCheck(task);
       task.driver = await this.driver(task.connection, profile, true, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; this.retireCreate(task.input.taskId, task); }, () => {}); }, false, task.attachment?.profile.sqlite.filePath); this.createCheck(task);
-      snapshot = await prepareSqliteCreateSnapshot(task.driver, task.input, profile, { check: () => this.createCheck(task), beginCleanup: () => { task.cleaning = true; }, cleanupFailed: reason => { task.cleanupFailure = reason; } }, task.attachment?.profile);
+      snapshot = await prepareSqliteCreateSnapshot(task.driver, task.input, profile, { check: () => this.createCheck(task), beginCleanup: () => { task.cleaning = true; }, cleanupFailed: reason => { task.cleanupFailure = reason; } }, task.attachment?.profile, task.input.databasePlan);
     } catch (reason) { failed = true; failure = reason; }
     if (task.driver) {
       task.cleaning = true;
@@ -1010,7 +1011,7 @@ export class SqliteRuntime {
     const input = source as SqliteTableCreateApplyRequest;
     if (!input || typeof input.assertCurrent !== 'function' || typeof input.recordCreateFact !== 'function' || typeof input.operationId !== 'string' || !input.operationId) return Promise.reject(Error('SQLite建表缺少Main同步事实与原文档能力'));
     if (this.tasks.has(input.taskId)) return Promise.reject(Error('SQLite任务编号已经使用'));
-    const { operationId: _operation, assertCurrent: _assert, recordCreateFact: _record, ...publicInput } = input;
+    const { operationId: _operation, assertCurrent: _assert, recordCreateFact: _record, snapshotFile: _snapshotFile, ...publicInput } = input;
     const parsed = sqliteTableCreateApplySchema.parse(publicInput); this.tasks.set(parsed.taskId, { kind: 'create-finished' });
     const claim = this.creates.claim(parsed), connection = this.connections.get(claim.target.connectionId);
     const sourceProfile = claim.copy?.attachment?.profile, sourceConnection = sourceProfile ? this.connections.get(sourceProfile.id) : undefined;

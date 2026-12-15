@@ -1,5 +1,5 @@
 import type { TaskRecord } from './contracts';
-import { dataTransferReceiptSchema, dataTransferReceiptZh, settleSqliteTransferReceipt } from './dataTransferReceipt';
+import { dataTransferReceiptSchema, dataTransferReceiptTaskKind, dataTransferReceiptZh, settleSqliteTransferReceipt } from './dataTransferReceipt';
 import { sqliteExistingTransferAction, sqliteTableCreateFactSchema, sqliteTableCreateMessages as text, type SqliteTableCreateFact } from './sqliteTableCreate';
 
 /** 持久化只使用最小事务事实，不保存设计、SQL、默认值、驱动原错或文件路径。 */
@@ -21,7 +21,8 @@ export function recoverSqliteTableCreateTask(task: TaskRecord): TaskRecord {
   const original = parsed.data, fact: SqliteTableCreateFact = ['writing', 'commit-pending'].includes(original.phase) ? { ...original, phase: 'unknown', commitAcknowledged: false, rollbackAcknowledged: false } : original;
   // 重启后仍以同一原生事务的事实为准。在途的对象计数不能成为提交记录。
   const parsedTransfer = dataTransferReceiptSchema.safeParse(task.dataTransferReceipt);
-  const transfer = parsedTransfer.success && parsedTransfer.data.kind === 'sqlite' ? parsedTransfer.data : undefined;
+  const transfer = parsedTransfer.success && dataTransferReceiptTaskKind(parsedTransfer.data) === 'sqlite.tableCreate.apply'
+    ? parsedTransfer.data : undefined;
   const outcome = fact.commitAcknowledged ? 'committed' : fact.rollbackAcknowledged ? 'rolled-back' : fact.phase === 'not-sent' ? 'not-sent' : 'unknown';
   const receipt = transfer && settleSqliteTransferReceipt(transfer, outcome, transfer);
   return { ...safe, sqliteCreate: fact, ...(receipt && { dataTransferReceipt: receipt }),

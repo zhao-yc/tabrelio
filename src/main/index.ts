@@ -118,6 +118,7 @@ import { sqliteTableExportMessages } from '../shared/sqliteTableExport';
 import { SqliteTableEditOwners, type SqliteEditLease } from './sqliteTableEditOwners';
 import { SqliteWriteRecords } from './sqliteWriteRecords';
 import { SqliteTableCreateMain } from './sqliteTableCreateMain';
+import type { SqliteDatabaseRead } from './sqliteDatabaseSource';
 import { SqliteIndexesMain } from './sqliteIndexesMain';
 import { SqliteTableRebuildMain } from './sqliteTableRebuildMain';
 import { SqliteColumnsMain } from './sqliteColumnsMain';
@@ -372,11 +373,27 @@ const sqliteEdits = new SqliteTableEditOwners({
   stop: async taskId => { const preparing = preparingTasks.get(taskId); if (preparing) { preparing.cancelled = true; return; } await broker.request('query.cancel', { taskId }); },
 });
 const sqliteWrites = new SqliteWriteRecords({ task: id => tasks.get(id), replace: value => { tasks.set(value.id, value); }, save: value => store.saveTask(value), notify: value => taskEvent({ taskId: value.id, status: value.status, progress: value.progress, message: value.message }) });
+const readDatabaseSqliteSnapshot: SqliteDatabaseRead = (source, taskId, key, destination, mode) => {
+  connectionConfig.assertAvailable(source.connectionId);
+  const profile = store.resolveConnection(source.connectionId);
+  if ('family' in source) {
+    if (profile.dialect !== 'mysql' && profile.dialect !== 'mariadb') throw Error('请先保存 MySQL／MariaDB 来源连接');
+    return broker.request('mysql.table.sqliteTransferSnapshot', { profile, source, taskId, destination, key, mode });
+  }
+  if (profile.dialect !== 'postgresql') throw Error('请先保存 PostgreSQL 来源连接');
+  return broker.request('postgres.table.sqliteTransferSnapshot', { connectionId: profile.id, database: source.database, profile, source, taskId, destination, mode });
+};
 const sqliteTableCreates = new SqliteTableCreateMain({
   assert: owner => columnsMain.assertCapturedOwner(owner), same: (left, right) => columnsMain.sharesDocumentOwner(left, right),
   revision: () => store.connectionRevision(), available: id => connectionConfig.assertAvailable(id), closing: () => shuttingDown,
   epoch: id => { let value = tableValueOptionsConnectionOwners.get(id); if (!value) { value = {}; tableValueOptionsConnectionOwners.set(id, value); } return value; },
   profile: id => { const value = store.connections().find(profile => profile.id === id); return value?.dialect === 'sqlite' ? value : undefined; },
+  transferSnapshot: readDatabaseSqliteSnapshot,
+  networkEndpoint: (id, database) => {
+    const profile = store.connections().find(value => value.id === id);
+    if (!profile || profile.dialect === 'sqlite') throw Error('请先保存网络数据库来源连接');
+    return { connection: profile.name, database, dialect: profile.dialect };
+  },
   request: (command, input) => broker.request(command, input), task: id => tasks.get(id), replace: task => { tasks.set(task.id, task); },
   save: task => store.saveTask(task), event: event => taskEvent(event),
 });
@@ -435,16 +452,7 @@ const sqliteTableImports = new SqliteTableImportMain({
   epoch: id => { let value = tableValueOptionsConnectionOwners.get(id); if (!value) { value = {}; tableValueOptionsConnectionOwners.set(id, value); } return value; },
   profile: id => { const value = store.connections().find(profile => profile.id === id); return value?.dialect === 'sqlite' ? value : undefined; },
   file: (token, format) => { resolveFileToken(files, token, 'import', format); return files.get(token)!; },
-  transferSnapshot: (source, taskId, key, destination) => {
-    connectionConfig.assertAvailable(source.connectionId);
-    const profile = store.resolveConnection(source.connectionId);
-    if ('family' in source) {
-      if (profile.dialect !== 'mysql' && profile.dialect !== 'mariadb') throw Error('请先保存 MySQL／MariaDB 来源连接');
-      return broker.request('mysql.table.sqliteTransferSnapshot', { profile, source, taskId, destination, key });
-    }
-    if (profile.dialect !== 'postgresql') throw Error('请先保存 PostgreSQL 来源连接');
-    return broker.request('postgres.table.sqliteTransferSnapshot', { connectionId: profile.id, database: source.database, profile, source, taskId, destination });
-  },
+  transferSnapshot: readDatabaseSqliteSnapshot,
   batch: (owner, token, target, format) => {
     const grant = importBatchGrant;
     if (grant?.token !== token) return;

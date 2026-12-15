@@ -2,6 +2,8 @@ import { z } from 'zod';
 import { sqliteTablePageSchema, type SqliteTablePageInput } from './sqliteTableBrowse';
 import type { SqliteValue } from './sqliteInsertLiteral';
 import { sqliteResultCellMatches } from './sqliteResultStorage';
+import { mysqlSqliteSourceSchema } from './mysqlSqliteTransfer';
+import { postgresSqliteSourceSchema } from './postgresSqliteTransfer';
 
 /** 可视化新建只生成有界DDL；不接收表达式、查询正文、文件路径或任意SQLite选项。 */
 export const sqliteTableCreateLimits = { columns: 128, indexes: 32, foreignKeys: 32, parts: 32, nameCharacters: 255, typeCharacters: 128, valueBytes: 64 * 1024, designBytes: 2 * 1024 * 1024, inputBytes: 2 * 1024 * 1024, statements: 34, previews: 64, previewBytes: 64 * 1024 * 1024, previewLifetimeMs: 5 * 60 * 1000 } as const;
@@ -158,6 +160,16 @@ export function buildSqliteStagedTableCreate(draft: SqliteStagedTableCreate, max
 const target = z.object({ connectionId: id, database: z.literal('main'), table: objectName }).strict();
 export type SqliteTableCreateTarget = z.infer<typeof target>;
 const previewScope = { connectionId: id, database: z.literal('main'), taskId: id };
+export const sqliteDatabaseSourceSchema = z.union([postgresSqliteSourceSchema, mysqlSqliteSourceSchema]);
+export type SqliteDatabaseSource = z.infer<typeof sqliteDatabaseSourceSchema>;
+const databaseTableDraft = z.object({
+  source: sqliteDatabaseSourceSchema, name: objectName, mode: z.enum(['structure', 'data']),
+  fields: z.array(z.object({ source: identifier, target: identifier, primary: z.literal(true).optional() }).strict())
+    .min(1).max(sqliteTableCreateLimits.columns).optional(),
+}).strict().refine(draft => !draft.fields || new Set(draft.fields.map(field => field.source)).size === draft.fields.length &&
+  new Set(draft.fields.map(field => fold(field.target))).size === draft.fields.length, '来源和目标字段不能重复')
+  .refine(draft => draft.mode === 'data' || !draft.source.filter, '仅建结构无需筛选来源记录');
+export type SqliteDatabaseTableDraft = z.infer<typeof databaseTableDraft>;
 const parentPair = z.object({ source: objectName, target: objectName }).strict();
 export type SqliteTableCopyParentPair = z.infer<typeof parentPair>;
 const parentTables = z.array(parentPair).min(1).max(sqliteTableCopyParentLimit).optional();
@@ -296,6 +308,7 @@ export const sqliteTableTransferConfigurationSchema: z.ZodType<SqliteTableTransf
 export const sqliteTableCreatePreviewSchema = budget.pipe(z.union([
   z.object({ ...previewScope, design: sqliteTableCreateDesignSchema }).strict(),
   z.object({ ...previewScope, staged: stagedTable }).strict(),
+  z.object({ ...previewScope, fromDatabase: databaseTableDraft }).strict(),
   z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, transferDraft]) }).strict()
     .refine(value => value.copy.sourceConnectionId !== value.connectionId, '同一连接请选择本文件复制'),
 ]));
@@ -304,12 +317,14 @@ export const sqliteTableCreateReleaseSchema = z.object({ previewId: id }).strict
 export type SqliteTableCreatePreviewInput = z.infer<typeof sqliteTableCreatePreviewSchema>;
 export type SqliteTableCreateApplyInput = z.infer<typeof sqliteTableCreateApplySchema>;
 export type SqliteTableCreateReleaseInput = z.infer<typeof sqliteTableCreateReleaseSchema>;
-export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; tables?: string[]; views?: string[]; triggerCount?: number; }
+export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; tables?: string[]; views?: string[]; triggerCount?: number;
+  databaseTransfer?: { rows: number | null; insertSql?: string }; }
 
 /** 按表、视图的顺序绑定确认范围，仅迁移视图时使用首个视图关联原操作。 */
 export function sqliteTableCreateNames(input: SqliteTableCreatePreviewInput): string[] {
   if ('design' in input) return [input.design.name];
   if ('staged' in input) return [input.staged.name];
+  if ('fromDatabase' in input) return [input.fromDatabase.name];
   return 'tables' in input.copy ? [...input.copy.tables, ...(input.copy.views ?? [])].map(object => object.name) : [input.copy.name];
 }
 

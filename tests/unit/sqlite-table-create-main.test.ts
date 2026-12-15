@@ -147,6 +147,19 @@ it('重启清除额外设计/SQL/错误字段，在途变未知，已确认回�
   const restored = recoverSqliteTableCreateTask(poisoned); expect(restored.status).toBe('completed'); expect(restored.sqliteCreate?.commitAcknowledged).toBe(true); expect(JSON.stringify(restored)).not.toContain('PRIVATE_CREATE_DEFAULT_7328'); expect(restored).not.toHaveProperty('sql'); expect(restored).not.toHaveProperty('design'); expect(restored).not.toHaveProperty('errors');
   const unknown = recoverSqliteTableCreateTask({ ...original, sqliteCreate: { ...result.fact, phase: 'commit-pending', commitAcknowledged: false }, status: 'running' }); expect(unknown.status).toBe('failed'); expect(unknown.sqliteCreate?.phase).toBe('unknown');
 });
+it('重启保留网络来源新建 SQLite 表的已提交行数，提交未知时移除对象结果', async () => {
+  const f = fixture(), preview = await f.preview(), result = await f.apply(preview.previewId);
+  const fact = result.fact, task = f.tasks.get('apply-task')!;
+  const receipt = { kind: 'cross-engine' as const, outcome: 'completed' as const,
+    source: { connection: '网络来源', database: 'source_db', dialect: 'mysql' as const },
+    target: { connection: 'SQLite 目标', database: 'main', dialect: 'sqlite' as const },
+    tables: [{ name: fact.target.table, sourceName: 'original', structure: 'created' as const, rows: 133 }],
+  };
+  expect(recoverSqliteTableCreateTask({ ...task, dataTransferReceipt: receipt }).dataTransferReceipt).toEqual(receipt);
+  const uncertain = recoverSqliteTableCreateTask({ ...task, dataTransferReceipt: receipt,
+    sqliteCreate: { ...fact, phase: 'commit-pending', commitAcknowledged: false } });
+  expect(uncertain.dataTransferReceipt).toMatchObject({ outcome: 'unknown', tables: [] });
+});
 it.each([['not-sent', 'allowed'], ['writing', 'allowed'], ['commit-pending', 'confirming'], ['unknown', 'confirming'], ['committed', 'finished'], ['rolled-back', 'finished']] as const)('Main根据原建表%s事实给取消状态%s，语句数不当作提交证明', async (phase, state) => {
   const f = fixture(), preview = await f.preview(), result = await f.apply(preview.previewId);
   const receipt: SqliteTableCreateFact = { ...result.fact, phase, completedStatements: phase === 'not-sent' ? 0 : 1, commitMayHaveBeenSent: ['commit-pending', 'unknown', 'committed'].includes(phase), commitAcknowledged: phase === 'committed', rollbackAcknowledged: phase === 'rolled-back' };

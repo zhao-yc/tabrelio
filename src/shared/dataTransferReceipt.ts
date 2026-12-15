@@ -36,8 +36,9 @@ export const dataTransferReceiptSchema = z.object({
   const sqlite = receipt.kind === 'sqlite';
   const postgres = receipt.kind === 'postgresql-single' || receipt.kind === 'postgresql-batch';
   const sqliteToMysql = receipt.kind === 'cross-engine' && sourceSqlite && receipt.source.database === 'main' && !targetSqlite && !targetPostgres;
+  const networkToSqlite = receipt.kind === 'cross-engine' && !sourceSqlite && targetSqlite && receipt.target.database === 'main';
   const dialectsMatch = sqlite ? sourceSqlite && targetSqlite && receipt.source.database === 'main' && receipt.target.database === 'main'
-    : sqliteToMysql || !sourceSqlite && !targetSqlite && (postgres ? sourcePostgres && targetPostgres : mysqlFamily ? !sourcePostgres && !targetPostgres : sourcePostgres !== targetPostgres);
+    : sqliteToMysql || networkToSqlite || !sourceSqlite && !targetSqlite && (postgres ? sourcePostgres && targetPostgres : mysqlFamily ? !sourcePostgres && !targetPostgres : sourcePostgres !== targetPostgres);
   return dialectsMatch && (mysqlFamily || !receipt.dataOutcome) && (mysqlFamily || sqlite || !receipt.triggers) &&
     (receipt.outcome !== 'pending' || (mysqlFamily && receipt.dataOutcome !== undefined && receipt.tables.length > 0 ||
       !receipt.tables.length && !receipt.triggers && !receipt.dataOutcome)) &&
@@ -87,6 +88,7 @@ export const dataTransferReceiptZh = {
 } as const;
 
 export function dataTransferReceiptTaskKind(receipt: DataTransferReceipt): DataTransferApplyCommand {
+  if (receipt.kind === 'cross-engine' && receipt.target.dialect === 'sqlite') return transferCommands.sqlite;
   return receipt.kind === 'cross-engine' && receipt.source.dialect === 'sqlite' ? sqliteMysqlApply : transferCommands[receipt.kind];
 }
 

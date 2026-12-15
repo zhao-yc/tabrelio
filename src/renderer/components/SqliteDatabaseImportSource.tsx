@@ -9,8 +9,8 @@ import { PostgresTransferFilter } from './PostgresTransferFilter';
 import { ErrorBox, Field } from './ui';
 
 /** 目录始终按已保存连接和库读取；上一端点的异步回复不会改写当前选择。 */
-export function SqliteDatabaseImportSource({ family, disabled, onChange }: {
-  family: 'postgresql' | 'mysql'; disabled: boolean; onChange(value?: PostgresSqliteSource | MysqlSqliteSource): void;
+export function SqliteDatabaseImportSource({ family, disabled, allowFilter = true, onChange }: {
+  family: 'postgresql' | 'mysql'; disabled: boolean; allowFilter?: boolean; onChange(value?: PostgresSqliteSource | MysqlSqliteSource): void;
 }) {
   const text = family === 'mysql' ? mysqlSqliteImportZh : postgresSqliteImportZh;
   const connections = useWorkspace(state => state.connections);
@@ -78,7 +78,7 @@ export function SqliteDatabaseImportSource({ family, disabled, onChange }: {
     </div>
     {loading && <p role="status">{text.loading}</p>}
     {error && <ErrorBox message={error}/>}
-    {table && <PostgresTransferFilter key={JSON.stringify([connectionId, revision, database, table])} family={family}
+    {allowFilter && table && <PostgresTransferFilter key={JSON.stringify([connectionId, revision, database, table])} family={family}
       endpoint={{ connectionId, database, table }} label={text.filter} loading={text.loading} filters={filters} mode={mode}
       disabled={disabled} onFiltersChange={value => updateFilter(value, mode)} onModeChange={value => updateFilter(filters, value)}/>}
   </>;

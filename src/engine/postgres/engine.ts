@@ -11,7 +11,7 @@ import { dataSyncSqlReviewText } from '../../shared/dataSyncSqlReviewText';
 import { postgresSequenceTargets, postgresSequenceVisibleSql, readPostgresSequence } from './sequence';
 import { randomUUID } from 'node:crypto';
 import { readPostgresSqliteSnapshot } from './sqliteTransferSource';
-import type { SqliteTransferDestination } from '../sqliteTransferSnapshot';
+import type { SqliteTransferDestination, SqliteTransferReadMode } from '../sqliteTransferSnapshot';
 import { postgresSqliteSourceSchema, type PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
 import type {
   ConnectionProfile,
@@ -1253,7 +1253,7 @@ export class PostgresEngine {
   }
 
   /** 原取消只归在途的 PostgreSQL 只读快照；SQLite 事务等原快照退出后才开始。 */
-  private async sqliteTransferSnapshot(raw: { source: PostgresSqliteSource; taskId: string; destination?: SqliteTransferDestination },
+  private async sqliteTransferSnapshot(raw: { source: PostgresSqliteSource; taskId: string; destination?: SqliteTransferDestination; mode?: SqliteTransferReadMode },
     profile: PostgresConnectionProfile) {
     const source = postgresSqliteSourceSchema.parse(raw.source), { taskId, destination } = raw;
     if (source.connectionId !== profile.id || typeof taskId !== 'string' || !taskId || this.transfers.size >= 32 ||
@@ -1262,7 +1262,7 @@ export class PostgresEngine {
     const check = () => { if (task.cancelled) throw Error('PostgreSQL 来源读取已取消'); };
     this.transfers.set(taskId, task);
     const done = task.done = this.use(profile, source.database, connection =>
-      readPostgresSqliteSnapshot(connection, source, check, destination), false, false, false,
+      readPostgresSqliteSnapshot(connection, source, check, destination, raw.mode), false, false, false,
     connection => { check(); task.connection = connection; });
     try { return await done; }
     finally { this.transfers.delete(taskId); }

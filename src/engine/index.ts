@@ -669,7 +669,7 @@ export class Engine {
         this.postgresMysqlTransfers.release(input.previewId, input.owner);
         return this.mysqlPostgresTransfers.release(input.previewId, input.owner);
       case 'mysql.table.sqliteTransferSnapshot': {
-        const source = mysqlSqliteSourceSchema.parse(input.source), { profile, taskId, destination, key } = input;
+        const source = mysqlSqliteSourceSchema.parse(input.source), { profile, taskId, destination, key, mode } = input;
         if ((profile?.dialect !== 'mysql' && profile?.dialect !== 'mariadb') || profile.id !== source.connectionId ||
             typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) throw Error('缺少可信的 MySQL／MariaDB 传输来源');
         this.copySourceProfile({ connectionId: source.connectionId, profile });
@@ -679,7 +679,7 @@ export class Engine {
           // 只读取来源，整次导入的终态由 SQLite 导入任务发布。
           return await this.withIndependentTask(source.connectionId, taskId, (managed, control) =>
             readMysqlSqliteSnapshot({ managed, ...control, stopRead: () => this.stopIndependentRead(taskId, label, null) },
-              source, digestKey, destination), undefined, label, 'no-default-database', undefined, true);
+              source, digestKey, destination, mode), undefined, label, 'no-default-database', undefined, true);
         } finally { digestKey.fill(0); }
       }
       case 'mysql.dataTransfer.sqlitePreview':

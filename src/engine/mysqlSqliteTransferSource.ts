@@ -3,7 +3,8 @@ import type { MysqlSqliteSource } from '../shared/mysqlSqliteTransfer';
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferRowTable } from './mysqlDataTransfer';
 import { identifier, qualified } from './sql';
-import { openSqliteTransferSnapshot, type SqliteTransferDestination, type SqliteTransferSnapshot } from './sqliteTransferSnapshot';
+import { emptySqliteTransferRows, openSqliteTransferSnapshot, type SqliteTransferDestination, type SqliteTransferReadMode,
+  type SqliteTransferSnapshot } from './sqliteTransferSnapshot';
 import { structureTaskQuery } from './structureDefinition';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -29,19 +30,26 @@ function sqliteValue(value: string | null, kind: SqliteTransferSnapshot['kinds']
 
 /** 原生行摘要与扫描顺序无关，重新捕获后仍单独核对实际交给 SQLite 的文件字节。 */
 export async function readMysqlSqliteSnapshot(context: TransferContext, request: MysqlSqliteSource, digestKey: Buffer,
-  destination?: SqliteTransferDestination): Promise<SqliteTransferSnapshot> {
+  destination?: SqliteTransferDestination, mode?: SqliteTransferReadMode): Promise<SqliteTransferSnapshot> {
   const { table: name, database, connectionId, filter } = request, endpoint = { database, connectionId };
   await beginMysqlTransferSource(context);
   await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(database, name) + ' LIMIT 0');
   const table = await readTransferTable(context, endpoint, name, { lockedForeignKeys: true });
   if (!table.serverIdentity) throw Error('无法核对 MySQL／MariaDB 来源实例');
+  const definition = { sourceColumns: table.columns.map(column => column.name), kinds: table.columns.map(sqliteKind),
+    schema: JSON.stringify([table.serverIdentity, table.definitionKey, table.mode, table.version]) };
+  if (mode === 'structure') {
+    await structureTaskQuery(context, 'ROLLBACK');
+    context.checkCancelled();
+    return { ...emptySqliteTransferRows, ...definition };
+  }
   const where = filter && transferRowsWhere(table, filter);
   const source: TransferRowTable = { ...table, columns: table.columns.map(column =>
     column.typeName === 'ENUM' || column.typeName === 'SET'
       ? { ...column, expression: 'HEX(CAST(' + identifier(column.name) + ' AS CHAR CHARACTER SET utf8mb4))' }
       : column) };
   assertTransferJsonVersion(table.version, [source]);
-  const sourceColumns = source.columns.map(column => column.name), kinds = source.columns.map(sqliteKind);
+  const { sourceColumns, kinds } = definition;
   const writer = await openSqliteTransferSnapshot(context.checkCancelled, destination);
   try {
     const rows = await readTransferRows(context, endpoint, source, { rows: limits.rows, bytes: limits.bytes }, digestKey, {
@@ -50,12 +58,11 @@ export async function readMysqlSqliteSnapshot(context: TransferContext, request:
         await writer.append(Object.fromEntries(sourceColumns.map((name, index) => [name, sqliteValue(values[index], kinds[index])])));
       },
     });
-    if (!rows.records) throw Error('MySQL／MariaDB 来源没有命中所选范围的记录');
+    if (!rows.records && mode !== 'data') throw Error('MySQL／MariaDB 来源没有命中所选范围的记录');
     const snapshot = await writer.finish();
     await structureTaskQuery(context, 'ROLLBACK');
     context.checkCancelled();
-    return { ...snapshot, sourceColumns, kinds, rowDigest: rows.digest,
-      schema: JSON.stringify([table.serverIdentity, table.definitionKey, table.mode, table.version]) };
+    return { ...snapshot, ...definition, rowDigest: rows.digest };
   } finally {
     await writer.close();
   }

@@ -3,9 +3,12 @@ import { duplicateNewTableColumn } from '../newTableColumnCopy';
 import { newTableColumnCopyZh as columnCopy } from '../locales/newTableColumnCopy.zh-CN';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { sqliteTableCreateColumnSchema, sqliteTableCreateLimits, sqliteTableCreateDesignSchema, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, type SqliteStagedTableCreate, type SqliteTableCreateDesign, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateApplyInput, type SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
+import type { SqliteDatabaseSource } from '../../shared/sqliteTableCreate';
+import { parsePostgresCatalogName } from '../../shared/postgresSql';
 import { acquireWorkspaceBusy, useWorkspace, type WorkspaceBusyLease } from '../store';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteTableCreateZh as text } from '../locales/sqliteTableCreate.zh-CN';
+import { SqliteDatabaseImportSource } from './SqliteDatabaseImportSource';
 import { ErrorBox, Field, Modal, Spinner, UsageHelp } from './ui';
 import '../sqliteTableCreate.css';
 
@@ -28,6 +31,7 @@ interface Props {
 }
 type Operation = { kind: 'preview' | 'apply'; taskId: string; lifetime: object; draft: SqliteTableCreateDesign; lease?: WorkspaceBusyLease; acquiring: boolean; sent: boolean; cancelled: boolean; cancel?: Promise<void>; promise?: Promise<void> };
 type Column = SqliteTableCreateDesign['columns'][number];
+type NetworkColumn = { source: string; target: string; enabled: boolean; primary: boolean };
 const emptyDesign = (): SqliteTableCreateDesign => ({ name: '', columns: [{ name: 'id', declaredType: 'INTEGER', nullable: false, default: { kind: 'none' } }], primaryKey: ['id'], autoIncrement: false, indexes: [], foreignKeys: [], strict: false, withoutRowid: false });
 /** 只重排准确原列表，不借新数组里的相同位置重绑旧行。 */
 function moved<T>(items: T[], index: number, delta: -1 | 1): T[] { const next = [...items], to = index + delta; if (to >= 0 && to < next.length) [next[index], next[to]] = [next[to], next[index]]; return next; }
@@ -45,6 +49,16 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   const [design, setDesign] = useState(() => seed?.success ? seed.data : emptyDesign()), live = useRef(design); live.current = design;
   const [copyMode, setCopyMode] = useState<'structure' | 'data'>('structure');
   const [includeTriggers, setIncludeTriggers] = useState(false);
+  const [sourceMode, setSourceMode] = useState<'design' | 'postgresql' | 'mysql'>('design');
+  const [networkMode, setNetworkMode] = useState<'structure' | 'data'>('data');
+  const [networkSource, setNetworkSource] = useState<SqliteDatabaseSource>();
+  const [networkCatalogue, setNetworkCatalogue] = useState<{ scope: string; columns: NetworkColumn[] }>();
+  const hasPostgres = useWorkspace(state => state.connections.some(connection => connection.dialect === 'postgresql'));
+  const hasMysql = useWorkspace(state => state.connections.some(connection => connection.dialect === 'mysql' || connection.dialect === 'mariadb'));
+  const sourceConnectionId = networkSource?.connectionId, sourceDatabase = networkSource?.database, sourceTable = networkSource?.table;
+  const networkRevision = useWorkspace(state => sourceConnectionId ? state.connectionVersions[sourceConnectionId] ?? 0 : 0);
+  const sourceScope = JSON.stringify([sourceMode, sourceConnectionId, sourceDatabase, sourceTable, networkRevision]);
+  const networkColumns = networkCatalogue?.scope === sourceScope ? networkCatalogue.columns : undefined;
   const initial = useRef(JSON.stringify(design)).current;
   const [preview, setPreview] = useState<SqliteTableCreatePreviewOutput>(), accepted = useRef<SqliteTableCreatePreviewOutput | undefined>(undefined);
   const [confirmation, setConfirmation] = useState(''), confirmationRef = useRef(confirmation); confirmationRef.current = confirmation;
@@ -77,6 +91,22 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   function revokePreview(): void { const previous = accepted.current; accepted.current = undefined; confirmationRef.current = ''; if (lifetime.current) { setPreview(undefined); setConfirmation(''); } if (previous) void releaseOne(previous.previewId).catch(report); }
   /** 本地编辑同步替换草稿身份，并释放旧SQL；旧DOM闭包不能改后继草稿。 */
   function change(next: SqliteTableCreateDesign): void { if (!editable()) return; live.current = next; setDesign(next); revokePreview(); setError(''); setMessage(''); }
+  function networkColumnAt(field: NetworkColumn, patch: Partial<NetworkColumn>) {
+    if (!editable() || !networkColumns) return;
+    setNetworkCatalogue({ scope: sourceScope, columns: networkColumns.map(column => column === field ? { ...field, ...patch } : column) });
+    change({ ...design });
+  }
+  useEffect(() => {
+    setNetworkCatalogue(undefined);
+    if (sourceMode === 'design' || !sourceConnectionId || !sourceDatabase || !sourceTable) return;
+    let current = true;
+    revokePreview();
+    void invoke('metadata.tableElements', { connectionId: sourceConnectionId, database: sourceDatabase, table: sourceTable }).then(catalogue => {
+      if (current) setNetworkCatalogue({ scope: sourceScope, columns: catalogue.columns.map(({ name }) =>
+        ({ source: name, target: name, enabled: true, primary: false })) });
+    }).catch(reason => { if (current) report(reason); });
+    return () => { current = false; };
+  }, [sourceScope]);
   function columnAt(column: Column, patch: Partial<Column>): void {
     if (!editable() || !design.columns.includes(column)) return;
     const name = patch.name, previous = column.name;
@@ -116,12 +146,19 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   function prepare(): void {
     if (!editable()) return;
     const sourceConnectionId = fixed.copySourceId === fixed.connectionId ? undefined : fixed.copySourceId;
-    const intent = fixed.staged ? { staged: { name: design.name, columns: design.columns.map(column => column.name), rows: fixed.staged.rows } } :
+    let fromDatabase;
+    if (sourceMode !== 'design') {
+      if (!networkSource || !networkColumns) return;
+      const { filter, ...endpoint } = networkSource;
+      fromDatabase = { name: design.name, mode: networkMode, source: networkMode === 'data' ? networkSource : endpoint,
+        fields: networkColumns.filter(field => field.enabled).map(({ source, target, primary }) => ({ source, target, ...(primary && { primary: true as const }) })) };
+    }
+    const intent = fromDatabase ? { fromDatabase } : fixed.staged ? { staged: { name: design.name, columns: design.columns.map(column => column.name), rows: fixed.staged.rows } } :
       fixed.copySource === undefined ? { design } : { copy: { source: fixed.copySource, name: design.name, mode: copyMode,
       ...(sourceConnectionId ? { sourceConnectionId } : {}), ...(includeTriggers ? { includeTriggers: true as const } : {}) } };
     const scope = { connectionId: fixed.connectionId, database: 'main' as const };
     const parsed = sqliteTableCreatePreviewSchema.safeParse({ ...scope, ...intent, taskId: 'validate' });
-    if (!parsed.success) { setError(fixed.copySource === undefined && !fixed.staged ? text.designInvalid : parsed.error.issues[0]?.message ?? text.designInvalid); return; }
+    if (!parsed.success) { setError(fixed.copySource === undefined && !fixed.staged && !fromDatabase ? text.designInvalid : parsed.error.issues[0]?.message ?? text.designInvalid); return; }
     revokePreview(); const op = begin('preview'); if (!op) return;
     op.promise = (async () => {
       try {
@@ -167,7 +204,7 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   /** 关闭草稿需要明确放弃；运行中不关闭，释放失败仍保留原窗口及能力责任。 */
   function close(discard = false): void {
     if (!localCurrent() || operation.current || closingRef.current) return;
-    if (!discard && !completed.current && (JSON.stringify(live.current) !== initial || copyMode !== 'structure' || includeTriggers || preview || locked.current)) { setClosing(true); return; }
+    if (!discard && !completed.current && (JSON.stringify(live.current) !== initial || sourceMode !== 'design' || copyMode !== 'structure' || includeTriggers || preview || locked.current)) { setClosing(true); return; }
     const token = lifetime.current, epoch = sourceEpoch.current, draft = live.current;
     closingRef.current = true; setBusy(true);
     void releaseAll().then(() => { if (lifetime.current === token && closeSourceRef.current === closeSource && sourceEpoch.current === epoch && live.current === draft) { fixed.onDirtyChange?.(false); fixed.onClose(); } }).catch(report).finally(() => { closingRef.current = false; if (lifetime.current === token) setBusy(false); });
@@ -183,14 +220,15 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
     return () => { unsubscribe(); if (lifetime.current === token) lifetime.current = null; const op = operation.current; if (op?.lifetime === token) cancel(op); else void releaseAll().catch(report); fixed.onDirtyChange?.(false); };
   }, []);
   useEffect(() => { if (!sourceCurrent()) { if (accepted.current) revokePreview(); cancel(); } });
-  useEffect(() => { fixed.onDirtyChange?.(!complete && (busy || !!preview || unknown || copyMode !== 'structure' || includeTriggers || JSON.stringify(design) !== initial)); }, [design, copyMode, includeTriggers, preview, busy, complete, unknown]);
+  useEffect(() => { fixed.onDirtyChange?.(!complete && (busy || !!preview || unknown || sourceMode !== 'design' || copyMode !== 'structure' || includeTriggers || JSON.stringify(design) !== initial)); }, [design, sourceMode, copyMode, includeTriggers, preview, busy, complete, unknown]);
   useEffect(() => { if (!preview) return; const timer = setTimeout(() => tick(value => value + 1), Math.max(1, Date.parse(preview.expiresAt) - Date.now() + 1)); return () => clearTimeout(timer); }, [preview]);
   const valid = sourceCurrent(), canEdit = !busy && !closing && valid && !complete && !unknown && !locked.current;
   const expired = !!preview && Date.parse(preview.expiresAt) <= Date.now(), readOnly = fixed.profile?.dialect === 'sqlite' && fixed.profile.sqlite.readOnly;
   const directions = (['asc', 'desc'] as const).map(value => <option key={value} value={value}>{value === 'asc' ? text.ascending : text.descending}</option>);
   const columnOptions = design.columns.map((column, index) => <option key={index} value={column.name}>{column.name}</option>);
   const copying = fixed.copySource !== undefined;
-  const fieldFind = useDesignerFieldFind(design.columns, !copying && !fixed.staged && canEdit && !preview);
+  const readyToPreview = canEdit && (sourceMode === 'design' || !!networkSource && !!networkColumns?.some(field => field.enabled));
+  const fieldFind = useDesignerFieldFind(design.columns, sourceMode === 'design' && !copying && !fixed.staged && canEdit && !preview);
   return <Modal title={fixed.staged ? text.stagedTitle : copying ? text.copyTitle : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-create" aria-busy={busy}>
     {fixed.staged ? <><p>{fixed.staged.label} → {fixed.profile?.name}</p><p>{text.stagedScope(fixed.staged.rows.length)}</p></> :
       copying ? <><p>{text.copySource} · {copyDestination?.sourceLabel ?? fixed.profile?.name} / {fixed.database} / {fixed.copySource}</p><p>{text.copyHint}</p></> : <><p>{fixed.profile?.name ?? fixed.connectionId} / {fixed.database}</p><UsageHelp><p>{text.affinity}</p><p>{text.defaultHint}</p></UsageHelp></>}
@@ -198,8 +236,40 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
     {copyDestination && <Field label={text.copyDestination}><select aria-label={text.copyDestination} value={connectionId} disabled={!canEdit} onChange={event => { if (editable()) copyDestination.select(event.target.value); }}>
       {copyDestination.choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
     </select><span className="muted small">{text.copyDestinationHint}</span></Field>}
+    {!copying && !fixed.staged && !fixed.initialDesign && (hasPostgres || hasMysql) && <Field label={text.newTableSource}>
+      <select aria-label={text.newTableSource} value={sourceMode} disabled={!canEdit} onChange={event => {
+        if (!editable()) return;
+        setSourceMode(event.target.value as typeof sourceMode); setNetworkSource(undefined); setNetworkCatalogue(undefined); change({ ...design });
+      }}>
+        <option value="design">{text.manualDesign}</option>
+        {hasPostgres && <option value="postgresql">PostgreSQL</option>}{hasMysql && <option value="mysql">MySQL／MariaDB</option>}
+      </select>
+    </Field>}
     <Field label={text.name}><input aria-label={text.name} value={design.name} disabled={!canEdit} onChange={event => change({ ...design, name: event.target.value })}/></Field>
-    {copying ? <><Field label={text.copyMode}><select aria-label={text.copyMode} disabled={!canEdit} value={copyMode} onChange={event => {
+    {sourceMode !== 'design' ? <>
+      <Field label={text.copyMode}><select aria-label={text.copyMode} disabled={!canEdit} value={networkMode} onChange={event => {
+        if (editable()) { setNetworkMode(event.target.value === 'structure' ? 'structure' : 'data'); change({ ...design }); }
+      }}><option value="data">{text.structureAndData}</option><option value="structure">{text.structureOnly}</option></select></Field>
+      <SqliteDatabaseImportSource key={sourceMode} family={sourceMode} disabled={!canEdit} allowFilter={networkMode === 'data'} onChange={source => {
+        if (!editable()) return;
+        setNetworkSource(source);
+        const name = source && ('family' in source ? source.table : parsePostgresCatalogName(source.table)?.name ?? source.table);
+        change({ ...design, name: design.name || name || '' });
+      }}/>
+      <p>{text.databaseTableHint}</p>
+      {networkColumns && <section aria-label={text.columns}>
+        {networkColumns.map(field => <div className="sqlite-create-part" key={field.source}>
+          <label><input type="checkbox" checked={field.enabled} disabled={!canEdit}
+            onChange={event => networkColumnAt(field, { enabled: event.target.checked })}/>{field.source}</label>
+          <input aria-label={text.databaseColumn(field.source)} value={field.target} disabled={!canEdit || !field.enabled} onChange={event => {
+            networkColumnAt(field, { target: event.target.value });
+          }}/>
+          <label><input type="checkbox" aria-label={text.databasePrimary(field.source)} checked={field.primary} disabled={!canEdit || !field.enabled} onChange={event => {
+            networkColumnAt(field, { primary: event.target.checked });
+          }}/>{text.primary}</label>
+        </div>)}
+      </section>}
+    </> : copying ? <><Field label={text.copyMode}><select aria-label={text.copyMode} disabled={!canEdit} value={copyMode} onChange={event => {
       if (editable()) { setCopyMode(event.target.value === 'data' ? 'data' : 'structure'); change({ ...design }); }
     }}><option value="structure">{text.structureOnly}</option><option value="data">{text.structureAndData}</option></select></Field>
       <label><input type="checkbox" checked={includeTriggers} disabled={!canEdit} onChange={event => {
@@ -237,9 +307,9 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
       <label><input type="checkbox" aria-label={text.deferred(index + 1)} checked={item.deferred} disabled={!canEdit} onChange={event => change({ ...design, foreignKeys: design.foreignKeys.map(value => value === item ? { ...item, deferred: event.target.checked } : value) })}/>{text.deferred(index + 1)}</label>{rowActions(text.foreignKeys + ' ' + (index + 1), index, design.foreignKeys.length, delta => change({ ...design, foreignKeys: moved(design.foreignKeys, index, delta) }), () => change({ ...design, foreignKeys: design.foreignKeys.filter(value => value !== item) }))}
     </fieldset>)}<button type="button" disabled={!canEdit} onClick={() => change({ ...design, foreignKeys: [...design.foreignKeys, { name: 'fk_' + (design.foreignKeys.length + 1), columns: [design.columns[0]?.name ?? ''], referencedTable: '', referencedColumns: [''], onDelete: 'NO ACTION', onUpdate: 'NO ACTION', deferred: false }] })}>{text.addForeignKey}</button></section>
     </>}
-    {preview && <section aria-label={text.sql}><h3>{preview.target.database}.{preview.target.table}</h3><p>{fixed.staged ? text.stagedPreviewHint : text.previewHint}</p><pre className="sqlite-create-sql" tabIndex={0} aria-label={text.sql}>{preview.sql.join('\n\n')}</pre>{preview.warnings.map((warning, index) => <p className="warning-text" key={index}>{warning}</p>)}<Field label={text.confirmHint(preview.confirmation)}><input aria-label={text.confirmation} value={confirmation} disabled={!canEdit || expired} onChange={event => { if (editable() && accepted.current === preview) { confirmationRef.current = event.target.value; setConfirmation(event.target.value); } }}/></Field>{expired && <ErrorBox message={text.expired}/>}</section>}
+    {preview && <section aria-label={text.sql}><h3>{preview.target.database}.{preview.target.table}</h3><p>{preview.databaseTransfer?.insertSql ? text.databasePreviewHint : fixed.staged ? text.stagedPreviewHint : text.previewHint}</p><pre className="sqlite-create-sql" tabIndex={0} aria-label={text.sql}>{[...preview.sql, ...(preview.databaseTransfer?.insertSql ? [preview.databaseTransfer.insertSql] : [])].join('\n\n')}</pre>{preview.warnings.map((warning, index) => <p className="warning-text" key={index}>{warning}</p>)}<Field label={text.confirmHint(preview.confirmation)}><input aria-label={text.confirmation} value={confirmation} disabled={!canEdit || expired} onChange={event => { if (editable() && accepted.current === preview) { confirmationRef.current = event.target.value; setConfirmation(event.target.value); } }}/></Field>{expired && <ErrorBox message={text.expired}/>}</section>}
     {busy && <Spinner text={text.working}/>}<ErrorBox message={error}/>{message && <p role="status" className={complete ? 'success-box' : 'warning-text'}>{message}</p>}{closing && <p className="warning-text">{copying ? text.copyDiscard : text.discard}</p>}
-  </div><footer className="modal-footer">{closing ? <><button type="button" disabled={busy} onClick={() => { if (localCurrent() && !operation.current) setClosing(false); }}>{text.keep}</button><button type="button" disabled={busy} onClick={() => close(true)}>{text.discardClose}</button></> : <><button type="button" disabled={busy} onClick={() => close()}>{text.close}</button><span className="grow"/>{busy && !complete && renderedOperation && <button type="button" onClick={() => { if (localCurrent() && operation.current === renderedOperation) cancel(renderedOperation); }}>{text.stop}</button>}<button type="button" disabled={!canEdit} onClick={prepare}>{copying ? text.copyPreview : text.preview}</button><button type="button" className="primary" disabled={!canEdit || !preview || expired || readOnly || confirmation !== preview.confirmation || consumed.current.has(preview.previewId)} onClick={apply}>{copying ? text.copyApply : text.apply}</button></>}</footer></Modal>;
+  </div><footer className="modal-footer">{closing ? <><button type="button" disabled={busy} onClick={() => { if (localCurrent() && !operation.current) setClosing(false); }}>{text.keep}</button><button type="button" disabled={busy} onClick={() => close(true)}>{text.discardClose}</button></> : <><button type="button" disabled={busy} onClick={() => close()}>{text.close}</button><span className="grow"/>{busy && !complete && renderedOperation && <button type="button" onClick={() => { if (localCurrent() && operation.current === renderedOperation) cancel(renderedOperation); }}>{text.stop}</button>}<button type="button" disabled={!readyToPreview} onClick={prepare}>{copying ? text.copyPreview : text.preview}</button><button type="button" className="primary" disabled={!canEdit || !preview || expired || readOnly || confirmation !== preview.confirmation || consumed.current.has(preview.previewId)} onClick={apply}>{copying ? text.copyApply : text.apply}</button></>}</footer></Modal>;
 }
 
 /** 目标切换会卸载旧事务表单并释放旧预览，来源配置始终绑定最初的普通表。 */

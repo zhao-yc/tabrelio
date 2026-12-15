@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { fork, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,6 +16,7 @@ import type { SqliteTableCreateApplyRequest } from '../../src/main/sqliteTableCr
 vi.mock('electron', () => ({ utilityProcess: { fork: () => { throw Error('SQLite建表测试只能启动本例准确Node进程，不能误启网络引擎'); } } }));
 import { SqliteRuntime } from '../../src/main/sqliteRuntime';
 import { EngineBroker } from '../../src/main/broker';
+import { planSqliteDatabaseCreate } from '../../src/main/sqliteDatabaseTableCreate';
 
 interface ProcessRecord { child: ChildProcess; sent: SqliteWorkerRequest[]; kills: number; exited: Promise<SqliteProcessExit>; }
 const directories: string[] = [], processes: ProcessRecord[] = [], applications = new Set<SqliteRuntime>();
@@ -50,6 +52,30 @@ function appendPreview(app: SqliteRuntime, target: SqliteConnectionProfile, sour
 }
 
 describe('SQLite可视化建表真实只读预览、准确原子提交与一次性能力', () => {
+  it('跨引擎快照分页回读全部目标记录，并保留 SQLite 原生存储类别', async () => {
+    const target = fixture(), { app } = runtime(target);
+    const cells = Array.from({ length: 133 }, (_, index) => ({ id: String(9007199254740993n + BigInt(index)),
+      memo: '来源 ' + (index + 1), amount: index === 0 ? '1234567890123456.123456789012' : null,
+      payload: index === 0 ? '00FF' : null, measure: String((index + 1) / 2) }));
+    const data = Buffer.from(JSON.stringify(cells)), path = join(dirname(target.sqlite.filePath!), 'snapshot.json');
+    writeFileSync(path, data, { mode: 0o600 });
+    const { dev, ino } = statSync(path, { bigint: true }), source = { sha256: createHash('sha256').update(data).digest('hex'), bytes: data.length };
+    const { design: draft, transfer: databasePlan } = planSqliteDatabaseCreate({
+      source: { connectionId: '远端', database: 'source_db', table: '"public"."payloads"' }, name: 'transfer_rows', mode: 'data',
+      fields: ['id', 'memo', 'amount', 'payload', 'measure'].map(name => ({ source: name, target: name === 'memo' ? '备注' : name,
+        ...(name === 'id' ? { primary: true as const } : {}) })),
+    }, { sourceColumns: ['id', 'memo', 'amount', 'payload', 'measure'], kinds: ['integer', 'text', 'text', 'blob-hex', 'real'],
+      schema: '独占合成目录', source, records: cells.length, sample: [], sampleOmitted: true });
+    const preview = await app.request('sqlite.tableCreate.preview', { connectionId: target.id, database: 'main', taskId: '网络预览' + ++serial,
+      design: draft, databasePlan, assertCurrent: () => {} }) as SqliteTableCreatePreviewOutput;
+    const result = await app.request('sqlite.tableCreate.apply', { previewId: preview.previewId, taskId: '网络提交' + ++serial,
+      confirmation: preview.confirmation, operationId: '操作' + serial, assertCurrent: () => {}, recordCreateFact() {},
+      snapshotFile: { path, device: String(dev), inode: String(ino), source } }) as SqliteTableCreateOutcome;
+    expect(result.outcome, result.message).toBe('committed');
+    expect(disk(target, db => db.prepare('SELECT CAST(id AS TEXT) AS id, "备注" AS memo, amount, hex(payload) AS bytes, typeof(measure) AS storage FROM transfer_rows ORDER BY id').all()))
+      .toEqual(cells.map(({ id, memo, amount, payload }) => ({ id, memo, amount, bytes: payload ?? '', storage: 'real' })));
+  });
+
   it('批量复制保留有序外键，复用已有异名父表并验证孤儿数据整批回滚', async () => {
     const target = fixture(), source = fixture(); source.id = '父表配对来源';
     disk(source, db => db.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE, zone TEXT COLLATE RTRIM, UNIQUE(code,zone));

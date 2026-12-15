@@ -12,12 +12,16 @@ import { prepareSqliteExistingTransfer, runSqliteExistingTransferChecks, runSqli
 import { compileTriggerEvents } from './sqliteObjects';
 import { SqliteTransferForeignKeyError } from './sqliteTableTransferForeignKeys';
 import { prepareSqliteTransferViews, verifySqliteTransferView, type SqliteTransferView } from './sqliteTableTransferViews';
+import { writeSqliteDatabaseTable, type SqliteDatabaseCreatePlan } from './sqliteDatabaseTableCreate';
+import type { SqliteTransferFile } from './sqliteTableImport';
 
-export type SqliteTableCreatePreviewRequest = SqliteTableCreatePreviewInput & { assertCurrent(): void };
+type LocalCreateInput = Exclude<SqliteTableCreatePreviewInput, { fromDatabase: unknown }>;
+export type SqliteTableCreatePreviewRequest = LocalCreateInput & { assertCurrent(): void; databasePlan?: SqliteDatabaseCreatePlan };
 export interface SqliteTableCreateApplyRequest extends SqliteTableCreateApplyInput {
   operationId: string;
   assertCurrent(): void;
   recordCreateFact(fact: SqliteTableCreateFact, transferred?: DataTransferObjects): void;
+  snapshotFile?: SqliteTransferFile;
 }
 export interface SqliteTableCreateControl extends SqliteTableBrowseControl { beginCommit(): void; }
 type CopyGroup = Awaited<ReturnType<typeof prepareSqliteCopyGroup>>;
@@ -66,6 +70,7 @@ export interface SqliteCreateSnapshot {
   target: SqliteTableCreatePreviewOutput['target']; profile: SqliteConnectionProfile; identity: SqliteFileIdentity;
   schemaVersion: string; version: string; compiled: Compiled;
   staged?: { columns: string[]; count: number };
+  databasePlan?: SqliteDatabaseCreatePlan;
   copy?: { draft: TransferDraft; sourceKey: string; tables: CopyGroup['tables']; parents?: CopyGroup['parents']; existing?: ExistingWrites; views?: SqliteTransferView[]; attachment?: { profile: SqliteConnectionProfile; identity: SqliteFileIdentity } };
 }
 export interface SqliteCreateClaim extends SqliteCreateSnapshot { id: string; expires: number; confirmation: string; bytes: number; }
@@ -165,7 +170,8 @@ export async function assertSqliteCreateNamesAvailable(driver: SqliteDriverSessi
 }
 
 /** 原只读连接BEGIN取目录快照；不执行任何CREATE，也不借用用户标签事务。 */
-export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, input: SqliteTableCreatePreviewInput, profile: SqliteConnectionProfile, control: SqliteTableBrowseControl, sourceProfile?: SqliteConnectionProfile): Promise<SqliteCreateSnapshot> {
+export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, input: LocalCreateInput, profile: SqliteConnectionProfile,
+  control: SqliteTableBrowseControl, sourceProfile?: SqliteConnectionProfile, databasePlan?: SqliteDatabaseCreatePlan): Promise<SqliteCreateSnapshot> {
   if (!driver.readOnly || !driver.identity) throw Error('SQLite建表预览必须使用有真实文件身份的独立只读连接');
   const version = /^(\d+)\.(\d+)\.(\d+)/.exec(driver.version), versionNumber = version ? Number(version[1]) * 1000000 + Number(version[2]) * 1000 + Number(version[3]) : 0;
   if ('design' in input && (input.design.strict && versionNumber < 3037000 || input.design.withoutRowid && versionNumber < 3008002)) throw Error('当前SQLite版本不支持设计使用的表选项');
@@ -194,7 +200,7 @@ export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, i
       copy = { draft: structuredClone(input.copy), ...plan, attachment };
     }
     snapshot = { ...context, target: { connectionId: profile.id, database: 'main', table }, schemaVersion, version: driver.version,
-      compiled: immutable(compiled), copy: immutable(copy), staged: immutable(staged) };
+      compiled: immutable(compiled), copy: immutable(copy), staged: immutable(staged), databasePlan: immutable(databasePlan) };
     await assertSqliteCreateNamesAvailable(driver, snapshot.compiled, control, copy?.views); await assertSqliteCreateFile(snapshot, control);
     if (attachment) await assertSqliteCreateFile(attachment, control);
   } catch (reason) { failed = true; failure = reason; }
@@ -263,10 +269,13 @@ export class SqliteTableCreates {
         warnings.push(`${table.draft.source} → ${table.draft.name} · 筛选后 ${table.sourceRows} 行`);
     }
     if (value.staged) warnings.push(`写入已暂存的 ${value.staged.count} 行，提交前核对每格的值及存储类型。`);
+    if (value.databasePlan) warnings.push(value.databasePlan.rows === null ? '确认后按预览创建字段。' :
+      `确认后重新核对来源，在同一个事务内新建表并写入 ${value.databasePlan.rows} 行。`);
     if (value.profile.sqlite.readOnly) warnings.push('当前 SQLite 连接为只读，仅可预览');
     return { previewId: value.id, target: { ...value.target }, expiresAt: new Date(value.expires).toISOString(), confirmation: value.confirmation,
       sql: [...value.compiled.sql], warnings, ...(batch && tables.length ? { tables } : {}),
-      ...(views.length ? { views: viewNames } : {}), ...(triggerCount ? { triggerCount } : {}) };
+      ...(views.length ? { views: viewNames } : {}), ...(triggerCount ? { triggerCount } : {}),
+      ...(value.databasePlan ? { databaseTransfer: { rows: value.databasePlan.rows, insertSql: value.databasePlan.insertSql } } : {}) };
   }
   release(id: string): void { this.drop(id); }
   releaseConnection(id: string): void { for (const value of this.previews.values()) if (value.target.connectionId === id || value.copy?.draft.sourceConnectionId === id) this.drop(value.id); }
@@ -432,6 +441,16 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
         name, table: table ?? claim.target.table, status: 'verified' as const,
       })) }),
     };
+    const database = claim.databasePlan;
+    if (database) {
+      let rows: number | null = null;
+      if (database.rows !== null) {
+        try { rows = await writeSqliteDatabaseTable(driver, claim.target.table, database, claim.profile, input.snapshotFile, control.check); }
+        catch (reason) { writeError = reason instanceof Error ? reason.message : 'SQLite 新表数据核对失败'; throw reason; }
+        copiedRows = String(rows);
+      }
+      transferred = { tables: [{ name: claim.target.table, sourceName: database.sourceName, structure: 'created', rows }] };
+    }
     verified = true; await assertSqliteCreateFile(claim, control); if (attachment) await assertSqliteCreateFile(attachment, control);
     record('commit-pending'); control.check(); control.beginCommit(); commitSent = true;
     await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
@@ -456,7 +475,8 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     (triggers.length ? `，已复制 ${triggers.length} 个触发器` : '') : '';
   const success = [creationReceipt, existing ? existingTransferSuccess(existing, copiedRows) : '',
     views.length ? `已确认创建 ${views.length} 个 SQLite 视图` : ''].filter(Boolean).join('。') ||
-    (claim.staged ? `SQLite 新表已确认创建，已写入并核对 ${claim.staged.count} 行` : 'SQLite表和索引已确认创建');
+    (claim.databasePlan && copiedRows !== undefined ? `SQLite 新表已确认创建，已写入并核对 ${copiedRows} 行` :
+      claim.staged ? `SQLite 新表已确认创建，已写入并核对 ${claim.staged.count} 行` : 'SQLite表和索引已确认创建');
   const action = existing && sqliteExistingTransferAction[existing.action];
   const failure = existing ? outcome === 'unknown' ? `SQLite ${action}结果未知，请独立核对目标表` : outcome === 'rolled-back' ?
     `${writeError ? writeError + '。' : ''}SQLite ${action}未提交，整批已回滚` : `SQLite ${action}未发送，请重新预览` :
