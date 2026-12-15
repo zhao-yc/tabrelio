@@ -56,9 +56,9 @@ const columnCategories = new Set(['default', 'nullability', 'column-comment', 'i
 const isRowSecurity = (category: PostgresStructureDifferenceCategory) => category === 'policy' || category === 'row-security';
 const isLocalAttribute = (category: PostgresStructureDifferenceCategory) =>
   category === 'default' || category === 'column-comment' || category === 'table-comment';
-const phase = { sequenceGuard: -2, enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
-  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, localDefault: 10, addConstraint: 11, addIndex: 12,
-  addForeignKey: 13, trigger: 14, policy: 15, comment: 16, rowSecurity: 17, partition: 18, partitionFinalize: 19 };
+const phase = { sequenceGuard: -2, enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, renameType: 4,
+  addColumn: 5, generation: 6, dropGenerated: 7, dropColumn: 8, columnAttribute: 9, attachIdentity: 10, localDefault: 11,
+  addConstraint: 12, addIndex: 13, addForeignKey: 14, trigger: 15, policy: 16, comment: 17, rowSecurity: 18, partition: 19, partitionFinalize: 20 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
 export const postgresStructurePartitionPhase = phase.partition;
 export const postgresStructurePartitionFinalizePhase = phase.partitionFinalize;
@@ -517,11 +517,14 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
 function renameAttributes(side: Snapshot, name: string, primaryColumns?: ReadonlySet<string>): PostgresRenameColumnAttributes {
   const column = side.columns.get(name)!;
   const { defaultExpression, nullable, comment } = column;
-  const portableDefault = !column.identity && !column.generation && !side.serials.has(name) &&
-    (defaultExpression === null || !containsPostgresSequenceCall(defaultExpression) && side.dependencies.has(id('column', name)));
-  return { defaultExpression, nullable, comment,
-    ...(portableDefault ? { defaultSignature: digest([side.entries.get(id('column', name))!.signature,
-      column.collation === 'pg_catalog."default"' ? side.databaseCollation : null]) } : {}),
+  const sequence = side.serials.has(name) || defaultExpression !== null && containsPostgresSequenceCall(defaultExpression);
+  const collation = column.collation === 'pg_catalog."default"' ? side.databaseCollation : null;
+  const family = !sequence && postgresStructureTypeChange(column, column)?.family;
+  const portableDefault = !column.identity && !column.generation && !sequence &&
+    (defaultExpression === null || side.dependencies.has(id('column', name)));
+  return { type: column.type, defaultExpression, nullable, comment,
+    ...(family ? { typeBinding: digest([family, column.collation, collation]) } : {}),
+    ...(portableDefault ? { defaultSignature: digest([side.entries.get(id('column', name))!.signature, collation]) } : {}),
     ...(column.identity || primaryColumns?.has(name) ? { requiresNotNull: true } : {}) };
 }
 
@@ -712,53 +715,109 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
         pairs.some(pair => !selectedNames.has(postgresStructureColumnDifferenceId(pair.source)) ||
           !postgresStructureColumnPairAvailable(pair, left.columns, right.columns)))
       throw Error('异名字段配对已失效，请重新比较');
-    // 先改名，再用新标识符执行所选属性。未选属性和原依赖身份仍从旧列投影回读。
+    // 预检读目标旧列。写入阶段先改名，再用新标识符修改类型和其它属性。
     const attributes = new Map(postgresStructureRenameDifferences(report.differences, pairs).map(item => [item.id, item]));
     const renames = new Set(pairs.map(pair => postgresStructureColumnDifferenceId(pair.source)));
     const names = new Map(pairs.map(({ source, target }) => [target, source]));
+    const originals = new Map(pairs.map(({ source, target }) => [source, target]));
     const finalColumns = new Map(right.facts.output.columns.map(column => {
       const name = names.get(column.name) ?? column.name;
       return [name, { ...column, name }];
     }));
     const steps: { sql: string; phase: number }[] = pairs.map(pair => ({ sql: postgresRenameColumnSql(right.sql, pair.target, pair.source), phase: phase.baseColumn }));
+    const conversions: PostgresStructureConversionCheck[] = [];
+    const convertedDefaults = new Map<string, PostgresStructureConversionCheck>();
     for (const key of selected) {
       if (renames.has(key)) continue;
       const attribute = attributes.get(key);
       if (!attribute || attribute.blocked) throw Error('所选改名属性不可同步' + (attribute?.blocked ? '：' + attribute.blocked : '，请重新比较'));
+      if (attribute.requiresRenameType && !selectedNames.has(attribute.requiresRenameType))
+        throw Error(postgresStructureCompareZh.renameDefaultRequiresType + ' ' + attribute.name);
       const { name, category } = attribute;
       const source = left.columns.get(name)!, column = finalColumns.get(name)!;
       const alter = 'ALTER TABLE ONLY ' + right.sql + ' ALTER COLUMN ' + quote(name);
-      if (category === 'nullability') {
+      if (category === 'column-type') {
+        const oldName = originals.get(name)!, before = right.columns.get(oldName)!;
+        const change = postgresStructureTypeChange(source, before);
+        if (!change) throw Error('字段类型无法同步：' + name);
+        const conversion: PostgresStructureConversionCheck = { name, field: quote(oldName), change };
+        const add = (sql: string) => steps.push({ phase: phase.renameType, sql: alter + sql });
+        const replaceDefault = selectedNames.has(id('default', name));
+        if (before.defaultExpression !== null) {
+          if (replaceDefault) add(' DROP DEFAULT');
+          else if (isPostgresStructureConstant(before.defaultExpression)) {
+            conversion.retainedDefault = before.defaultExpression;
+            convertedDefaults.set(name, conversion);
+            add(' DROP DEFAULT');
+          } else if (change.invalid) throw Error('目标原默认值为表达式，请同批同步默认值：' + name);
+        }
+        add(' TYPE ' + change.desired + (source.collation ? ' COLLATE ' + source.collation : '') + ` USING ${quote(name)}::${change.desired}`);
+        if (conversion.retainedDefault !== undefined)
+          add(` SET DEFAULT ((${conversion.retainedDefault})::${change.current})`);
+        if (replaceDefault && source.defaultExpression !== null && isPostgresStructureConstant(source.defaultExpression))
+          convertedDefaults.set(name, { ...conversion, change: { ...change, current: change.desired }, retainedDefault: source.defaultExpression });
+        conversions.push(conversion);
+        column.type = source.type;
+      } else if (category === 'nullability') {
         column.nullable = source.nullable;
         steps.push({ phase: phase.columnAttribute, sql: alter + (source.nullable ? ' DROP NOT NULL' : ' SET NOT NULL') });
       } else if (category === 'default') {
         column.defaultExpression = source.defaultExpression;
-        steps.push({ phase: phase.columnAttribute, sql: alter + (source.defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + source.defaultExpression + ')') });
+        if (source.defaultExpression !== null || !selectedNames.has(id('column-type', name)))
+          steps.push({ phase: phase.columnAttribute, sql: alter + (source.defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + source.defaultExpression + ')') });
       } else {
         column.comment = source.comment;
         steps.push({ phase: phase.comment, sql: comment('COLUMN ' + right.sql + '.' + quote(name), source.comment) });
       }
     }
+    await validatePostgresStructureConversions(target, right.sql, conversions, check);
     steps.sort((a, b) => a.phase - b.phase);
     const statements = steps.map(step => step.sql);
     const columnIdentity = (column: Column) => [column.name, column.position, column.type,
-      column.nullable, column.collation, column.comment, column.identity, column.generation, column.defaultExpression];
+      column.nullable, column.collation, column.comment, column.identity, column.generation,
+      ...(convertedDefaults.has(column.name) ? [] : [column.defaultExpression])];
     const expected = [...finalColumns.values()].map(columnIdentity);
     const ids = (facts: Facts) => [facts.indexIds, facts.checkIds, facts.keyIds, facts.foreignIds].map(values => [...values].sort());
+    const dependencyShape = async (facts: Facts) => {
+      const definitions = await readPostgresStructureDefinitions(target, facts.oid, facts.output);
+      const incoming = await target.query(`SELECT c.conrelid::text, c.conname, pg_catalog.pg_get_constraintdef(c.oid), c.convalidated,
+        i.relname, pg_catalog.obj_description(c.oid, 'pg_constraint')
+        FROM pg_catalog.pg_constraint c LEFT JOIN pg_catalog.pg_class i ON i.oid = c.conindid
+        WHERE c.contype = 'f' AND c.confrelid = $1::oid AND c.conrelid <> c.confrelid ORDER BY c.conrelid, c.conname, c.oid`,
+      [facts.oid], budget());
+      if (incoming.truncated) throw Error('引用目标表的外键目录超过核对范围');
+      return digest([facts.output.indexes, facts.output.constraints, definitions.indexes, definitions.constraints, incoming.rows]);
+    };
+    const stepPhases = steps.map(step => step.phase);
+    const firstConversion = stepPhases.indexOf(phase.renameType), lastConversion = stepPhases.lastIndexOf(phase.renameType);
+    let beforeConversion: string | undefined, expectedIds = digest(ids(right.facts));
     return { statements, steps,
-      stamp: digest([report.stamp, pairs, statements]), generationEdits: [], columnDrops: [], enumPlans: [], checkedColumns: [],
+      stamp: digest([report.stamp, pairs, statements]), generationEdits: [], columnDrops: [], enumPlans: [],
+      checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
       serialRelations: [], partitionRelations: [], attachedIndexNames: [],
       async execute(index: number) {
         check();
+        if (index === firstConversion) beforeConversion = await dependencyShape(await readPostgresStructureFacts(target, right.sql));
         if ((await target.query(statements[index], undefined, small(), undefined, 'extended')).postgresCommand !==
           (steps[index].phase === phase.comment ? 'COMMENT' : 'ALTER')) throw Error('目标字段改名或属性修改未获确认');
+        if (index === lastConversion) {
+          // PostgreSQL 转换类型时可能重建目标索引及约束。改名后先留存定义，再确认改类型没有改写依赖语义。
+          const converted = await readPostgresStructureFacts(target, right.sql);
+          if (await dependencyShape(converted) !== beforeConversion) throw Error('字段类型转换后目标索引或约束定义发生变化');
+          expectedIds = digest(ids(converted));
+        }
         check();
       },
       async verify() {
         const final = await readPostgresStructureFacts(target, right.sql);
         if (final.oid !== right.facts.oid || final.output.kind !== right.facts.output.kind ||
-            digest(final.output.columns.map(columnIdentity)) !== digest(expected) || digest(ids(final)) !== digest(ids(right.facts)))
+            digest(final.output.columns.map(columnIdentity)) !== digest(expected) || digest(ids(final)) !== expectedIds)
           throw Error('目标字段位置、属性或依赖身份与重命名预览不一致');
+        for (const { name, defaultExpression } of final.output.columns) {
+          const conversion = convertedDefaults.get(name);
+          if (conversion && (defaultExpression === null || !await verifyPostgresStructureConvertedDefault(target, conversion, defaultExpression)))
+            throw Error('字段类型转换后目标默认值不一致：' + name);
+        }
         check();
       },
     };

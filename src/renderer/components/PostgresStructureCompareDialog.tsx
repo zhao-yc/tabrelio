@@ -65,6 +65,8 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   const disabled = busy || unknown;
   const renaming = columnPairs.length > 0;
   const pairedDifferences = renaming && report ? postgresStructureRenameDifferences(report.differences, columnPairs) : [];
+  const availablePairedDifferences = pairedDifferences.map(row => row.requiresRenameType && !pairedSelected.includes(row.requiresRenameType)
+    ? { ...row, blocked: text.renameDefaultRequiresType } : row);
   const chosen = renaming ? [...columnPairs.map(pair => postgresStructureColumnDifferenceId(pair.source)), ...pairedSelected] : selected;
   const partitionCopies = renaming ? [] : copyPartitions;
   const unmatched = report?.canRenameColumns ? report.differences.filter(row => row.category === 'column') : [];
@@ -89,10 +91,11 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     clearPreview(); setColumnPairs(next); setRenameSource(''); setRenameTarget('');
   }
   function pickPairedAttribute(id: string, enabled: boolean) {
-    if (active.current || unknown || !pairedDifferences.some(row => row.id === id && !row.blocked)) return;
+    if (active.current || unknown || !availablePairedDifferences.some(row => row.id === id && !row.blocked)) return;
     clearPreview();
     setPairedSelected(current => enabled ? columnPairs.length + current.length < postgresStructureSelectionLimit && !current.includes(id)
-      ? [...current, id] : current : current.filter(key => key !== id));
+      ? [...current, id] : current : current.filter(key => key !== id &&
+        !pairedDifferences.some(row => row.id === key && row.requiresRenameType === id)));
   }
   function pick(id: string, enabled: boolean) {
     if (active.current || unknown || (enabled && selected.length >= postgresStructureSelectionLimit)) return;
@@ -200,7 +203,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
       </fieldset>}
       {!!pairedDifferences.length && <fieldset>
         <legend>{text.renameAttributes}</legend>
-        <PostgresTableStructureDifferences differences={pairedDifferences} selected={pairedSelected} disabled={disabled} pick={pickPairedAttribute}
+        <PostgresTableStructureDifferences differences={availablePairedDifferences} selected={pairedSelected} disabled={disabled} pick={pickPairedAttribute}
           selectionLimit={postgresStructureSelectionLimit - columnPairs.length}/>
       </fieldset>}
       {report && !renaming && <PostgresTableStructureDifferences key={'differences-' + report.stamp} differences={report.differences} selected={selected} disabled={disabled} pick={pick}

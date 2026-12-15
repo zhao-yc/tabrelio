@@ -25,19 +25,22 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
   const single = '"public"."rename_single"', parent = '"public"."rename_batch_parent"', child = '"public"."rename_batch_child"';
   try {
     await left.connect(); await right.connect();
-    await left.query(`CREATE TABLE ${single}(id integer PRIMARY KEY, "新 名" text, qty integer NOT NULL DEFAULT 42);
+    await left.query(`CREATE TABLE ${single}(id integer PRIMARY KEY, "新 名" text, qty integer NOT NULL DEFAULT 42, new_label varchar(8) DEFAULT '来源值');
       COMMENT ON COLUMN ${single}.qty IS '来源数量';
       CREATE TABLE ${parent}(new_code integer PRIMARY KEY DEFAULT 17);
       CREATE TABLE ${child}(parent_code integer, CONSTRAINT batch_parent_fk FOREIGN KEY (parent_code) REFERENCES ${parent}(new_code))`);
-    await right.query(`CREATE TABLE ${single}(id integer PRIMARY KEY, "旧 名" text NOT NULL DEFAULT '留用', old_qty integer DEFAULT 7);
+    await right.query(`CREATE TABLE ${single}(id integer PRIMARY KEY, "旧 名" text NOT NULL DEFAULT '留用', old_qty bigint DEFAULT 7,
+        old_label text DEFAULT '目标值', CONSTRAINT original_label_check CHECK (old_label IS NOT NULL));
       CREATE UNIQUE INDEX original_name_key ON ${single}("旧 名");
+      CREATE INDEX original_label_idx ON ${single}(old_label);
+      COMMENT ON INDEX original_label_idx IS '保留索引备注';
       COMMENT ON COLUMN ${single}."旧 名" IS '原目标备注';
       COMMENT ON COLUMN ${single}.old_qty IS '目标数量';
       INSERT INTO ${single}(id, "旧 名", old_qty) VALUES (1, '保留数据', NULL);
       CREATE VIEW public.rename_view AS SELECT "旧 名" AS stable_name FROM ${single};
       CREATE TABLE public.ref_original(value text REFERENCES ${single}("旧 名"));
       INSERT INTO public.ref_original VALUES ('保留数据');
-      CREATE TABLE ${parent}(old_code integer PRIMARY KEY); INSERT INTO ${parent} VALUES (7);
+      CREATE TABLE ${parent}(old_code smallint PRIMARY KEY); INSERT INTO ${parent} VALUES (7);
       CREATE TABLE ${child}(parent_code integer); INSERT INTO ${child} VALUES (99)`);
     const profile = (name: string, db: string): PostgresConnectionProfile => ({
       id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: connection.host, port, user, password,
@@ -68,18 +71,40 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
     await compare();
     await pair('新 名', '旧 名');
     await pair('qty', 'old_qty');
+    await pair('new_label', 'old_label');
+    const fieldAttribute = (category: 'column-type' | 'default' | 'nullability' | 'column-comment', name: string) =>
+      modal.getByRole('checkbox', { name: `${text.categories[category]} ${name}`, exact: true });
+    const qtyType = fieldAttribute('column-type', 'qty'), qtyDefault = fieldAttribute('default', 'qty');
+    const qtyDefaultRow = modal.getByRole('row').filter({ has: page.getByRole('cell', { name: 'qty', exact: true }) })
+      .filter({ has: page.getByRole('cell', { name: text.categories.default, exact: true }) });
+    await expect(qtyDefaultRow).toContainText(text.renameDefaultRequiresType);
+    await expect(qtyDefault).toHaveCount(0);
+    await qtyType.check();
+    await qtyDefault.check();
+    await qtyType.uncheck();
+    await expect(qtyDefaultRow).toContainText(text.renameDefaultRequiresType);
+    await expect(qtyDefault).toHaveCount(0);
+    await qtyType.check();
+    await expect(qtyDefault).not.toBeChecked();
+    await fieldAttribute('column-type', 'new_label').check();
     for (const category of ['default', 'nullability', 'column-comment'] as const)
-      await modal.getByRole('checkbox', { name: `${text.categories[category]} qty`, exact: true }).check();
-    const applyPaired = async () => {
+      await fieldAttribute(category, 'qty').check();
+    const applyPaired = async (afterPreview?: () => Promise<unknown>) => {
       await button(modal, text.preview).click();
       const sql = modal.getByRole('group', { name: text.statements, exact: true }).locator('pre');
       await expect(sql).toContainText(`ALTER TABLE ONLY ${single} RENAME COLUMN "旧 名" TO "新 名";`);
+      await expect(sql).toContainText('ALTER COLUMN "new_label" TYPE pg_catalog.varchar(8)');
       expect(await sql.innerText()).toContain(`ALTER TABLE ONLY ${single} ALTER COLUMN "qty" SET DEFAULT (42);`);
       expect(await sql.innerText()).toContain(`ALTER TABLE ONLY ${single} ALTER COLUMN "qty" SET NOT NULL;`);
       expect(await sql.innerText()).toContain(`COMMENT ON COLUMN ${single}."qty" IS E'来源数量';`);
       await modal.getByLabel(text.confirmation, { exact: true }).fill(targetDatabase + '.' + single);
+      await afterPreview?.();
       await button(modal, text.apply).click();
     };
+    await applyPaired(() => right.query(`UPDATE ${single} SET old_label='12345678 '`));
+    await expect(modal.getByRole('alert')).toContainText('目标存量文本超出新长度：new_label');
+    expect((await right.query(`SELECT old_label FROM ${single}`)).rows).toEqual([{ old_label: '12345678 ' }]);
+    await right.query(`UPDATE ${single} SET old_label='原始文本'`);
     await applyPaired();
     await expect(modal.getByRole('alert')).toContainText(/null values/i);
     expect(await column()).toEqual(original);
@@ -87,12 +112,18 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
     expect((await right.query(`SELECT old_qty FROM ${single}`)).rows).toEqual([{ old_qty: null }]);
     await right.query(`UPDATE ${single} SET old_qty = 19`);
     await applyPaired();
-    await expect(modal.getByRole('status')).toContainText('已同步并核对 5 项');
+    await expect(modal.getByRole('status')).toContainText('已同步并核对 8 项');
     expect(await column()).toEqual({ ...original, attname: '新 名' });
     expect(await dependency()).toEqual(identities);
     expect((await right.query('SELECT stable_name FROM public.rename_view')).rows).toEqual([{ stable_name: '保留数据' }]);
     expect((await right.query(`SELECT qty FROM ${single} WHERE id=1`)).rows).toEqual([{ qty: 19 }]);
-    expect((await right.query(`INSERT INTO ${single}(id) VALUES (2) RETURNING "新 名", qty`)).rows).toEqual([{ '新 名': '留用', qty: 42 }]);
+    expect((await right.query(`SELECT new_label, pg_typeof(new_label)::text AS type FROM ${single} WHERE id=1`)).rows)
+      .toEqual([{ new_label: '原始文本', type: 'character varying' }]);
+    expect((await right.query(`INSERT INTO ${single}(id) VALUES (2) RETURNING "新 名", qty, new_label`)).rows)
+      .toEqual([{ '新 名': '留用', qty: 42, new_label: '目标值' }]);
+    expect((await right.query("SELECT obj_description('original_label_idx'::regclass, 'pg_class') AS comment")).rows)
+      .toEqual([{ comment: '保留索引备注' }]);
+    await expect(right.query(`UPDATE ${single} SET new_label=NULL WHERE id=1`)).rejects.toMatchObject({ code: '23514' });
     expect((await right.query(`SELECT attnotnull, col_description(attrelid, attnum) AS comment FROM pg_attribute WHERE attrelid=$1::regclass AND attname='qty'`, [single])).rows)
       .toEqual([{ attnotnull: true, comment: '来源数量' }]);
 
@@ -132,6 +163,7 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
     const parentRow = batch.getByRole('row').filter({ has: page.getByRole('cell', { name: parent, exact: true }) });
     await button(parentRow, batchText.inspect).click();
     await compare();
+    await fieldAttribute('column-type', 'new_code').check();
     const defaultValue = modal.getByRole('checkbox', { name: `${text.categories.default} new_code`, exact: true });
     await defaultValue.check();
     await button(modal, batchText.stage).click();
@@ -150,9 +182,11 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
       await button(batch, batchText.batchPlan).click();
       const sql = await batchPreview.locator('pre').innerText();
       const rename = sql.indexOf(`ALTER TABLE ONLY ${parent} RENAME COLUMN "old_code" TO "new_code"`);
+      const changeType = sql.indexOf(`ALTER TABLE ONLY ${parent} ALTER COLUMN "new_code" TYPE integer`);
       const setDefault = sql.indexOf(`ALTER TABLE ONLY ${parent} ALTER COLUMN "new_code" SET DEFAULT (17)`);
       expect(rename).toBeGreaterThanOrEqual(0);
-      expect(setDefault).toBeGreaterThan(rename);
+      expect(changeType).toBeGreaterThan(rename);
+      expect(setDefault).toBeGreaterThan(changeType);
       expect(sql.indexOf('ADD CONSTRAINT "batch_parent_fk"')).toBeGreaterThan(setDefault);
       await batchPreview.getByLabel(batchText.batchConfirm, { exact: true }).fill(targetDatabase);
     };
