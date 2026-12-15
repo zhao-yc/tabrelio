@@ -433,6 +433,12 @@ const sqliteTableImports = new SqliteTableImportMain({
   epoch: id => { let value = tableValueOptionsConnectionOwners.get(id); if (!value) { value = {}; tableValueOptionsConnectionOwners.set(id, value); } return value; },
   profile: id => { const value = store.connections().find(profile => profile.id === id); return value?.dialect === 'sqlite' ? value : undefined; },
   file: (token, format) => { resolveFileToken(files, token, 'import', format); return files.get(token)!; },
+  postgresSnapshot: (source, taskId, destination) => {
+    connectionConfig.assertAvailable(source.connectionId);
+    const profile = store.resolveConnection(source.connectionId);
+    if (profile.dialect !== 'postgresql') throw Error('请先保存 PostgreSQL 来源连接');
+    return broker.request('postgres.table.sqliteTransferSnapshot', { connectionId: profile.id, database: source.database, profile, source, taskId, destination });
+  },
   batch: (owner, token, target, format) => {
     const grant = importBatchGrant;
     if (grant?.token !== token) return;
@@ -4886,7 +4892,8 @@ else {
           }
           if (sqliteImportRequest) {
             columnsMain.assertCapturedOwner(columns);
-            if (payload.command === 'sqlite.tableImport.inspect' || payload.command === 'sqlite.tableImport.inspectRecords' || payload.command === 'sqlite.tableImport.preview' || payload.command === 'sqlite.tableImport.previewRecords' || payload.command === 'sqlite.importSource.inspect')
+            if (payload.command === 'sqlite.tableImport.inspect' || payload.command === 'sqlite.tableImport.inspectRecords' || payload.command === 'sqlite.tableImport.inspectPostgres' ||
+                payload.command === 'sqlite.tableImport.preview' || payload.command === 'sqlite.tableImport.previewRecords' || payload.command === 'sqlite.importSource.inspect')
               sqliteTableImports.assertPublication(columns!, result, payload.command);
           }
           let sqlitePreviewGuard: (() => void) | undefined;

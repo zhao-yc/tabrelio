@@ -141,6 +141,7 @@ export const publicCommands: Record<Command, true> = {
   'sqlite.tableCreate.apply': true,
   'sqlite.tableCreate.release': true,
   'sqlite.tableImport.inspect': true,
+  'sqlite.tableImport.inspectPostgres': true,
   'sqlite.tableImport.inspectRecords': true,
   'sqlite.tableImport.preview': true,
   'sqlite.tableImport.previewRecords': true,

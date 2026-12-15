@@ -10,6 +10,8 @@ import { dataSyncSqlReviewSchema } from '../../shared/dataSyncSqlReview';
 import { dataSyncSqlReviewText } from '../../shared/dataSyncSqlReviewText';
 import { postgresSequenceTargets, postgresSequenceVisibleSql, readPostgresSequence } from './sequence';
 import { randomUUID } from 'node:crypto';
+import { readPostgresSqliteSnapshot, type PostgresSqliteDestination } from './sqliteTransferSource';
+import { postgresSqliteSourceSchema, type PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
 import type {
   ConnectionProfile,
   DatabaseObject,
@@ -1249,6 +1251,22 @@ export class PostgresEngine {
     }
   }
 
+  /** 原取消只归在途的 PostgreSQL 只读快照；SQLite 事务等原快照退出后才开始。 */
+  private async sqliteTransferSnapshot(raw: { source: PostgresSqliteSource; taskId: string; destination?: PostgresSqliteDestination },
+    profile: PostgresConnectionProfile) {
+    const source = postgresSqliteSourceSchema.parse(raw.source), { taskId, destination } = raw;
+    if (source.connectionId !== profile.id || typeof taskId !== 'string' || !taskId || this.transfers.size >= 32 ||
+        this.stopping || this.closing.has(profile.id) || this.ownsTask(taskId)) throw Error('PostgreSQL 来源快照任务不可用');
+    const task: TransferTask = { connectionId: profile.id, cancelled: false, publishing: false };
+    const check = () => { if (task.cancelled) throw Error('PostgreSQL 来源读取已取消'); };
+    this.transfers.set(taskId, task);
+    const done = task.done = this.use(profile, source.database, connection =>
+      readPostgresSqliteSnapshot(connection, source, check, destination), false, false, false,
+    connection => { check(); task.connection = connection; });
+    try { return await done; }
+    finally { this.transfers.delete(taskId); }
+  }
+
   /** 显式断开先等准确在途终态，再正常关闭全部会话；失败保留原对象供核对或重试。 */
   private async closeConnection(id: string): Promise<void> {
     if (this.closing.has(id)) throw Error('PostgreSQL连接正在关闭');
@@ -2396,6 +2414,12 @@ export class PostgresEngine {
           command === 'postgres.queryTimeouts.apply'
             ? applyPostgresQueryTimeouts(session.managed, input.expected, input.change, check)
             : readPostgresQueryTimeouts(session.managed, check)), true);
+      case 'postgres.table.sqliteTransferSnapshot': {
+        // 来源不要求打开 PostgreSQL 表标签，连接和文件身份由原 SQLite 文档持有的 Main 任务注入。
+        const profile = input.profile as PostgresConnectionProfile | undefined;
+        if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId) throw Error('缺少可信的 PostgreSQL 来源连接');
+        return this.sqliteTransferSnapshot(input as Parameters<PostgresEngine['sqliteTransferSnapshot']>[0], profile);
+      }
       case 'metadata.databases':
         return this.use(this.profile(input.connectionId), undefined, async (m) =>
           (

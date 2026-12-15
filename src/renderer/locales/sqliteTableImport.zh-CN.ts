@@ -50,3 +50,16 @@ export function sqliteImportCommittedMessage(fact: SqliteImportWriteFact): strin
   const { inserted, matchedUpdates, skippedExisting, skippedMissing } = fact.conflict.counts;
   return `SQLite 已确认提交，新增 ${inserted} 行，匹配更新 ${matchedUpdates} 行，跳过已有 ${skippedExisting} 行，跳过未匹配 ${skippedMissing} 行。`;
 }
+export const postgresSqliteImportZh = {
+  title: '从 PostgreSQL 表传输数据',
+  source: 'PostgreSQL 来源连接',
+  database: 'PostgreSQL 来源数据库',
+  table: 'PostgreSQL 来源表',
+  filter: '筛选 PostgreSQL 来源记录',
+  loading: '正在读取 PostgreSQL 来源目录…',
+  inspect: '检查 PostgreSQL 来源',
+  note: '匹配字段后预检并确认。PostgreSQL 定点数保存为精确文字，数据库时间和其他文字类型沿用 PostgreSQL 的文字表示。',
+  records: (count: number) => `来源快照 ${count} 条记录`,
+  digest: '来源快照 SHA-256',
+  sample: '样本按展示预算节选。预检仍覆盖全部来源记录。',
+} as const;

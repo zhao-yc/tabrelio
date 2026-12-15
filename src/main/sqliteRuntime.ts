@@ -1,6 +1,8 @@
 import { readSqliteViewDependencies } from './sqliteViewDependencies';
 import { readSqlitePostgresSource, type SqlitePostgresSnapshotWrite } from './sqlitePostgresImport';
 import type { SqlitePostgresSource } from '../shared/postgresTable';
+import { sqliteImportPostgresSchema } from '../shared/postgresSqliteTransfer';
+import type { PostgresSqliteSnapshot } from '../engine/postgres/sqliteTransferSource';
 import { withTableReadTrace, type RecordTableRead } from '../shared/tableReadStatements';
 import { sqliteViewDependenciesSchema } from '../shared/viewDependencies';
 import { importBatchFormats, importBatchLimit } from '../shared/fileImportBatch';
@@ -63,7 +65,7 @@ import { sqliteTableCreatePreviewSchema, sqliteTableCreateApplySchema, sqliteTab
 import { readSqliteTransferDependencies } from './sqliteTableTransferDependencies';
 import { SqliteTableCreates, prepareSqliteCreateSnapshot, applySqliteTableCreate, sqliteCreateNotSent, type SqliteTableCreatePreviewRequest, type SqliteTableCreateApplyRequest, type SqliteCreateClaim, type SqliteCreateSnapshot } from './sqliteTableCreate';
 import { sqliteTableImportInspectSchema, sqliteTableImportInspectRecordsSchema, sqliteTableImportPreviewSchema, sqliteTableImportPreviewRecordsSchema, sqliteTableImportApplySchema, sqliteTableImportReleaseSchema, sqliteTableImportMessages as importText, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewOutput, type SqliteTableImportOutcome } from '../shared/sqliteTableImport';
-import { SqliteTableImports, assertSqliteImportSource, readSqliteImportTarget, verifySqliteImportTarget, inspectSqliteImportFile, inspectSqliteTypedImport, previewSqliteImport, previewSqliteTypedImport, applySqliteImport, sqliteImportNotSent, type SqliteImportInspection, type SqliteTableImportInspectRequest, type SqliteTableImportApplyRequest, type SqliteTableImportControl } from './sqliteTableImport';
+import { SqliteTableImports, assertSqliteImportSource, readSqliteImportTarget, verifySqliteImportTarget, inspectSqliteImportFile, inspectPostgresSqliteImport, inspectSqliteTypedImport, previewSqliteImport, previewSqliteTypedImport, applySqliteImport, sqliteImportNotSent, type SqliteImportInspection, type SqliteTableImportInspectRequest, type SqliteTableImportApplyRequest, type SqliteTableImportControl } from './sqliteTableImport';
 import { sqliteImportSourceInspectSchema, sqliteImportSourceReleaseSchema, sqliteImportSourceMessages, type SqliteImportSourceInspectOutput } from '../shared/sqliteImportSource';
 import { SqliteImportSources, inspectSqliteImportSource, type SqliteImportSourceRequest } from './sqliteImportSource';
 import { sqliteIndexesInspectSchema, sqliteIndexesPreviewSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema, sqliteIndexesMessages, sqliteIndexesSelections, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewOutput, type SqliteIndexesOutcome } from '../shared/sqliteIndexes';
@@ -1111,10 +1113,12 @@ export class SqliteRuntime {
     } catch (reason) { if (claim) this.importSources.finish(claim, false); throw reason; }
   }
   /** 内存记录不领取文件能力，仍在独立只读目录快照中核实原表。 */
-  private tableImportInspectRecords(source: unknown): Promise<SqliteTableImportInspectOutput> {
-    const raw = source as { assertCurrent(): void };
+  private tableImportInspectRecords(source: unknown, postgres = false): Promise<SqliteTableImportInspectOutput> {
+    const raw = source as { assertCurrent(): void; snapshot?: PostgresSqliteSnapshot };
     if (!raw || typeof raw.assertCurrent !== 'function') throw Error(importText.stale);
-    const { assertCurrent, ...publicInput } = raw, input = sqliteTableImportInspectRecordsSchema.parse(publicInput);
+    const { assertCurrent, snapshot, ...publicInput } = raw;
+    const input = postgres ? sqliteImportPostgresSchema.parse(publicInput) : sqliteTableImportInspectRecordsSchema.parse(publicInput);
+    if (postgres && !snapshot) throw Error(importText.stale);
     this.reserveImportTask(input.taskId); assertCurrent();
     const profile = this.profile(this.options.resolveProfile(input.connectionId), input.connectionId), connection = this.connection(profile.id);
     this.assertTarget(connection, profile); if (profile.sqlite.readOnly) throw Error(importText.stale);
@@ -1123,12 +1127,12 @@ export class SqliteRuntime {
       this.importCheck(task);
       const target = await readSqliteImportTarget(task.driver, profile, input.table, this.importControl(task));
       await this.closeImportDriver(task); this.importCheck(task);
-      return this.imports.publish(inspectSqliteTypedImport(input, target));
+      return this.imports.publish('rows' in input ? inspectSqliteTypedImport(input, target) : inspectPostgresSqliteImport(snapshot!, target));
     });
   }
   private tableImportPreview(source: unknown, typed = false): Promise<SqliteTableImportPreviewOutput> {
-    const raw = source as { assertCurrent(): void }; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite导入预检缺少Main原文档能力');
-    const { assertCurrent, ...publicInput } = raw, input = (typed ? sqliteTableImportPreviewRecordsSchema : sqliteTableImportPreviewSchema).parse(publicInput);
+    const raw = source as { assertCurrent(): void; snapshotPath?: string }; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite导入预检缺少Main原文档能力');
+    const { assertCurrent, snapshotPath, ...publicInput } = raw, input = (typed ? sqliteTableImportPreviewRecordsSchema : sqliteTableImportPreviewSchema).parse(publicInput);
     this.reserveImportTask(input.taskId); assertCurrent(); const inspection = this.imports.inspection(input.inspectionId);
     if (typed !== !!inspection.typed) throw Error(importText.stale);
     const profile = this.profile(this.options.resolveProfile(inspection.target.connectionId)); if (!sameTarget(profile, inspection.profile)) throw Error(importText.stale); const connection = this.connection(profile.id);
@@ -1137,7 +1141,7 @@ export class SqliteRuntime {
       return this.startImport({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
         await this.verifyImportCatalogue(task, inspection);
         const control = this.importControl(task);
-        const checked = 'mapping' in input ? await previewSqliteImport(inspection, { ...input, assertCurrent: checkOwner }, control)
+        const checked = 'mapping' in input ? await previewSqliteImport(inspection, { ...input, assertCurrent: checkOwner, snapshotPath }, control)
           : previewSqliteTypedImport(inspection, input, control);
         this.importCheck(task);
         await this.verifyImportCatalogue(task, inspection); this.importCheck(task);
@@ -1154,7 +1158,7 @@ export class SqliteRuntime {
   private tableImportApply(source: unknown): Promise<SqliteTableImportOutcome> {
     const raw = source as SqliteTableImportApplyRequest;
     if (!raw || typeof raw.assertCurrent !== 'function' || typeof raw.recordWriteFact !== 'function' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(raw.operationId)) throw Error('SQLite导入提交缺少Main同步事实与原文档能力');
-    const { operationId, assertCurrent, recordWriteFact, ...publicInput } = raw, input = sqliteTableImportApplySchema.parse(publicInput); this.reserveImportTask(input.taskId); const claim = this.imports.claim(input), request = { ...input, operationId, assertCurrent, recordWriteFact }, connection = this.connections.get(claim.inspection.target.connectionId);
+    const { operationId, assertCurrent, recordWriteFact, snapshotPath, ...publicInput } = raw, input = sqliteTableImportApplySchema.parse(publicInput); this.reserveImportTask(input.taskId); const claim = this.imports.claim(input), request = { ...input, operationId, assertCurrent, recordWriteFact, snapshotPath }, connection = this.connections.get(claim.inspection.target.connectionId);
     if (!connection) { const result = sqliteImportNotSent(claim, request); try { this.options.emit({ taskId: input.taskId, status: 'failed', progress: 0, message: importText.notSent }); } catch { /* not-sent不被通知覆盖。 */ } return Promise.resolve(result); }
     return this.startImport({ taskId: input.taskId, assertCurrent }, connection, 'apply', async task => {
       let result: SqliteTableImportOutcome;
@@ -1750,6 +1754,7 @@ export class SqliteRuntime {
       case 'sqlite.tableCreate.release': return this.creates.release(sqliteTableCreateReleaseSchema.parse(input).previewId);
       case 'sqlite.tableImport.inspect': return this.tableImportInspect(input);
       case 'sqlite.tableImport.inspectRecords': return this.tableImportInspectRecords(input);
+      case 'sqlite.tableImport.inspectPostgres': return this.tableImportInspectRecords(input, true);
       case 'sqlite.indexes.inspect': return this.indexesInspect(input);
       case 'sqlite.indexes.preview': return this.indexesPreview(input);
       case 'sqlite.indexes.apply': return this.indexesApply(input);

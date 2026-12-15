@@ -98,14 +98,18 @@ function canonicalBase64(value: string): boolean {
 const binary = z.object({ type: z.literal('binary'), base64: z.string().max(4 * Math.ceil(sqliteTableImportLimits.valueBytes / 3)).refine(canonicalBase64, '二进制值不是规范Base64') }).strict();
 const cell = z.union([z.null(), text, z.boolean(), z.number().finite(), binary]);
 const sampleRow = z.record(sourceName, cell).refine(value => Object.keys(value).length <= sqliteTableImportLimits.sourceColumns, 'SQLite样本列数超限');
-export const sqliteTableImportInspectionSchema = guard(value => { const raw = ownData(value, 14); return !!raw && !!ownData(raw.target, 3) && !!ownData(raw.source, 2) && arrayBound(raw.columns, sqliteTableImportLimits.columns) && raw.columns.every(column => !!ownData(column, 8)) && arrayBound(raw.sourceColumns, sqliteTableImportLimits.sourceColumns) && sampleBudget(raw.sample) &&
+export const sqliteTableImportInspectionSchema = guard(value => { const raw = ownData(value, 15); return !!raw && !!ownData(raw.target, 3) && !!ownData(raw.source, 2) && arrayBound(raw.columns, sqliteTableImportLimits.columns) && raw.columns.every(column => !!ownData(column, 8)) && arrayBound(raw.sourceColumns, sqliteTableImportLimits.sourceColumns) && sampleBudget(raw.sample) &&
+    (!Object.hasOwn(raw, 'postgresKinds') || arrayBound(raw.postgresKinds, sqliteTableImportLimits.sourceColumns)) &&
     (!Object.hasOwn(raw, 'matchKeys') || arrayBound(raw.matchKeys, 128) && raw.matchKeys.every(candidate => {
       const key = ownData(candidate, 3); return !!key && arrayBound(key.parts, sqliteTableImportLimits.mapping) && key.parts.every(part => !!ownData(part, 2));
     })) &&
     (!Object.hasOwn(raw, 'files') || arrayBound(raw.files, importBatchLimit) && raw.files.every(file => !!ownData(file, 3))); }).pipe(z.object({ inspectionId: id, target: targetSchema, source: sourceSchema, sourceColumns: z.array(sourceName).max(sqliteTableImportLimits.sourceColumns).refine(value => new Set(value).size === value.length), sample: z.array(sampleRow).max(sqliteTableImportLimits.sampleRows), sampleOmitted: z.boolean(), records: z.number().int().min(0).max(sqliteTableImportLimits.records), columns: z.array(sqliteTableImportColumnSchema).min(1).max(sqliteTableImportLimits.columns), strict: z.boolean(), readOnly: z.boolean(), expiresAt: z.string().datetime(),
   files: z.array(z.object({ name, sheet: name.optional(), records: z.number().int().positive().max(sqliteTableImportLimits.records) }).strict()).min(2).max(importBatchLimit).optional(),
   matchKeys: z.array(sqliteImportMatchKeySchema).min(1).max(128).optional(),
+  postgresKinds: z.array(z.enum(sqliteTableImportKinds)).min(1).max(sqliteTableImportLimits.sourceColumns).optional(),
 }).strict().superRefine((value, context) => {
+  if (value.postgresKinds && (value.postgresKinds.length !== value.sourceColumns.length || value.files || !value.records))
+    context.addIssue({ code: 'custom', message: 'PostgreSQL 来源记录与字段类型目录不一致' });
   if (value.files && value.files.reduce((total, file) => total + file.records, 0) !== value.records) context.addIssue({ code: 'custom', message: 'SQLite批次文件记录数不一致' });
   const sources = new Set(value.sourceColumns); if (value.sample.length > value.records || new Set(value.columns.map(column => fold(column.name))).size !== value.columns.length || value.columns.some(column => column.affinity !== sqliteTableImportAffinity(column.declaredType, value.strict)) || value.sample.some(row => Object.keys(row).some(key => !sources.has(key)))) context.addIssue({ code: 'custom', message: 'SQLite导入目录列、样本或亲和性事实不一致' });
   if (value.matchKeys && (new Set(value.matchKeys.map(key => key.id)).size !== value.matchKeys.length || value.matchKeys.some(key => key.parts.some(part =>

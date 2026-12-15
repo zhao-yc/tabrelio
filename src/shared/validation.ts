@@ -81,6 +81,7 @@ import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema,
   postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
 import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema } from './postgresStructure';
 import { postgresBackupCatalogueSchema, postgresBackupSetSchema, postgresSqliteImportPreviewSchema, postgresTableExportChooseSchema, postgresTableExportSchema, postgresTableImportCheckSchema, postgresTableImportChooseSchema, postgresTableImportSchema, postgresTablePageSchema, postgresTableCollectSchema, postgresTablePreviewSchema, postgresTableApplySchema, postgresTableReleaseSchema, postgresTableReferenceSchema, postgresRelatedTableSchema, postgresTableValuesSchema, postgresTableStatisticsSchema } from './postgresTable';
+import { sqliteImportPostgresSchema } from './postgresSqliteTransfer';
 import { postgresRecordMatchPreviewSchema, postgresTableReleaseCommandSchema } from './postgresTable';
 import { postgresTableCalendarSchema, postgresTableHistogramSchema } from './postgresTable';
 import { postgresFilteredUpdateSchema } from './postgresTable';
@@ -565,6 +566,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'sqlite.tableCreate.apply': sqliteTableCreateApplySchema,
   'sqlite.tableCreate.release': sqliteTableCreateReleaseSchema,
   'sqlite.tableImport.inspect': sqliteTableImportInspectSchema,
+  'sqlite.tableImport.inspectPostgres': sqliteImportPostgresSchema,
   'sqlite.tableImport.inspectRecords': sqliteTableImportInspectRecordsSchema,
   'sqlite.tableImport.preview': sqliteTableImportPreviewSchema,
   'sqlite.tableImport.previewRecords': sqliteTableImportPreviewRecordsSchema,

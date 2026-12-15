@@ -93,7 +93,7 @@ export interface NetworkConnectionStatus { version: string; dialect: 'mysql' | '
 export type ConnectionStatus = NetworkConnectionStatus | { version: string; dialect: 'postgresql'; connectionId?: number } | { version: string; dialect: 'sqlite' };
 /** 内部配置检查仅由主进程调用，不加入渲染进程可访问的 CommandMap/参数白名单。 */
 export type EngineCommand = Command | '__connections.prepareSave' | 'postgres.table.draft.capture' | 'postgres.table.draft.restoreVerified' |
-  'postgres.table.importKeys' | 'schema.compareScript' | 'mysql.compareData.reviewSql' | 'postgres.compareData.reviewSql';
+  'postgres.table.importKeys' | 'postgres.table.sqliteTransferSnapshot' | 'schema.compareScript' | 'mysql.compareData.reviewSql' | 'postgres.compareData.reviewSql';
 export interface DatabaseObjectDetails {
   storage?: string;
   schema?: string;
@@ -649,6 +649,7 @@ export interface CommandMap {
   'sqlite.tableCreate.apply': { input: import('./sqliteTableCreate').SqliteTableCreateApplyInput; output: import('./sqliteTableCreate').SqliteTableCreateOutcome };
   'sqlite.tableCreate.release': { input: import('./sqliteTableCreate').SqliteTableCreateReleaseInput; output: void };
   'sqlite.tableImport.inspect': { input: import('./sqliteTableImport').SqliteTableImportInspectInput; output: import('./sqliteTableImport').SqliteTableImportInspectOutput };
+  'sqlite.tableImport.inspectPostgres': { input: import('./postgresSqliteTransfer').SqliteImportPostgresInput; output: import('./sqliteTableImport').SqliteTableImportInspectOutput };
   'sqlite.tableImport.inspectRecords': { input: import('./sqliteTableImport').SqliteTableImportInspectRecordsInput; output: import('./sqliteTableImport').SqliteTableImportInspectOutput };
   'sqlite.tableImport.preview': { input: import('./sqliteTableImport').SqliteTableImportPreviewInput; output: import('./sqliteTableImport').SqliteTableImportPreviewOutput };
   'sqlite.tableImport.previewRecords': { input: import('./sqliteTableImport').SqliteTableImportPreviewRecordsInput; output: import('./sqliteTableImport').SqliteTableImportPreviewOutput };

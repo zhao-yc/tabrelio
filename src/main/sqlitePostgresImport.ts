@@ -100,6 +100,8 @@ export async function createSqlitePostgresSpool() {
       const owned = (left: typeof original, right: typeof original) => left.dev === right.dev && left.ino === right.ino;
       return {
         path,
+        device: String(original.dev),
+        inode: String(original.ino),
         async write(buffer: Buffer) {
           let offset = 0;
           while (offset < buffer.length) {

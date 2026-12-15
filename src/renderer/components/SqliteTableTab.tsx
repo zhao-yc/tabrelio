@@ -139,7 +139,7 @@ import { sqliteTableFindZh as findText } from '../locales/sqliteTableFind.zh-CN'
 import { SqliteTableValueDialog, SqliteTablePreviewDialog } from './SqliteTableEditDialog';
 import { sqliteTableEditZh as editText } from '../locales/sqliteTableEdit.zh-CN';
 import { SqliteTableImportDialog, SqliteTableImportSource } from './SqliteTableImportDialog';
-import { sqliteTableImportZh as importText, sqliteImportCommittedMessage } from '../locales/sqliteTableImport.zh-CN';
+import { postgresSqliteImportZh, sqliteTableImportZh as importText, sqliteImportCommittedMessage } from '../locales/sqliteTableImport.zh-CN';
 import type { SqliteTableImportOutcome } from '../../shared/sqliteTableImport';
 import { SqlitePasteInsertDialog } from './SqlitePasteInsertDialog';
 import { gridRecordActionsZh as gridRecordText } from '../locales/gridRecordActions.zh-CN';
@@ -163,7 +163,7 @@ import { queryRowDetailsZh as detailText } from '../locales/queryRowDetails.zh-C
 import '../sqliteTableBrowse.css';
 
 interface FullExportOwner { intent: SqliteTableExportIntent; acquiring: boolean; lease?: WorkspaceBusyLease; }
-interface ImportOwner { source: SqliteTableImportSource; page: SqliteTablePage; acquiring: boolean; dirty: boolean; refreshed: boolean; lease?: WorkspaceBusyLease; }
+interface ImportOwner { source: SqliteTableImportSource; page: SqliteTablePage; postgres: boolean; acquiring: boolean; dirty: boolean; refreshed: boolean; lease?: WorkspaceBusyLease; }
 interface EditInputTicket { id: string; editor: SqliteTableEditor; page: SqliteTablePage; rows: SqliteDraftRow[]; row: SqliteDraftRow; column?: number; duplicate?: { source: SqliteDuplicateSource; valid: boolean }; }
 interface RangeInputTicket { id: string; editor: SqliteTableEditor; page: SqliteTablePage; rows: SqliteDraftRow[]; anchor: SqlitePasteAnchor; valid: boolean; source?: SqliteClipboardSource; shape?: GridPasteShape; projection?: string; appendAtEnd?: true; }
 interface PasteInputTicket { id: string; editor: SqliteTableEditor; page: SqliteTablePage; rows: SqliteDraftRow[]; valid: boolean; source?: SqliteClipboardSource;
@@ -196,6 +196,7 @@ export function SqliteTableTab(props: SqliteTableTabProps) {
 /** 独立关联页复用原浏览及编辑器；固定范围失效只撤权，保留已有草稿供核对。 */
 function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion = 0, refreshAutomatically = true, onIndexes, onColumns, onRename, onSqliteTableRebuild, onCopyTable, onMaintenance, onObject, onChooseTransfer, related }: SqliteTableTabProps & { related?: SqliteRelatedTableScope }) {
   const profile = useWorkspace(state => state.connections.find(item => item.id === tab.connectionId));
+  const hasPostgresSource = useWorkspace(state => state.connections.some(item => item.dialect === 'postgresql'));
   const version = useWorkspace(state => state.connectionVersions[tab.connectionId] ?? 0);
   const readHistory = useTableReadHistory(JSON.stringify([tab.connectionId, version, tab.database, tab.table]));
   const columnChooser = useTableColumnChooser(JSON.stringify([tab.connectionId, version, tab.database, tab.table]));
@@ -948,7 +949,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
   /** 对话框已等待原操作及取消确认收尾，关闭只撤销本次意图，不提前释放运行中的资源。 */
   function closeAllExport(owner: FullExportOwner) { owner.intent.invalidate(); if (fullExportRef.current === owner) { fullExportRef.current = null; setFullExport(null); } }
   /** 导入只绑定准确原表页；表格草稿、输入框和未知提交必须先沿原流程处理。 */
-  function openImport(): void {
+  function openImport(postgres = false): void {
     const now = useWorkspace.getState(), editor = editorRef.current;
     if (!page || page.target.kind !== 'table' || !available() || !controller.pageCurrent(page) || importRef.current || fullExportRef.current || exportData || view.busy || now.activeJobs[tab.id]) return;
     if (drafts.protected || drafts.busy || drafts.unknown || inputRef.current || previewRef.current || now.dirtyTabs[tab.id]) { setValidation(importText.busyDraft); return; }
@@ -958,7 +959,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
         const current = useWorkspace.getState();
         return latest.current.active && latest.current.tab === tab && current.settings.activeTabId === tab.id && current.settings.tabs.find(item => item.id === tab.id) === tab && current.connections.find(item => item.id === tab.connectionId) === profile && (current.connectionVersions[tab.connectionId] ?? 0) === version && applied.current === query && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown && !inputRef.current && !previewRef.current && (!current.dirtyTabs[tab.id] || owner.dirty) && (!current.activeJobs[tab.id] || owner.acquiring || owner.lease?.owns() === true);
       });
-      owner = { source, page, acquiring: false, dirty: false, refreshed: false }; if (!source.current()) throw Error(importText.stale);
+      owner = { source, page, postgres, acquiring: false, dirty: false, refreshed: false }; if (!source.current()) throw Error(importText.stale);
       importRef.current = owner; setTableImport(owner); setValidation('');
     } catch (reason) { setValidation(errorMessage(reason)); }
   }
@@ -2138,7 +2139,13 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
           disabled={!filteredWriteReady('update')} onClick={() => openFilteredWrite('update')}>{filteredUpdateText.entry}</button> },
         { key: 'filtered-delete', content: <button type="button" aria-label={filteredDeleteText.entry}
           disabled={!filteredWriteReady('delete')} onClick={() => openFilteredWrite('delete')}>{filteredDeleteText.entry}</button> }] : []),
-        ...(page?.target.kind === 'table' ? [{ key: 'import', content: (<button aria-label={importText.entry} title={editView?.dirty || editView?.busy || editView?.unknown || externalBusy ? importText.busyDraft : undefined} disabled={!active || invalidTarget || view.busy || externalBusy || !!fullExport || !!exportData || !!tableImport || drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen} onClick={openImport}>{importText.entry}</button>) }] : []),
+        ...(page?.target.kind === 'table' ? [{ key: 'import', content: (<button aria-label={importText.entry} title={editView?.dirty || editView?.busy || editView?.unknown || externalBusy ? importText.busyDraft : undefined} disabled={!active || invalidTarget || view.busy || externalBusy || !!fullExport || !!exportData || !!tableImport || drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen} onClick={() => openImport()}>{importText.entry}</button>) }] : []),
+        ...(hasPostgresSource && profile?.dialect === 'sqlite' && !profile.sqlite.readOnly && page?.target.kind === 'table' ? [{
+          key: 'import-postgres', content: <button type="button" aria-label={postgresSqliteImportZh.title}
+            disabled={!active || invalidTarget || view.busy || externalBusy || !!fullExport || !!exportData || !!tableImport ||
+              drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen}
+            onClick={() => openImport(true)}>{postgresSqliteImportZh.title}</button>,
+        }] : []),
         ...(onCopyTable && !related && page?.target.kind === 'table' ? [{ key: 'copy-table', content: (
           <button aria-label={copyText.copyTitle} disabled={!active || invalidTarget || view.busy || externalBusy || drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData}
             onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onCopyTable(); }}>{copyText.copyTitle}</button>) }] : []),
@@ -2253,7 +2260,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     {statisticsOpen && <SqliteStatisticsDialog key={statisticsOpen.id} tabId={tab.id} base={statisticsOpen.base} columns={statisticsOpen.columns} sampleOrder={statisticsOpen.sampleOrder} initialColumn={statisticsOpen.initialColumn} current={statisticsOpen.current} onCount={statisticsOpen.onCount} onClose={() => { if (statisticsRef.current === statisticsOpen) { statisticsOpen.valid = false; statisticsRef.current = undefined; setStatisticsOpen(undefined); } }} onCleanup={reason => useWorkspace.getState().notify(errorMessage(reason), true)}/>}
     {layoutDialog?.scope === layoutScope && <TablePreferencesDialog title={layoutText.title} hint={layoutText.hint} maximumNameLength={512} defaultWidth={editView ? 180 : 170} preferences={layoutView.preferences} pending={layoutView.pending} dirty={layoutView.dirty} error={layoutView.error} fitSource={columnFitSource} onChange={changeLayout} onSave={() => { if (layoutUiCurrent()) void layout.persist().catch(reason => setValidation(errorMessage(reason))); }} onReset={() => { if (layoutUiCurrent() && window.confirm(layoutText.reset) && layoutUiCurrent()) void layout.persist(true).catch(reason => setValidation(errorMessage(reason))); }} onReload={() => { if (layoutUiCurrent() && (!layout.view.dirty || window.confirm(layoutText.discard)) && layoutUiCurrent()) void layout.reload(); }} reloadLabel={layoutText.reload} onClose={closeLayout}/>}
     {fullExport && <SqliteTableExportDialog intent={fullExport.intent} onActivity={delta => fullExportActivity(fullExport, delta)} onClose={() => closeAllExport(fullExport)} onCleanupError={message => useWorkspace.getState().notify(message, true)} onCommitted={(output, _changed, content) => useWorkspace.getState().notify(content === 'structure' ? exportText.structureCommittedChanged : exportText.committedChanged(output.rows))}/>}
-    {tableImport && <SqliteTableImportDialog key={tableImport.source.id} source={tableImport.source} onActivity={delta => importActivity(tableImport, delta)} onDirtyChange={dirty => importDirty(tableImport, dirty)} onClose={() => closeImport(tableImport)} onCommitted={(output, changed) => imported(tableImport, output, changed)} onCleanupError={message => useWorkspace.getState().notify(message, true)}/>}
+    {tableImport && <SqliteTableImportDialog key={tableImport.source.id} source={tableImport.source} postgres={tableImport.postgres} onActivity={delta => importActivity(tableImport, delta)} onDirtyChange={dirty => importDirty(tableImport, dirty)} onClose={() => closeImport(tableImport)} onCommitted={(output, changed) => imported(tableImport, output, changed)} onCleanupError={message => useWorkspace.getState().notify(message, true)}/>}
     {exportData && <ResultExportDialog result={exportData.result} tabId={tab.id} scope={exportData.scope}
       allowSql={exportData.scope === 'rectangle' && !!exportData.result.sqliteStorage} sqlDialect="sqlite" onClose={() => setExportData(null)}/>}
     {rangeOpen && <SqlitePasteRangeDialog key={rangeOpen.id} page={rangeOpen.page} rows={rangeOpen.rows} anchor={rangeOpen.anchor} initial={rangeOpen.source} shape={rangeOpen.shape} appendAtEnd={rangeOpen.appendAtEnd} current={() => rangeCurrent(rangeOpen)} onStage={plan => stageRange(rangeOpen, plan)} onClose={() => closeRange(rangeOpen)}/>}
