@@ -38,6 +38,21 @@ function fixture(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
 }
 
 describe('CHECK真实目录与定义只读交叉核验', () => {
+  it.each([
+    ['mysql', '8.4.13', 'macos15'], ['mariadb', '11.4.14-MariaDB', 'osx10.23'],
+  ] as const)('%s 结构同步核对原拼写的 CHECK 目录和小写原生表编号', async (dialect, version, os) => {
+    const f = fixture(dialect, version), mixed = { ...target, database: 'Fixture', table: 'Subject' };
+    f.base.source = f.base.source.replace('`subject`', '`Subject`');
+    Object.assign(f.state.tc[0], { schemaName: mixed.database, databaseName: mixed.database, tableName: mixed.table });
+    Object.assign(f.state.cc[0], { schemaName: mixed.database, tableName: mixed.table });
+    f.state.transform = (sql, rows) => sql.includes('version_compile_os') ? [{ os, lowerNames: 2 }] : rows;
+    expect((await readTableChecks(f.context, mixed)).writable).toBe(false);
+    expect(await readTableChecks(f.context, mixed, { allowMacMode2: true })).toMatchObject({ writable: true, tableId: '101' });
+    expect(f.state.calls.find(sql => sql.includes('information_schema.INNODB_'))).toContain(Buffer.from('fixture/subject').toString('hex'));
+    f.state.transform = (sql, rows) => sql.includes('version_compile_os') ? [{ os: '未知 macOS 构建', lowerNames: 2 }] : rows;
+    expect((await readTableChecks(f.context, mixed, { allowMacMode2: true })).writable).toBe(false);
+  });
+
   it('MySQL完整目录、CHECK表达式和物理表一致才可写，精确计数和其它属性不转换Number', async () => {
     const f = fixture(), read = await f.run(); expect(read.coverage).toBe('complete'); expect(read.writable).toBe(true); expect(read.tableId).toBe('101'); expect(read.autoIncrement).toBe('18446744073709551615');
     const [{ view }] = [...read.checks.values()]; expect(view).toMatchObject({ name: 'positive', expression: '(`amount` > 0)', enforced: true, location: 'table' }); expect(view.checkRef).toMatch(/^[a-f0-9-]{36}$/); expect(view.access.drop.allowed).toBe(true); expect(view.access.enforcement.allowed).toBe(true);

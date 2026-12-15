@@ -4,6 +4,7 @@ import { readTableCheckDefinition, assertTableCheckExpression, tableCheckVersion
 import { tableColumnDefaultRisks, tableColumnDefaultRiskMessage, hasUnprovenBinaryDefault, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { tableCheckLimits as limits, tableCheckMessages as text, type TableCheckTarget, type TableCheckView } from '../shared/tableChecks';
 import { matchesTransferCatalogExpression } from './tableGeneratedColumnCatalog';
+import { hasVerifiedMacMode2InnoDbCatalog } from './tableForeignKeyNamespaceEvidence';
 
 export interface TableCheckRead extends StructureDefinitionRead {
   definition: TableColumnDefinitionDocument; checkDefinition: TableCheckDefinitionRead;
@@ -74,20 +75,27 @@ async function prepare(context: StructureTaskContext, read: ReturnType<typeof re
 }
 
 /** 原生表编号沿既有可证明名称映射；没有编号只展示，哈希不冒充物理表身份。 */
-async function physical(read: ReturnType<typeof reader>, context: StructureTaskContext, target: TableCheckTarget, engine: string): Promise<string> {
+async function physical(read: ReturnType<typeof reader>, context: StructureTaskContext, target: TableCheckTarget, engine: string, allowMacMode2: boolean): Promise<string> {
   if (engine !== 'InnoDB' || !/^[A-Za-z0-9_]+$/.test(target.database) || !/^[A-Za-z0-9_]+$/.test(target.table)) throw Error('当前物理表名称映射或引擎尚未证明，仅可查看检查约束');
   const mapping = await read('SELECT @@version_compile_os AS os, @@lower_case_table_names AS lowerNames', ['os', 'lowerNames'], 1);
-  if (mapping.length !== 1 || typeof mapping[0].os !== 'string' || !['linux', 'debian-linux-gnu'].includes(mapping[0].os.toLowerCase()) || ![0, '0'].includes(mapping[0].lowerNames as number | string)) throw Error('无法证明服务器名称到物理表的精确映射');
+  if (mapping.length !== 1 || typeof mapping[0].os !== 'string') throw Error('无法证明服务器名称到物理表的精确映射');
+  const { os, lowerNames } = mapping[0], { dialect, version } = context.managed.status;
+  const linux = ['linux', 'debian-linux-gnu'].includes(os.toLowerCase()) && (lowerNames === 0 || lowerNames === '0');
+  const mac = allowMacMode2 && (lowerNames === 2 || lowerNames === '2') &&
+    hasVerifiedMacMode2InnoDbCatalog({ dialect, serverVersion: version, compileOs: os, lowerCaseTableNames: 2 });
+  if (!linux && !mac) throw Error('无法证明服务器名称到物理表的精确映射');
+  // 已核验的 macOS 构建用小写 ASCII 库表名存储原生表编号。逻辑表、分区及 CHECK 目录仍按准确原名核对。
+  const nativeName = mac ? (target.database + '/' + target.table).toLowerCase() : target.database + '/' + target.table;
   const partitions = await read(`SELECT PARTITION_NAME AS name FROM information_schema.PARTITIONS WHERE ${where(target)} LIMIT 2`, ['name'], 2);
   if (partitions.length !== 1 || partitions[0].name !== null) throw Error('分区目标的物理表身份尚未证明，当前仅可查看');
   const catalog = context.managed.status.dialect === 'mysql' && /^8\./.test(context.managed.status.version) ? 'INNODB_TABLES' : 'INNODB_SYS_TABLES';
-  const rows = await read(`SELECT CAST(TABLE_ID AS CHAR) AS id, NAME AS name FROM information_schema.${catalog} WHERE CAST(NAME AS BINARY)=CAST(${literal(target.database + '/' + target.table)} AS BINARY) LIMIT 2`, ['id', 'name'], 2);
-  if (rows.length !== 1 || typeof rows[0].id !== 'string' || !/^[1-9]\d{0,19}$/.test(rows[0].id) || rows[0].name !== target.database + '/' + target.table) throw Error('无法唯一证明检查约束目标的InnoDB物理表身份');
+  const rows = await read(`SELECT CAST(TABLE_ID AS CHAR) AS id, NAME AS name FROM information_schema.${catalog} WHERE CAST(NAME AS BINARY)=CAST(${literal(nativeName)} AS BINARY) LIMIT 2`, ['id', 'name'], 2);
+  if (rows.length !== 1 || typeof rows[0].id !== 'string' || !/^[1-9]\d{0,19}$/.test(rows[0].id) || rows[0].name !== nativeName) throw Error('无法唯一证明检查约束目标的InnoDB物理表身份');
   return rows[0].id;
 }
 
 /** 真实TC与CC同时按准确库表筛选，Maria不假定ENFORCED/LEVEL列存在。 */
-export async function readTableChecks(context: StructureTaskContext, target: TableCheckTarget): Promise<TableCheckRead> {
+export async function readTableChecks(context: StructureTaskContext, target: TableCheckTarget, { allowMacMode2 = false } = {}): Promise<TableCheckRead> {
   const read = reader(context); await prepare(context, read);
   const base = await readStructureDefinition(context, target, true), definition = structureDocumentOf(base), checkDefinition = readTableCheckDefinition(definition, base.serverVersion);
   const reasons = [...checkDefinition.reasons], warnings: string[] = [], dialect = base.context.dialect, capable = tableCheckVersionCapabilities(dialect, base.serverVersion).writable;
@@ -99,7 +107,7 @@ export async function readTableChecks(context: StructureTaskContext, target: Tab
   const property = properties[0];
   if (properties.length !== 1 || property.kind !== 'BASE TABLE' || typeof property.engine !== 'string' || typeof property.rowFormat !== 'string' || !(property.autoIncrement === null || typeof property.autoIncrement === 'string' && /^\d+$/.test(property.autoIncrement))) throw Error(text.incomplete);
   let tableId: string | undefined;
-  try { tableId = await physical(read, context, target, property.engine); } catch (reason) { context.checkCancelled(); reasons.push(reason instanceof Error ? reason.message : text.readonly); }
+  try { tableId = await physical(read, context, target, property.engine, allowMacMode2); } catch (reason) { context.checkCancelled(); reasons.push(reason instanceof Error ? reason.message : text.readonly); }
   let constraints: Row[] = [], clauses: Row[] = [], namespace: Row[] = [], complete = capable && checkDefinition.coverage === 'complete';
   if (checkDefinition.checks.length > limits.checks) throw Error(text.incomplete);
   if (capable) try {

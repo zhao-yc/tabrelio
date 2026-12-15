@@ -93,7 +93,7 @@ export function planSchemaCheck(row: SchemaCompareDifference, source: TableCheck
 
 /** 重用专用 CHECK 目录读取器，绑定准确目标并核对表级约束表达式及生效状态。 */
 export async function readSchemaChecks(context: StructureTaskContext, target: SchemaComparisonSnapshot) {
-  const checks = await readTableChecks(context, target.target);
+  const checks = await readTableChecks(context, target.target, { allowMacMode2: true });
   assertStructureDefinitionUnchanged({ ...target, originalMode: target.normalizedMode }, checks);
   if (!checks.writable) throw Error('目标 CHECK 定义、目录或检查能力未能完整核对');
   return checks;

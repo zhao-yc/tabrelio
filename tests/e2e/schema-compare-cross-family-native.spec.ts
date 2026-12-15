@@ -68,17 +68,24 @@ test('跨版本或跨系列同步字段、索引和约束，核对原数据', as
     const decimalMaximum = dialects[1] === 'mysql' ? '9223372036854775807' : '18446744073709551615';
     await target.query("INSERT INTO portable_capacity VALUES (1,'甲🚢  ',X'00FF',-32768,12345678901234567890.12000000,65535,'保留'," +
       decimalMaximum + ".0000,18446744073709551615,'draft','read,write'), (2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)");
-    const dropHead = 'CREATE TABLE portable_drop (id INT PRIMARY KEY AUTO_INCREMENT, ';
+    const [nameSettings] = await target.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
+    const aliases = Number(nameSettings[0].nameMode) === 2;
+    const dropTable = aliases ? 'Portable_Drop' : 'portable_drop';
+    const dropHead = 'CREATE TABLE `' + dropTable + '` (id INT PRIMARY KEY AUTO_INCREMENT, ';
     await source.query(dropHead + 'payload VARBINARY(8), bonus INT NOT NULL DEFAULT 7, source_only POINT, ' +
       'KEY ix_changed (payload, id), KEY ix_keep (payload)) ENGINE=InnoDB');
     await target.query(dropHead + 'legacy INT NOT NULL, payload VARBINARY(8), UNIQUE KEY uq_legacy (legacy), ' +
       'KEY ix_changed (legacy, payload), KEY ix_keep (payload), KEY ix_obsolete (payload(1)), ' +
       'CONSTRAINT ck_legacy CHECK (legacy >= 0)) ENGINE=InnoDB AUTO_INCREMENT=100');
     await target.query("SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'NO_AUTO_VALUE_ON_ZERO')");
-    await target.query("INSERT INTO portable_drop VALUES (0,10,X'00FF'),(5,11,NULL)");
+    await target.query("INSERT INTO ?? VALUES (0,10,X'00FF'),(5,11,NULL)", [dropTable]);
     const referencing = '`' + user + '`.`portable_drop_ref`';
+    const dropParent = { db: aliases ? dest.toUpperCase() : dest, table: aliases ? dropTable.toUpperCase() : dropTable };
     await target.query('CREATE TABLE ' + referencing + ' (id INT PRIMARY KEY, legacy INT NOT NULL, ' +
-      'CONSTRAINT fk_portable_legacy FOREIGN KEY (legacy) REFERENCES `' + dest + '`.`portable_drop` (legacy)) ENGINE=InnoDB');
+      'CONSTRAINT fk_portable_legacy FOREIGN KEY (legacy) REFERENCES ??.?? (legacy)) ENGINE=InnoDB', [dropParent.db, dropParent.table]);
+    await target.query('INSERT INTO ' + referencing + ' VALUES (1,10)');
+    expect((await target.query('SELECT REFERENCED_TABLE_SCHEMA AS db, REFERENCED_TABLE_NAME AS `table` FROM information_schema.KEY_COLUMN_USAGE ' +
+      "WHERE TABLE_SCHEMA=? AND TABLE_NAME='portable_drop_ref' AND CONSTRAINT_NAME='fk_portable_legacy'", [user]))[0]).toEqual([dropParent]);
     await source.query('CREATE TABLE portable_order (qty INT DEFAULT 17, missing INT, label VARCHAR(16), bonus INT NOT NULL DEFAULT 9, ' +
       'id INT PRIMARY KEY AUTO_INCREMENT, payload VARBINARY(8), KEY ix_qty (qty, label)) ENGINE=InnoDB');
     const idType = dialects[1] === 'mariadb' ? 'INT(11)' : 'INT';
@@ -260,12 +267,21 @@ test('跨版本或跨系列同步字段、索引和约束，核对原数据', as
       .toEqual([{ name: 'ix_label', prefix: 3, comment: '前缀\\备注' }, { name: 'ix_wider', prefix: null, comment: '' },
         { name: 'PRIMARY', prefix: null, comment: '' }]);
 
-    for (const side of [text.source, text.target]) await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption('portable_drop');
+    for (const side of [text.source, text.target]) await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption(dropTable);
     await compare.click();
     await choice('indexes', 'ix_obsolete').check();
-    expect(await preview('portable_drop')).toContain('DROP INDEX `ix_obsolete`');
+    expect(await preview(dropTable)).toContain('DROP INDEX `ix_obsolete`');
     await apply.click();
     await expect(comparison.getByText(text.syncSuccess(1), { exact: true })).toBeVisible();
+
+    const supportedDefinition = (await target.query('SHOW CREATE TABLE ??', [dropTable]))[0];
+    await compare.click();
+    await choice('indexes', 'uq_legacy').check();
+    await choice('indexes', 'ix_changed').check();
+    expect(await preview(dropTable)).toContain('DROP INDEX `uq_legacy`');
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('入向外键「fk_portable_legacy」将失去完整父键索引');
+    expect((await target.query('SHOW CREATE TABLE ??', [dropTable]))[0]).toEqual(supportedDefinition);
 
     await compare.click();
     await choice('columns', 'legacy').check();
@@ -273,14 +289,14 @@ test('跨版本或跨系列同步字段、索引和约束，核对原数据', as
     await expect(comparison.getByText(/字段仍被索引「ix_changed」/).first()).toBeVisible();
     await expect(comparison.getByText(/字段仍用于检查约束「ck_legacy」/).first()).toBeVisible();
     await expect(apply).toHaveCount(0);
-    const dropDefinition = (await target.query('SHOW CREATE TABLE portable_drop'))[0];
-    const dropRows = (await target.query('SELECT * FROM portable_drop ORDER BY id'))[0];
+    const dropDefinition = (await target.query('SHOW CREATE TABLE ??', [dropTable]))[0];
+    const dropRows = (await target.query('SELECT * FROM ?? ORDER BY id', [dropTable]))[0];
     const prepareDrop = async () => {
       await compare.click();
       for (const name of ['legacy', 'bonus']) await choice('columns', name).check();
       for (const name of ['uq_legacy', 'ix_changed']) await choice('indexes', name).check();
       await choice('checks', 'ck_legacy').check();
-      const sql = await preview('portable_drop');
+      const sql = await preview(dropTable);
       await expect(comparison.getByText(text.syncDropColumnRisk, { exact: true })).toBeVisible();
       expect(sql.match(/ALTER TABLE/g)).toHaveLength(1);
       expect(sql).toContain('DROP COLUMN `legacy`');
@@ -289,29 +305,31 @@ test('跨版本或跨系列同步字段、索引和约束，核对原数据', as
     await prepareDrop();
     await apply.click();
     await expect(comparison.getByRole('alert')).toContainText('字段仍被入向外键「fk_portable_legacy」引用');
-    expect((await target.query('SHOW CREATE TABLE portable_drop'))[0]).toEqual(dropDefinition);
+    expect((await target.query('SHOW CREATE TABLE ??', [dropTable]))[0]).toEqual(dropDefinition);
+    expect((await target.query('SELECT * FROM ?? ORDER BY id', [dropTable]))[0]).toEqual(dropRows);
+    expect((await target.query('SELECT id,legacy FROM ' + referencing))[0]).toEqual([{ id: 1, legacy: 10 }]);
     await target.query('ALTER TABLE ' + referencing + ' DROP FOREIGN KEY fk_portable_legacy');
     await prepareDrop();
-    await target.query('CREATE TRIGGER portable_drop_guard BEFORE INSERT ON portable_drop FOR EACH ROW SET NEW.legacy = 8');
+    await target.query('CREATE TRIGGER portable_drop_guard BEFORE INSERT ON ?? FOR EACH ROW SET NEW.legacy = 8', [dropTable]);
     await apply.click();
     await expect(comparison.getByRole('alert')).toContainText('目标表含触发器');
-    expect((await target.query('SHOW CREATE TABLE portable_drop'))[0]).toEqual(dropDefinition);
-    expect((await target.query('SELECT * FROM portable_drop ORDER BY id'))[0]).toEqual(dropRows);
+    expect((await target.query('SHOW CREATE TABLE ??', [dropTable]))[0]).toEqual(dropDefinition);
+    expect((await target.query('SELECT * FROM ?? ORDER BY id', [dropTable]))[0]).toEqual(dropRows);
     await target.query('DROP TRIGGER portable_drop_guard');
     await prepareDrop();
     await apply.click();
     await expect(comparison.getByText(text.syncSuccess(5), { exact: true })).toBeVisible();
-    expect((await target.query('SELECT id, HEX(payload) AS payload, bonus FROM portable_drop ORDER BY id'))[0])
+    expect((await target.query('SELECT id, HEX(payload) AS payload, bonus FROM ?? ORDER BY id', [dropTable]))[0])
       .toEqual([{ id: 0, payload: '00FF', bonus: 7 }, { id: 5, payload: null, bonus: 7 }]);
     expect((await target.query("SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() " +
-      "AND TABLE_NAME='portable_drop' ORDER BY ORDINAL_POSITION"))[0]).toEqual([{ name: 'id' }, { name: 'payload' }, { name: 'bonus' }]);
+      'AND BINARY TABLE_NAME = BINARY ? ORDER BY ORDINAL_POSITION', [dropTable]))[0]).toEqual([{ name: 'id' }, { name: 'payload' }, { name: 'bonus' }]);
     expect((await target.query("SELECT INDEX_NAME AS name,COLUMN_NAME AS columnName FROM information_schema.STATISTICS " +
-      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_drop' ORDER BY INDEX_NAME,SEQ_IN_INDEX"))[0]).toEqual([
+      'WHERE TABLE_SCHEMA=DATABASE() AND BINARY TABLE_NAME = BINARY ? ORDER BY INDEX_NAME,SEQ_IN_INDEX', [dropTable]))[0]).toEqual([
       { name: 'ix_changed', columnName: 'payload' }, { name: 'ix_changed', columnName: 'id' },
       { name: 'ix_keep', columnName: 'payload' }, { name: 'PRIMARY', columnName: 'id' },
     ]);
-    await target.query("INSERT INTO portable_drop (payload) VALUES (X'9A')");
-    expect((await target.query("SELECT id FROM portable_drop WHERE payload=X'9A'"))[0]).toEqual([{ id: 100 }]);
+    await target.query("INSERT INTO ?? (payload) VALUES (X'9A')", [dropTable]);
+    expect((await target.query("SELECT id FROM ?? WHERE payload=X'9A'", [dropTable]))[0]).toEqual([{ id: 100 }]);
 
     for (const side of [text.source, text.target]) await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption('portable_order');
     const namesInOrder = async () => (await target!.query<RowDataPacket[]>("SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS " +

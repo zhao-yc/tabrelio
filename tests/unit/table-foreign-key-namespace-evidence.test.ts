@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildForeignKeyNamespaceEvidence as build, planForeignKeyNameComparisons as plan, mergeForeignKeyNameComparisons as merge, foreignKeyNamespaceLimits, type ForeignKeyNamespaceFacts, type ForeignKeyNamespaceInput, type ForeignKeyNameComparisonPlan, type ForeignKeyNameComparisonReply } from '../../src/engine/tableForeignKeyNamespaceEvidence';
+import { buildForeignKeyNamespaceEvidence as build, planForeignKeyNameComparisons as plan, mergeForeignKeyNameComparisons as merge, foreignKeyNamespaceLimits, foreignKeyNamespaceRelationKey, type ForeignKeyNamespaceFacts, type ForeignKeyNamespaceInput, type ForeignKeyNameComparisonPlan, type ForeignKeyNameComparisonReply } from '../../src/engine/tableForeignKeyNamespaceEvidence';
 
 const mysql: ForeignKeyNamespaceFacts = { dialect: 'mysql', serverVersion: '8.4.11', compileOs: 'Linux', lowerCaseTableNames: 0 };
 const macMysql: ForeignKeyNamespaceFacts = { ...mysql, serverVersion: '8.4.13', compileOs: 'macos15', lowerCaseTableNames: 2 };
@@ -41,6 +41,14 @@ function replies(value: Extract<ForeignKeyNameComparisonPlan, { kind: 'ready' }>
 }
 
 describe('全局外键命名空间可信目录闭合', () => {
+  it('跨库依赖按已核验规则折叠库表名，大小写敏感的库表仍独立', () => {
+    const relation = { database: 'My_Db', table: 'Parent_Case' };
+    const alias = { database: 'my_db', table: 'parent_case' };
+    expect(foreignKeyNamespaceRelationKey(macMysql, relation)).toBe(foreignKeyNamespaceRelationKey(macMysql, alias));
+    expect(foreignKeyNamespaceRelationKey(macMaria, relation)).toBe(foreignKeyNamespaceRelationKey(macMaria, alias));
+    expect(foreignKeyNamespaceRelationKey(mysql, relation)).not.toBe(foreignKeyNamespaceRelationKey(mysql, alias));
+    expect(() => foreignKeyNamespaceRelationKey(macMysql, { ...relation, table: 'KEY' })).toThrow('无法核对大小写关系');
+  });
   it.each([macMysql, macMaria])('$dialect 使用实测的子对象拼写形式核对跨库外键', facts => {
     const value = fixture(facts, 'FK_Parent', 'Mixed_Db');
     const maria = facts.dialect === 'mariadb';

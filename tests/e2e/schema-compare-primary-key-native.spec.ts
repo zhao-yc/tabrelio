@@ -45,8 +45,6 @@ test('新增、更换和移除主键，保护存量记录及键依赖', async ({
     await target.query('INSERT INTO pk_drop VALUES (9,88)');
     await source.query('CREATE TABLE pk_parent (id INT NOT NULL, code INT NOT NULL, PRIMARY KEY (code)) ENGINE=InnoDB');
     await target.query('CREATE TABLE pk_parent (id INT NOT NULL, code INT NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB');
-    await target.query('CREATE TABLE ' + childDatabase + '.pk_child (pid INT NOT NULL, CONSTRAINT fk_pk_parent ' +
-      'FOREIGN KEY (pid) REFERENCES ' + database + '.pk_parent (id)) ENGINE=InnoDB');
     await source.query('CREATE TABLE pk_auto (id INT NOT NULL, code INT NOT NULL, PRIMARY KEY (code)) ENGINE=InnoDB');
     await target.query('CREATE TABLE pk_auto (id INT NOT NULL AUTO_INCREMENT, code INT NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB');
 
@@ -138,13 +136,36 @@ test('新增、更换和移除主键，保护存量记录及键依赖', async ({
     expect(await indexes('pk_drop', 'ix_ref')).toEqual([{ name: 'ref' }]);
     await expect(target.query('UPDATE pk_drop SET ref=99 WHERE id=9')).rejects.toMatchObject({ errno: 1452 });
 
-    for (const [table, message] of [['pk_parent', '将失去完整父键索引'], ['pk_auto', '将失去自增支持索引']]) {
-      await select(table);
-      await confirm(table);
-      await apply.click();
-      await expect(comparison.getByRole('alert')).toContainText(message);
-      expect(await indexes(table)).toEqual([{ name: 'id' }]);
-    }
+    await target.query('INSERT INTO pk_parent VALUES (3,40)');
+    await target.query('CREATE TABLE ??.pk_child (pid INT NOT NULL) ENGINE=InnoDB', [childDatabase]);
+    await target.query('INSERT INTO ??.pk_child VALUES (3)', [childDatabase]);
+    await select('pk_parent');
+    await confirm('pk_parent');
+    const [nameSettings] = await target.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
+    const aliases = Number(nameSettings[0].nameMode) === 2;
+    const parent = { db: aliases ? database.toUpperCase() : database, table: aliases ? 'PK_PARENT' : 'pk_parent' };
+    // 外库子表在预览之后添加约束，目标表本身的 SHOW CREATE 不会显示这条入向引用。
+    await target.query('ALTER TABLE ??.pk_child ADD CONSTRAINT fk_pk_parent FOREIGN KEY (pid) REFERENCES ??.?? (id)',
+      [childDatabase, parent.db, parent.table]);
+    expect((await target.query('SELECT REFERENCED_TABLE_SCHEMA AS db, REFERENCED_TABLE_NAME AS `table` FROM information_schema.KEY_COLUMN_USAGE ' +
+      "WHERE TABLE_SCHEMA=? AND TABLE_NAME='pk_child' AND CONSTRAINT_NAME='fk_pk_parent'", [childDatabase]))[0]).toEqual([parent]);
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('入向外键「fk_pk_parent」将失去完整父键索引');
+    expect(await indexes('pk_parent')).toEqual([{ name: 'id' }]);
+    expect((await target.query('SELECT pid FROM ??.pk_child', [childDatabase]))[0]).toEqual([{ pid: 3 }]);
+    await target.query('ALTER TABLE ??.pk_child DROP FOREIGN KEY fk_pk_parent', [childDatabase]);
+    await select('pk_parent');
+    await confirm('pk_parent');
+    await apply.click();
+    await success(1);
+    expect(await indexes('pk_parent')).toEqual([{ name: 'code' }]);
+    expect(await rows('SELECT id,code FROM pk_parent')).toEqual([{ id: 3, code: 40 }]);
+
+    await select('pk_auto');
+    await confirm('pk_auto');
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('将失去自增支持索引');
+    expect(await indexes('pk_auto')).toEqual([{ name: 'id' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

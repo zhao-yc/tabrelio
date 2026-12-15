@@ -395,6 +395,8 @@ macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了缺失依赖
 
 MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面实测覆盖同名复合索引及父键索引重建、移除额外索引、自增零值保留、最后一个父键索引拦截、自动外键索引的显式选择，以及唯一索引遇重复值时的明确拒绝和原值回读。用例见 `mysql-transfer-structure-sync-native.spec.ts`。Windows、安装包及其它版本未纳入本轮实测。
 
+macOS arm64 原生 MySQL 8.4.13（`macos15`）与 MariaDB 11.4.14（`osx10.23`）在 `lower_case_table_names=2` 下可执行索引、主键、字段移除及字段排序规则同步。执行前按服务器大小写规则匹配跨库入向外键，依赖列或支持索引仍被引用时停止。若同一条 ALTER 包含 CHECK 变更，应用同时核对原名的逻辑约束和小写的 InnoDB 原生表编号。两种原生库的双向桌面用例覆盖了大小写别名、预览后新增的外部引用、解除依赖后的混合变更和存量数据回读。[MySQL 大小写规则](https://dev.mysql.com/doc/refman/8.4/en/identifier-case-sensitivity.html) · [MariaDB 大小写规则](https://mariadb.com/docs/server/reference/sql-structure/sql-language-structure/identifier-case-sensitivity)
+
 ## 同步主键
 
 在「结构比较」的「主键 / 索引」内勾选 `PRIMARY`，可为已有 InnoDB 表新增、更换或移除主键。更换主键时在同一条 ALTER 中移除旧键并新增来源主键，保留复合键的字段顺序。目标最终键必须使用完整普通的 `NOT NULL` 字段。若目标字段当前可空，可同时勾选该字段的非空变更。 [MySQL InnoDB ALTER 操作](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 主键约束](https://mariadb.com/docs/server/architecture/server-constraints/primary-key-constraints)

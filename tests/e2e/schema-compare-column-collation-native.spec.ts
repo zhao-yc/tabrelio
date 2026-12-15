@@ -53,9 +53,14 @@ test('同步字段字符集与排序规则，核对文本、索引、CHECK 和�
     }
     await target.query("INSERT INTO collation_check VALUES ('a')");
     await target.query("INSERT INTO collation_parent VALUES ('p')");
+    const [nameSettings] = await target.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
+    const aliases = Number(nameSettings[0].nameMode) === 2;
+    const parent = { db: aliases ? databases[1].toUpperCase() : databases[1], table: aliases ? 'COLLATION_PARENT' : 'collation_parent' };
     await target.query('CREATE TABLE ?? . collation_child (id INT PRIMARY KEY, code VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, ' +
-      'KEY(code), CONSTRAINT fk_column_collation FOREIGN KEY(code) REFERENCES ?? . collation_parent(code)) ENGINE=InnoDB', [childDatabase, databases[1]]);
+      'KEY(code), CONSTRAINT fk_column_collation FOREIGN KEY(code) REFERENCES ??.??(code)) ENGINE=InnoDB', [childDatabase, parent.db, parent.table]);
     await target.query("INSERT INTO ?? . collation_child VALUES (1,'p')", [childDatabase]);
+    expect((await target.query('SELECT REFERENCED_TABLE_SCHEMA AS db, REFERENCED_TABLE_NAME AS `table` FROM information_schema.KEY_COLUMN_USAGE ' +
+      "WHERE TABLE_SCHEMA=? AND TABLE_NAME='collation_child' AND CONSTRAINT_NAME='fk_column_collation'", [childDatabase]))[0]).toEqual([parent]);
     const charsetValues = (code: string, body: string) => 'CREATE TABLE charset_values (id INT PRIMARY KEY, ' +
       "code VARCHAR(40) COLLATE " + code + " DEFAULT 'café', body TINYTEXT COLLATE " + body + ', kept VARBINARY(8), ' +
       'KEY ix_body(body(10))) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin';

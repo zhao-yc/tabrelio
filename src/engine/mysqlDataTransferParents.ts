@@ -6,7 +6,7 @@ import { qualified } from './sql';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
-import { foreignKeyNamespaceLimits, hasMacMode2ForeignKeyNamespace } from './tableForeignKeyNamespaceEvidence';
+import { foreignKeyNamespaceLimits, hasVerifiedMacMode2InnoDbCatalog } from './tableForeignKeyNamespaceEvidence';
 import { readForeignKeyNamespaceFacts } from './tableForeignKeyNamespaceRead';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { innoDbNativeTableName } from './schemaCompareRowFormat';
@@ -28,7 +28,7 @@ export async function readTransferTableId(context: StructureTaskContext, endpoin
   let { rows } = await lookup(nativeName);
   // 两个已验证的 macOS 实例都将 ASCII 库表名以小写写入原生表目录。
   if (!rows.length && /[A-Z]/.test(nativeName) && /^[A-Za-z0-9_]+\/[A-Za-z0-9_]+$/.test(nativeName) &&
-      hasMacMode2ForeignKeyNamespace(await readForeignKeyNamespaceFacts(context))) {
+      hasVerifiedMacMode2InnoDbCatalog(await readForeignKeyNamespaceFacts(context))) {
     nativeName = nativeName.toLowerCase();
     ({ rows } = await lookup(nativeName));
   }
@@ -56,7 +56,7 @@ export async function bindTransferBatchParentAliases(context: StructureTaskConte
     });
     return { ...table, foreignKeys };
   });
-  return changed && hasMacMode2ForeignKeyNamespace(await readForeignKeyNamespaceFacts(context)) ? bound : tables;
+  return changed && hasVerifiedMacMode2InnoDbCatalog(await readForeignKeyNamespaceFacts(context)) ? bound : tables;
 }
 
 /** 只读未选入批次的父表。对比实际引用字段，允许目标父表有其它字段、索引和已有记录。 */
