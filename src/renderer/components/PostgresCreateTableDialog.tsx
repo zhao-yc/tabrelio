@@ -11,12 +11,14 @@ import {
 } from '../../shared/postgresCreateTable';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresCreateTableZh as text } from '../locales/postgresCreateTable.zh-CN';
+import { sqlitePostgresCreateZh } from '../locales/sqlitePostgresCreate.zh-CN';
 import { useWorkspace } from '../store';
 import type { PostgresImportDesign } from '../importNewTableUi';
 import { ErrorBox, Field, Modal, Spinner } from './ui';
 import { PostgresColumnDefaultFields } from './PostgresColumnDefaultFields';
 import { PostgresColumnGenerationFields } from './PostgresColumnGenerationFields';
 import { compilePostgresPartition, PostgresPartitionFields, type PostgresPartitionDraft } from './PostgresPartitionFields';
+import { SqlitePostgresCreateDialog } from './SqlitePostgresCreateDialog';
 import './PostgresCreateTableDialog.css';
 
 type FieldDraft = PostgresCreateColumn & { id: string };
@@ -39,6 +41,7 @@ export function PostgresCreateTableDialog({ target, initialDesign, isParentCurre
   const [schema, setSchema] = useState('');
   const [table, setTable] = useState(initialDesign?.table ?? '');
   const [comment, setComment] = useState('');
+  const [fromSqlite, setFromSqlite] = useState(false);
   const [{ fields, primaryIds }, setFieldDesign] = useState<{ fields: FieldDraft[]; primaryIds?: string[] }>(() => ({
     fields: initialDesign?.columns.map(field => ({ ...field, id: uid() })) ?? [newField()],
   }));
@@ -77,7 +80,7 @@ export function PostgresCreateTableDialog({ target, initialDesign, isParentCurre
     });
     return () => { if (lifecycle.current === owner) lifecycle.current = undefined; };
   }, [connectionId, database, dialect, version]);
-  useEffect(() => { onDirtyChange(dirty || busy); }, [dirty, busy, onDirtyChange]);
+  useEffect(() => { onDirtyChange(dirty || busy || fromSqlite); }, [dirty, busy, fromSqlite, onDirtyChange]);
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
   /** 所有编辑立即取消本地预览，下一次只能使用新建表单。 */
@@ -197,7 +200,10 @@ export function PostgresCreateTableDialog({ target, initialDesign, isParentCurre
     onClose();
   }
 
-  const fieldFind = useDesignerFieldFind(fields, !preview && !busy && !loading && !unknown && !invalidated && !!schemas.length);
+  const fieldFind = useDesignerFieldFind(fields, !fromSqlite && !preview && !busy && !loading && !unknown && !invalidated && !!schemas.length);
+  if (fromSqlite) return <SqlitePostgresCreateDialog target={target} schemas={schemas} initialSchema={schema}
+    initialName={table} parentDirty={dirty} invalidated={invalidated} isParentCurrent={isParentCurrent} onCreated={onCreated}
+    onClose={onClose} onBack={() => setFromSqlite(false)}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content pg-create-content">
       <strong>PostgreSQL / {database}</strong>
@@ -207,6 +213,7 @@ export function PostgresCreateTableDialog({ target, initialDesign, isParentCurre
         <p>{text.review}</p><p>{database} / {schema}</p>
         <pre className="pg-create-sql">{preview.statements.join(';\n\n') + ';'}</pre>
       </> : <fieldset disabled={busy || loading || unknown || invalidated || !schemas.length}>
+        {!initialDesign && <button type="button" onClick={() => setFromSqlite(true)}>{sqlitePostgresCreateZh.entry}</button>}
         <div className="pg-create-target">
           <Field label={text.schema}><select aria-label={text.schema} value={schema} onChange={event => edit(() => setSchema(event.target.value))}>
             {schemas.map(item => <option key={item} value={item}>{item}</option>)}</select></Field>

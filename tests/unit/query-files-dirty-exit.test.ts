@@ -25,8 +25,10 @@ it('原Main before-quit先被真实dirty提示阻塞，确认后仅沿原收尾�
   const f = fixture(), source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8'), tree = ts.createSourceFile('main.ts', source, ts.ScriptTarget.Latest, true);
   const statement = tree.statements.find(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(tree) === 'app.on' && node.expression.arguments[0]?.getText(tree) === "'before-quit'") as ts.ExpressionStatement;
   // 新文件长任务的退出取消沿同一生产AST执行，不能用空函数替代真实收尾分支。
-  const cancellation = tree.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === 'cancelFileImportPreflights');
-  if (!cancellation?.body) throw Error('生产Main缺少完整的导入预检退出取消函数');
+  const cancelNames = new Set(['cancelFileImportPreflights', 'cancelSqlitePostgresCreates']);
+  const cancellations = tree.statements.filter((node): node is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(node) && !!node.body && cancelNames.has(node.name?.text ?? ''));
+  if (cancellations.length !== cancelNames.size) throw Error('生产Main缺少完整的导入或传输退出取消函数');
   const shutdownOrder: string[] = [];
   // 未打开结果写入用途时的真实初始空协调器，退出没有待等待的写入任务或预览。
   const resultInserts = { async drain() {} };
@@ -38,10 +40,16 @@ it('原Main before-quit先被真实dirty提示阻塞，确认后仅沿原收尾�
   const closeObjectUris = vi.spyOn(externalObjectUris, 'close');
   const callback = (statement.expression as ts.CallExpression).arguments[1], main: any = { sqliteTableRebuild: emptySqliteTableRebuildMain(), sqliteObjects: emptySqliteObjectsMain(), sqliteTableMaintenance: emptySqliteTableMaintenanceMain(), sqliteTableRename: emptySqliteTableRenameMain(), sqliteColumns: emptySqliteColumnsMain(), sqliteIndexes: emptySqliteIndexesMain(), sqliteTableCreates: emptySqliteTableCreateMain(), sqliteTableImports: emptySqliteTableImportMain(), sqliteCopyTask: undefined, postgresArchiveFiles: { cancelAll: vi.fn(() => { shutdownOrder.push('postgres-archive'); }) }, closeSqliteDatabaseCopies: emptySqliteCreateCleanup(), closeSqliteDatabaseCreates: emptySqliteCreateCleanup(), applicationMenu: applicationMenuRamPort().menu, externalObjectUris, filteredDeletes: emptyTableFilteredDeleteOwners(), filteredUpdates: emptyTableFilteredUpdateOwners(), resultInserts, shutdownComplete: false, shuttingDown: false, hasPendingEdits: true, tasks: new Map(), preparingTasks: new Map(), postgresImportChecks: new Map(), postgresPairOwners: new Map(), sqlFileInspections: new Map(), window: f.owner, dialog: f.dialog, rendererHasSettings: false, stateFlushed: undefined, savedQueryExternal: undefined, savedQuerySearches: undefined, savedQueryPages: undefined, historyPages: undefined, historyDelete: { close: vi.fn(async () => { await Promise.resolve(); shutdownOrder.push('history-delete'); }) }, localSearchOperations: [], queryFileOperations: [], broker: { close: vi.fn(async () => {}) }, tableApplyReceipts: undefined, store: { close: vi.fn(() => { shutdownOrder.push('store'); }) }, app: f.app, event: { preventDefault: vi.fn() }, setTimeout };
   const document = { sql: draftSql, dirty: true }, before = { ...document }; await installSqlFilesDirtyExitAnswer(f.application, f.choice);
-  runInNewContext(ts.transpileModule(cancellation.getText(tree) + '\n(' + callback.getText(tree) + ')(event)', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, main);
+  main.sqlitePostgresCreating = new Map([['新表任务', f.contents]]);
+  main.broker.request = vi.fn(async () => { shutdownOrder.push('sqlite-postgres-create'); });
+  runInNewContext(ts.transpileModule(cancellations.map(node => node.getText(tree)).join('\n') + '\n(' + callback.getText(tree) + ')(event)',
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, main);
   expect(main.event.preventDefault).toHaveBeenCalledOnce(); expect(f.events).toEqual(['DBARK_SQL_FILES_DIRTY_PENDING:' + f.choice.nonce]); expect(f.app.quit).not.toHaveBeenCalled(); expect(main.broker.close).not.toHaveBeenCalled(); expect(main.historyDelete.close).not.toHaveBeenCalled(); expect(f.dialog.showMessageBox).toBe(f.original);
+  expect(main.broker.request).not.toHaveBeenCalled();
   const receipt = await consumeSqlFilesDirtyExitAnswer(f.application, f.choice); expect(receipt).toEqual({ pid: 101, window: 31, contents: 41, calls: 1, restored: true, consumed: true }); expect(f.realm.__sqlFilesDirtyExit).toBeUndefined(); expect(f.app.quit).not.toHaveBeenCalled();
-  await vi.runAllTimersAsync(); expect(f.app.quit).toHaveBeenCalledOnce(); expect(main.historyDelete.close).toHaveBeenCalledOnce(); expect(main.store.close).toHaveBeenCalledOnce(); expect(shutdownOrder).toEqual(['history-delete', 'postgres-archive', 'store']); expect(main.shutdownComplete).toBe(true); expect(main.hasPendingEdits).toBe(true); expect(document).toEqual(before); expect(f.original).not.toHaveBeenCalled();
+  await vi.runAllTimersAsync(); expect(f.app.quit).toHaveBeenCalledOnce(); expect(main.historyDelete.close).toHaveBeenCalledOnce(); expect(main.store.close).toHaveBeenCalledOnce(); expect(shutdownOrder).toEqual(['history-delete', 'sqlite-postgres-create', 'postgres-archive', 'store']); expect(main.shutdownComplete).toBe(true); expect(main.hasPendingEdits).toBe(true); expect(document).toEqual(before); expect(f.original).not.toHaveBeenCalled();
+  expect(main.broker.request).toHaveBeenCalledOnce();
+  expect(main.broker.request).toHaveBeenCalledWith('query.cancel', { taskId: '新表任务' });
   expect(closeObjectUris).toHaveBeenCalledOnce(); expect(main.store.close.mock.invocationCallOrder[0]).toBeLessThan(closeObjectUris.mock.invocationCallOrder[0]); expect(closeObjectUris.mock.invocationCallOrder[0]).toBeLessThan(f.app.quit.mock.invocationCallOrder[0]);
 });
 it('两个独立原owner各回答一次，准确选项为退出客户端；同一原应用禁止重装', async () => {

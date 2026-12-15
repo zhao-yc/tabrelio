@@ -117,7 +117,7 @@ function harness() {
     tasks, files, broker, store, window: { webContents, isDestroyed: () => false }, rendererURL: 'RAM:预检', columnsMain,
     applicationMenu: applicationMenuRamPort().menu, shuttingDown: false, shutdownComplete: false, rendererHasSettings: false, hasPendingEdits: false,
     structureTokens: new Map(), sessions: new Map(), preparingTasks: new Map(), completionTasks: new Set(), pendingQueryHistory: new Map(),
-    postgresImportChecks: new Map(), postgresPairOwners: new Map(), sqlFileInspections: new Map(),
+    postgresImportChecks: new Map(), postgresPairOwners: new Map(), sqlFileInspections: new Map(), sqlitePostgresCreating: new Map(),
     postgresImportPreparing: new WeakSet(), postgresImportFiles: new WeakMap(), postgresTableOwners: new WeakMap([[document, {}]]),
     preflightPostgresCopySource: vi.fn(),
     exportProgress: new Map(), structureProgress: new Map(), lastPersist: new Map(), resultInsertProgress: new Map(), filteredUpdateProgress: new Map(), filteredDeleteProgress: new Map(),
@@ -129,7 +129,7 @@ function harness() {
     persistAuxiliary: (action: () => void) => action(), SavedQuerySearchCancelled: class extends Error {},
     externalObjectUris: { close: vi.fn() }, app: { quit: vi.fn() }, dialog: { showMessageBox: vi.fn(async () => ({ response: 1 })), showErrorBox: vi.fn() },
   });
-  const names = ['taskEvent', 'dispatch', 'cancelFileImportPreflights', 'queryFileOperation'];
+  const names = ['taskEvent', 'dispatch', 'cancelFileImportPreflights', 'cancelSqlitePostgresCreates', 'queryFileOperation'];
   const source = extractMainCancellationOwners(mainSource) + names.map(name => extractMainProductionFunction(mainSource, name)).join('\n') + `\nvar request=${wrapper!.getText(tree)};var beforeQuit=${quit!.getText(tree)};`;
   runInContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText, context);
   return { context, broker, store, tasks, files, event, document, request: context.request as (event: unknown, payload: unknown) => Promise<any>, beforeQuit: context.beforeQuit as (event: unknown) => void };

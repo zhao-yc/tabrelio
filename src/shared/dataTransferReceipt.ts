@@ -35,10 +35,10 @@ export const dataTransferReceiptSchema = z.object({
   const mysqlFamily = receipt.kind === 'mysql-family';
   const sqlite = receipt.kind === 'sqlite';
   const postgres = receipt.kind === 'postgresql-single' || receipt.kind === 'postgresql-batch';
-  const sqliteToMysql = receipt.kind === 'cross-engine' && sourceSqlite && receipt.source.database === 'main' && !targetSqlite && !targetPostgres;
+  const sqliteToNetwork = receipt.kind === 'cross-engine' && sourceSqlite && receipt.source.database === 'main' && !targetSqlite;
   const networkToSqlite = receipt.kind === 'cross-engine' && !sourceSqlite && targetSqlite && receipt.target.database === 'main';
   const dialectsMatch = sqlite ? sourceSqlite && targetSqlite && receipt.source.database === 'main' && receipt.target.database === 'main'
-    : sqliteToMysql || networkToSqlite || !sourceSqlite && !targetSqlite && (postgres ? sourcePostgres && targetPostgres : mysqlFamily ? !sourcePostgres && !targetPostgres : sourcePostgres !== targetPostgres);
+    : sqliteToNetwork || networkToSqlite || !sourceSqlite && !targetSqlite && (postgres ? sourcePostgres && targetPostgres : mysqlFamily ? !sourcePostgres && !targetPostgres : sourcePostgres !== targetPostgres);
   return dialectsMatch && (mysqlFamily || !receipt.dataOutcome) && (mysqlFamily || sqlite || !receipt.triggers) &&
     (receipt.outcome !== 'pending' || (mysqlFamily && receipt.dataOutcome !== undefined && receipt.tables.length > 0 ||
       !receipt.tables.length && !receipt.triggers && !receipt.dataOutcome)) &&
@@ -69,9 +69,10 @@ const transferCommands = {
   sqlite: 'sqlite.tableCreate.apply',
 } as const satisfies Record<DataTransferReceipt['kind'], string>;
 const sqliteMysqlApply = 'mysql.dataTransfer.sqliteApply';
-export type DataTransferApplyCommand = typeof transferCommands[keyof typeof transferCommands] | typeof sqliteMysqlApply;
+const sqlitePostgresApply = 'postgres.createTable.sqlite.apply';
+export type DataTransferApplyCommand = typeof transferCommands[keyof typeof transferCommands] | typeof sqliteMysqlApply | typeof sqlitePostgresApply;
 export function isDataTransferApplyCommand(command: string): command is DataTransferApplyCommand {
-  return command === sqliteMysqlApply || Object.values(transferCommands).some(value => value === command);
+  return command === sqliteMysqlApply || command === sqlitePostgresApply || Object.values(transferCommands).some(value => value === command);
 }
 
 export const dataTransferReceiptZh = {
@@ -89,7 +90,9 @@ export const dataTransferReceiptZh = {
 
 export function dataTransferReceiptTaskKind(receipt: DataTransferReceipt): DataTransferApplyCommand {
   if (receipt.kind === 'cross-engine' && receipt.target.dialect === 'sqlite') return transferCommands.sqlite;
-  return receipt.kind === 'cross-engine' && receipt.source.dialect === 'sqlite' ? sqliteMysqlApply : transferCommands[receipt.kind];
+  if (receipt.kind === 'cross-engine' && receipt.source.dialect === 'sqlite')
+    return receipt.target.dialect === 'postgresql' ? sqlitePostgresApply : sqliteMysqlApply;
+  return transferCommands[receipt.kind];
 }
 
 export function dataTransferTaskStatus(receipt: DataTransferReceipt, status: TaskRecord['status']): TaskRecord['status'] {
@@ -141,7 +144,7 @@ export function interruptedDataTransferReceipt(receipt: DataTransferReceipt): Da
   };
 }
 
-/** SQLite 的事务终态取自原生事实。逐表计数无法校验时仍保留真实提交确认。 */
+/** SQLite 传输的事务终态取自目标执行回执。逐表计数无法校验时仍保留真实提交确认。 */
 export function settleSqliteTransferReceipt(receipt: DataTransferReceipt, outcome: 'committed' | 'rolled-back' | 'not-sent' | 'unknown',
   objects?: DataTransferObjects): DataTransferReceipt {
   const terminal = outcome === 'committed' ? 'completed' : outcome;

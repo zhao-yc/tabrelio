@@ -17,7 +17,7 @@ import { dataSyncSqlReviewText } from '../shared/dataSyncSqlReviewText';
 import { createBatchSyncReceipt, createDataSyncReceipt, dataSyncReceiptMessage, dataSyncReceiptStatus, syncReceiptCount,
   type DataSyncReceipt, type DataSyncReceiptOutcome } from '../shared/dataSyncReceipt';
 import { advanceMysqlTransferReceipt, dataTransferReceiptSchema, dataTransferReceiptZh, dataTransferTaskStatus, finishDataTransferReceipt,
-  interruptedDataTransferReceipt, mysqlDataTransferCheckpointSchema,
+  interruptedDataTransferReceipt, mysqlDataTransferCheckpointSchema, settleSqliteTransferReceipt,
   type DataTransferReceipt, type MysqlDataTransferCheckpoint } from '../shared/dataTransferReceipt';
 import { createPostgresStructureReceipt, isPostgresStructureSyncCommand, mergeStructureSyncProgress, settlePostgresStructureReceipt,
   settleStructureSyncReceipt, structureSyncProgressSchema, structureSyncReceiptSchema,
@@ -33,6 +33,9 @@ import { sameConnectionFamily } from '../shared/connectionDialect';
 import { postgresTableExportExtension, type PostgresImportKey, type PostgresSqliteImportPreviewInput, type PostgresTableImportCheckInput, type PostgresTableImportChooseInput } from '../shared/postgresTable';
 import { createSqlitePostgresSpool, type SqlitePostgresPreview } from './sqlitePostgresImport';
 import { sqlitePostgresImportOptions, type PostgresSqliteImportSource } from '../engine/postgres/sqliteImportSnapshot';
+import { sqlitePostgresCreateConfirmation, type SqlitePostgresCreateApply, type SqlitePostgresCreateInput,
+  type SqlitePostgresCreatePreview } from '../shared/sqlitePostgresTableCreate';
+import type { PostgresCreateTableApply, PostgresCreateTableOutcome } from '../shared/postgresCreateTable';
 import type { SqliteMysqlSnapshot } from '../engine/sqliteMysqlTransferRows';
 import type { SqliteMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import { inspectPostgresCopySource, preflightPostgresCopySource } from '../engine/postgres/copyImportFile';
@@ -1285,6 +1288,9 @@ const postgresImportTaskOwners = new Map<string, ColumnsInvocation>();
 const mysqlJoinPreviewOwners = new Map<string, ColumnsInvocation>();
 const sqlFileTaskOwners = new Map<string, ColumnsInvocation>();
 const postgresScopedTaskOwners = new Map<string, MainInvocation>();
+const sqlitePostgresCreates = new WeakMap<object, { token: string; request: SqlitePostgresCreateInput;
+  snapshot: SqlitePostgresPreview; revision: number; expires: number }>();
+const sqlitePostgresCreating = new Map<string, object>();
 const sqliteTransferDependencyOwners = new Map<string, MainInvocation>();
 const mysqlStagedTaskOwners = new Map<string, MainInvocation>();
 const postgresStructureScripts = new PostgresStructureScripts();
@@ -1299,6 +1305,117 @@ function networkCompareOwner(owner: MainInvocation): string {
   let id = postgresTableOwners.get(document);
   if (!id) { id = randomUUID(); postgresTableOwners.set(document, id); }
   return id;
+}
+
+/** 将来源指纹与目标预览绑定到原文档，复核结束前不给网络引擎发送任何写入。 */
+async function runSqlitePostgresCreate(input: SqlitePostgresCreateInput | SqlitePostgresCreateApply | PostgresCreateTableApply,
+  invocation: MainInvocation | undefined) {
+  columnsMain.assertCapturedOwner(invocation);
+  const document = invocation!.owner.document, owner = networkCompareOwner(invocation!);
+  const grant = sqlitePostgresCreates.get(document);
+  const revision = store.connectionRevision();
+  const profile = store.resolveConnection(input.connectionId);
+  if (profile.dialect !== 'postgresql') throw Error('目标必须是已保存的 PostgreSQL 连接');
+  const release = (token: string, database: string, connectionRevision: number) =>
+    broker.request('postgres.createTable.sqlite.release', { connectionId: input.connectionId, database, profile, token, owner, connectionRevision });
+  const matches = 'token' in input && grant?.token === input.token && grant.request.connectionId === input.connectionId &&
+    grant.request.database === input.database;
+  if (!('taskId' in input)) {
+    if (matches) { sqlitePostgresCreates.delete(document); await release(grant.token, input.database, grant.revision); }
+    return;
+  }
+  const previewing = 'source' in input;
+  const request = previewing ? input : matches && grant.revision === revision && grant.expires > Date.now() ? grant.request : undefined;
+  if (!request) return { outcome: 'notSent', message: 'SQLite 新表传输的原预览已失效，请重新预览' } satisfies PostgresCreateTableOutcome;
+  const confirmation = sqlitePostgresCreateConfirmation(request.schema, request.name);
+  if (!previewing && input.confirmation !== confirmation) throw Error('请逐字输入预览中的目标表名');
+  const { taskId } = input;
+  if (shuttingDown || [...sqlitePostgresCreating.values()].includes(document) || tasks.has(taskId) || completionTasks.has(taskId) ||
+      preparingTasks.has(taskId) || broker.isSqliteTask(taskId) || mysqlStagedTaskOwners.has(taskId) ||
+      postgresScopedTaskOwners.has(taskId) || postgresScopedTaskOwners.size >= 32)
+    throw Error('SQLite 新表传输任务繁忙或编号重复');
+  const preparing = { cancelled: false, connectionIds: [request.source.connectionId, request.connectionId] };
+  const check = () => {
+    columnsMain.assertCapturedOwner(invocation);
+    if (preparing.cancelled || shuttingDown || store.connectionRevision() !== revision)
+      throw Error('SQLite 来源复核已取消或连接已变化');
+    for (const id of preparing.connectionIds) connectionConfig.assertAvailable(id);
+  };
+  check();
+  const sourceProfile = store.resolveConnection(request.source.connectionId);
+  if (sourceProfile.dialect !== 'sqlite') throw Error('来源必须是已保存的 SQLite 连接');
+  const selection = { mode: request.mode, columns: request.columns.map(field => field.source) };
+  const capture = (write?: import('./sqlitePostgresImport').SqlitePostgresSnapshotWrite): Promise<SqlitePostgresPreview> =>
+    broker.request('sqlite.tableTransfer.postgresSnapshot', { source: request.source, taskId, assertCurrent: check, selection, write });
+  sqlitePostgresCreating.set(taskId, document);
+  postgresScopedTaskOwners.set(taskId, invocation!);
+  preparingTasks.set(taskId, preparing);
+  let spool: Awaited<ReturnType<typeof createSqlitePostgresSpool>> | undefined;
+  let receipt: PostgresCreateTableOutcome | undefined;
+  let transfer: DataTransferReceipt | undefined;
+  let sent = false;
+  sqlitePostgresCreates.delete(document);
+  try {
+    if (previewing) {
+      const snapshot = await capture();
+      check();
+      const result: import('../shared/postgresCreateTable').PostgresCreateTablePreview =
+        await broker.request('postgres.createTable.sqlite.preview', { ...request, profile, owner,
+          connectionRevision: revision, facts: { records: snapshot.records, types: snapshot.types } });
+      try { check(); }
+      catch (reason) { await release(result.token, input.database, revision).catch(() => undefined); throw reason; }
+      sqlitePostgresCreates.set(document, { token: result.token, request, snapshot, revision, expires: Date.now() + 300_000 });
+      const preview: SqlitePostgresCreatePreview = { ...result, records: snapshot.records, confirmation };
+      return preview;
+    }
+    const original = grant!.snapshot;
+    transfer = registerDataTransferReceipt({ id: taskId, kind: 'postgres.createTable.sqlite.apply', status: 'running',
+      progress: 0, startedAt: new Date().toISOString(), message: dataTransferReceiptZh.pending }, 'cross-engine',
+    { connection: sourceProfile.name, database: 'main', dialect: 'sqlite' },
+    { connection: profile.name, database: request.database, dialect: 'postgresql' });
+    if (original.records) spool = await createSqlitePostgresSpool();
+    check();
+    const verified = await capture(spool?.write);
+    check();
+    if (verified.schemaKey !== original.schemaKey || verified.records !== original.records ||
+        verified.bytes !== original.bytes || verified.sha256 !== original.sha256 ||
+        verified.types?.some((type, index) => type !== original.types?.[index]))
+      throw Error('SQLite 来源在预览后已变化，请重新预览');
+    await spool?.close();
+    check();
+    const snapshot: PostgresSqliteImportSource | undefined = spool && { sqliteSnapshot: true, options: sqlitePostgresImportOptions,
+      path: spool.path, header: original.header, bytes: original.bytes, sha256: original.sha256, records: original.records };
+    preparingTasks.delete(taskId);
+    sent = true;
+    receipt = await broker.request('postgres.createTable.sqlite.apply', { ...input, profile, owner, connectionRevision: revision, snapshot });
+  } catch (reason) {
+    if (previewing) throw reason;
+    if (!sent) await release(input.token, input.database, revision).catch(() => undefined);
+    receipt = sent ? { outcome: 'unknown', message: 'PostgreSQL 提交回执丢失，请核对目标表后再操作' }
+      : { outcome: 'notSent', ...(preparing.cancelled ? { cancelled: true as const } : {}),
+        message: reason instanceof Error ? reason.message : String(reason) };
+  } finally {
+    if (spool) {
+      try { await spool.dispose(); }
+      catch { if (receipt) receipt.message += '；本次 SQLite 临时快照清理异常'; }
+    }
+    preparingTasks.delete(taskId);
+    postgresScopedTaskOwners.delete(taskId);
+    sqlitePostgresCreating.delete(taskId);
+  }
+  if (transfer && receipt) {
+    const outcome = receipt.outcome === 'rolledBack' ? 'rolled-back' : receipt.outcome === 'notSent' ? 'not-sent' : receipt.outcome;
+    publishDataTransferReceipt(taskId, settleSqliteTransferReceipt(transfer, outcome, receipt.table ? { tables: [{
+      sourceName: request.source.table, name: receipt.table, structure: 'created',
+      rows: receipt.copiedRows === undefined ? null : Number(receipt.copiedRows),
+    }] } : undefined), receipt.cancelled);
+  }
+  return receipt;
+}
+
+/** 退出时先取消还在读取或写入的任务，再等待临时快照收尾。已发出的 COMMIT 仍等待原回执。 */
+async function cancelSqlitePostgresCreates() {
+  await Promise.allSettled([...sqlitePostgresCreating.keys()].map(taskId => broker.request('query.cancel', { taskId })));
 }
 
 /** 预览和执行只接收已保存的两端连接。取消绑定原文档和当前任务。 */
@@ -1457,6 +1574,8 @@ async function cancelPostgresScopedTask(taskId: string, owner: MainInvocation | 
   if (!original) return;
   columnsMain.assertCapturedOwner(owner);
   if (!columnsMain.sharesDocumentOwner(original, owner!)) throw Error('取消请求与原 PostgreSQL 任务窗口不符');
+  const preparing = preparingTasks.get(taskId);
+  if (preparing) preparing.cancelled = true;
   await broker.request('query.cancel', { taskId });
 }
 
@@ -1883,6 +2002,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         !columnsMain.sharesDocumentOwner(session.postgres.owner, columns))
       throw Error('PostgreSQL原窗口或查询会话已变化');
   }
+  if (command.startsWith('postgres.createTable.sqlite.'))
+    return queryFileOperation(() => runSqlitePostgresCreate(input, columns));
   if (command.startsWith('postgres.roles.create.') || command.startsWith('postgres.roles.password.') || command.startsWith('postgres.roles.passwordReset.') || command.startsWith('postgres.roles.attributes.') || command.startsWith('postgres.roles.rename.') || command.startsWith('postgres.roles.tablePrivileges.') || command.startsWith('postgres.roles.columnPrivileges.') || command.startsWith('postgres.roles.scopedPrivileges.') || command.startsWith('postgres.roles.membership.') || command.startsWith('postgres.routine.create.') || command.startsWith('postgres.routine.manage.') || command === 'postgres.sequence.preview' || command === 'postgres.sequence.apply' || command.startsWith('postgres.sequence.manage.') || command.startsWith('postgres.createTable.') || command.startsWith('postgres.schemaManage.') || command.startsWith('postgres.databaseManage.') || command.startsWith('postgres.extensionManage.') || command.startsWith('postgres.partitionManage.') || command.startsWith('postgres.relationMaintenance.') || command.startsWith('postgres.createView.') || command.startsWith('postgres.editView.') || command.startsWith('postgres.viewManage.') || command.startsWith('postgres.tableManage.') || command.startsWith('postgres.materializedRefresh.') || command.startsWith('postgres.columnEdit.') || command.startsWith('postgres.indexEdit.') || command.startsWith('postgres.keyEdit.') || command.startsWith('postgres.foreignEdit.') || command.startsWith('postgres.checkEdit.')) {
     columnsMain.assertCapturedOwner(columns);
     const document = columns!.owner.document, connectionRevision = store.connectionRevision();
@@ -4560,6 +4681,7 @@ app.on('before-quit', event => {
     }
     await savedQuerySearches?.close();await savedQueryPages?.close();await historyPages?.close();await historyDelete?.close();await Promise.allSettled([...localSearchOperations]);
     await cancelFileImportPreflights();
+    await cancelSqlitePostgresCreates();
     sqliteCopyTask?.abort.abort();
     postgresArchiveFiles.cancelAll();
     for (const job of sqlFileInspections.values()) job.controller.abort();
@@ -4590,6 +4712,7 @@ app.on('before-quit', event => {
     if (answer.response === 1) {
       await savedQuerySearches?.close();await savedQueryPages?.close();await historyPages?.close();await historyDelete?.close();await Promise.allSettled([...localSearchOperations]);
       await cancelFileImportPreflights();
+      await cancelSqlitePostgresCreates();
       sqliteCopyTask?.abort.abort();
       postgresArchiveFiles.cancelAll();
       for (const job of sqlFileInspections.values()) job.controller.abort();

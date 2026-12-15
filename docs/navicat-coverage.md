@@ -132,6 +132,8 @@ PostgreSQL 普通表和本地分区表可与 MySQL 或 MariaDB 已有 InnoDB 表
 
 SQLite 普通表可按整表或筛选范围向已有 PostgreSQL 表直接传输，支持字段映射、追加和按可用匹配键补入、更新或合并。确认后重新核对原生存储值和来源摘要，目标事务回读实际写入值。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/sqlite-postgres-table-import-native.spec.ts)
 
+PostgreSQL 新建表可直接选择 SQLite 普通表，按所选字段及主键建表，并可复制整表或筛选数据。混合存储保留类型标记和精确值。确认时复核来源，目标同一事务检查结构、主键和全部复制行。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/sqlite-postgres-create-native.spec.ts)
+
 SQLite 普通表也可按整表或筛选范围直传已有 MySQL／MariaDB InnoDB 表。支持字段映射、追加、合并、仅更新和仅补入。执行时复核来源指纹，在同一目标事务内写入并回读。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/sqlite-mysql-transfer-native.spec.ts)
 
 已有 SQLite 普通表也可直接接收 PostgreSQL 整表或筛选数据，保留大整数、定点数原文与字节数组。预检和提交复核 PostgreSQL 快照，SQLite 在同一事务内核对实际存储值。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/postgres-sqlite-table-transfer-native.spec.ts)

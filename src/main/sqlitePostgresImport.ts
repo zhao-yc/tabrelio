@@ -6,18 +6,32 @@ import { join } from 'node:path';
 import { sqlitePostgresCell, sqlitePostgresSnapshotColumn } from '../engine/postgres/sqliteImportSnapshot';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
 import type { SqlitePostgresSource } from '../shared/postgresTable';
+import type { SqlitePostgresCreateType } from '../shared/sqlitePostgresTableCreate';
+import { sqliteTableImportAffinity } from '../shared/sqliteTableImport';
 import { buildSqliteTableSelect, readSqliteTableCatalogue, sqliteExactTextProjection, withSqliteReadSnapshot,
   type SqliteTableBrowseControl } from './sqliteTableBrowse';
 
 export interface SqlitePostgresPreview {
   schemaKey: string; header: string[]; records: number; bytes: number; sha256: string; sample: (string | null)[][];
+  types?: SqlitePostgresCreateType[];
 }
+export interface SqlitePostgresSnapshotSelection { mode: 'structure' | 'data'; columns: readonly string[] }
 export type SqlitePostgresSnapshotWrite = (chunk: Buffer) => Promise<void>;
 const limits = { bytes: 256 * 1024 * 1024, rowBytes: 4 * 1024 * 1024, rows: 100_000 };
+const storageTypes = { i: 'bigint', r: 'double precision', t: 'text', b: 'bytea' } as const;
+
+/** 无非空记录时使用声明亲和性。动态列和混合存储保留带类型标记的 JSON。 */
+function postgresType(declaredType: string, types: Set<SqlitePostgresCreateType>): SqlitePostgresCreateType {
+  if (types.size > 1) return 'json';
+  for (const type of types) return type;
+  if (!declaredType || declaredType.toUpperCase() === 'ANY') return 'json';
+  return { integer: 'bigint', real: 'double precision', text: 'text', blob: 'bytea', numeric: 'json' }[
+    sqliteTableImportAffinity(declaredType)] as SqlitePostgresCreateType;
+}
 
 /** 预览只留摘要。提交时在另一次只读快照中重建相同字节，变动的表或行不能沿用原确认。 */
 export function readSqlitePostgresSource(driver: SqliteDriverSession, source: SqlitePostgresSource, taskId: string,
-  control: SqliteTableBrowseControl, write?: SqlitePostgresSnapshotWrite): Promise<SqlitePostgresPreview> {
+  control: SqliteTableBrowseControl, write?: SqlitePostgresSnapshotWrite, selection?: SqlitePostgresSnapshotSelection): Promise<SqlitePostgresPreview> {
   return withSqliteReadSnapshot(driver, control, async () => {
     const { check } = control;
     const kinds: unknown[] = [];
@@ -27,7 +41,13 @@ export function readSqlitePostgresSource(driver: SqliteDriverSession, source: Sq
     if (kindResult.statements[0]?.truncated || kinds.length !== 1 || kinds[0] !== 'table' || /^sqlite_/i.test(source.table))
       throw Error('只有 SQLite 普通用户表可跨引擎传输');
     const catalogue = await readSqliteTableCatalogue(driver, source.table, control);
-    const header = catalogue.columns.map(column => column.name);
+    const header = selection ? [...selection.columns] : catalogue.columns.map(column => column.name);
+    const declarations = new Map(catalogue.columns.map(column => [column.name, column.declaredType]));
+    if (!header.length || header.some(name => !declarations.has(name))) throw Error('SQLite 来源字段已变化，请重新读取字段');
+    const storage = selection && header.map(() => new Set<SqlitePostgresCreateType>());
+    const readTypes = () => storage?.map((types, index) => postgresType(declarations.get(header[index])!, types));
+    if (selection?.mode === 'structure')
+      return { schemaKey: catalogue.schemaKey, header, records: 0, bytes: 0, sha256: '', sample: [], types: readTypes() };
     const plan = buildSqliteTableSelect({ ...source, database: 'main', taskId, offset: 0, limit: 1, sort: [] },
       catalogue.columns, header, true, sqliteExactTextProjection);
     const hash = createHash('sha256'), sample: (string | null)[][] = [];
@@ -58,6 +78,10 @@ export function readSqlitePostgresSource(driver: SqliteDriverSession, source: Sq
           if (row.length !== header.length || records >= limits.rows)
             throw Error('SQLite 来源行宽不一致或超过 100,000 行，请筛选后分批传输');
           const cells = row.map(sqlitePostgresCell);
+          storage?.forEach((types, index) => {
+            const cell = cells[index];
+            if (cell !== null) types.add(cell[0] === 't' && cell.includes('\0') ? 'json' : storageTypes[cell[0] as keyof typeof storageTypes]);
+          });
           const encoded = Object.fromEntries(cells.map((value, index) => [sqlitePostgresSnapshotColumn(index), value]));
           const chunk = Buffer.from((records ? ',' : '') + JSON.stringify(encoded));
           if (chunk.length > limits.rowBytes) throw Error('SQLite 来源有单行超过 4 MiB');
@@ -68,7 +92,7 @@ export function readSqlitePostgresSource(driver: SqliteDriverSession, source: Sq
             chunks.length = 0;
             batchBytes = 0;
           }
-          if (records < 5) sample.push(cells.slice(0, 12).map(value => value === null ? null :
+          if (!selection && records < 5) sample.push(cells.slice(0, 12).map(value => value === null ? null :
             (value[0] === 'b' ? 'BLOB ' : '') + value.slice(1, 121).replace(/[\uD800-\uDBFF]$/, '') + (value.length > 121 ? '…' : '')));
           records++;
         }
@@ -78,8 +102,8 @@ export function readSqlitePostgresSource(driver: SqliteDriverSession, source: Sq
     if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== records)
       throw Error('SQLite 来源未取得完整读取回执');
     await push(Buffer.from(']'));
-    if (!records) throw Error('SQLite 来源没有命中记录');
-    return { schemaKey: catalogue.schemaKey, header, records, bytes, sha256: hash.digest('hex'), sample };
+    if (!records && !selection) throw Error('SQLite 来源没有命中记录');
+    return { schemaKey: catalogue.schemaKey, header, records, bytes, sha256: hash.digest('hex'), sample, ...(selection ? { types: readTypes() } : {}) };
   });
 }
 

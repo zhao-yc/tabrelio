@@ -57,6 +57,7 @@ export const publicCommands: Record<Command, true> = {
   'postgres.createTable.schemas': true, 'postgres.createTable.preview': true, 'postgres.createTable.apply': true,
   'postgres.createTable.copy.preview': true, 'postgres.createTable.copy.apply': true,
   'postgres.createTable.staged.preview': true, 'postgres.createTable.staged.apply': true, 'postgres.createTable.staged.release': true,
+  'postgres.createTable.sqlite.preview': true, 'postgres.createTable.sqlite.apply': true, 'postgres.createTable.sqlite.release': true,
   'postgres.createView.preview': true, 'postgres.createView.apply': true,
   'postgres.createView.inspectQuery': true,
   'postgres.queryBuilder.catalogue': true, 'postgres.queryBuilder.describe': true, 'postgres.queryBuilder.inspect': true,

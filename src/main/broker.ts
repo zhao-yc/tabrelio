@@ -156,7 +156,8 @@ export class EngineBroker {
     if (command === 'sqlite.compareData' || command === 'sqlite.compareSync.batchPreview' || command === 'sqlite.compareSync.apply' ||
         command === 'sqlite.tableTransfer.postgresSnapshot') return this.sqlite.request(command, input);
     // 本地源快照由 Main 建立，数据写入只能走网络目标。
-    if (command === 'mysql.dataTransfer.sqlitePreview' || command === 'mysql.dataTransfer.sqliteApply') return this.networkRequest(command, input);
+    if (command === 'mysql.dataTransfer.sqlitePreview' || command === 'mysql.dataTransfer.sqliteApply' ||
+        command.startsWith('postgres.createTable.sqlite.')) return this.networkRequest(command, input);
     const value = input as { id?: string; connectionId?: string; sessionId?: string; taskId?: string; dialect?: string; profile?: ConnectionProfile; sourceProfile?: ConnectionProfile; targetProfile?: ConnectionProfile; source?: { connectionId?: string }; target?: { connectionId?: string } } | null;
     const sqlite = value && (value.dialect === 'sqlite' || [value.profile, value.sourceProfile, value.targetProfile].some(profile => profile?.dialect === 'sqlite')
       || value.sessionId && this.isSqliteSession(value.sessionId) || value.taskId && this.isSqliteTask(value.taskId)

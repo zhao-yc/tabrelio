@@ -1,5 +1,5 @@
 import { readSqliteViewDependencies } from './sqliteViewDependencies';
-import { readSqlitePostgresSource, type SqlitePostgresSnapshotWrite } from './sqlitePostgresImport';
+import { readSqlitePostgresSource, type SqlitePostgresSnapshotWrite, type SqlitePostgresSnapshotSelection } from './sqlitePostgresImport';
 import type { SqlitePostgresSource } from '../shared/postgresTable';
 import { sqliteImportDatabaseTargetSchema } from '../shared/postgresSqliteTransfer';
 import type { SqliteTransferSnapshot } from '../engine/sqliteTransferSnapshot';
@@ -1653,7 +1653,8 @@ export class SqliteRuntime {
       }
       case 'sqlite.tableTransfer.postgresSnapshot': {
         // 此命令仅供 Main 调用；文件写端和窗口边界检查不会通过 renderer IPC。
-        const request: { source: SqlitePostgresSource; taskId: string; assertCurrent(): void; write?: SqlitePostgresSnapshotWrite } = input;
+        const request: { source: SqlitePostgresSource; taskId: string; assertCurrent(): void; write?: SqlitePostgresSnapshotWrite;
+          selection?: SqlitePostgresSnapshotSelection } = input;
         if (this.ownsTask(request.taskId) || this.completionReads.has(request.taskId) || this.definitionReads.size >= objectDefinitionLimits.active)
           throw Error('SQLite 来源快照繁忙或任务编号已使用');
         const profile = this.profile(this.options.resolveProfile(request.source.connectionId), request.source.connectionId);
@@ -1667,7 +1668,7 @@ export class SqliteRuntime {
         };
         const control = { check, beginCleanup: () => { task.cleaning = true; }, cleanupFailed: (reason: unknown) => { task.cleanupFailure = reason; } };
         return this.trackDefinitionRead(request.taskId, task, () => this.ownedDefinitionRead(task, profile, check,
-          driver => readSqlitePostgresSource(driver, request.source, request.taskId, control, request.write)));
+          driver => readSqlitePostgresSource(driver, request.source, request.taskId, control, request.write, request.selection)));
       }
       case 'sqlite.view.inspectQuery': {
         const source = sqliteViewQueryInspectSchema.parse(input);

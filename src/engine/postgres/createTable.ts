@@ -44,6 +44,9 @@ import { postgresExtensionPlan } from './extensionManage';
 import { postgresExtensionPreviewSchema, type PostgresExtensionPreviewInput } from '../../shared/postgresExtensionManage';
 import { postgresDatabasePlan } from './databaseManage';
 import { postgresDatabaseManagePreviewSchema, type PostgresDatabaseManageInput } from '../../shared/postgresDatabaseManage';
+import { sqlitePostgresTablePlan } from './sqliteCreateTable';
+import type { PostgresSqliteImportSource } from './sqliteImportSnapshot';
+import type { SqlitePostgresCreateInput } from '../../shared/sqlitePostgresTableCreate';
 
 type Scoped<T> = T & { owner: string; connectionRevision: number };
 type Connect = <T>(action: (connection: PostgresConnection) => Promise<T>, writing?: boolean) => Promise<T>;
@@ -53,7 +56,7 @@ export interface PostgresTableCopyControl {
   beginCommit(): void;
   beforeRollback(): Promise<boolean>;
 }
-type RelationKind = 'relationMaintenance' | 'partitionManage' | 'extensionManage' | 'databaseManage' | 'schemaManage' | 'table' | 'tableCopy' | 'stagedTable' | 'tableManage' | 'view' | 'viewEdit' | 'viewManage' | 'materializedRefresh' | 'sequence' | 'sequenceManage' | 'routineCreate' | 'routineManage';
+type RelationKind = 'relationMaintenance' | 'partitionManage' | 'extensionManage' | 'databaseManage' | 'schemaManage' | 'table' | 'tableCopy' | 'stagedTable' | 'sqliteTable' | 'tableManage' | 'view' | 'viewEdit' | 'viewManage' | 'materializedRefresh' | 'sequence' | 'sequenceManage' | 'routineCreate' | 'routineManage';
 interface Plan {
   table: string;
   statements: string[];
@@ -66,6 +69,7 @@ interface Plan {
   preflight(connection: PostgresConnection): Promise<string>;
   validate?(connection: PostgresConnection): Promise<void>;
   verify(connection: PostgresConnection, schemaOid: string, insertedRows?: number): Promise<void>;
+  loadRows?(connection: PostgresConnection, source: PostgresSqliteImportSource | undefined, check: () => void): Promise<number | undefined>;
   protocol?: 'extended';
   success: string;
   guard?: { sql: string; stamp: string; parseOnly?: true; changed?: string };
@@ -378,9 +382,15 @@ export class PostgresCreateTableWorkspace {
     }));
   }
 
+  /** 暂存 SQLite 字段定义与行数，原数据在确认后才进入事务。 */
+  prepareSqliteTable(input: Scoped<SqlitePostgresCreateInput> & { facts: { types: unknown; records: unknown } }, connect: Connect) {
+    const { owner: _owner, connectionRevision: _revision, facts, ...draft } = input;
+    return this.prepareRelation(input, 'sqliteTable', connect, () => sqlitePostgresTablePlan(draft, facts));
+  }
+
   /** 只释放原文档的对应预览，迟到的释放不能撤销新批次。 */
-  releaseStagedTable(input: Scoped<PostgresCreateTableApply>) {
-    const key = this.key(input, 'stagedTable'), plan = this.plans.get(key);
+  releaseStagedTable(input: Scoped<PostgresCreateTableApply>, kind: 'stagedTable' | 'sqliteTable' = 'stagedTable') {
+    const key = this.key(input, kind), plan = this.plans.get(key);
     if (plan?.token === input.token && plan.input.connectionRevision === input.connectionRevision) this.plans.delete(key);
   }
 
@@ -780,7 +790,7 @@ export class PostgresCreateTableWorkspace {
 
   /** 只消费一次原预览，真实提交结果优先于后续连接关闭。 */
   async apply(input: Scoped<PostgresCreateTableApply> & { dropName?: string }, connect: Connect,
-    kind: RelationKind = 'table', copy?: PostgresTableCopyControl): Promise<PostgresCreateTableOutcome> {
+    kind: RelationKind = 'table', copy?: PostgresTableCopyControl, source?: PostgresSqliteImportSource): Promise<PostgresCreateTableOutcome> {
     const key = this.key(input, kind), prepared = this.plans.get(key);
     if (this.pending.has(key)) throw Error('目标已有关系创建操作');
     if (!prepared || prepared.token !== input.token || prepared.expires <= Date.now() ||
@@ -812,7 +822,7 @@ export class PostgresCreateTableWorkspace {
             else throw reason;
           }
         }, true);
-      } else await connect(async connection => { receipt = await this.execute(connection, prepared, copy); }, true);
+      } else await connect(async connection => { receipt = await this.execute(connection, prepared, copy, source); }, true);
       return receipt!;
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason);
@@ -821,7 +831,8 @@ export class PostgresCreateTableWorkspace {
   }
 
   /** 创建、注释和核对属于同一事务，断线且终态无法确认时保留未知。 */
-  private async execute(connection: PostgresConnection, prepared: Prepared, copy?: PostgresTableCopyControl): Promise<PostgresCreateTableOutcome> {
+  private async execute(connection: PostgresConnection, prepared: Prepared, copy?: PostgresTableCopyControl,
+    source?: PostgresSqliteImportSource): Promise<PostgresCreateTableOutcome> {
     if (prepared.plan.autocommit) return this.executeAutocommit(connection, prepared, prepared.plan.autocommit);
     let sent = false, committing = false;
     try {
@@ -865,6 +876,11 @@ export class PostgresCreateTableWorkspace {
         if (command === 'INSERT') insertedRows = result.affectedRows;
       }
       copy?.check();
+      if (plan.loadRows) {
+        if (!copy) throw Error('新表传输需要独占执行任务');
+        insertedRows = await plan.loadRows(connection, source, copy.check);
+        copy.check();
+      }
       await prepared.plan.verify(connection, prepared.targetStamp, insertedRows);
       copy?.beginCommit();
       committing = true;

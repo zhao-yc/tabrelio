@@ -431,9 +431,10 @@ export class PostgresEngine {
 
   /** 复制在独占连接上执行。请求取消后先等信号投递收尾，再向原连接发送回滚。 */
   private async applyTrackedTableCreate(input: PostgresTableCopyApplyInput & { owner: string; connectionRevision: number },
-    profile: PostgresConnectionProfile, kind: 'tableCopy' | 'stagedTable') {
+    profile: PostgresConnectionProfile, kind: 'tableCopy' | 'stagedTable' | 'sqliteTable',
+    source?: import('./sqliteImportSnapshot').PostgresSqliteImportSource) {
     const { taskId, database } = input;
-    const label = kind === 'tableCopy' ? '表复制' : '暂存建表';
+    const label = kind === 'tableCopy' ? '表复制' : kind === 'sqliteTable' ? 'SQLite 新表传输' : '暂存建表';
     const cancelledMessage = '已取消 PostgreSQL ' + label;
     if (!taskId) return this.creations.apply(input, (action, writing) => this.use(profile, database, action, false, false, writing), kind);
     if (this.stopping || this.closing.has(profile.id) || this.ownsTask(taskId) || this.transfers.size >= 32)
@@ -465,7 +466,7 @@ export class PostgresEngine {
       task.connection = managed;
       task.commandActive = true;
       return action(managed);
-    }, false, false, writing, managed => { opening = managed; }), kind, control);
+    }, false, false, writing, managed => { opening = managed; }), kind, control, source);
     task.done = done;
     try {
       const result = await done;
@@ -1824,6 +1825,9 @@ export class PostgresEngine {
       case 'postgres.createTable.staged.preview':
       case 'postgres.createTable.staged.apply':
       case 'postgres.createTable.staged.release':
+      case 'postgres.createTable.sqlite.preview':
+      case 'postgres.createTable.sqlite.apply':
+      case 'postgres.createTable.sqlite.release':
       case 'postgres.createView.preview':
       case 'postgres.createView.apply':
       case 'postgres.createView.inspectQuery':
@@ -1919,6 +1923,17 @@ export class PostgresEngine {
         if (command === 'postgres.createTable.staged.apply') {
           if (input.confirmed !== true || typeof input.taskId !== 'string') throw Error('请明确确认 PostgreSQL 暂存建表');
           return this.applyTrackedTableCreate(input as Parameters<PostgresEngine['applyTrackedTableCreate']>[0], profile, 'stagedTable');
+        }
+        if (command === 'postgres.createTable.sqlite.preview') {
+          const { profile: _profile, ...draft } = input;
+          return this.creations.prepareSqliteTable(draft as Parameters<PostgresCreateTableWorkspace['prepareSqliteTable']>[0], connect);
+        }
+        if (command === 'postgres.createTable.sqlite.release')
+          return this.creations.releaseStagedTable(input as Parameters<PostgresCreateTableWorkspace['releaseStagedTable']>[0], 'sqliteTable');
+        if (command === 'postgres.createTable.sqlite.apply') {
+          if (input.confirmed !== true || typeof input.taskId !== 'string') throw Error('请明确确认 SQLite 新表传输');
+          return this.applyTrackedTableCreate(input as Parameters<PostgresEngine['applyTrackedTableCreate']>[0], profile, 'sqliteTable',
+            input.snapshot as import('./sqliteImportSnapshot').PostgresSqliteImportSource | undefined);
         }
         if (command === 'postgres.createView.preview') return this.creations.prepareView(input as Parameters<PostgresCreateTableWorkspace['prepareView']>[0], connect);
         if (command === 'postgres.createView.inspectQuery') {
