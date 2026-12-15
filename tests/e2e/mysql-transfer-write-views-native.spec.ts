@@ -103,7 +103,21 @@ test('写入已有 InnoDB 表时同批迁移依赖视图，并在记录冲突时
     expect(childView).toContain(`\`${targetDb}\`.\`view_archive_rollup\``);
     expect(writeParent).toContain(`insert into \`${targetDb}\`.\`view_write_archive\``);
     expect(writeChild).toContain(`insert into \`${targetDb}\`.\`view_write_child_archive\``);
-    await confirmPlan();
+    // 保持冲突行的写锁，独立观察已生效的两个视图及仍在运行的任务回执。
+    await observer.beginTransaction();
+    try {
+      await observer.query('SELECT id FROM view_write_child_archive WHERE id=9 FOR UPDATE');
+      await confirmPlan();
+      await expect.poll(async () => (await page.evaluate(() => window.dbark.invoke('tasks.list', {})))
+        .find(task => task.kind === 'mysql.dataTransfer.apply'), { timeout: 10000 }).toMatchObject({
+        status: 'running', dataTransferReceipt: {
+          outcome: 'pending', tables: expect.arrayContaining([
+            expect.objectContaining({ name: 'view_archive_rollup', kind: 'view', structure: 'created', rows: null }),
+            expect.objectContaining({ name: 'view_archive_summary', kind: 'view', structure: 'created', rows: null }),
+          ]),
+        },
+      });
+    } finally { await observer.rollback(); }
     const receipt = dialog.getByRole('status');
     await expect(receipt.filter({ hasText: transfer.incomplete })).toContainText('整批追加已回滚。已核对创建的视图保留。');
     const rolledBack = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>

@@ -306,6 +306,9 @@ export class Engine {
         finally { signal?.removeEventListener('abort', cancel); await cancellation; }
       },
       target: transferTarget,
+      checkpoint: (taskId, mysqlDataTransferCheckpoint) => this.emit({
+        taskId, status: 'running', progress: 0, message: '', mysqlDataTransferCheckpoint,
+      }),
     });
     this.postgresMysqlTransfers = new PostgresMysqlTransferTasks({ target: transferTarget });
     this.mysqlPostgresTransfers = new MysqlPostgresTransferTasks({

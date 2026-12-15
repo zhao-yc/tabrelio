@@ -14,8 +14,9 @@ import type { MysqlBatchSyncPreviewInput } from '../shared/mysqlBatchSync';
 import { requireBatchSyncSelection, type BatchSyncApplyInput } from '../shared/dataCompareBatchSync';
 import { createBatchSyncReceipt, createDataSyncReceipt, dataSyncReceiptMessage, dataSyncReceiptStatus, syncReceiptCount,
   type DataSyncReceipt, type DataSyncReceiptOutcome } from '../shared/dataSyncReceipt';
-import { dataTransferReceiptSchema, dataTransferReceiptZh, dataTransferTaskStatus, finishDataTransferReceipt,
-  type DataTransferReceipt } from '../shared/dataTransferReceipt';
+import { advanceMysqlTransferReceipt, dataTransferReceiptSchema, dataTransferReceiptZh, dataTransferTaskStatus, finishDataTransferReceipt,
+  interruptedDataTransferReceipt, mysqlDataTransferCheckpointSchema,
+  type DataTransferReceipt, type MysqlDataTransferCheckpoint } from '../shared/dataTransferReceipt';
 import { createPostgresStructureReceipt, isPostgresStructureSyncCommand, mergeStructureSyncProgress, settlePostgresStructureReceipt,
   settleStructureSyncReceipt, structureSyncProgressSchema, structureSyncReceiptSchema,
   structureSyncReceiptZh, structureSyncTaskStatus, type PostgresStructureApplyInput, type StructureSyncReceipt } from '../shared/structureSyncReceipt';
@@ -647,6 +648,7 @@ function persistAuxiliary(action: () => void): void {
 /** utility事件在进入原记录器前核INSERT owner；原任务概要仍记终态，敏感样例不交给新文档。 */
 const tableWriteTraces = new Map<string, { operationId: string; trace?: import('../shared/tableWriteTrace').TableWriteTrace }>();
 const structureSyncTargets = new Map<string, string>();
+const mysqlTransferScopes = new Map<string, Pick<MysqlDataTransferCheckpoint, 'previewId' | 'source' | 'target'>>();
 function engineTaskEvent(event:TaskEvent):void {
   if (event.tableWriteTrace) {
     const owner = tableWriteTraces.get(event.taskId);
@@ -664,6 +666,22 @@ function engineTaskEvent(event:TaskEvent):void {
     }
     return;
   }
+  if (event.mysqlDataTransferCheckpoint) {
+    const scope = mysqlTransferScopes.get(event.taskId), task = tasks.get(event.taskId);
+    if (scope && task?.kind === 'mysql.dataTransfer.apply' && task.dataTransferReceipt?.outcome === 'pending') {
+      const checkpoint = mysqlDataTransferCheckpointSchema.safeParse(event.mysqlDataTransferCheckpoint);
+      if (checkpoint.success && checkpoint.data.previewId === scope.previewId && (['source', 'target'] as const).every(side =>
+        checkpoint.data[side].connectionId === scope[side].connectionId && checkpoint.data[side].database === scope[side].database)) {
+        const receipt = advanceMysqlTransferReceipt(task.dataTransferReceipt, checkpoint.data.facts);
+        if (receipt) {
+          // 已确认的阶段写入本地历史，避免通用进度节流丢掉中断前最后一项结果。
+          lastPersist.delete(event.taskId);
+          publishDataTransferReceipt(event.taskId, receipt);
+        }
+      }
+    }
+    return;
+  }
   if(event.queryInsert&&!queryInsertExports.has(event.taskId))return;
   taskEvent(event,queryInsertExports.receive(event.taskId,event.queryInsert));
 }
@@ -672,7 +690,8 @@ function engineTaskEvent(event:TaskEvent):void {
 function taskEvent(event: TaskEvent, deliverInsert=true): void {
   // 数据同步与传输回执只从 Main 原写入任务附加，普通进度事件不能声明提交或改写范围。
   const { dataSyncReceipt: _untrustedSyncReceipt, dataTransferReceipt: _untrustedTransferReceipt,
-    structureSyncReceipt: _untrustedStructureSync, structureSyncProgress: _privateStructureSync, ...taskProgress } = event; event = taskProgress;
+    structureSyncReceipt: _untrustedStructureSync, structureSyncProgress: _privateStructureSync,
+    mysqlDataTransferCheckpoint: _privateTransferCheckpoint, ...taskProgress } = event; event = taskProgress;
   if (event.tableFilteredDelete) {
     const next = mergeTableFilteredDeleteProgress(filteredDeleteProgress.get(event.taskId), event.tableFilteredDelete);
     filteredDeleteProgress.set(event.taskId, next); event = { ...event, tableFilteredDelete: next }; filteredDeletes.observe();
@@ -3912,6 +3931,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
           registerDataTransferReceipt(tasks.get(taskId)!, command === 'mysql.dataTransfer.apply' ? 'mysql-family' : 'cross-engine',
             { connection: sourceProfile.name, database: input.source.database, dialect: sourceProfile.dialect },
             { connection: targetProfile.name, database: input.target.database, dialect: targetProfile.dialect });
+          if (command === 'mysql.dataTransfer.apply')
+            mysqlTransferScopes.set(taskId, { previewId: input.previewId, source: input.source, target: input.target });
         }
       }
     }
@@ -4097,7 +4118,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       error instanceof Error ? error.message : '操作失败';
     if (transferApply && taskId) {
       const receipt = tasks.get(taskId)?.dataTransferReceipt;
-      if (receipt) publishDataTransferReceipt(taskId, { ...receipt, outcome: sentToEngine ? 'unknown' : 'not-sent' }, preparing.cancelled);
+      if (receipt) publishDataTransferReceipt(taskId, sentToEngine ? interruptedDataTransferReceipt(receipt) : { ...receipt, outcome: 'not-sent' }, preparing.cancelled);
     }
     if (structureSyncApply && taskId) finishStructureSyncTask(taskId, sentToEngine ? 'lost' : 'not-sent', preparing.cancelled);
     if (taskId && tasks.get(taskId)?.status === 'running') taskEvent({ taskId, status: preparing.cancelled || error instanceof SavedQuerySearchCancelled ? 'cancelled' : 'failed', progress: 0, message, ...(structureCommand ? { [structurePurpose === 'tableCreate' ? 'tableCreate' : structurePurpose === 'tableCopyData' ? 'tableCopyData' : structurePurpose === 'tableCopyStructure' ? 'tableCopyStructure' : structurePurpose === 'databaseDrop' ? 'databaseDrop' : structurePurpose === 'databaseDefaultEncoding' ? 'databaseDefaultEncoding' : structurePurpose === 'databaseCreate' ? 'databaseCreate' : structurePurpose === 'tableRename' ? 'tableRename' : structurePurpose === 'tableAutoIncrement' ? 'tableAutoIncrement' : structurePurpose === 'tableDefaultEncoding' ? 'tableDefaultEncoding' : structurePurpose === 'tableDrop' ? 'tableDrop' : structurePurpose === 'tableTruncate' ? 'tableTruncate' : structurePurpose === 'tableChecks' ? 'tableChecks' : structurePurpose === 'tableComment' ? 'tableComment' : structurePurpose === 'indexes' ? 'indexPatch' : structurePurpose === 'foreignKeys' ? 'foreignKeyPatch' : 'columnPatch']: { phase: 'connecting' as const, ddlSubmitted: sentToEngine && command === structurePrefix + 'apply', ddlCompleted: false, definitionVerified: false, outcome: sentToEngine && command === structurePrefix + 'apply' ? 'unknown' as const : 'not-sent' as const, ...structureProgress.get(taskId), ...(structurePurpose === 'tableChecks' ? tableChecksFailureProgress(sentToEngine && command === structurePrefix + 'apply', structureProgress.get(taskId)) : {}) } } : {}), ...(command === 'query.exportStream' ? { queryExport: { phase: 'preparing' as const, statementsCompleted: 0, rowsWritten: 0, bytesWritten: 0, fileCommitted: false, ...exportProgress.get(taskId), sqlMayHaveExecuted: sentToEngine, transactionKnown: false } } : {}) });
@@ -4107,7 +4128,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       return { affectedRows: 0, applyError: message, writeTrace: writeTraceOwner.trace, writeOutcome: tableApplyReceipts.outcome(taskId) };
     }
     throw error;
-  } finally { if (taskId && structureSyncApply) structureSyncTargets.delete(taskId); if (taskId && writeTraceOwner && tableWriteTraces.get(taskId) === writeTraceOwner) tableWriteTraces.delete(taskId); if (sqliteEditLease) await sqliteEditLease.release(); if (sqliteClaim && !sentToEngine) await broker.request('sqlite.tableEdit.release', { previewId: input.previewId }).catch(() => {}); if (filteredExportLease) await filteredExportLease.release(); if (command === 'table.apply' && taskId) tableApplyReceipts.finish(taskId); if (command === structurePrefix + 'apply') structureTokens.delete(input.previewToken); if (taskId) { pendingQueryHistory.delete(taskId); preparingTasks.delete(taskId); exportProgress.delete(taskId); structureProgress.delete(taskId); if (command === 'postgres.table.import') postgresImportTaskOwners.delete(taskId); if ((command === 'postgres.sqlFile.execute' || command === 'postgres.backup.database' || command === 'mysql.sqlFile.execute' || command === 'mysql.backup.database') || command === 'postgres.table.export' && input.format === 'sql-backup-set') sqlFileTaskOwners.delete(taskId); } if(command==='query.exportStream'&&input.format==='sql')queryInsertExports.finish(input.taskId); if (sqliteDestinationRecovery) void sqliteDestinationRecovery.then(() => releaseTarget?.(), () => { /* 恢复失败不释放原路径占用，等待客户端退出后人工核对。 */ }); else releaseTarget?.(); }
+  } finally { if (taskId && transferApply) mysqlTransferScopes.delete(taskId); if (taskId && structureSyncApply) structureSyncTargets.delete(taskId); if (taskId && writeTraceOwner && tableWriteTraces.get(taskId) === writeTraceOwner) tableWriteTraces.delete(taskId); if (sqliteEditLease) await sqliteEditLease.release(); if (sqliteClaim && !sentToEngine) await broker.request('sqlite.tableEdit.release', { previewId: input.previewId }).catch(() => {}); if (filteredExportLease) await filteredExportLease.release(); if (command === 'table.apply' && taskId) tableApplyReceipts.finish(taskId); if (command === structurePrefix + 'apply') structureTokens.delete(input.previewToken); if (taskId) { pendingQueryHistory.delete(taskId); preparingTasks.delete(taskId); exportProgress.delete(taskId); structureProgress.delete(taskId); if (command === 'postgres.table.import') postgresImportTaskOwners.delete(taskId); if ((command === 'postgres.sqlFile.execute' || command === 'postgres.backup.database' || command === 'mysql.sqlFile.execute' || command === 'mysql.backup.database') || command === 'postgres.table.export' && input.format === 'sql-backup-set') sqlFileTaskOwners.delete(taskId); } if(command==='query.exportStream'&&input.format==='sql')queryInsertExports.finish(input.taskId); if (sqliteDestinationRecovery) void sqliteDestinationRecovery.then(() => releaseTarget?.(), () => { /* 恢复失败不释放原路径占用，等待客户端退出后人工核对。 */ }); else releaseTarget?.(); }
 }
 
 /** 菜单模板只接纳固定命令，执行资格由当前文档的准确修订决定。 */

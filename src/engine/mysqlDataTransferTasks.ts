@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
+import type { MysqlDataTransferCheckpoint, MysqlTransferDataOutcome } from '../shared/dataTransferReceipt';
 import { createsMysqlDataTransferTable, isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, isMysqlDataTransferReplacement,
   mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableContents, mysqlDataTransferTargetNames,
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
@@ -44,6 +45,7 @@ export interface MysqlTransferTargetPort {
 }
 interface Ports extends MysqlTransferTargetPort {
   source<T>(endpoint: MysqlDataTransferEndpoint, signal: AbortSignal | undefined, action: (context: TransferContext) => Promise<T>): Promise<T>;
+  checkpoint?(taskId: string, snapshot: MysqlDataTransferCheckpoint): void;
 }
 const endpointMatches = (left: MysqlDataTransferEndpoint, right: MysqlDataTransferEndpoint) =>
   left.connectionId === right.connectionId && left.database === right.database;
@@ -400,12 +402,25 @@ export class MysqlDataTransferTasks {
     const staging = [...contents.values()].some(mode => mode !== 'schema') ? new MysqlDataTransferStaging(sourceSnapshot?.key) : undefined;
     this.previews.delete(checked.previewId);
     this.running = true;
-    const result: MysqlDataTransferResult = { ...status(plan), dataOutcome: staging ? 'not-sent' : 'not-requested' };
+    const result = { ...status(plan), dataOutcome: (staging ? 'not-sent' : 'not-requested') as MysqlTransferDataOutcome };
+    const checkpoint = () => {
+      // 只发送已批准的对象名、结构状态及事务计数。通知故障不影响原事务。
+      const { tables, triggers, dataOutcome } = result;
+      try { this.ports.checkpoint?.(checked.taskId, { previewId: checked.previewId, source: checked.source, target: checked.target,
+        facts: structuredClone({ tables, triggers, dataOutcome }) }); }
+      catch { /* 原执行继续提供完整终态。 */ }
+    };
+    const recordDataOutcome = (outcome: MysqlTransferDataOutcome) => {
+      if (result.dataOutcome === outcome) return;
+      result.dataOutcome = outcome;
+      checkpoint();
+    };
     const hasStructureProgress = () => result.tables.some(table => table.structure !== 'pending' && table.structure !== 'existing');
     let failure: unknown;
     let committing = false, protectedCommand = false, existingWritesStarted = false, stage = '重新核对源和目标';
     // 数据事实只随实际写入和事务回包推进，建表与触发器仍各自保留原确认状态。
-    const writeExisting = () => { existingWritesStarted = true; result.dataOutcome = 'unknown'; };
+    const writeExisting = () => { existingWritesStarted = true; recordDataOutcome('unknown'); };
+    checkpoint();
     try {
       return await this.ports.target(checked.target, checked.taskId, async context => {
         const request = plan.request, { target } = request;
@@ -467,10 +482,11 @@ export class MysqlDataTransferTasks {
           const receipt = receipts.get(table.name)!;
           const deferred = plan.deferred.get(table.name);
           const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferCreateSql(target, table, deferred), () => {
-            receipt.structure = 'submitted'; protectedCommand = true;
+            receipt.structure = 'submitted'; protectedCommand = true; checkpoint();
           });
           protectedCommand = false;
           receipt.structure = 'created';
+          checkpoint();
           if (rows.warningStatus !== 0) {
             // MySQL 对原有精度/小数位、UNSIGNED 和 ZEROFILL 报 1681。先确认终包和完整诊断，再原样回读定义。
             const count = rows.warningStatus;
@@ -501,7 +517,7 @@ export class MysqlDataTransferTasks {
           }
           const receipt = receipts.get(table.name)!;
           const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferAddForeignKeysSql(target, table, deferred), () => {
-            receipt.foreignKeys = 'submitted'; protectedCommand = true;
+            receipt.foreignKeys = 'submitted'; protectedCommand = true; checkpoint();
           });
           protectedCommand = false;
           const actual = await readTransferTable(context, target, table.name, { preserveTableOptions: true });
@@ -510,6 +526,7 @@ export class MysqlDataTransferTasks {
           // 在开启外键检查时，服务端可能重建当前表，后续步骤使用本条 ALTER 核验后的编号。
           cycleTables.set(table.name, { table, id: await readTransferTableId(context, target, table.name) });
           receipt.foreignKeys = 'verified';
+          checkpoint();
         }
         const recheckParents = async () => {
           if (creationParents.length) {
@@ -528,9 +545,10 @@ export class MysqlDataTransferTasks {
           stage = (viewSync ? '同步和核对目标视图 ' : '创建和核对目标视图 ') + view.name;
           const receipt = receipts.get(view.name)!;
           await writeTransferView(context, target, view, viewDependencies, () => {
-            receipt.structure = 'submitted'; protectedCommand = true;
+            receipt.structure = 'submitted'; protectedCommand = true; checkpoint();
           }, () => { protectedCommand = false; });
           receipt.structure = viewSync ? 'updated' : 'created';
+          checkpoint();
         }
         if (staging) {
           stage = '准备目标事务';
@@ -632,13 +650,13 @@ export class MysqlDataTransferTasks {
                 if (matched) await writeTransferMergeRows(context, target, matched.columns, matched.state, batch, staging.digestKey, writeExisting);
                 else {
                   if (plan.existing[index]) existingWritesStarted = true;
-                  result.dataOutcome = 'unknown';
+                  recordDataOutcome('unknown');
                   await writeTransferRows(context, target, table, batch);
                 }
               }
               catch (error) {
                 // 约束拒绝只终止当前 INSERT；先确认事务回滚，再报告之前的写入和删除均已撤销。
-                try { await structureTaskQuery(context, 'ROLLBACK'); result.dataOutcome = 'rolled-back'; }
+                try { await structureTaskQuery(context, 'ROLLBACK'); recordDataOutcome('rolled-back'); }
                 catch { /* 连接或取消阻断了回滚确认，沿用未确认提交的回执。 */ }
                 throw error;
               }
@@ -667,7 +685,7 @@ export class MysqlDataTransferTasks {
               if (actual.digest !== rows.digest || actual.records !== rows.records || actual.bytes !== rows.bytes)
                 throw Error('目标写入回读与来源快照不一致');
             } catch (error) {
-              try { await structureTaskQuery(context, 'ROLLBACK'); result.dataOutcome = 'rolled-back'; }
+              try { await structureTaskQuery(context, 'ROLLBACK'); recordDataOutcome('rolled-back'); }
               catch { /* 未收到回滚确认时保留未确认回执。 */ }
               throw error;
             }
@@ -681,7 +699,7 @@ export class MysqlDataTransferTasks {
             if (rows.length) {
               stage += ' 时发现缺少父记录';
               await structureTaskQuery(context, 'ROLLBACK');
-              result.dataOutcome = 'rolled-back';
+              recordDataOutcome('rolled-back');
               throw Error('存在未满足的外键约束');
             }
           }
@@ -698,12 +716,12 @@ export class MysqlDataTransferTasks {
             stage = '提交前核对目标自增计数 ' + table.name;
             if (await readTransferAutoIncrement(context, target, table.name) !== table.autoIncrement) {
               await structureTaskQuery(context, 'ROLLBACK');
-              result.dataOutcome = 'rolled-back';
+              recordDataOutcome('rolled-back');
               throw Error('写入后的目标自增计数与来源快照不一致');
             }
           }
           stage = '提交数据事务';
-          await structureTaskQuery(context, 'COMMIT', () => { protectedCommand = true; committing = true; result.dataOutcome = 'unknown'; });
+          await structureTaskQuery(context, 'COMMIT', () => { protectedCommand = true; committing = true; recordDataOutcome('unknown'); });
           committing = false; protectedCommand = false;
           result.dataOutcome = 'committed';
           staged.forEach((rows, index) => {
@@ -718,6 +736,7 @@ export class MysqlDataTransferTasks {
               if (skippedSourceRows !== undefined) result.tables[index].skippedSourceRows = skippedSourceRows;
             }
           });
+          checkpoint();
         } else await recheckParents();
         const plannedTriggers = plan.triggerDestination?.definitions ?? [];
         if (plannedTriggers.length) {
@@ -733,9 +752,10 @@ export class MysqlDataTransferTasks {
             stage = '安装和核对触发器 ' + trigger.name;
             const receipt = result.triggers![index];
             await writeTransferTrigger(context, target, trigger, creations, plan.triggerDestination!.account, () => {
-              protectedCommand = true; receipt.status = 'submitted';
+              protectedCommand = true; receipt.status = 'submitted'; checkpoint();
             }, () => { protectedCommand = false; });
             receipt.status = 'verified';
+            checkpoint();
           }
         }
         result.status = 'completed';

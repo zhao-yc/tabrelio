@@ -6,8 +6,9 @@ import { describe, expect, it } from 'vitest';
 import { LocalStore } from '../../src/main/storage';
 import type { TaskRecord } from '../../src/shared/contracts';
 import {
-  dataTransferReceiptSchema, dataTransferReceiptZh as text, finishDataTransferReceipt, recoverDataTransferTask,
-  type DataTransferReceipt,
+  advanceMysqlTransferReceipt, dataTransferReceiptSchema, dataTransferReceiptZh as text, finishDataTransferReceipt,
+  interruptedDataTransferReceipt, mysqlDataTransferCheckpointSchema, recoverDataTransferTask,
+  type DataTransferReceipt, type MysqlDataTransferCheckpoint,
 } from '../../src/shared/dataTransferReceipt';
 
 const pending: DataTransferReceipt = {
@@ -16,8 +17,36 @@ const pending: DataTransferReceipt = {
   target: { connection: '目标', database: 'target_db', dialect: 'mysql' },
 };
 const require = createRequire(import.meta.url);
+const checkpoint = {
+  dataOutcome: 'not-sent',
+  tables: [
+    { name: 'target_table', sourceName: 'old_table', structure: 'created', rows: null },
+    { name: 'target_view', sourceName: 'old_view', kind: 'view', structure: 'submitted', rows: null },
+  ],
+  triggers: [{ name: 'track_insert', table: 'target_table', status: 'pending' }],
+} satisfies MysqlDataTransferCheckpoint['facts'];
 
 describe('任务中心数据传输回执', () => {
+  it('按批次保留阶段事实，拒绝身份变化、迟到状态和未经提交的计数', () => {
+    const envelope = { previewId: 'fc12997d-3ce7-484b-8187-5ca0d61beb39', source: { connectionId: 'left', database: 'source_db' },
+      target: { connectionId: 'right', database: 'target_db' }, facts: checkpoint };
+    expect(mysqlDataTransferCheckpointSchema.safeParse(envelope).success).toBe(true);
+    expect(mysqlDataTransferCheckpointSchema.safeParse({ ...envelope, facts: { ...checkpoint, sql: '原始 SQL' } }).success).toBe(false);
+    const started = advanceMysqlTransferReceipt(pending, checkpoint)!;
+    expect(started).toMatchObject({ outcome: 'pending', dataOutcome: 'not-sent', tables: checkpoint.tables });
+    const updated = { ...checkpoint, dataOutcome: 'committed' as const,
+      tables: [{ ...checkpoint.tables[0], rows: 5 }, { ...checkpoint.tables[1], structure: 'created' as const }] };
+    const committed = advanceMysqlTransferReceipt(started, updated)!;
+    expect(committed.dataOutcome).toBe('committed');
+    expect(advanceMysqlTransferReceipt(committed, checkpoint)).toBeUndefined();
+    expect(advanceMysqlTransferReceipt(committed, { ...updated, tables: [...updated.tables].reverse() })).toBeUndefined();
+    expect(advanceMysqlTransferReceipt(committed, { ...updated, tables: [{ ...updated.tables[0], rows: 4 }, updated.tables[1]] })).toBeUndefined();
+    expect(advanceMysqlTransferReceipt(started, { ...updated, dataOutcome: 'unknown' })).toBeUndefined();
+    expect(finishDataTransferReceipt(committed, { status: 'unknown', tables: [] })).toEqual(interruptedDataTransferReceipt(committed));
+    expect(finishDataTransferReceipt(committed, { status: 'completed', ...updated,
+      triggers: [{ name: 'track_insert', table: 'target_table', status: 'verified' }] })).toMatchObject({ outcome: 'completed', dataOutcome: 'committed' });
+  });
+
   it('触发器结果未知时仍保留已经确认提交的数据，且去掉回包错误原文', () => {
     const receipt = finishDataTransferReceipt(pending, {
       status: 'unknown', dataOutcome: 'committed', message: '服务器原始错误原文',
@@ -96,6 +125,11 @@ describe('任务中心数据传输回执', () => {
       const store = await open();
       try {
         store.saveTask(task);
+        const interrupted = advanceMysqlTransferReceipt(pending, checkpoint)!;
+        store.saveTask({ ...task, id: '视图发送后中断', dataTransferReceipt: interrupted });
+        store.saveTask({ ...task, id: '数据提交后中断', dataTransferReceipt: advanceMysqlTransferReceipt(interrupted, {
+          ...checkpoint, dataOutcome: 'committed', tables: [{ ...checkpoint.tables[0], rows: 1 }, { ...checkpoint.tables[1], structure: 'created' }],
+        }) });
         store.saveTask({ ...task, id: '已回滚的任务', status: 'failed', progress: 0, message: text.incomplete, dataTransferReceipt: rolledBack });
         store.saveTask({ ...task, id: 'PostgreSQL 已提交', kind: 'postgres.tableTransfer.apply',
           status: 'completed', progress: 100, message: text.completed, dataTransferReceipt: pgReceipt,
@@ -108,6 +142,13 @@ describe('任务中心数据传输回执', () => {
           dataTransferReceipt: { ...pending, outcome: 'unknown' },
         });
         expect(tasks.find(item => item.id === '已回滚的任务')?.dataTransferReceipt).toEqual(rolledBack);
+        expect(tasks.find(item => item.id === '视图发送后中断')?.dataTransferReceipt).toMatchObject({
+          outcome: 'unknown', dataOutcome: 'unknown', tables: [{ structure: 'created' }, { structure: 'submitted' }],
+          triggers: [{ status: 'unverified' }],
+        });
+        expect(tasks.find(item => item.id === '数据提交后中断')?.dataTransferReceipt).toMatchObject({
+          outcome: 'unknown', dataOutcome: 'committed', tables: [{ structure: 'created', rows: 1 }, { structure: 'created', rows: null }],
+        });
         expect(tasks.find(item => item.id === 'PostgreSQL 已提交')).toMatchObject({ status: 'completed', dataTransferReceipt: pgReceipt });
       } finally { reopened.close(); }
     } finally { rmSync(directory, { recursive: true, force: true }); }
