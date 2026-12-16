@@ -3,6 +3,7 @@ import mysql from 'mysql2/promise';
 import type { ConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { postgresTableTransferZh as replacementText } from '../../src/shared/postgresTableTransfer';
 import { crossEngineStructureProfilesZh as structureProfiles, crossEngineStructureZh as structure } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
 import { crossEngineTransferProfilesZh as profiles, postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -104,11 +105,25 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
     await putRule(reverse, text.compareTargetFilter, 'memo', '待回写');
     await reverse.getByText(text.compareKey, { exact: true }).click();
     await reverse.getByRole('checkbox', { name: 'id → id', exact: true }).check();
-    await reverse.getByLabel(text.targetMode, { exact: true }).selectOption('create-structure');
+    await reverse.getByLabel(text.targetMode, { exact: true }).selectOption('create');
     await reverse.getByLabel(text.targetSchema, { exact: true }).selectOption('profile_archive');
     await reverse.getByLabel(text.targetTableName, { exact: true }).fill('profile_shape');
     await reverse.getByRole('button', { name: text.add, exact: true }).click();
-    await expect(reverse.getByText(/profile_mysql_src →.*profile_shape/)).toBeVisible();
+    const removeShape = reverse.getByRole('button', { name: text.remove + ' "profile_archive"."profile_shape"', exact: true });
+    await expect(removeShape).toBeVisible();
+    const shape = reverse.locator('details').filter({ has: page.getByRole('button', { name: text.remove + ' "profile_archive"."profile_shape"', exact: true }) });
+    await putRule(shape, text.filter, 'note', '已回写');
+    await reverse.getByLabel(text.targetTableName, { exact: true }).fill('profile_shape_second');
+    await reverse.getByRole('button', { name: text.add, exact: true }).click();
+    const newTableMode = (table: string) => reverse.getByLabel(`"profile_archive"."${table}" ${text.targetMode}`, { exact: true });
+    await reverse.getByLabel(text.batchWriteMode, { exact: true }).selectOption('create-structure');
+    await reverse.getByRole('button', { name: text.applyBatchWriteMode(2), exact: true }).click();
+    await expect(newTableMode('profile_shape')).toHaveValue('create-structure');
+    await expect(newTableMode('profile_shape_second')).toHaveValue('create-structure');
+    await newTableMode('profile_shape').selectOption('create');
+    await shape.getByText(text.filter, { exact: true }).click();
+    await expect(shape.getByText('已回写', { exact: false })).toBeVisible();
+    await newTableMode('profile_shape').selectOption('create-structure');
     await save(reverseProfiles, '月末回写');
 
     await open();
@@ -132,6 +147,24 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
     await expect(forward.getByText(text.selectedCompareKey(['job_code', 'tag']), { exact: true }).first()).toBeVisible();
     await preview(forward).click();
     await expect(forward.getByText(text.sourceRows(1), { exact: true })).toBeVisible();
+    const forwardMode = forward.getByLabel('profile_mysql_dst ' + text.targetMode, { exact: true });
+    await forwardMode.selectOption('replace');
+    await expect(apply(forward)).toHaveCount(0);
+    await preview(forward).click();
+    await expect(forward.getByRole('alert')).toContainText(text.chooseReplacement);
+    const replacementScope = forward.getByLabel(replacementText.targetScope, { exact: true });
+    await replacementScope.selectOption('filtered');
+    await forward.getByRole('button', { name: text.compareTarget, exact: true }).click();
+    await expect(forward.getByRole('alert')).toContainText(text.enableTargetFilter);
+    await expect(forward.getByRole('region', { name: text.comparisonTitle, exact: true })).toHaveCount(0);
+    await replacementScope.selectOption('all');
+    await compare(forward, ['0', '0', '1', '1']);
+    await forwardMode.selectOption('merge');
+    await forwardMode.selectOption('replace');
+    await expect(replacementScope).toHaveValue('');
+    await forwardMode.selectOption('merge');
+    await expect(forward.getByLabel(`profile_mysql_dst ${text.key}`, { exact: true })).toHaveValue('profile_business');
+    await compare(forward, ['0', '0', '0', '1']);
 
     await load(forwardProfiles, '月末回写');
     await expect(reverse.getByLabel(`"public"."profile_pg_dst" note ${text.targetField}`, { exact: true })).toHaveValue('memo');
@@ -151,7 +184,7 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
     ]);
 
     await load(forwardProfiles, '月末回写');
-    await expect(reverse.getByText(/profile_mysql_src →.*profile_shape/)).toBeVisible();
+    await expect(removeShape).toBeVisible();
     await preview(reverse).click();
     await expect(apply(reverse)).toBeVisible();
     await network.query('ALTER TABLE profile_mysql_dst DROP COLUMN phase');
@@ -165,9 +198,10 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
     await expect(reverseProfiles.getByRole('button', { name: profiles.reload, exact: true })).toBeVisible();
     await expect(apply(reverse)).toBeVisible();
     await apply(reverse).click();
-    await expect(reverse.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(1, 1));
+    await expect(reverse.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(2, 1));
     expect((await pg.query('SELECT id,memo FROM public.profile_pg_dst ORDER BY id')).rows).toEqual([{ id: 1, memo: '已回写' }]);
     expect((await pg.query('SELECT count(*) FROM profile_archive.profile_shape')).rows).toEqual([{ count: '0' }]);
+    expect((await pg.query('SELECT count(*) FROM profile_archive.profile_shape_second')).rows).toEqual([{ count: '0' }]);
 
     await network.query('CREATE TABLE profile_mysql_structure (item_id BIGINT PRIMARY KEY, old_note VARCHAR(30), extra VARCHAR(15)) ENGINE=InnoDB');
     await network.query("INSERT INTO profile_mysql_structure VALUES (9,'来源值','不复制')");

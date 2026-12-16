@@ -838,6 +838,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 整表跨引擎迁移可使用「数据库工具 → PostgreSQL 与 MySQL／MariaDB 数据传输」。选择传输方向、两端连接和数据库后，可手动添加表配对，也可点击「按同名批量配对」，勾选要传输的表再加入清单。候选沿用当前写入方式，自动映射同名字段。短名有歧义、已配对或新建名称已被占用的对象会被跳过。PostgreSQL 分区表按父表提供候选，避免重复传输子分区记录。加入清单后可以调整字段映射并设置来源筛选。批次最多选 32 张目标表，最多核验 10 万行及 256 MiB 数据，单行最多 1 MiB。确认后复核来源记录和目标结构，按外键顺序写入并核对，再统一提交。来源记录或目标结构发生变化时需要重新预览，任何一张表的写入或核对失败都会回滚整个批次的记录。
 
+跨库表加入清单后，可在每个配对中修改「目标写入方式」，也可用「批量设置目标写入方式」统一设置已有表或待建表。修改会保留字段映射和筛选草稿，并清除旧预览。仅引用的父表保留引用用途，逐表改为写入时会重新核对目标字段。切换到替换方式后，需为每张表重新确认目标范围。
+
 从 PostgreSQL 传输到 MySQL／MariaDB 时，可在同一清单为缺表选择「新建表并复制数据」或「仅新建表结构」，同时为已有表选择追加、按键写入或替换。预览会同时显示新表定义、外键配对和已有表的记录预计变更。确认后核对来源和目标，先发布空的新表，再按外键顺序在一个 InnoDB 事务内写入和回读全部记录。若记录写入失败，已发布的表结构仍会保留，任务中心分别显示结构和数据事务的结果。对已经发布的新表，窗口会刷新为已有表配对，已完成的仅结构配对会移出本次写入清单。[MySQL 隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html) · [MariaDB 隐式提交](https://mariadb.com/docs/server/reference/sql-statements/transactions/sql-statements-that-cause-an-implicit-commit)
 
 MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也可作为数据核对和同步的匹配键。按 PostgreSQL 的 UUID 输入规则校验后，大小写、连字符和成对花括号的写法会统一成标准格式。MariaDB 原生 `UUID` 可与 PostgreSQL `uuid` 双向传输，从 MariaDB 新建 PostgreSQL 表时保留原生类型。通过 `DEFAULT UUID()` 生成的已有值随数据迁移，新表的生成规则需在 PostgreSQL 配置。[PostgreSQL UUID 格式](https://www.postgresql.org/docs/18/datatype-uuid.html) · [MariaDB UUID 类型](https://mariadb.com/docs/server/reference/data-types/string-data-types/uuid-data-type)

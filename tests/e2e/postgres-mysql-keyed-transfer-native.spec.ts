@@ -33,7 +33,8 @@ test('正向混合追加及按键写入，核对目标排序规则、原值、�
       CREATE TABLE public.fm_skip_src (id int, note text);
       INSERT INTO public.fm_skip_src VALUES (1,'新值'),(2,'新增');
       CREATE TABLE public.fm_append_src (id int PRIMARY KEY);
-      INSERT INTO public.fm_append_src VALUES (3);`);
+      INSERT INTO public.fm_append_src VALUES (3);
+      CREATE TABLE public.fm_ref_src (id int PRIMARY KEY, computed int);`);
     await target.query(`CREATE TABLE fm_merge_dst (id int AUTO_INCREMENT PRIMARY KEY, area varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci,
       item double NOT NULL, amount decimal(24,6), UNIQUE KEY fm_business (area,item)) ENGINE=InnoDB`);
     await target.query("INSERT INTO fm_merge_dst VALUES (99,NULL,0.125,8),(100,'NORTH',0.125,1)");
@@ -43,6 +44,7 @@ test('正向混合追加及按键写入，核对目标排序规则、原值、�
     await target.query("INSERT INTO fm_skip_dst VALUES (1,'原值')");
     await target.query('CREATE TABLE fm_append_dst (id int PRIMARY KEY) ENGINE=InnoDB');
     await target.query('INSERT INTO fm_append_dst VALUES (30)');
+    await target.query('CREATE TABLE fm_ref_dst (id INT PRIMARY KEY, computed INT GENERATED ALWAYS AS (id + 1) STORED) ENGINE=InnoDB');
 
     const profiles: ConnectionProfile[] = [
       { ...login, database: name, port: sourcePort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
@@ -60,13 +62,29 @@ test('正向混合追加及按键写入，核对目标排序规则、原值、�
     await dialog.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption(ids[1]);
     await dialog.getByLabel(text.source + endpoint.database, { exact: true }).selectOption(name);
     await dialog.getByLabel(text.target + endpoint.database, { exact: true }).selectOption(targetName);
-    for (const [table, mode] of [['merge', 'merge'], ['update', 'update-existing'], ['skip', 'skip-existing'], ['append', 'append']]) {
-      await dialog.getByLabel(text.targetMode, { exact: true }).selectOption(mode);
+    for (const table of ['merge', 'update', 'skip', 'append', 'ref']) {
+      if (table === 'ref') await dialog.getByLabel(text.targetMode, { exact: true }).selectOption('reference');
       await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(`"public"."fm_${table}_src"`);
       await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(`fm_${table}_dst`);
       await dialog.getByRole('button', { name: text.add, exact: true }).click();
       await expect(dialog.getByRole('button', { name: `${text.remove} fm_${table}_dst`, exact: true })).toBeVisible();
     }
+    const pairMode = (table: string) => dialog.getByLabel(`fm_${table}_dst ${text.targetMode}`, { exact: true });
+    const batchMode = dialog.getByLabel(text.batchWriteMode, { exact: true });
+    await batchMode.selectOption('merge');
+    await dialog.getByRole('button', { name: text.applyBatchWriteMode(4), exact: true }).click();
+    for (const table of ['merge', 'update', 'skip', 'append']) await expect(pairMode(table)).toHaveValue('merge');
+    await expect(pairMode('ref')).toHaveValue('reference');
+    await pairMode('ref').selectOption('append');
+    await expect(dialog.getByRole('alert')).toContainText('computed');
+    await expect(pairMode('ref')).toHaveValue('reference');
+    await dialog.getByLabel(`fm_ref_dst computed ${text.targetField}`, { exact: true }).selectOption('');
+    await pairMode('ref').selectOption('append');
+    await expect(pairMode('ref')).toHaveValue('append');
+    await dialog.getByRole('button', { name: text.remove + ' fm_ref_dst', exact: true }).click();
+    await pairMode('update').selectOption('update-existing');
+    await pairMode('skip').selectOption('skip-existing');
+    await pairMode('append').selectOption('append');
     await dialog.getByLabel('fm_merge_dst ' + text.key, { exact: true }).selectOption('fm_business');
     const review = dialog.getByRole('button', { name: text.previewTransfer, exact: true });
     const submit = dialog.getByRole('button', { name: text.applyTransfer, exact: true });
@@ -80,6 +98,12 @@ test('正向混合追加及按键写入，核对目标排序规则、原值、�
       await expect(plan.getByRole('row').filter({ hasText: 'fm_skip_src' })).toContainText('新增 1 · 更新 0 · 跳过已存在 1');
     };
     const merged = async () => (await target!.query('SELECT id,area,CAST(amount AS CHAR) AS amount FROM fm_merge_dst ORDER BY id'))[0];
+    await preview();
+    await pairMode('merge').selectOption('append');
+    await expect(submit).toHaveCount(0);
+    await expect(dialog.getByLabel(`fm_merge_dst amount ${text.targetField}`, { exact: true })).toHaveValue('amount');
+    await pairMode('merge').selectOption('merge');
+    await expect(dialog.getByLabel('fm_merge_dst ' + text.key, { exact: true })).toHaveValue('fm_business');
     await preview();
     await target.query('UPDATE fm_merge_dst SET amount=7 WHERE id=100');
     await submit.click();

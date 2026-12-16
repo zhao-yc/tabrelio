@@ -61,6 +61,12 @@ const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, databas
 type TransferRoute = { source: ReturnType<typeof scope>; target: ReturnType<typeof scope>; direction?: 'mysql-to-postgres' };
 const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.append, create: text.create, 'create-structure': text.createStructure, reference: text.reference,
   merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing, replace: text.replace };
+const existingWriteModes = ['append', 'merge', 'update-existing', 'skip-existing', 'replace'] as const;
+const newTableWriteModes = ['create', 'create-structure'] as const;
+const existingPairModes = [...existingWriteModes, 'reference'] as const;
+function allowedPairModes(pair: Pair): readonly MysqlPostgresTransferMode[] {
+  return crossTransferCreatesTable(pair.destination) ? newTableWriteModes : existingPairModes;
+}
 const suggestionModes = { current: text.suggestCurrentMode, 'create-structure': text.suggestMixedStructure, create: text.suggestMixedData } as const;
 type SuggestedPair = CrossEngineTablePair & { destination: MysqlPostgresTransferMode };
 type Suggestions = { pairs?: SuggestedPair[]; mode: keyof typeof suggestionModes; schema: string; schemas: string[]; allSchemas: boolean };
@@ -134,17 +140,21 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
     { ...route.target, table: pair.target }, pair.destination, taskId, structureOnly);
   const mapped = new Map(pair.fields.filter(field => field.target).map(field => [field.source, field.target]));
   const available = new Set(fields);
-  for (const name of [...mapped.keys(), ...pair.filters.map(rule => rule.column)])
+  const sourceFilters = crossTransferReadsRows(pair.destination) ? pair.filters : [];
+  for (const name of [...mapped.keys(), ...sourceFilters.map(rule => rule.column)])
     if (!available.has(name)) throw Error(profileText.sourceFieldMissing(pair.source, name));
+  const selectedKey = key && keys.find(item => item.name === key.name && item.columns.length === key.columns.length &&
+    item.columns.every((name, index) => name === key.columns[index]));
   if (!crossTransferCreatesTable(pair.destination)) {
     const writable = new Set(targets.map(column => column.name));
     for (const name of mapped.values()) if (!writable.has(name)) throw Error(profileText.targetFieldMissing(pair.target, name));
-    for (const { column } of [...pair.replacement.filters, ...(pair.compareTargetFilter?.rules ?? [])])
+    const targetFilters = pair.destination === 'replace' ? (pair.replacement.scope === 'filtered' ? pair.replacement.filters : []) :
+      pair.destination === 'reference' ? [] : pair.compareTargetFilter?.rules ?? [];
+    for (const { column } of targetFilters)
       if (!targetColumns.includes(column)) throw Error(profileText.targetFilterFieldMissing(pair.target, column));
-    if (key && !keys.some(item => item.name === key.name && item.columns.length === key.columns.length &&
-      item.columns.every((name, index) => name === key.columns[index]))) throw Error(profileText.keyChanged(pair.target, key.name));
+    if (crossTransferUsesKey(pair.destination) && key && !selectedKey) throw Error(profileText.keyChanged(pair.target, key.name));
   }
-  return { ...pair, targets, targetColumns, keys, selectedKey: key?.name, fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
+  return { ...pair, targets, targetColumns, keys, selectedKey: selectedKey?.name, fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
 }
 
 export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transfer', onClose, onCommitted, onBusy }: {
@@ -158,6 +168,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const [schemas, setSchemas] = useState<string[]>([]), [schema, setSchema] = useState('');
   const [newName, setNewName] = useState<string>();
   const [pairs, setPairs] = useState<Pair[]>([]);
+  const [batchWriteMode, setBatchWriteMode] = useState<MysqlPostgresTransferMode>();
   const [routeDraft, setRouteDraft] = useState<Route>();
   const [pairNotice, setPairNotice] = useState('');
   const [suggestions, setSuggestions] = useState<Suggestions>();
@@ -271,6 +282,33 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     }));
     return true;
   }
+
+  /** 转成写入表时重新核对引用配对的可写字段。配置和旧预览只在所有目标通过后一起更新。 */
+  function changeWriteMode(entries: readonly Pair[], destination: MysqlPostgresTransferMode) {
+    if (structureOnly || active.current || routeDraft) return;
+    const changed = entries.filter(pair => pair.destination !== destination);
+    if (!changed.length || changed.some(pair => !allowedPairModes(pair).includes(destination))) return;
+    void runPairRead(async (nextTaskId, current) => {
+      const updated = new Map<Pair, Pair>();
+      for (const pair of changed) {
+        // 切换到替换时要求逐表重新确认范围，保留条件草稿供再次核对。
+        const replacement = destination === 'replace' ? { ...pair.replacement, scope: '' as const } : pair.replacement;
+        const draft = { ...pair, destination, replacement };
+        if (pair.destination === 'reference' || destination === 'reference') {
+          const key = pair.keys.find(item => item.name === pair.selectedKey);
+          const checked = await readConfiguredPair(reverse, { source, target }, { ...draft, key }, nextTaskId(), false);
+          if (!current()) return false;
+          updated.set(pair, checked);
+        } else updated.set(pair, draft);
+      }
+      invalidate();
+      setPairs(previous => previous.map(pair => updated.get(pair) ?? pair));
+      if (entries.length > 1) {
+        setBatchWriteMode(undefined);
+        setPairNotice(text.batchWriteModeChanged(changed.length, modeText[destination]));
+      }
+    }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
+  }
   function addPair() {
     void runPairRead(async (nextTaskId, current) => {
       const next = await readNewPair(reverse, source, { ...target, table: selectedTarget }, destination, nextTaskId(), structureOnly);
@@ -367,17 +405,19 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
     tables: pairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
       ...(pair.destination !== 'append' ? { mode: pair.destination } : {}),
-      ...(pair.selectedKey ? { key: pair.keys.find(key => key.name === pair.selectedKey) } : {}),
-      ...(pair.replacement.scope === 'all' ? { replacement: { scope: 'all' } } : {}),
-      ...(pair.replacement.scope === 'filtered' ? { replacement: { scope: 'filtered',
+      ...(crossTransferUsesKey(pair.destination) && pair.selectedKey ? { key: pair.keys.find(key => key.name === pair.selectedKey) } : {}),
+      ...(pair.destination === 'replace' && pair.replacement.scope === 'all' ? { replacement: { scope: 'all' } } : {}),
+      ...(pair.destination === 'replace' && pair.replacement.scope === 'filtered' ? { replacement: { scope: 'filtered',
         filter: { mode: pair.replacement.mode, rules: pair.replacement.filters } } } : {}),
-      ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}) })),
+      ...(crossTransferReadsRows(pair.destination) && pair.filters.some(rule => rule.enabled !== false)
+        ? { filter: { mode: pair.mode, rules: pair.filters } } : {}) })),
   };
   const profileConfiguration = crossEngineTransferProfileConfigurationSchema.safeParse({
     ...transferDraft, tables: transferDraft.tables.map((table, index) => {
-      const { compareKey, compareTargetFilter } = pairs[index];
+      const { destination, compareKey, compareTargetFilter } = pairs[index];
+      if (crossTransferCreatesTable(destination) || destination === 'reference') return table;
       return { ...table, ...(compareKey?.length ? { compareKey } : {}),
-        ...(compareTargetFilter?.rules.some(rule => rule.enabled !== false) ? { compareTargetFilter } : {}) };
+        ...(destination !== 'replace' && compareTargetFilter?.rules.some(rule => rule.enabled !== false) ? { compareTargetFilter } : {}) };
     }),
   });
 
@@ -498,9 +538,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   function review() {
     if (active.current || routeDraft) return;
     if (pairs.some(pair => pair.destination === 'replace' && !pair.replacement.scope)) { setError(text.chooseReplacement); return; }
-    if (pairs.some(pair => pair.replacement.scope === 'filtered' && !pair.replacement.filters.some(rule => rule.enabled !== false))) {
-      setError(text.enableTargetFilter); return;
-    }
+    if (emptyReplacementFilter) { setError(text.enableTargetFilter); return; }
     const taskId = uid();
     const configuration = crossEngineTransferConfigurationSchema.safeParse(transferDraft);
     if (!configuration.success) { setError(configuration.error.issues[0]?.message || text.invalid); return; }
@@ -515,13 +553,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
 
   function compare() {
     if (active.current || routeDraft) return;
+    if (emptyReplacementFilter) { setError(text.enableTargetFilter); return; }
     const taskId = uid();
     const request = crossEngineTransferCompareSchema.safeParse({ source: scope(source), target: scope(target), taskId,
       ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
       tables: existingPairs.map(pair => {
-        const compareFilter = pair.compareTargetFilter;
-        const targetFilter = pair.destination === 'replace' && pair.replacement.scope === 'filtered'
-          ? { mode: pair.replacement.mode, rules: pair.replacement.filters } : compareFilter?.rules.some(rule => rule.enabled !== false) ? compareFilter : undefined;
+        const targetFilter = pair.destination === 'replace'
+          ? (pair.replacement.scope === 'filtered' ? { mode: pair.replacement.mode, rules: pair.replacement.filters } : undefined)
+          : pair.compareTargetFilter?.rules.some(rule => rule.enabled !== false) ? pair.compareTargetFilter : undefined;
         return { source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
           ...(pair.compareKey?.length ? { compareKey: pair.compareKey } : {}),
           ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}),
@@ -845,11 +884,17 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const selectedTarget = !creating ? target.table : reverse ?
     schema && postgresNewIdentifier.safeParse(freshName).success ? postgresIdentifier(schema) + '.' + postgresIdentifier(freshName) : '' :
     mysqlBackupTableName.safeParse(freshName).success ? freshName : '';
-  const hasCreations = pairs.some(pair => crossTransferCreatesTable(pair.destination));
+  const creationPairs = pairs.filter(pair => crossTransferCreatesTable(pair.destination));
+  const hasCreations = creationPairs.length > 0;
   const existingPairs = pairs.filter(pair => !crossTransferCreatesTable(pair.destination) && pair.destination !== 'reference');
+  const batchPairs = batchWriteMode ? (crossTransferCreatesTable(batchWriteMode) ? creationPairs : existingPairs) : [];
+  const currentBatchMode = batchPairs.length > 1 ? batchWriteMode : undefined;
+  const batchChangeCount = currentBatchMode ? batchPairs.filter(pair => pair.destination !== currentBatchMode).length : 0;
   const structurePairs = pairs.filter(pair => pair.destination !== 'create');
   const hasKeyed = pairs.some(pair => crossTransferUsesKey(pair.destination));
   const hasReplacement = pairs.some(pair => pair.destination === 'replace');
+  const emptyReplacementFilter = pairs.some(pair => pair.destination === 'replace' && pair.replacement.scope === 'filtered' &&
+    !pair.replacement.filters.some(rule => rule.enabled !== false));
   const comparison = comparisonRun?.result, syncPreview = !!syncRoute;
   const canReverseBatch = comparisonRun && canReverseCrossEngineCompareBatch(comparisonRun.request);
   function describeEndpoint({ connectionId, database }: TransferRoute['source']) {
@@ -898,8 +943,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     }}>
       <option value="append">{structureOnly ? structureText.existingPair : text.append}</option>
       {!structureOnly && <>
-        {(['merge', 'update-existing', 'skip-existing'] as const).map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
-        <option value="replace">{text.replace}</option>
+        {existingWriteModes.slice(1).map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
         <option value="reference">{text.reference}</option>
         <option value="create">{text.create}</option>
       </>}
@@ -983,7 +1027,26 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       </div>
     </fieldset>}
     {!!pairs.length && <fieldset className="schema-compare-results" disabled={locked}><legend>{text.slots}</legend>
+      {!structureOnly && (existingPairs.length > 1 || creationPairs.length > 1) && <div className="schema-compare-pair-actions">
+        <Field label={text.batchWriteMode}><select aria-label={text.batchWriteMode} value={currentBatchMode ?? ''}
+          onChange={event => setBatchWriteMode(event.target.value ? event.target.value as MysqlPostgresTransferMode : undefined)}>
+          <option value="">{text.chooseBatchWriteMode}</option>
+          {existingPairs.length > 1 && <optgroup label={text.batchExistingTables}>
+            {existingWriteModes.map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
+          </optgroup>}
+          {creationPairs.length > 1 && <optgroup label={text.batchNewTables}>
+            {newTableWriteModes.map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
+          </optgroup>}
+        </select></Field>
+        <button type="button" disabled={!batchChangeCount} onClick={() => {
+          if (currentBatchMode) changeWriteMode(batchPairs, currentBatchMode);
+        }}>{text.applyBatchWriteMode(batchChangeCount)}</button>
+      </div>}
       {pairs.map(pair => <details key={pair.target} open><summary>{pair.source} → {pair.target}{pair.destination !== 'append' && ' · ' + pairMode(pair.destination)}</summary>
+        {!structureOnly && <Field label={text.targetMode}><select aria-label={pair.target + ' ' + text.targetMode} value={pair.destination}
+          onChange={event => changeWriteMode([pair], event.target.value as MysqlPostgresTransferMode)}>
+          {allowedPairModes(pair).map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
+        </select></Field>}
         {crossTransferUsesKey(pair.destination) && <Field label={text.key}><select aria-label={pair.target + ' ' + text.key} value={pair.selectedKey ?? ''}
           onChange={event => updatePair(pair.target, { selectedKey: event.target.value || undefined })}>
           <option value="">{text.primary}</option>{pair.keys.map(key => <option key={key.name} value={key.name}
