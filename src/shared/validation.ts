@@ -84,7 +84,7 @@ import { sqliteMysqlCreatePreviewSchema, sqliteMysqlCreateApplySchema, sqliteMys
 import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
   postgresTableTransferPreviewSchema } from './postgresTableTransfer';
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCatalogueSchema, postgresStructureCompareSchema, postgresStructureDependenciesSchema,
-  postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
+  postgresStructureSchemasSchema, postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
 import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema } from './postgresStructure';
 import { postgresBackupCatalogueSchema, postgresBackupSetSchema, postgresSqliteImportPreviewSchema, postgresTableExportChooseSchema, postgresTableExportSchema, postgresTableImportCheckSchema, postgresTableImportChooseSchema, postgresTableImportSchema, postgresTablePageSchema, postgresTableCollectSchema, postgresTablePreviewSchema, postgresTableApplySchema, postgresTableReleaseSchema, postgresTableReferenceSchema, postgresRelatedTableSchema, postgresTableValuesSchema, postgresTableStatisticsSchema } from './postgresTable';
 import { sqliteImportPostgresSchema } from './postgresSqliteTransfer';
@@ -548,6 +548,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.compareData': postgresDataCompareSchema,
   'postgres.compareData.catalogue': postgresDataCompareCatalogueSchema,
   'postgres.structureCompare.catalogue': postgresStructureCatalogueSchema,
+  'postgres.structureCompare.schemas': postgresStructureSchemasSchema,
   'postgres.structureCompare.dependencies': postgresStructureDependenciesSchema,
   'postgres.tableTransfer.preview': postgresTableTransferPreviewSchema,
   'postgres.tableTransfer.apply': postgresTableTransferApplySchema,

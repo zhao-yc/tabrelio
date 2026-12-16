@@ -120,8 +120,10 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
       { state: '1', ordinal: 2 }, { state: '😀', ordinal: 4 }, { state: 'path\\done', ordinal: 5 },
     ]);
     await expect(target.query("INSERT INTO mk_parent_in(label,state) VALUES ('其它记录','未知')")).rejects.toThrow();
+    // 限定为文本回读，防止测试驱动解析 JSON 时把库中的精确大整数转成 JS Number。
     expect((await target.query(`SELECT CAST(id AS CHAR) AS id, CAST(flags AS UNSIGNED) AS flags, CAST(net_amount AS CHAR) AS amount,
-      HEX(raw) AS raw, data, CAST(moment AS CHAR) AS moment FROM mk_child_in ORDER BY mk_child_in.id`))[0]).toEqual([
+      HEX(raw) AS raw, CAST(data AS CHAR CHARACTER SET utf8mb4) AS data,
+      CAST(moment AS CHAR) AS moment FROM mk_child_in ORDER BY mk_child_in.id`))[0]).toEqual([
       { id: '91', flags: 17, amount: '9007199254740993.01234000', raw: '00FF', data: '{"count":9007199254740993}', moment: '2026-12-14 09:07:06.000123' },
       { id: '92', flags: 5, amount: '0.00000000', raw: '', data: null, moment: null },
     ]);
@@ -285,10 +287,15 @@ test('跨引擎混合数据传输先发布新表，记录整批回滚后可按�
     ]);
     for (const table of ['mixed_dst_good', 'mixed_dst_existing', 'mixed_dst_bad', 'mixed_dst_extra'])
       await dialog.getByRole('button', { name: `${text.remove} ${table}`, exact: true }).click();
-    await source.query(`CREATE TABLE paired_existing(id int PRIMARY KEY);
-      CREATE TABLE paired_missing(id int PRIMARY KEY);
-      INSERT INTO paired_existing VALUES (2);
-      INSERT INTO paired_missing VALUES (3);`);
+    await source.query(`CREATE SCHEMA "迁移.区";
+      CREATE TABLE "迁移.区".paired_existing(id int PRIMARY KEY);
+      CREATE TABLE "迁移.区".paired_missing(id int PRIMARY KEY);
+      CREATE TABLE public.paired_existing(id int PRIMARY KEY);
+      CREATE TABLE public.paired_missing(id int PRIMARY KEY);
+      INSERT INTO "迁移.区".paired_existing VALUES (2);
+      INSERT INTO "迁移.区".paired_missing VALUES (3);
+      INSERT INTO public.paired_existing VALUES (200);
+      INSERT INTO public.paired_missing VALUES (300);`);
     await db.query('CREATE TABLE paired_existing(id INT PRIMARY KEY) ENGINE=InnoDB');
     await db.query('INSERT INTO paired_existing VALUES (1)');
     await chooseMode.selectOption('append');
@@ -297,8 +304,16 @@ test('跨引擎混合数据传输先发布新表，记录整批回滚后可按�
     await suggestions.getByLabel(text.suggestionMode).selectOption('create-structure');
     await expect(suggestions.getByLabel(text.suggestionMode)).toHaveValue('create-structure');
     await suggestions.getByRole('searchbox', { name: text.filterPairs }).fill('paired_');
-    await expect(suggestions.getByRole('checkbox', { name: `"public"."paired_existing" → paired_existing · ${text.append}`, exact: true })).toBeVisible();
-    await expect(suggestions.getByRole('checkbox', { name: `"public"."paired_missing" → paired_missing · ${text.createStructure}`, exact: true })).toBeVisible();
+    await expect(suggestions.getByRole('checkbox')).toHaveCount(0);
+    const schemaScope = suggestions.getByLabel(text.suggestionSourceSchema, { exact: true });
+    await schemaScope.selectOption('public');
+    const publicPair = suggestions.getByRole('checkbox', { name: `"public"."paired_existing" → paired_existing · ${text.append}`, exact: true });
+    await publicPair.check();
+    await schemaScope.selectOption('迁移.区');
+    await expect(publicPair).toHaveCount(0);
+    await expect(suggestions.getByRole('button', { name: text.addSuggestedPairs(0), exact: true })).toBeDisabled();
+    await expect(suggestions.getByRole('checkbox', { name: `"迁移.区"."paired_existing" → paired_existing · ${text.append}`, exact: true })).toBeVisible();
+    await expect(suggestions.getByRole('checkbox', { name: `"迁移.区"."paired_missing" → paired_missing · ${text.createStructure}`, exact: true })).toBeVisible();
     await suggestions.getByRole('button', { name: text.selectMatchingPairs, exact: true }).click();
     const addSelected = suggestions.getByRole('button', { name: text.addSuggestedPairs(2), exact: true });
     await db.query('CREATE TABLE paired_missing(guard INT PRIMARY KEY) ENGINE=InnoDB');

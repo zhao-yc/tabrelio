@@ -40,3 +40,19 @@ it('反向混合配对统一限定到指定 schema，分区和同名视图占用
     reverse: true, schema: '归档 区', current: [],
   })).toEqual({ existing: [{ source: 'existing', target: '"归档 区"."existing"' }], missing: [{ source: 'missing', target: '"归档 区"."missing"' }] });
 });
+
+it('同一 PostgreSQL 短名可在指定 schema 内双向配对，已配对目标和分区子表仍被排除', () => {
+  const schema = '归档.区';
+  const left = [pg('public', 'orders'), pg(schema, 'orders'), pg(schema, 'stock'), pg('public', 'foreign_only'),
+    { ...pg(schema, 'leaf'), partition: true as const }];
+  const right = ['orders', 'leaf', 'foreign_only'].map(mysql);
+  expect(suggestCrossEnginePairs(left, right, { reverse: false, creating: false, schema, current: [] }))
+    .toEqual([{ source: '"归档.区"."orders"', target: 'orders' }]);
+  expect(suggestCrossEnginePairs(left, right, { reverse: true, creating: false, schema,
+    current: [{ source: 'historic_orders', target: '"public"."orders"' }] }))
+    .toEqual([{ source: 'orders', target: '"归档.区"."orders"' }]);
+  expect(suggestCrossEngineMixedPairs(left, right, { reverse: false, schema, current: [] })).toEqual({
+    existing: [{ source: '"归档.区"."orders"', target: 'orders' }],
+    missing: [{ source: '"归档.区"."stock"', target: 'stock' }],
+  });
+});

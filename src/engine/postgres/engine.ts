@@ -110,7 +110,7 @@ import { postgresMembershipApplySchema, postgresMembershipPreviewSchema, postgre
 import { readPostgresServerMonitor, signalPostgresMonitorTarget, type PostgresMonitorSignalTarget } from './serverMonitor';
 import { StructureSearches } from '../structureSearch';
 import { readPostgresStructureSearchPage } from './structureSearch';
-import { readPostgresStructureCatalogue, readPostgresStructureDependencies, readPostgresStructureOccupants } from './structureCatalogue';
+import { readPostgresStructureCatalogue, readPostgresStructureDependencies, readPostgresStructureOccupants, readPostgresStructureSchemas } from './structureCatalogue';
 import { preparePostgresSearchConnection, readPostgresDefinitionText, readPostgresQueryObjectDefinition } from './definitionSearch';
 import { postgresQueryObjectDefinitionSchema, type PostgresQueryObjectDefinition } from '../../shared/postgresStructure';
 import { postgresDefinitionReadSchema } from '../../shared/databaseSearch';
@@ -2166,8 +2166,14 @@ export class PostgresEngine {
         const profile = input.profile as PostgresConnectionProfile;
         if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId) throw Error('缺少可信的 PostgreSQL 比较连接');
         const load = (connection: PostgresConnection) => Array.isArray(input.occupiedNames)
-          ? readPostgresStructureOccupants(connection, input.occupiedNames as string[]) : readPostgresStructureCatalogue(connection);
+          ? readPostgresStructureOccupants(connection, input.occupiedNames as string[]) : readPostgresStructureCatalogue(connection, input.schema);
         return input.taskId ? this.trackedRead(input.taskId, profile, '结构目录', read => read(input.database, load)) : this.use(profile, input.database, load);
+      }
+      case 'postgres.structureCompare.schemas': {
+        const profile = input.profile as PostgresConnectionProfile;
+        if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId) throw Error('缺少可信的 PostgreSQL 比较连接');
+        return input.taskId ? this.trackedRead(input.taskId, profile, '结构目录', read => read(input.database, readPostgresStructureSchemas)) :
+          this.use(profile, input.database, readPostgresStructureSchemas);
       }
       case 'postgres.structureCompare.dependencies': {
         const { profile, ...request } = input;

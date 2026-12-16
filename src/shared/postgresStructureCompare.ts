@@ -57,10 +57,13 @@ const catalogueRelationName = endpoint.shape.table.refine(value => {
   const name = parsePostgresCatalogName(value);
   return !!name?.schema && !!name.name && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
 });
-export const postgresStructureCatalogueSchema = postgresStructureScopeSchema.extend({
-  taskId: z.uuid().optional(),
+export const postgresStructureSchemasSchema = postgresStructureScopeSchema.extend({ taskId: z.uuid().optional() });
+export type PostgresStructureSchemasInput = z.infer<typeof postgresStructureSchemasSchema>;
+export interface PostgresStructureSchema { name: string; canCreate: boolean; }
+export const postgresStructureCatalogueSchema = postgresStructureSchemasSchema.extend({
+  schema: comparisonSchemaName.optional(),
   occupiedNames: z.array(catalogueRelationName).min(1).max(postgresStructureCatalogueLimit).optional(),
-});
+}).refine(input => !input.schema || !input.occupiedNames, '请按 schema 读取目录或核对指定对象的名称占用');
 export interface PostgresStructureCatalogueObject { name: string; kind: 'table' | 'view' | 'occupied'; partition?: true; }
 export type PostgresStructureCatalogueInput = z.infer<typeof postgresStructureCatalogueSchema>;
 const dependencyObject = z.object({ name: catalogueRelationName, kind: z.enum(['table', 'view']) }).strict();

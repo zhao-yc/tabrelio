@@ -3978,6 +3978,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'mysql.compareData.catalogue':
     case 'mysql.schemaCompare.catalogue':
     case 'postgres.structureCompare.catalogue':
+    case 'postgres.structureCompare.schemas':
     case 'postgres.structureCompare.dependencies':
     case 'mysql.dataTransfer.fields':
     case 'mysql.dataTransfer.dependencies':
@@ -3994,7 +3995,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       if (!accepts || shuttingDown) throw Error(backup ? '备份目录需要匹配的已保存连接' : transferCatalog ?
         '传输目录需要已保存的 MySQL 或 MariaDB 连接' : '比较目录需要此工具支持的已保存连接');
       // 传输窗口可直接选已保存连接。由主进程附上可信配置，沿用原独立只读元数据任务。
-      const scoped = (command === 'postgres.structureCompare.catalogue' || command === 'postgres.structureCompare.dependencies') && input.taskId;
+      const scoped = command.startsWith('postgres.structureCompare.') && input.taskId;
       if (scoped) {
         if (tasks.has(scoped) || broker.isSqliteTask(scoped) || postgresScopedTaskOwners.has(scoped) || postgresScopedTaskOwners.size >= 32)
           throw Error('PostgreSQL 目录任务繁忙或编号重复');

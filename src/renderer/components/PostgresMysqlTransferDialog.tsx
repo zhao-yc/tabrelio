@@ -63,7 +63,7 @@ const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.appen
   merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing, replace: text.replace };
 const suggestionModes = { current: text.suggestCurrentMode, 'create-structure': text.suggestMixedStructure, create: text.suggestMixedData } as const;
 type SuggestedPair = CrossEngineTablePair & { destination: MysqlPostgresTransferMode };
-type Suggestions = { pairs: SuggestedPair[]; mode: keyof typeof suggestionModes; schema: string; schemas: string[] };
+type Suggestions = { pairs?: SuggestedPair[]; mode: keyof typeof suggestionModes; schema: string; schemas: string[]; allSchemas: boolean };
 const suggestionPageSize = 20;
 const listProfiles = () => invoke('crossEngineTransferProfiles.list', {});
 const structureProfileScope = { family: 'cross-engine', area: 'structure' } as const;
@@ -245,8 +245,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       finally { readingPairs.current = undefined; }
     }, taskId);
   }
-  function resetSuggestions(next?: Suggestions) {
-    setSuggestions(next); setSuggestionFilter(''); setSuggestionPage(0); setCheckedSuggestions(new Set());
+  function resetSuggestions(next?: Suggestions, keepFilter = false) {
+    setSuggestions(next); setSuggestionPage(0); setCheckedSuggestions(new Set());
+    if (!keepFilter) setSuggestionFilter('');
   }
   function changeEndpoint(previous: Endpoint, next: Endpoint, change: (value: Endpoint) => void) {
     if (active.current) return;
@@ -279,17 +280,27 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
-  /** 读取全部候选后才替换当前面板。混合范围只在选定的 PostgreSQL 目标 schema 内匹配。 */
-  function loadSuggestions(mode: Suggestions['mode'] = 'current', requestedSchema = schema) {
+  /** 先读取 schema 列表。全库对象超出预算时，仍可换到单个 schema。 */
+  function loadSuggestions(mode: Suggestions['mode'] = 'current', requestedSchema?: string) {
     void runPairRead(async (nextTaskId, current) => {
       const postgresScope = scope(reverse ? target : source), mysqlScope = scope(reverse ? source : target);
       const mixed = mode !== 'current';
-      const candidateSchemas = reverse && mixed ? await invoke('postgres.createTable.schemas', postgresScope) : [];
+      const needsCreate = reverse && (mixed || creating);
+      const available = await invoke('postgres.structureCompare.schemas', { ...postgresScope, taskId: nextTaskId() });
       if (!current()) return false;
-      if (reverse && mixed && !candidateSchemas.length) throw Error(text.suggestionSchemaUnavailable);
-      const candidateSchema = candidateSchemas.find(name => name === requestedSchema) ??
-        candidateSchemas.find(name => name === 'public') ?? candidateSchemas[0] ?? schema;
-      const pgCatalogue = reverse && creating && !mixed ? [] : await invoke('postgres.structureCompare.catalogue', { ...postgresScope, taskId: nextTaskId() });
+      const candidateSchemas = available.filter(item => !needsCreate || item.canCreate).map(item => item.name);
+      const requested = requestedSchema ?? (needsCreate ? schema : '');
+      const candidateSchema = candidateSchemas.includes(requested) ? requested :
+        needsCreate ? (candidateSchemas.includes('public') ? 'public' : candidateSchemas[0] ?? '') : '';
+      const next = { mode, schema: candidateSchema, schemas: candidateSchemas, allSchemas: !needsCreate };
+      if (needsCreate && !candidateSchemas.length || mode === suggestions?.mode && requested && requested !== candidateSchema) {
+        resetSuggestions(next, true);
+        throw Error(needsCreate && !candidateSchemas.length ? text.suggestionSchemaUnavailable : text.suggestionSchemaChanged(requested));
+      }
+      setSuggestions(previous => previous ?? next);
+      const pgCatalogue = reverse && creating && !mixed ? [] : await invoke('postgres.structureCompare.catalogue', {
+        ...postgresScope, taskId: nextTaskId(), ...(candidateSchema ? { schema: candidateSchema } : {}),
+      });
       if (!current()) return false;
       const mysqlCatalogue = await invoke('mysql.schemaCompare.catalogue', { ...mysqlScope, taskId: nextTaskId() });
       if (!current()) return false;
@@ -307,8 +318,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         ...postgresScope, taskId: nextTaskId(), occupiedNames: newNames,
       })).map(item => item.name)) : undefined;
       if (!current()) return false;
-      resetSuggestions({ pairs: occupied ? candidates.filter(pair => !occupied.has(pair.target)) : candidates,
-        mode, schema: candidateSchema, schemas: candidateSchemas });
+      resetSuggestions({ ...next, pairs: occupied ? candidates.filter(pair => !occupied.has(pair.target)) : candidates }, true);
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
@@ -316,14 +326,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     if (!selectedSuggestions.length || selectedSuggestions.length + pairs.length > limits.tables) return;
     void runPairRead(async (nextTaskId, current) => {
       const names = selectedSuggestions.filter(pair => crossTransferCreatesTable(pair.destination)).map(pair => pair.target);
-      if (names.length) {
-        const occupied = reverse ? await invoke('postgres.structureCompare.catalogue', { ...scope(target), occupiedNames: names, taskId: nextTaskId() }) :
-          await invoke('mysql.schemaCompare.catalogue', { ...scope(target), taskId: nextTaskId() });
-        if (!current()) return false;
-        const keys = new Set(occupied.map(item => reverse ? item.name : item.name.toLowerCase()));
-        const conflict = names.find(name => keys.has(reverse ? name : name.toLowerCase()));
-        if (conflict) throw Error(text.suggestionOccupied(conflict));
-      }
+      if (!await checkNewTargets(reverse, { source, target }, names, nextTaskId, current, text.suggestionOccupied)) return false;
       const next: Pair[] = [];
       for (const pair of selectedSuggestions) {
         next.push(await readNewPair(reverse, { ...source, table: pair.source }, { ...target, table: pair.target }, pair.destination, nextTaskId(), structureOnly));
@@ -387,24 +390,26 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }).data : undefined;
 
   /** 核对待补建表的位置，失败时保留原表单和比较结果。 */
-  async function checkNewTargets(reverse: boolean, route: Route, names: string[], nextTaskId: () => string, current: () => boolean) {
+  async function checkNewTargets(reverse: boolean, route: Route, names: string[], nextTaskId: () => string, current: () => boolean,
+    nameConflict = text.routeTargetOccupied) {
     if (!names.length) return true;
     if (reverse) {
-      const allowed = new Set(await invoke('postgres.createTable.schemas', scope(route.target)));
+      const schemas = await invoke('postgres.structureCompare.schemas', { ...scope(route.target), taskId: nextTaskId() });
       if (!current()) return false;
+      const allowed = new Set(schemas.filter(item => item.canCreate).map(item => item.name));
       for (const name of names) {
         const { schema } = postgresRelationName(name);
         if (!allowed.has(schema)) throw Error(profileText.schemaMissing(schema));
       }
       const occupied = await invoke('postgres.structureCompare.catalogue', { ...scope(route.target), taskId: nextTaskId(), occupiedNames: names });
       if (!current()) return false;
-      if (occupied.length) throw Error(text.routeTargetOccupied(occupied[0].name));
+      if (occupied.length) throw Error(nameConflict(occupied[0].name));
     } else {
       const catalogue = await invoke('mysql.schemaCompare.catalogue', { ...scope(route.target), taskId: nextTaskId() });
       if (!current()) return false;
       const occupied = new Set(catalogue.map(item => item.name.toLowerCase()));
       const conflict = names.find(name => occupied.has(name.toLowerCase()));
-      if (conflict) throw Error(text.routeTargetOccupied(conflict));
+      if (conflict) throw Error(nameConflict(conflict));
     }
     return true;
   }
@@ -862,7 +867,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const canAdd = !!source.table && !!target.database && !!selectedTarget && pairs.length < limits.tables &&
     !pairs.some(pair => reverse ? pair.target === selectedTarget : pair.target.toLowerCase() === selectedTarget.toLowerCase());
   const canSuggest = !!source.database && !!target.database && (!reverse || !creating || !!schema) && pairs.length < limits.tables;
-  const listed = suggestions?.pairs.filter(pair => !pairs.some(item => item.source === pair.source ||
+  const listed = suggestions?.pairs?.filter(pair => !pairs.some(item => item.source === pair.source ||
     (reverse ? item.target === pair.target : item.target.toLowerCase() === pair.target.toLowerCase()))) ?? [];
   const search = suggestionFilter.trim().toLowerCase();
   const matching = listed.filter(pair => `${pair.source} ${pair.target}`.toLowerCase().includes(search));
@@ -873,6 +878,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const checkedOutsideFilter = new Set(selectedSuggestions.filter(pair => !matching.includes(pair)).map(pair => pair.target));
   const directionLabel = structureOnly ? structureText.direction : text.direction;
   const modeLabel = structureOnly ? structureText.pairType : text.targetMode;
+  const suggestionSchemaLabel = reverse ? text.suggestionSchema : text.suggestionSourceSchema;
   const pairMode = (mode: MysqlPostgresTransferMode) => structureOnly && mode === 'create-structure' ? structureText.newPair : modeText[mode];
   return <Modal title={structureOnly ? crossEngineStructureMenu : reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle}
     wide onClose={close}><div className="modal-content schema-compare-content">
@@ -947,8 +953,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         {Object.entries(suggestionModes).filter(([value]) => !structureOnly || value !== 'create').map(([value, label]) =>
           <option key={value} value={value}>{structureOnly && value === 'current' ? structureText.currentPairType : label}</option>)}
       </select></Field>
-      {suggestions.schemas.length > 0 && <Field label={text.suggestionSchema}><select aria-label={text.suggestionSchema} value={suggestions.schema}
+      {suggestions.schemas.length > 0 && <Field label={suggestionSchemaLabel}><select aria-label={suggestionSchemaLabel} value={suggestions.schema}
         onChange={event => loadSuggestions(suggestions.mode, event.target.value)}>
+        {suggestions.allSchemas && <option value="">{text.suggestionAllSchemas}</option>}
         {suggestions.schemas.map(name => <option key={name}>{name}</option>)}
       </select></Field>}
       {!!listed.length && <Field label={text.filterPairs}><input type="search" aria-label={text.filterPairs} value={suggestionFilter}
@@ -960,7 +967,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
           if (event.target.checked) next.add(pair.target); else next.delete(pair.target);
           setCheckedSuggestions(next);
         }}/>{pair.source} → {pair.target}{suggestions.mode !== 'current' && (!structureOnly || pair.destination !== 'append') &&
-          ' · ' + pairMode(pair.destination)}</label></li>)}</ul> : <p>{text.noSuggestedPairs}</p>}
+          ' · ' + pairMode(pair.destination)}</label></li>)}</ul> :
+        <p>{suggestions.pairs ? text.noSuggestedPairs : text.suggestionChooseScope}</p>}
       {pageCount > 1 && <div className="inline-field">
         <button type="button" disabled={!page} onClick={() => setSuggestionPage(page - 1)}>{text.previousPairs}</button>
         <span>{text.pairPage(page + 1, pageCount)}</span>

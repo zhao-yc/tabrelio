@@ -112,10 +112,15 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
       INSERT INTO paired.mk_dep_base VALUES (50,'指定 schema 内的父表');
       CREATE SEQUENCE paired.mk_bulk_taken;`);
     await source.query('INSERT INTO mk_bulk_beta VALUES (19)');
+    await dialog.getByLabel(text.targetMode, { exact: true }).selectOption('append');
     await dialog.getByRole('button', { name: text.suggestPairs, exact: true }).click();
-    await suggested.getByLabel(text.suggestionMode).selectOption('create');
+    await suggested.getByRole('searchbox', { name: text.filterPairs, exact: true }).fill('mk_bulk_alpha');
+    await expect(suggested.getByRole('checkbox')).toHaveCount(0);
     await suggested.getByLabel(text.suggestionSchema).selectOption('paired');
+    await suggested.getByRole('checkbox', { name: 'mk_bulk_alpha → "paired"."mk_bulk_alpha"', exact: true }).check();
+    await suggested.getByLabel(text.suggestionMode).selectOption('create');
     await expect(suggested.getByLabel(text.suggestionSchema)).toHaveValue('paired');
+    await expect(suggested.getByRole('button', { name: text.addSuggestedPairs(0), exact: true })).toBeDisabled();
     await suggested.getByRole('searchbox', { name: text.filterPairs, exact: true }).fill('mk_bulk_');
     await expect(suggested.getByRole('checkbox', { name: `mk_bulk_alpha → "paired"."mk_bulk_alpha" · ${text.append}`, exact: true })).toBeVisible();
     await expect(suggested.getByRole('checkbox', { name: `mk_bulk_beta → "paired"."mk_bulk_beta" · ${text.create}`, exact: true })).toBeVisible();

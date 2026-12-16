@@ -246,18 +246,31 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
     await expect(structurePanel.getByRole('alert')).toContainText('已被占用');
     await expect(field('old_note')).toHaveValue('memo');
 
-    await pg.query(`CREATE TABLE public.profile_pg_forward (id int PRIMARY KEY, stage varchar(16));
-      INSERT INTO public.profile_pg_forward VALUES (13,'不复制')`);
+    await pg.query(`CREATE TABLE public.profile_mysql_forward (id int PRIMARY KEY, other varchar(16));
+      CREATE TABLE profile_archive.profile_mysql_forward (id int PRIMARY KEY, stage varchar(16));
+      INSERT INTO profile_archive.profile_mysql_forward VALUES (13,'不复制')`);
     await network.query('CREATE TABLE profile_mysql_forward (id INT PRIMARY KEY) ENGINE=InnoDB');
     await network.query('INSERT INTO profile_mysql_forward VALUES (17)');
+    const scopedCatalogue = await page.evaluate(async ({ connectionId, database }) => {
+      const source = { connectionId, database };
+      return { schemas: await window.dbark.invoke('postgres.structureCompare.schemas', source),
+        objects: await window.dbark.invoke('postgres.structureCompare.catalogue', { ...source, schema: 'profile_archive' }) };
+    }, { connectionId: ids[0], database: pgDb });
+    expect(scopedCatalogue.schemas).toEqual(expect.arrayContaining([{ name: 'public', canCreate: true }, { name: 'profile_archive', canCreate: true }]));
+    expect(scopedCatalogue.schemas.some(item => item.name === 'information_schema')).toBe(false);
+    expect(scopedCatalogue.objects.map(item => item.name)).toContain('"profile_archive"."profile_mysql_forward"');
+    expect(scopedCatalogue.objects.every(item => item.name.startsWith('"profile_archive".'))).toBe(true);
     await openStructure();
     await dialog.getByLabel(text.source + endpoint.connection, { exact: true }).selectOption(ids[0]);
     await dialog.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption(ids[1]);
     await dialog.getByLabel(text.source + endpoint.database, { exact: true }).selectOption(pgDb);
     await dialog.getByLabel(text.target + endpoint.database, { exact: true }).selectOption(mysqlDb);
-    await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption('"public"."profile_pg_forward"');
-    await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption('profile_mysql_forward');
-    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await dialog.getByRole('button', { name: text.suggestPairs, exact: true }).click();
+    const forwardPairs = dialog.getByRole('group', { name: text.suggestedPairs, exact: true });
+    await expect(forwardPairs.getByRole('checkbox', { name: /profile_mysql_forward/ })).toHaveCount(0);
+    await forwardPairs.getByLabel(text.suggestionSourceSchema, { exact: true }).selectOption('profile_archive');
+    await forwardPairs.getByRole('checkbox', { name: '"profile_archive"."profile_mysql_forward" → profile_mysql_forward', exact: true }).check();
+    await forwardPairs.getByRole('button', { name: text.addSuggestedPairs(1), exact: true }).click();
     await compareStructure.click();
     await results.getByLabel(structure.differenceCategory, { exact: true }).selectOption('columns');
     await results.getByRole('button', { name: structure.selectMatchedChanges, exact: true }).click();

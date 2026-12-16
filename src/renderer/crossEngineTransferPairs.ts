@@ -6,14 +6,15 @@ import type { SchemaCompareCatalogueObject } from '../shared/schemaCompare';
 
 export type CrossEngineTablePair = { source: string; target: string };
 
-/** 只建议短名唯一的普通表。已手动配置的表和目标名称继续保留原配对。 */
+/** 在选定的 PostgreSQL schema 内按短名配对。未指定时只建议全库短名唯一的普通表。 */
 export function suggestCrossEnginePairs(postgres: readonly PostgresStructureCatalogueObject[], mysql: readonly SchemaCompareCatalogueObject[],
   { reverse, creating, schema, current }: { reverse: boolean; creating: boolean; schema: string; current: readonly CrossEngineTablePair[] }): CrossEngineTablePair[] {
   const postgresNames = new Map<string, string | undefined>();
   for (const entry of postgres) {
     // 父表会读取下级分区，自动配对时不同时加入叶分区。
     const qualified = entry.kind === 'table' && !entry.partition && parsePostgresCatalogName(entry.name);
-    if (qualified) postgresNames.set(qualified.name, postgresNames.has(qualified.name) ? undefined : entry.name);
+    if (qualified && (!schema || qualified.schema === schema))
+      postgresNames.set(qualified.name, postgresNames.has(qualified.name) ? undefined : entry.name);
   }
   const mysqlTables = new Set(mysql.filter(item => item.innoDB).map(item => item.name));
   const targetKey = (name: string) => reverse ? name : name.toLowerCase();
@@ -36,11 +37,10 @@ export function suggestCrossEnginePairs(postgres: readonly PostgresStructureCata
   return candidates;
 }
 
-/** PostgreSQL 作为目标时，两类配对都使用选中的 schema，避免从其他 schema 借用同名表。 */
+/** 已有表和缺表使用同一 PostgreSQL 范围，已配对的名称从补建候选排除。 */
 export function suggestCrossEngineMixedPairs(postgres: readonly PostgresStructureCatalogueObject[], mysql: readonly SchemaCompareCatalogueObject[],
   options: { reverse: boolean; schema: string; current: readonly CrossEngineTablePair[] }) {
-  const catalogue = options.reverse ? postgres.filter(item => parsePostgresCatalogName(item.name)?.schema === options.schema) : postgres;
-  const existing = suggestCrossEnginePairs(catalogue, mysql, { ...options, creating: false });
-  const missing = suggestCrossEnginePairs(catalogue, mysql, { ...options, creating: true, current: [...options.current, ...existing] });
+  const existing = suggestCrossEnginePairs(postgres, mysql, { ...options, creating: false });
+  const missing = suggestCrossEnginePairs(postgres, mysql, { ...options, creating: true, current: [...options.current, ...existing] });
   return { existing, missing };
 }

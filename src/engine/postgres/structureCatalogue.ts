@@ -1,5 +1,5 @@
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
-import { postgresStructureCatalogueLimit as objectLimit, type PostgresStructureCatalogueObject,
+import { postgresStructureCatalogueLimit as objectLimit, postgresStructureSchemaPairSchema, type PostgresStructureCatalogueObject, type PostgresStructureSchema,
   type PostgresStructureDependencies, type PostgresStructureDependenciesInput, type PostgresStructureDependency } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
 
@@ -22,18 +22,34 @@ export async function readPostgresStructureOccupants(connection: PostgresConnect
   });
 }
 
-/** 准确限定名沿用现有可比较对象的权限口径。 */
-export async function readPostgresStructureCatalogue(connection: PostgresConnection): Promise<PostgresStructureCatalogueObject[]> {
+/** 独立读取可访问的 schema，大库也能在扫描对象之前先限定比较范围。 */
+export async function readPostgresStructureSchemas(connection: PostgresConnection): Promise<PostgresStructureSchema[]> {
+  const result = await connection.query(`
+    SELECT nspname, pg_catalog.has_schema_privilege(oid,'CREATE')
+    FROM pg_catalog.pg_namespace
+    WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' AND pg_catalog.has_schema_privilege(oid,'USAGE')
+    ORDER BY nspname LIMIT ${objectLimit + 1}
+  `, undefined, { rows: objectLimit + 1, bytes: 8 * 1024 * 1024 });
+  if (result.truncated || result.rows.length > objectLimit) throw Error('PostgreSQL schema 目录超过读取预算');
+  return result.rows.flatMap(({ c0: name, c1: canCreate }) => {
+    if (typeof name !== 'string' || canCreate !== 't' && canCreate !== 'f') throw Error('PostgreSQL schema 目录回包不完整');
+    return postgresStructureSchemaPairSchema.shape.source.safeParse(name).success ? [{ name, canCreate: canCreate === 't' }] : [];
+  });
+}
+
+/** schema 限定在数据库目录查询中应用，再使用原有的可比较对象权限及读取预算。 */
+export async function readPostgresStructureCatalogue(connection: PostgresConnection, schema?: string): Promise<PostgresStructureCatalogueObject[]> {
   const result = await connection.query(`
     SELECT n.nspname, c.relname, CASE WHEN c.relkind = 'v' THEN 'view' ELSE 'table' END, c.relispartition
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+      AND ($1::text IS NULL OR n.nspname = $1::pg_catalog.name AND n.nspname::text = $1::text)
       AND CASE WHEN c.relkind IN ('r','p') THEN pg_catalog.has_table_privilege(c.oid,'SELECT')
         WHEN c.relkind = 'v' AND c.relpersistence = 'p' THEN
           pg_catalog.has_table_privilege(c.oid,'SELECT') OR pg_catalog.pg_has_role(c.relowner,'USAGE')
         ELSE FALSE END
     ORDER BY n.nspname, c.relname LIMIT ${objectLimit + 1}
-  `, undefined, { rows: objectLimit, bytes: 8 * 1024 * 1024 });
+  `, [schema ?? null], { rows: objectLimit, bytes: 8 * 1024 * 1024 });
   if (result.truncated || result.rows.length > objectLimit) throw Error('PostgreSQL 结构比较目录超过读取预算');
   return result.rows.map(({ c0: schema, c1: relation, c2: kind, c3: partition }) => {
     if (typeof schema !== 'string' || typeof relation !== 'string' || kind !== 'table' && kind !== 'view')

@@ -170,8 +170,14 @@ it('批选中任一表超出差异数上限时整批保留清单', async () => {
 it('名称占用查询只接受指定数据库中的普通 schema 限定名', () => {
   const scope = { connectionId: 'target', database: 'target_db' };
   expect(validateCommand('postgres.structureCompare.catalogue', scope)).toEqual(scope);
+  expect(validateCommand('postgres.structureCompare.schemas', scope)).toEqual(scope);
+  const scoped = { ...scope, schema: '归档.区' };
+  expect(validateCommand('postgres.structureCompare.catalogue', scoped)).toEqual(scoped);
+  expect(() => validateCommand('postgres.structureCompare.schemas', scoped)).toThrow();
   const request = { ...scope, occupiedNames: ['"public"."报表"'] };
   expect(validateCommand('postgres.structureCompare.catalogue', request)).toEqual(request);
+  expect(() => validateCommand('postgres.structureCompare.catalogue', { ...request, schema: '归档.区' })).toThrow();
+  expect(() => validateCommand('postgres.structureCompare.catalogue', { ...scope, schema: 'pg_catalog' })).toThrow();
   for (const invalid of [{ ...request, database: '' }, { ...request, occupiedNames: ['报表'] },
     { ...request, occupiedNames: ['"pg_catalog"."pg_class"'] }, { ...request, profile: {} }]) {
     expect(() => validateCommand('postgres.structureCompare.catalogue', invalid)).toThrow();
