@@ -143,7 +143,7 @@ test('跨库同步删除 PostgreSQL 独有字段前复核整批依赖', async ({
 
     await postgres.query(`ALTER TABLE ${qualified(tables[0])} ADD COLUMN "old value" TEXT DEFAULT '待清理'`);
     await compare.click();
-    await result.locator('summary').filter({ hasText: structureText.dropExtra }).click();
+    await result.locator('summary').filter({ hasText: structureText.syncFields }).click();
     await result.getByRole('checkbox', { name: structureText.dropColumn('old value'), exact: true }).check();
     await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
     const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
@@ -157,6 +157,127 @@ test('跨库同步删除 PostgreSQL 独有字段前复核整批依赖', async ({
   finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
   await confirmOwnedDesktopExit(info);
 });
+
+for (const postgresTarget of [false, true]) {
+  test(`跨库删除目标独有普通索引并保留原表依赖 ${postgresTarget ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const prefix = postgresTarget ? 'index_cleanup_pg' : 'index_cleanup_net';
+    const postgres = pg(name), tables = [prefix + '_a', prefix + '_b'];
+    const qualified = (table: string) => '"public"."' + table + '"';
+    const oldIndex = (table: string) => table + '_old';
+    const keepIndex = (table: string) => table + '_keep';
+    const protectedIndex = (table: string) => table + '_protected';
+    const targetSql = (table: string) => postgresTarget ? qualified(table) : table;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      if (!postgresTarget) {
+        await mysql.query('CREATE TABLE index_cleanup_parent (id INT PRIMARY KEY) ENGINE=InnoDB');
+        await mysql.query('INSERT INTO index_cleanup_parent VALUES (7), (9)');
+      }
+      for (const table of tables) {
+        const columns = 'id INT PRIMARY KEY, candidate_value INT NOT NULL, keep_value INT NOT NULL, protected_value INT NOT NULL';
+        await mysql.query(`CREATE TABLE ${table} (${columns}${postgresTarget ? ', wanted INT' : ''},
+          INDEX ${keepIndex(table)} (keep_value)) ENGINE=InnoDB`);
+        await postgres.query(`CREATE TABLE ${qualified(table)} (${columns}${postgresTarget ? '' : ', wanted INTEGER'})`);
+        await postgres.query(`CREATE INDEX ${keepIndex(table)} ON ${qualified(table)} (keep_value)`);
+        if (postgresTarget) {
+          await postgres.query(`CREATE INDEX ${oldIndex(table)} ON ${qualified(table)} (candidate_value)`);
+          await postgres.query(`CREATE INDEX ${protectedIndex(table)} ON ${qualified(table)} (protected_value)`);
+          await postgres.query(`ALTER TABLE ${qualified(table)} CLUSTER ON ${protectedIndex(table)}`);
+          await postgres.query(`INSERT INTO ${qualified(table)} VALUES (1, 7, 11, 9)`);
+        } else {
+          await mysql.query(`ALTER TABLE ${table} ADD INDEX ${oldIndex(table)} (candidate_value),
+            ADD INDEX ${protectedIndex(table)} (protected_value),
+            ADD CONSTRAINT ${table}_fk FOREIGN KEY (protected_value) REFERENCES index_cleanup_parent(id)`);
+          await mysql.query(`INSERT INTO ${table} VALUES (1, 7, 11, 9)`);
+        }
+      }
+      const dialog = await open(postgresTarget);
+      for (const table of tables) {
+        await dialog.getByLabel((postgresTarget ? text.mysqlSource : text.source) + endpoint.table, { exact: true })
+          .selectOption(postgresTarget ? table : qualified(table));
+        await dialog.getByLabel((postgresTarget ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetSql(table));
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      }
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const preview = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result).toBeVisible();
+        const select = result.getByRole('button', { name: structureText.selectMatchedChanges, exact: true });
+        await select.click();
+        await result.locator('summary').filter({ hasText: structureText.syncFields }).click();
+        await expect(result.getByRole('checkbox', { name: new RegExp('^' + structureText.dropIndex(oldIndex(tables[0]))) })).not.toBeChecked();
+        for (const retained of [keepIndex(tables[0]), protectedIndex(tables[0])])
+          await expect(result.getByRole('checkbox', { name: new RegExp('^' + structureText.dropIndex(retained)) })).toHaveCount(0);
+        await result.getByLabel(structureText.differenceCategory).selectOption('drop-index');
+        await select.click();
+        await result.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+        const review = result.getByRole('region', { name: structureText.batchSqlTitle, exact: true });
+        await expect(review.locator('pre')).toHaveCount(2);
+        await expect(review.locator('pre').first()).toContainText(postgresTarget ?
+          `DROP INDEX "public"."${oldIndex(tables[0])}" RESTRICT` : `DROP INDEX \`${oldIndex(tables[0])}\``);
+        await review.getByLabel(structureText.confirmBatchDatabase).fill(postgresTarget ? name : mysqlDb);
+        const apply = review.getByRole('button', { name: structureText.applyBatch, exact: true });
+        await expect(apply).toBeDisabled();
+        await review.getByRole('checkbox', { name: structureText.confirmDropIndexes, exact: true }).check();
+        return { review, apply };
+      };
+      const indexes = async (table: string) => postgresTarget ?
+        (await postgres.query('SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname=$1 AND tablename=$2 ORDER BY indexname', ['public', table])).rows
+          .map(row => row.indexname as string) :
+        ((await mysql!.query('SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME',
+          [mysqlDb, table]))[0] as { INDEX_NAME: string }[]).map(row => row.INDEX_NAME);
+
+      const first = await preview();
+      const path = info.outputPath('删除索引审阅.sql');
+      await stubCrossEngineSqlSave(info, path);
+      await first.review.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+      await expect(dialog.getByText(structureText.exportedReview('删除索引审阅.sql'), { exact: true })).toBeVisible();
+      const script = await readFile(path, 'utf8');
+      expect(script).toContain('删除索引须在应用内锁定目标表');
+      expect(script.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+
+      if (postgresTarget) await postgres.query(`ALTER TABLE ${qualified(tables[1])} CLUSTER ON ${oldIndex(tables[1])}`);
+      else await mysql.query(`ALTER TABLE ${tables[1]} ADD CONSTRAINT new_fk FOREIGN KEY (candidate_value) REFERENCES index_cleanup_parent(id)`);
+      await first.apply.click();
+      const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+      await expect(receipt.getByRole('alert')).toContainText('两端表结构已变化');
+      for (const table of tables) expect(await indexes(table)).toContain(oldIndex(table));
+      if (postgresTarget) await postgres.query(`ALTER TABLE ${qualified(tables[1])} CLUSTER ON ${protectedIndex(tables[1])}`);
+      else await mysql.query(`ALTER TABLE ${tables[1]} DROP FOREIGN KEY new_fk`);
+      await (await preview()).apply.click();
+      await expect(receipt.getByRole('status')).toContainText(structureText.batchVerified(2));
+      await expect(receipt.getByText(structureText.droppedIndexes(1), { exact: true })).toHaveCount(2);
+      for (const table of tables) {
+        expect((await indexes(table)).sort()).toEqual([keepIndex(table), protectedIndex(table), postgresTarget ? table + '_pkey' : 'PRIMARY'].sort());
+        const query = `SELECT * FROM ${targetSql(table)} ORDER BY id`;
+        expect(postgresTarget ? (await postgres.query(query)).rows : (await mysql.query(query))[0]).toEqual([
+          { id: 1, candidate_value: 7, keep_value: 11, protected_value: 9, wanted: null },
+        ]);
+        if (!postgresTarget)
+          await expect(mysql.query(`UPDATE ${table} SET protected_value=99`)).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+      }
+      const table = tables[0];
+      if (postgresTarget) await postgres.query(`CREATE INDEX ${oldIndex(table)} ON ${qualified(table)} (candidate_value)`);
+      else await mysql.query(`ALTER TABLE ${table} ADD INDEX ${oldIndex(table)} (candidate_value)`);
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      await result.locator('summary').filter({ hasText: structureText.dropExtraIndexes }).click();
+      await result.getByRole('checkbox', { name: new RegExp('^' + structureText.dropIndex(oldIndex(table))) }).check();
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      await result.getByLabel(structureText.confirmTarget).fill(postgresTarget ? name + '.public.' + table : mysqlDb + '.' + table);
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      await expect(apply).toBeDisabled();
+      await result.getByRole('checkbox', { name: structureText.confirmDropIndexes, exact: true }).check();
+      await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: structureText.droppedIndexes(1) })).toBeVisible();
+      expect(await indexes(table)).not.toContain(oldIndex(table));
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
 
 for (const direction of ['文本 → PostgreSQL', 'MariaDB → PostgreSQL', 'PostgreSQL → MariaDB'] as const) {
   test(`跨库 UUID 匹配键 ${direction} 可核对、写入并复查待删除项`, async ({}, info) => {

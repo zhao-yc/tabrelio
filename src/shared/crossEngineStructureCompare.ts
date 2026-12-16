@@ -117,6 +117,8 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[] }
   | { kind: 'drop-column'; clause: string; comment?: never }
+  | ({ kind: 'drop-index'; columns: string[]; comment?: never } &
+    ({ clause: string; dropIndex?: never } | { clause?: never; dropIndex: string }))
   | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; requires?: string[]; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
   | StructureResizeOperation
@@ -126,15 +128,14 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
     order?: CrossEngineStructureIndexOrder[]; replace?: boolean; comment?: never } &
     ({ clause: string; createIndex?: never; dropIndex?: never } | { clause?: never; createIndex: string; dropIndex?: string }))
   | { kind: 'foreign'; action: 'add' | 'validate' | 'replace'; definition: CrossEngineStructureForeignKey;
-    requires: string[]; clause: string; comment?: string; support?: { name: string; columns: string[]; clause: string } }
+    requires: string[]; clause: string; comment?: string; existingSupport?: string[];
+    support?: { name: string; columns: string[]; clause: string } }
   | { kind: 'check'; action: 'add' | 'replace' | 'enable' | 'validate'; expression: string;
     requires: string[]; clause: string; comment?: string }
 );
-export type CrossEngineStructureKeyOperation = Extract<CrossEngineStructureOperation, { kind: 'key' }>;
-
 /** 删除和缩容依赖应用内持锁复核，写盘时只能生成注释版审阅稿。 */
 export function crossEngineStructureReviewOnly(selected: readonly string[]) {
-  return selected.some(id => id.startsWith('narrow:') || id.startsWith('drop-column:'));
+  return selected.some(id => id.startsWith('narrow:') || id.startsWith('drop-column:') || id.startsWith('drop-index:'));
 }
 
 export interface CrossEngineStructurePlan {
@@ -151,6 +152,7 @@ export interface CrossEngineStructureApplyResult {
   created?: true;
   added: number;
   droppedColumns?: number;
+  droppedIndexes?: number;
   changedDefaults: number;
   changedNullability: number;
   widened: number;
@@ -200,6 +202,18 @@ export function crossEngineMissingParents(plan: CrossEngineStructurePlan, ids: r
     parents.some(parent => canonical(parent) === canonical(reference.target))).map(reference => reference.target);
 }
 
+/** InnoDB 会隐式补建缺失的外键支持索引，计划须在执行前明确保留或补建支持键。 */
+export function crossEngineStructureIndexConflict(plan: CrossEngineStructurePlan, ids: readonly string[]) {
+  if (!plan.mysql) return;
+  const changes = plan.fields.filter(field => ids.includes(field.id));
+  const drops = new Set(changes.filter(field => field.kind === 'drop-index').map(field => field.target));
+  if (!drops.size) return;
+  const conflict = changes.find(field => field.kind === 'foreign' && field.existingSupport?.every(name => drops.has(name)) &&
+    !changes.some(other => other.kind === 'key' && field.definition.columns.every((name, position) =>
+      name.toLowerCase() === other.columns[position]?.toLowerCase() && other.order?.[position]?.direction !== 'desc')));
+  return conflict?.target;
+}
+
 /** 预览和执行共用目录生成的 SQL。PostgreSQL 在列变更完成后创建索引。 */
 export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, ids: readonly string[]) {
   const selected = new Set(ids);
@@ -208,6 +222,8 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     throw Error('请选择仍可同步的字段');
   if (changes.some(field => crossEngineStructureDependencies(field).some(id => !selected.has(id))))
     throw Error('请一并选择依赖的字段或键变更');
+  const indexConflict = crossEngineStructureIndexConflict(plan, ids);
+  if (indexConflict) throw Error('请为外键「' + indexConflict + '」保留或补建支持索引');
   if (changes[0].kind === 'create') return [...changes[0].statements, ...changes[0].foreign];
   const lateKeys = new Set(changes.flatMap(field => field.kind === 'key' && field.key === 'unique' && field.createIndex ? [field.id] : []));
   // PostgreSQL 独立唯一索引在扩容和增列后创建，依赖它的本批新外键随后安装。
@@ -219,7 +235,8 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     const groups = new Map<string, CrossEngineStructureOperation[]>();
     for (const field of changes) {
       if (field.kind === 'foreign') continue;
-      const key = field.kind === 'table-comment' || field.kind === 'key' || field.kind === 'check' ? field.id : 'column:' + field.target;
+      const key = field.kind === 'table-comment' || field.kind === 'key' || field.kind === 'drop-index' || field.kind === 'check' ?
+        field.id : 'column:' + field.target;
       const group = groups.get(key);
       if (group) group.push(field);
       else groups.set(key, [field]);
@@ -235,7 +252,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     const supports = new Set(foreignKeys.flatMap(field => field.support ? [field.support.clause] : []));
     clauses.push(...supports, ...foreignKeys.map(field => field.clause));
     const algorithm = changes.some(field => ['widen', 'narrow', 'foreign', 'check'].includes(field.kind) || field.copyTable) ? 'COPY' :
-      changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key'].includes(field.kind) ||
+      changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key', 'drop-index'].includes(field.kind) ||
         field.kind === 'default' && field.value?.kind === 'timestamp') ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
   }
@@ -247,7 +264,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const enumSql = new Set(changes.flatMap(field => field.kind === 'add' ? field.enumSql ?? [] : []));
   return [...enumSql, ...(defaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' +
     defaults.map(({ column }) => 'ALTER COLUMN ' + column + ' DROP DEFAULT').join(',\n  ')] : []),
-    ...changes.flatMap(field => field.kind === 'key' && field.dropIndex ? [field.dropIndex] : []),
+    ...changes.flatMap(field => (field.kind === 'key' || field.kind === 'drop-index') && field.dropIndex ? [field.dropIndex] : []),
     ...(clauses.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  ')] : []),
     ...(setDefaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + setDefaults.join(',\n  ')] : []),
     ...changes.flatMap(field => field.comment ? [field.comment] : field.kind === 'key' && field.createIndex ? [field.createIndex] : []),

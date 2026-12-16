@@ -47,6 +47,32 @@ it('常规字段批选排除删除，显式删除类别产生受限 SQL 和审�
     .toEqual(['ALTER TABLE ONLY "public"."target"\n  DROP COLUMN "old ref" RESTRICT']);
 });
 
+it('普通索引删除从常规和键类别排除，专用类别可按键列搜索，两端生成原生删除语句', () => {
+  const drop = { kind: 'drop-index', id: 'drop-index:1', name: 'obsolete_idx', target: 'obsolete_idx', columns: ['old_value'] } as const;
+  const mysql: CrossEngineStructureOperation = { ...drop, columns: [...drop.columns], clause: 'DROP INDEX `obsolete_idx`' };
+  const postgres: CrossEngineStructureOperation = { ...drop, columns: [...drop.columns], dropIndex: 'DROP INDEX "public"."obsolete_idx" RESTRICT' };
+  const table = pair('target', [add, mysql]), plan = table.plan!, scope = new Set([0]);
+  expect(chooseCrossEngineStructureDifferences([table], new Map(), scope, 'all', true))
+    .toEqual({ selection: new Map([[plan.stamp, [add.id]]]), changed: 1, dependencies: 0 });
+  expect(chooseCrossEngineStructureDifferences([table], new Map(), scope, 'keys', true))
+    .toEqual({ selection: new Map(), changed: 0, dependencies: 0 });
+  expect(chooseCrossEngineStructureDifferences([table], new Map(), scope, 'drop-index', true, ' OLD_VALUE '))
+    .toEqual({ selection: new Map([[plan.stamp, [drop.id]]]), changed: 1, dependencies: 0 });
+  expect(crossEngineStructureReviewOnly([drop.id])).toBe(true);
+  expect(crossEngineStructureStatements(plan, [drop.id]))
+    .toEqual(['ALTER TABLE target\n  DROP INDEX `obsolete_idx`,\n  ALGORITHM=INPLACE']);
+  expect(crossEngineStructureStatements({ ...plan, mysql: false, fields: [postgres] }, [drop.id]))
+    .toEqual(['DROP INDEX "public"."obsolete_idx" RESTRICT']);
+
+  const addingForeign = { ...foreign, existingSupport: [drop.target] };
+  const mixed = { ...plan, fields: [add, mysql, addingForeign] };
+  expect(() => crossEngineStructureStatements(mixed, [add.id, drop.id, foreign.id])).toThrow('请为外键「parent_fk」保留或补建支持索引');
+  const replacement: CrossEngineStructureOperation = { kind: 'key', id: 'key:2', name: 'new_idx', target: 'new_idx', key: 'index',
+    columns: ['ref'], requires: [add.id], checkNotNull: [], clause: 'ADD INDEX new_idx (ref)' };
+  expect(crossEngineStructureStatements({ ...mixed, fields: [...mixed.fields, replacement] },
+    [add.id, drop.id, foreign.id, replacement.id])[0]).toContain('DROP INDEX `obsolete_idx`,\n  ADD INDEX new_idx (ref),\n  ADD FOREIGN KEY');
+});
+
 it('只勾选指定类别及其传递依赖，父表互相引用时不会重复补选', () => {
   const original = new Map([['other', [comment.id]]]);
   const result = chooseCrossEngineStructureDifferences(tables, original, new Set([0]), 'foreign', true);

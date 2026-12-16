@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureReviewOnly,
+import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureIndexConflict, crossEngineStructureReviewOnly,
   crossEngineStructureStatements, type CrossEngineStructurePlan,
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureIndexOrder,
   type CrossEngineStructureKey, type CrossEngineStructureForeignKey, type CrossEngineStructureCheck } from '../../shared/crossEngineStructureCompare';
-import type { CrossEngineStructureTableSelection } from '../../shared/postgresMysqlTransfer';
+import type { CrossEngineStructureConfirmation, CrossEngineStructureTableSelection } from '../../shared/postgresMysqlTransfer';
 import { crossEngineStructureReportZh as reportText } from '../../shared/crossEngineStructureReport';
 import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
 import { chooseCrossEngineStructureDifferences, matchesCrossEngineDifference,
@@ -48,15 +48,18 @@ function CheckDefinition({ value }: { value?: CrossEngineStructureCheck }) {
 
 function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onApply }: {
   plan: CrossEngineStructurePlan; locked: boolean; selected: string[]; visible?: ReadonlySet<string>;
-  onSelect(selected: string[]): void; onSave(): void; onApply(selected: string[], confirmation: string, dropColumnsConfirmed?: true): void;
+  onSelect(selected: string[]): void; onSave(): void; onApply(selected: string[], confirmation: CrossEngineStructureConfirmation): void;
 }) {
   const [review, setReview] = useState(false);
   const [confirmation, setConfirmation] = useState('');
   const [dropConfirmed, setDropConfirmed] = useState(false);
+  const [dropIndexesConfirmed, setDropIndexesConfirmed] = useState(false);
   const hasCreation = plan.fields[0]?.kind === 'create';
   const hasAddition = plan.fields.some(field => field.kind === 'add');
   const hasDrop = plan.fields.some(field => field.kind === 'drop-column');
   const dropping = plan.fields.some(field => field.kind === 'drop-column' && selected.includes(field.id));
+  const hasDropIndexes = plan.fields.some(field => field.kind === 'drop-index');
+  const droppingIndexes = plan.fields.some(field => field.kind === 'drop-index' && selected.includes(field.id));
   const hasDefault = plan.fields.some(field => field.kind === 'default');
   const hasTimeDefault = plan.fields.some(field => field.kind === 'default' && field.value?.kind === 'timestamp');
   const hasNullability = plan.fields.some(field => field.kind === 'nullability');
@@ -68,12 +71,14 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   const hasIndexes = plan.fields.some(field => field.kind === 'key' && field.key === 'index');
   const hasForeign = plan.fields.some(field => field.kind === 'foreign');
   const hasChecks = plan.fields.some(field => field.kind === 'check');
-  const headings = [hasCreation && text.createMissing, hasAddition && text.addMissing, hasDrop && text.dropExtra, hasDefault && text.syncDefaults,
+  const headings = [hasCreation && text.createMissing, hasAddition && text.addMissing, hasDrop && text.dropExtra,
+    hasDropIndexes && text.dropExtraIndexes, hasDefault && text.syncDefaults,
     hasNullability && text.syncNullability, hasCapacity && text.syncCapacity, hasComments && text.syncComments,
     hasKeys && text.syncKeys, hasIndexes && text.syncIndexes, hasForeign && text.syncForeignKeys, hasChecks && text.syncChecks].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasDrop || hasDefault || hasNullability || hasCapacity || hasComments || hasKeys || hasIndexes || hasForeign || hasChecks;
+  const sync = hasDrop || hasDropIndexes || hasDefault || hasNullability || hasCapacity || hasComments || hasKeys || hasIndexes || hasForeign || hasChecks;
   const missingParents = crossEngineMissingParents(plan, selected, new Set());
+  const indexConflict = crossEngineStructureIndexConflict(plan, selected);
   return <details>
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
@@ -99,9 +104,10 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
                 const deselect = new Set([field.id, ...plan.fields.filter(operation => crossEngineStructureDependencies(operation).includes(field.id)).map(operation => operation.id)]);
                 onSelect(selected.filter(id => !deselect.has(id)));
               }
-              setReview(false); setConfirmation(''); setDropConfirmed(false);
+              setReview(false); setConfirmation(''); setDropConfirmed(false); setDropIndexesConfirmed(false);
             }}/>
-          {field.kind === 'drop-column' ? text.dropColumn(field.target) : field.kind === 'create' ? text.createTable(field.target) :
+          {field.kind === 'drop-column' ? text.dropColumn(field.target) : field.kind === 'drop-index' ? text.dropIndex(field.target) :
+            field.kind === 'create' ? text.createTable(field.target) :
             field.name === field.target ? field.target : field.name + ' → ' + field.target}
           {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}{field.requires?.length ?
             `（${plan.fields.some(operation => operation.kind === 'narrow' && field.requires?.includes(operation.id)) ?
@@ -115,12 +121,15 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
             field.key === 'primary' ? field.replace ? text.replacePrimary : text.addPrimary :
               field.replace ? text.replaceUnique : text.addUnique} <code>{orderedColumns(field.columns, field.order)}</code></span>}
+          {field.kind === 'drop-index' && <span>· <code>{orderedColumns(field.columns)}</code></span>}
           {field.kind === 'foreign' && <span>· {field.action === 'validate' ? text.validateForeignKey :
             field.action === 'replace' ? text.replaceForeignActions : text.addForeignKey} <code>{field.definition.parent}</code></span>}
           {field.kind === 'check' && <span>· {text.checkActions[field.action]} <code>{field.expression}</code></span>}
         </label>;
       })}</div>
-      <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>
+      {indexConflict && <p role="alert">{text.indexDropConflict(indexConflict)}</p>}
+      <button type="button" disabled={!selected.length || !!indexConflict}
+        onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
         {plan.fields.some(field => field.copyTable && selected.includes(field.id)) && <p>{text.jsonDefaultCopyScope}</p>}
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
@@ -132,8 +141,12 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
         </label>
         {dropping && <label><input type="checkbox" checked={dropConfirmed}
           onChange={event => setDropConfirmed(event.target.checked)}/>{text.confirmDropColumns}</label>}
-        <button type="button" className="primary" disabled={confirmation !== plan.confirmation || !!missingParents.length || dropping && !dropConfirmed}
-          onClick={() => onApply(selected, confirmation, dropConfirmed ? true : undefined)}>{hasCreation ? text.applyCreation : sync ? text.applySync : text.applyAddition}</button>
+        {droppingIndexes && <label><input type="checkbox" checked={dropIndexesConfirmed}
+          onChange={event => setDropIndexesConfirmed(event.target.checked)}/>{text.confirmDropIndexes}</label>}
+        <button type="button" className="primary" disabled={confirmation !== plan.confirmation || !!missingParents.length ||
+          dropping && !dropConfirmed || droppingIndexes && !dropIndexesConfirmed}
+          onClick={() => onApply(selected, { confirmation, dropColumnsConfirmed: dropConfirmed ? true : undefined,
+            dropIndexesConfirmed: dropIndexesConfirmed ? true : undefined })}>{hasCreation ? text.applyCreation : sync ? text.applySync : text.applyAddition}</button>
       </>}
     </fieldset>
   </details>;
@@ -148,8 +161,8 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   originalLabel?: string;
   onSave(selections: CrossEngineStructureTableSelection[]): void;
   onSaveReport(index?: number): void;
-  onApply(index: number, selected: string[], confirmation: string, dropColumnsConfirmed?: true): void;
-  onBatchApply(selections: CrossEngineStructureTableSelection[], confirmation: string, dropColumnsConfirmed?: true): void;
+  onApply(index: number, selected: string[], confirmation: CrossEngineStructureConfirmation): void;
+  onBatchApply(selections: CrossEngineStructureTableSelection[], confirmation: CrossEngineStructureConfirmation): void;
 }) {
   const [open, setOpen] = useState(0);
   const [differencesOnly, setDifferencesOnly] = useState(true);
@@ -157,6 +170,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   const [batchReview, setBatchReview] = useState(false);
   const [batchConfirmation, setBatchConfirmation] = useState('');
   const [batchDropConfirmed, setBatchDropConfirmed] = useState(false);
+  const [batchDropIndexesConfirmed, setBatchDropIndexesConfirmed] = useState(false);
   const [tableFilter, setTableFilter] = useState('');
   const [operationSearch, setOperationSearch] = useState('');
   const [bulkCategory, setBulkCategory] = useState<CrossEngineDifferenceCategory>('all');
@@ -171,7 +185,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     .filter(pair => !query || pair.matches.length);
   const matching = filtered.flatMap(({ table: { plan }, matches }) => plan
     ? matches.map(field => !!chosen.get(plan.stamp)?.includes(field.id)) : []);
-  const clearReview = () => { setBatchReview(false); setBatchConfirmation(''); setBatchDropConfirmed(false); };
+  const clearReview = () => { setBatchReview(false); setBatchConfirmation(''); setBatchDropConfirmed(false); setBatchDropIndexesConfirmed(false); };
   const selectMatching = (selecting: boolean) => {
     const scope = new Set(filtered.map(({ index }) => index));
     const change = chooseCrossEngineStructureDifferences(result.tables, chosen, scope, bulkCategory, selecting, query);
@@ -192,9 +206,13 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     return plan && selected?.length ? [{ plan, selection: { tableIndex, stamp: plan.stamp, selected } }] : [];
   });
   const hasDrop = result.tables.some(({ plan }) => plan?.fields.some(field => field.kind === 'drop-column'));
+  const hasDropIndexes = result.tables.some(({ plan }) => plan?.fields.some(field => field.kind === 'drop-index'));
   const batchDropping = reviewed.some(({ plan, selection }) =>
     plan.fields.some(field => field.kind === 'drop-column' && selection.selected.includes(field.id)));
+  const batchDroppingIndexes = reviewed.some(({ plan, selection }) =>
+    plan.fields.some(field => field.kind === 'drop-index' && selection.selected.includes(field.id)));
   const batchReviewOnly = reviewed.some(({ selection }) => crossEngineStructureReviewOnly(selection.selected));
+  const batchIndexConflict = reviewed.map(({ plan, selection }) => crossEngineStructureIndexConflict(plan, selection.selected)).find(Boolean);
   const creating = new Set(reviewed.filter(({ plan }) => plan.fields[0]?.kind === 'create').map(({ selection }) => result.tables[selection.tableIndex].target));
   const missingParents = [...new Set(reviewed.flatMap(({ plan, selection }) => crossEngineMissingParents(plan, selection.selected, creating)))];
   const selectedOutside = reviewed.reduce((total, item) => total + item.selection.selected.length, 0) - matching.filter(Boolean).length;
@@ -241,8 +259,8 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
             onChange={event => { setOperationSearch(event.target.value); setBulkFeedback(undefined); }}/></label>
           <label>{text.differenceCategory} <select value={bulkCategory} aria-label={text.differenceCategory}
             onChange={event => { setBulkCategory(event.target.value as CrossEngineDifferenceCategory); setBulkFeedback(undefined); }}>
-            {Object.entries(text.bulkCategories).filter(([key]) => hasDrop || key !== 'drop-column').map(([key, label]) =>
-              <option key={key} value={key}>{hasDrop && key === 'all' ? text.bulkRegularChanges : label}</option>)}
+            {Object.entries(text.bulkCategories).filter(([key]) => (hasDrop || key !== 'drop-column') && (hasDropIndexes || key !== 'drop-index'))
+              .map(([key, label]) => <option key={key} value={key}>{(hasDrop || hasDropIndexes) && key === 'all' ? text.bulkRegularChanges : label}</option>)}
           </select></label>
           <button type="button" disabled={!matching.length} onClick={() => selectMatching(true)}>{text.selectMatchedChanges}</button>
           <button type="button" disabled={!matching.some(Boolean)} onClick={() => selectMatching(false)}>{text.clearMatchedChanges}</button>
@@ -266,8 +284,9 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
       </div> : !query && <p>{text.noMatchingTables}</p>}
     </>}
     {reviewed.length > 1 && <>
-      <button type="button" disabled={locked} aria-expanded={batchReview} onClick={() => {
-        setBatchReview(value => !value); setBatchConfirmation(''); setBatchDropConfirmed(false);
+      {batchIndexConflict && <p role="alert">{text.indexDropConflict(batchIndexConflict)}</p>}
+      <button type="button" disabled={locked || !!batchIndexConflict} aria-expanded={batchReview} onClick={() => {
+        setBatchReview(value => !value); setBatchConfirmation(''); setBatchDropConfirmed(false); setBatchDropIndexesConfirmed(false);
       }}>{text.previewBatchSql}</button>
       {batchReview && <section aria-label={text.batchSqlTitle}>
         {reviewed.some(({ plan, selection }) => plan.fields.some(field => field.copyTable &&
@@ -291,9 +310,13 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
         </label>
         {batchDropping && <label><input type="checkbox" checked={batchDropConfirmed} disabled={locked}
           onChange={event => setBatchDropConfirmed(event.target.checked)}/>{text.confirmDropColumns}</label>}
+        {batchDroppingIndexes && <label><input type="checkbox" checked={batchDropIndexesConfirmed} disabled={locked}
+          onChange={event => setBatchDropIndexesConfirmed(event.target.checked)}/>{text.confirmDropIndexes}</label>}
         <button type="button" className="primary" disabled={locked || batchConfirmation !== targetDatabase || !!missingParents.length ||
-          batchDropping && !batchDropConfirmed}
-          onClick={() => onBatchApply(reviewed.map(item => item.selection), batchConfirmation, batchDropConfirmed ? true : undefined)}>{text.applyBatch}</button>
+          batchDropping && !batchDropConfirmed || batchDroppingIndexes && !batchDropIndexesConfirmed}
+          onClick={() => onBatchApply(reviewed.map(item => item.selection), { confirmation: batchConfirmation,
+            dropColumnsConfirmed: batchDropConfirmed ? true : undefined,
+            dropIndexesConfirmed: batchDropIndexesConfirmed ? true : undefined })}>{text.applyBatch}</button>
       </section>}
     </>}
     {(!query || matchingPair) && <><div className="schema-compare-pair-actions">
@@ -312,7 +335,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
         setBulkFeedback(undefined);
         clearReview();
       }} onSave={() => onSave([{ tableIndex, stamp: plan.stamp, selected }])}
-      onApply={(selected, confirmation, dropColumnsConfirmed) => onApply(tableIndex, selected, confirmation, dropColumnsConfirmed)}/>}
+      onApply={(selected, confirmation) => onApply(tableIndex, selected, confirmation)}/>}
     {showComment && <div><strong>{text.tableComment}</strong> · {text.source} {table.sourceComment || text.none} · {text.target} {table.targetComment || text.none}</div>}
     {(columns.length || keys.length || foreign.length || checks.length) ? <div className="schema-compare-results cross-compare-grid">
       {!!columns.length && <table aria-label={text.columnDifferences}>

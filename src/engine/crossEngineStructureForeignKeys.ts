@@ -159,7 +159,8 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       pending.requires.forEach(id => requires.add(id));
     }
     let support: Operation['support'];
-    if (!pg && !child.target.keys.some(key => covers(key, local) && !replaced.has(key.name.toLowerCase()))) {
+    const existingSupport = pg ? [] : child.target.keys.filter(key => covers(key, local) && !replaced.has(key.name.toLowerCase())).map(key => key.name);
+    if (!pg && !existingSupport.length) {
       const pending = fields.find(field => field.kind === 'key' && local.every((name, position) =>
         field.columns[position] === name && field.order?.[position]?.direction !== 'desc'));
       if (pending?.kind === 'key') {
@@ -190,7 +191,8 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
     const comment = existing?.comment === undefined ? undefined : 'COMMENT ON CONSTRAINT ' + quoted + ' ON ' +
       crossEngineForeignParent(child.pair.target, true) + ' IS ' + postgresDdlLiteral(existing.comment);
     selected.push({ kind: 'foreign', id: 'foreign:' + (index + 1), action: existing ? 'replace' : 'add', name: source.name, target,
-      definition: expected, requires: [...requires], support, comment, clause: existing ? 'DROP CONSTRAINT ' + quoted + ' RESTRICT, ' + add : add });
+      definition: expected, requires: [...requires], support, comment,
+      ...(existingSupport.length ? { existingSupport } : {}), clause: existing ? 'DROP CONSTRAINT ' + quoted + ' RESTRICT, ' + add : add });
     names.add(folded(target, pg));
     if (!self) references.add(parent);
   }

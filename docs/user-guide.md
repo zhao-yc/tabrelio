@@ -892,6 +892,8 @@ PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` �
 
 以 MySQL／MariaDB 为来源、PostgreSQL 为目标比较已有表时，可勾选「删除目标字段」，也可在批量勾选中选择「删除目标独有字段」类别。可删除的普通字段没有索引、外键、CHECK、视图、生成列或所属序列等依赖。预览 SQL 后，输入目标表名或批量目标库名，再确认删除所选字段及其存量值。同步后的表至少要有一个字段。应用在目标表锁内复核整批依赖，核对成功后才提交。另存的删除 SQL 是注释版审阅稿。
 
+双向比较已有表时，可单独勾选「删除目标索引」，或按「删除目标独有索引」类别批选。可删除的索引须为无依赖的普通 B-tree 索引。预览 SQL 后，输入完整目标表名或批量目标库名，并确认删除所选目标索引。应用会在持锁状态下核对删除条件，执行后回读其余键和外键。另存的删除 SQL 是注释版审阅稿。
+
 已有时间字段的小数秒精度可在「同步字段容量」中升高或降低。支持 InnoDB 的 `DATETIME` 和 PostgreSQL 的带或不带时区时间戳，沿用当前的跨库类型映射。降低精度时会在目标表锁内查验需要舍入的存量值，发现冲突会指出字段并拒绝整批变更。若原默认值无法适应新精度，预览会列明一并同步或清除的默认值。[PostgreSQL 日期时间类型](https://www.postgresql.org/docs/18/datatype-datetime.html) · [MySQL 小数秒精度](https://dev.mysql.com/doc/refman/8.4/en/fractional-seconds.html)
 
 在「同步备注」或「同步字段差异」中，可以逐项同步表备注和已配对字段的备注。来源备注为空时可清除目标备注。字段备注沿用异名配对，也可与扩容、可空性和默认值的兼容变更合并预览。MySQL／MariaDB 按实际备注目录的字符编码和长度筛选可同步文本，表备注含存储引擎选项时保留给手工核对。[PostgreSQL COMMENT](https://www.postgresql.org/docs/18/sql-comment.html) · [MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html)

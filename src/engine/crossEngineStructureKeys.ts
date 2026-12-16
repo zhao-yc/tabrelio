@@ -11,6 +11,8 @@ export async function readPostgresStandardStructureKeys(connection: PostgresConn
   const { rows, truncated } = await connection.query(`SELECT idx.relname::text AS name,
       NOT i.indisclustered AND NOT i.indisreplident AND idx.reltablespace=0 AND idx.reloptions IS NULL
         AND idx.relkind='i' AND NOT idx.relispartition AND pg_catalog.obj_description(idx.oid,'pg_class') IS NULL
+        AND (i.indisunique OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+          WHERE d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=idx.oid))
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c WHERE c.conindid=i.indexrelid AND
           (c.contype='f' OR c.contype IN ('p','u') AND (NOT c.conislocal OR c.coninhcount<>0 OR c.conparentid<>0 OR
             pg_catalog.obj_description(c.oid,'pg_constraint') IS NOT NULL))) AS replaceable

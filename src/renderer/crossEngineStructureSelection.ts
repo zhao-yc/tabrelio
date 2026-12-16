@@ -3,7 +3,7 @@ import {
   type CrossEngineStructureOperation, type CrossEngineStructureTableComparison,
 } from '../shared/crossEngineStructureCompare';
 
-export type CrossEngineDifferenceCategory = 'all' | 'create' | 'columns' | 'drop-column' | 'keys' | 'foreign' | 'check' | 'comments';
+export type CrossEngineDifferenceCategory = 'all' | 'create' | 'columns' | 'drop-column' | 'drop-index' | 'keys' | 'foreign' | 'check' | 'comments';
 
 function matchesCategory(field: CrossEngineStructureOperation, category: CrossEngineDifferenceCategory) {
   switch (field.kind) {
@@ -16,12 +16,12 @@ function matchesCategory(field: CrossEngineStructureOperation, category: CrossEn
 
 /** 按对象和键列的名称做字面搜索。SQL 表达式与默认值仍在明细中查看。 */
 export function matchesCrossEngineDifference(field: CrossEngineStructureOperation, category: CrossEngineDifferenceCategory, search = '') {
-  // 只有显式切换到删除类别时，批量操作才会包含删除字段。
-  if (field.kind === 'drop-column' && category !== 'drop-column') return false;
+  // 只有显式切换到对应删除类别时，批量操作才会包含删除项。
+  if ((field.kind === 'drop-column' || field.kind === 'drop-index') && category !== field.kind) return false;
   if (category !== 'all' && !matchesCategory(field, category)) return false;
   if (!search) return true;
   const names = [field.name, field.target];
-  if (field.kind === 'key') names.push(...field.columns);
+  if (field.kind === 'key' || field.kind === 'drop-index') names.push(...field.columns);
   if (field.kind === 'foreign') names.push(field.definition.parent, ...field.definition.columns, ...field.definition.parentColumns);
   return names.some(name => name.toLowerCase().includes(search));
 }
