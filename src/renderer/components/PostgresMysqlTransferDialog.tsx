@@ -57,7 +57,7 @@ type PairSettings = Omit<Pair, 'targets' | 'targetColumns' | 'keys' | 'selectedK
 function structurePair(pair: Pair) {
   const fields = pair.fields.filter(field => field.target);
   return { source: pair.source, target: pair.target, fields: fields.length ? fields : undefined,
-    ...(pair.destination === 'create-structure' ? { create: true as const } : {}) };
+    ...(crossTransferCreatesTable(pair.destination) ? { create: true as const } : {}) };
 }
 type Route = { source: Endpoint; target: Endpoint };
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
@@ -117,14 +117,14 @@ async function readPairCatalogue(reverse: boolean, source: Endpoint, target: End
   if (mysqlTable && (mysqlTable.objectKind !== 'table' || mysqlTable.engine.toUpperCase() !== 'INNODB' || !mysqlTable.columns.length) ||
     postgresTable && !Array.isArray(postgresTable) && !['r', 'p'].includes(postgresTable.kind)) throw Error(text.invalid);
   const fields = Array.isArray(postgresTable) ? postgresTable : mysqlTable?.columns.map(column => column.name) ?? [];
-  const catalogue = !postgresTable ? [] : Array.isArray(postgresTable) ? mysqlTable?.columns.filter(column => includeGenerated || !column.generated) ?? [] :
-    postgresTable.columns.filter(column => includeGenerated || !column.generation);
-  if (!fields.length || !creating && (!catalogue.length || catalogue.length > limits.columns) || creating && fields.length > limits.columns) throw Error(text.invalid);
-  const targets = catalogue.map(({ name, type }) => ({ name, type }));
-  const targetColumns = (reverse && postgresTable && !Array.isArray(postgresTable) ? postgresTable.columns : mysqlTable?.columns ?? [])
-    .map(column => column.name);
+  const catalogue = reverse ? (postgresTable && !Array.isArray(postgresTable) ? postgresTable.columns.map(({ name, type, generation }) =>
+    ({ name, type, generated: !!generation })) : []) : mysqlTable?.columns ?? [];
+  const targets = catalogue.filter(column => includeGenerated || !column.generated).map(({ name, type }) => ({ name, type }));
+  if (!fields.length || !creating && (!targets.length || targets.length > limits.columns) || creating && fields.length > limits.columns) throw Error(text.invalid);
+  const targetColumns = catalogue.map(column => column.name);
+  const generatedTargets = new Set(catalogue.filter(column => column.generated).map(column => column.name));
   const keys = postgresTable && !Array.isArray(postgresTable) ? matchingKeys(postgresTable) : mysqlTable?.transferMatchKeys ?? [];
-  return { fields, targets, keys, targetColumns };
+  return { fields, targets, keys, targetColumns, generatedTargets };
 }
 
 /** 单张添加和同名批量添加使用同一份字段目录及默认同名映射。 */
@@ -137,9 +137,10 @@ async function readNewPair(reverse: boolean, source: Endpoint, target: Endpoint,
 }
 
 /** 恢复方案和换库共用目录校验。新出现的来源字段留空，已有映射继续按明确的原字段名绑定。 */
-async function readConfiguredPair(reverse: boolean, route: Route, settings: PairSettings, taskId: string, structureOnly: boolean): Promise<Pair> {
+async function readConfiguredPair(reverse: boolean, route: Route, settings: PairSettings, taskId: string, structureOnly: boolean,
+  { omitGeneratedTargets = false } = {}): Promise<Pair> {
   const { key, ...pair } = settings;
-  const { fields, targets, keys, targetColumns } = await readPairCatalogue(reverse, { ...route.source, table: pair.source },
+  const { fields, targets, keys, targetColumns, generatedTargets } = await readPairCatalogue(reverse, { ...route.source, table: pair.source },
     { ...route.target, table: pair.target }, pair.destination, taskId, structureOnly);
   const mapped = new Map(pair.fields.filter(field => field.target).map(field => [field.source, field.target]));
   const available = new Set(fields);
@@ -150,7 +151,11 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
     item.columns.every((name, index) => name === key.columns[index]));
   if (!crossTransferCreatesTable(pair.destination)) {
     const writable = new Set(targets.map(column => column.name));
-    for (const name of mapped.values()) if (!writable.has(name)) throw Error(profileText.targetFieldMissing(pair.target, name));
+    for (const [source, name] of mapped) {
+      if (writable.has(name)) continue;
+      if (omitGeneratedTargets && generatedTargets.has(name)) mapped.delete(source);
+      else throw Error(profileText.targetFieldMissing(pair.target, name));
+    }
     const targetFilters = pair.destination === 'replace' ? (pair.replacement.scope === 'filtered' ? pair.replacement.filters : []) :
       pair.destination === 'reference' ? [] : pair.compareTargetFilter?.rules ?? [];
     for (const { column } of targetFilters)
@@ -160,9 +165,9 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
   return { ...pair, targets, targetColumns, keys, selectedKey: selectedKey?.name, fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
 }
 
-export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transfer', onClose, onCommitted, onBusy }: {
+export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transfer', onClose, onCommitted, onBusy, onContinueToTransfer }: {
   postgres: readonly Connection[]; mysql: readonly Connection[]; purpose?: 'transfer' | 'structure';
-  onClose(): void; onCommitted(id: string): void; onBusy(busy: boolean): void;
+  onClose(): void; onCommitted(id: string): void; onBusy(busy: boolean): void; onContinueToTransfer(): void;
 }) {
   const structureOnly = purpose === 'structure';
   const [source, setSource] = useState<Endpoint>(blank), [target, setTarget] = useState<Endpoint>(blank);
@@ -539,12 +544,35 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     });
   }
 
+  /** 将结构清单用作传输草稿。整批通过目录检查后切换入口，生成列交给目标数据库填充。 */
+  function continueToTransfer() {
+    if (!structureOnly || !pairs.length || active.current || routeDraft) return;
+    const route = { source, target };
+    void runPairRead(async (nextTaskId, current) => {
+      const creations = pairs.filter(pair => crossTransferCreatesTable(pair.destination)).map(pair => pair.target);
+      if (!await checkNewTargets(reverse, route, creations, nextTaskId, current)) return false;
+      const next: Pair[] = [];
+      let omitted = 0;
+      for (const pair of pairs) {
+        const updated = await readConfiguredPair(reverse, route, pair, nextTaskId(), false, { omitGeneratedTargets: true });
+        if (!current()) return false;
+        omitted += pair.fields.filter(field => field.target).length - updated.fields.filter(field => field.target).length;
+        next.push(updated);
+      }
+      invalidate(); resetSuggestions(); setPairs(next); setDestination('append'); setNewName(undefined);
+      setPairNotice(structureText.transferDraftReady(next.length, omitted));
+      onContinueToTransfer();
+    }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
+  }
+
   function review() {
     if (active.current || routeDraft) return;
     if (pairs.some(pair => pair.destination === 'replace' && !pair.replacement.scope)) { setError(text.chooseReplacement); return; }
     if (emptyReplacementFilter) { setError(text.enableTargetFilter); return; }
     const taskId = uid();
-    const configuration = crossEngineTransferConfigurationSchema.safeParse(transferDraft);
+    // 已有表的写入不需要再次引用建表父表。保留原配对供结构比较和下次补建使用。
+    const tables = hasCreations ? transferDraft.tables : transferDraft.tables.filter(table => table.mode !== 'reference');
+    const configuration = crossEngineTransferConfigurationSchema.safeParse({ ...transferDraft, tables });
     if (!configuration.success) { setError(configuration.error.issues[0]?.message || text.invalid); return; }
     invalidate();
     startTransferTask(async () => {
@@ -580,7 +608,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     if (active.current || routeDraft) return;
     const route: TransferRoute = { source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}) };
     const taskId = uid();
-    const request = crossEngineStructureCompareSchema.safeParse({ ...route, taskId, tables: structurePairs.map(structurePair) });
+    const request = crossEngineStructureCompareSchema.safeParse({ ...route, taskId, tables: pairs.map(structurePair) });
     if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
     runStructureComparison(request.data);
   }
@@ -935,7 +963,6 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const batchPairs = batchWriteMode ? (crossTransferCreatesTable(batchWriteMode) ? creationPairs : existingPairs) : [];
   const currentBatchMode = batchPairs.length > 1 ? batchWriteMode : undefined;
   const batchChangeCount = currentBatchMode ? batchPairs.filter(pair => pair.destination !== currentBatchMode).length : 0;
-  const structurePairs = pairs.filter(pair => pair.destination !== 'create');
   const hasKeyed = pairs.some(pair => crossTransferUsesKey(pair.destination));
   const hasReplacement = pairs.some(pair => pair.destination === 'replace');
   const emptyReplacementFilter = pairs.some(pair => pair.destination === 'replace' && pair.replacement.scope === 'filtered' &&
@@ -1141,6 +1168,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       onOriginal={structureRun.derived ? compareStructure : undefined} originalLabel={structureOnly ? structureText.recompare : undefined}
       onClose={() => setStructureRun(undefined)} onSave={exportStructureSql} onSaveReport={exportStructureReport}
       onApply={applyStructure} onBatchApply={applyStructureBatch}/>}
+    {structureRun?.request.tables.some(pair => pair.create) && pairs.some(pair => pair.destination === 'create') &&
+      <p>{structureText.creationRequiresTransfer}</p>}
     {structureStatus && <div role="status">{structureStatus}</div>}
     {structureBatch && <section className="schema-compare-results" aria-label={structureText.batchReceipt}>
       <p role="status">{structureBatch.result.outcome === 'verified' ? structureText.batchVerified(structureBatch.result.tables.length)
@@ -1242,9 +1271,10 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   </div><footer className="modal-footer">
     <button type="button" disabled={busy} onClick={close}>{text.close}</button>
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
-    {(structureOnly || !!structurePairs.length) && <button type="button" disabled={locked || !structurePairs.length} onClick={compareStructure}>{structureText.compare}</button>}
+    {(structureOnly || !!pairs.length) && <button type="button" disabled={locked || !pairs.length} onClick={compareStructure}>{structureText.compare}</button>}
+    {structureOnly && <button type="button" disabled={locked || !pairs.length} onClick={continueToTransfer}>{structureText.continueToTransfer}</button>}
     {!structureOnly && !!existingPairs.length && <button type="button" disabled={locked} onClick={compare}>{text.compareTarget}</button>}
-    {!structureOnly && <button type="button" disabled={locked || !pairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>}
+    {!structureOnly && <button type="button" disabled={locked || !hasCreations && !existingPairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>}
     {preview && <button type="button" className="primary" disabled={locked || !!preview.confirmation && confirmation !== preview.confirmation ||
       !preview.records && !hasCreations && !preview.tables.some(table => table.replacement?.deleted || table.deleted)}
       onClick={apply}>{syncPreview ? text.compareSyncApply : preview.confirmation ? text.applyReplace : generalTransfer ? text.applyTransfer : text.apply}</button>}

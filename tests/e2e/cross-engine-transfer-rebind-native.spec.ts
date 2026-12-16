@@ -9,7 +9,7 @@ import { crossEngineCompareReportFormat, crossEngineCompareReportZh as reportTex
 import { crossEngineStructureReportFormat, crossEngineStructureReportZh as structureReportText,
   type CrossEngineStructureReport } from '../../src/shared/crossEngineStructureReport';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
-import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
 import { structureScriptExportZh as scriptText } from '../../src/shared/structureScriptExport';
 import { structureSyncReceiptZh as receiptText } from '../../src/shared/structureSyncReceipt';
@@ -36,7 +36,7 @@ function fixture(info: TestInfo) {
   const login = { host: '127.0.0.1', user: name, password };
   const pg = (database: string) => new Client({ ...login, port: pgPort, database });
   const network = (database: string, multipleStatements = false) => mysql.createConnection({ ...login, port: mysqlPort, database, charset: 'utf8mb4_bin', multipleStatements });
-  const open = async (reverse = false) => {
+  const open = async (reverse = false, structureOnly = false) => {
     const profiles: ConnectionProfile[] = [
       { ...login, database: name, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
       { ...login, database: mysqlDb, port: mysqlPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
@@ -47,9 +47,10 @@ function fixture(info: TestInfo) {
       return ids;
     }, profiles);
     await page.reload();
-    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: postgresMysqlTransferMenu, exact: true })).click();
-    if (reverse) await page.getByRole('dialog', { name: postgresMysqlTransferTitle, exact: true }).getByLabel(text.direction).selectOption('reverse');
-    const dialog = page.getByRole('dialog', { name: reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle, exact: true });
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structureOnly ? crossEngineStructureMenu : postgresMysqlTransferMenu, exact: true })).click();
+    if (reverse) await page.getByRole('dialog', { name: structureOnly ? crossEngineStructureMenu : postgresMysqlTransferTitle, exact: true })
+      .getByLabel(structureOnly ? structureText.direction : text.direction).selectOption('reverse');
+    const dialog = page.getByRole('dialog', { name: structureOnly ? crossEngineStructureMenu : reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle, exact: true });
     for (const [side, id, database] of reverse
       ? [[text.mysqlSource, mysqlId, mysqlDb], [text.postgresTarget, pgId, name]]
       : [[text.source, pgId, name], [text.target, mysqlId, mysqlDb]]) {
@@ -59,6 +60,112 @@ function fixture(info: TestInfo) {
     return dialog;
   };
   return { page, name, mysqlDb, pgAlt, mysqlAlt, pg, network, open };
+}
+
+for (const reverse of [false, true]) {
+  test(`跨库结构配对沿用到数据传输并先建空表 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), prefix = reverse ? 'handoff_pg' : 'handoff_net';
+    const source = prefix + '_source', sourceNew = prefix + '_new', existing = prefix + '_existing', missing = prefix + '_missing';
+    const parent = prefix + '_parent';
+    const pgName = (table: string) => '"public"."' + table + '"';
+    const targetName = reverse ? pgName : (table: string) => table;
+    const sourceName = reverse ? (table: string) => table : pgName;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const sourceQuery = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetQuery = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const targetRows = async (sql: string) => reverse ? (await postgres.query(sql)).rows : (await mysql!.query(sql))[0];
+      await sourceQuery(`CREATE TABLE ${sourceName(source)} (id INT PRIMARY KEY, incoming_note VARCHAR(32), shadow_value INT)`);
+      await sourceQuery(`INSERT INTO ${sourceName(source)} VALUES (1,'异名字段',999)`);
+      await sourceQuery(`CREATE TABLE ${sourceName(parent)} (id INT PRIMARY KEY)`);
+      await sourceQuery(`INSERT INTO ${sourceName(parent)} VALUES (5)`);
+      await targetQuery(`CREATE TABLE ${targetName(parent)} (id INT PRIMARY KEY)`);
+      await targetQuery(`INSERT INTO ${targetName(parent)} VALUES (5),(6)`);
+      await sourceQuery(`CREATE TABLE ${sourceName(sourceNew)} (id INT PRIMARY KEY, remark VARCHAR(32), parent_id INT NOT NULL,
+        CONSTRAINT ${prefix}_parent_fk FOREIGN KEY (parent_id) REFERENCES ${sourceName(parent)}(id))`);
+      await sourceQuery(`INSERT INTO ${sourceName(sourceNew)} VALUES (2,'留到数据传输',5),(3,'筛选排除',5)`);
+      await targetQuery(`CREATE TABLE ${targetName(existing)} (id INT PRIMARY KEY, memo VARCHAR(32),
+        generated_value INT GENERATED ALWAYS AS (id+1) STORED)`);
+      await targetQuery(`INSERT INTO ${targetName(existing)} (id,memo) VALUES (7,'保留')`);
+
+      const dialog = await open(reverse, true);
+      const sourceSide = reverse ? text.mysqlSource : text.source, targetSide = reverse ? text.postgresTarget : text.target;
+      const sourceTable = dialog.getByLabel(sourceSide + endpoint.table, { exact: true });
+      await sourceTable.selectOption(sourceName(source));
+      await dialog.getByLabel(targetSide + endpoint.table, { exact: true }).selectOption(targetName(existing));
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const mapping = (field: string) => `${targetName(existing)} ${field} ${text.targetField}`;
+      await dialog.getByLabel(mapping('incoming_note'), { exact: true }).selectOption('memo');
+      await dialog.getByLabel(mapping('shadow_value'), { exact: true }).selectOption('generated_value');
+      await dialog.getByLabel(structureText.pairType, { exact: true }).selectOption('create-structure');
+      await sourceTable.selectOption(sourceName(sourceNew));
+      if (reverse) await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+      await dialog.getByLabel(text.targetTableName, { exact: true }).fill(missing);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByRole('button', { name: text.includeParents, exact: true }).click();
+      await expect(dialog.getByRole('status')).toContainText(text.parentsAdded(0, 1));
+
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      await expect(result.getByRole('button', { name: `${structureText.selectTable} ${targetName(missing)}`, exact: true })).toBeVisible();
+      await targetQuery(`CREATE TABLE ${targetName(missing)} (id INT PRIMARY KEY)`);
+      await dialog.getByRole('button', { name: structureText.continueToTransfer, exact: true }).click();
+      await expect(dialog.getByRole('alert')).toContainText('已被占用');
+      await expect(result).toBeVisible();
+      await expect(dialog.getByLabel(mapping('shadow_value'), { exact: true })).toHaveValue('generated_value');
+      await targetQuery(`DROP TABLE ${targetName(missing)}`);
+      await dialog.getByRole('button', { name: structureText.continueToTransfer, exact: true }).click();
+
+      const transfer = page.getByRole('dialog', { name: reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle, exact: true });
+      await expect(transfer.getByRole('status')).toContainText(structureText.transferDraftReady(3, 1));
+      await expect(transfer.getByLabel(mapping('incoming_note'), { exact: true })).toHaveValue('memo');
+      await expect(transfer.getByLabel(mapping('shadow_value'), { exact: true })).toHaveValue('');
+      const mode = (table: string) => transfer.getByLabel(`${targetName(table)} ${text.targetMode}`, { exact: true });
+      await expect(mode(existing)).toHaveValue('append');
+      await expect(mode(missing)).toHaveValue('create-structure');
+      await expect(mode(parent)).toHaveValue('reference');
+      await expect(transfer.getByRole('button', { name: text.applyTransfer, exact: true })).toHaveCount(0);
+      expect(await targetRows(`SELECT id,memo FROM ${targetName(existing)}`)).toEqual([{ id: 7, memo: '保留' }]);
+
+      await mode(missing).selectOption('create');
+      const destination = transfer.locator('details').filter({ has: page.getByRole('button', { name: text.remove + ' ' + targetName(missing), exact: true }) });
+      await destination.getByText(text.filter, { exact: true }).click();
+      const filterForm = destination.locator('form.filter-rule-form');
+      await filterForm.getByLabel(zh.table.text009).selectOption('id');
+      await filterForm.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+      await filterForm.getByLabel(zh.table.text011).fill('2');
+      await filterForm.locator('button[type="submit"]').click();
+      await transfer.getByRole('button', { name: structureText.compare, exact: true }).click();
+      await expect(transfer.getByText(structureText.creationRequiresTransfer, { exact: true })).toBeVisible();
+      const compared = transfer.getByRole('region', { name: structureText.title, exact: true });
+      await compared.getByRole('button', { name: `${structureText.selectTable} ${targetName(missing)}`, exact: true }).click();
+      await compared.getByText(structureText.createMissing, { exact: true }).click();
+      await compared.getByRole('checkbox', { name: structureText.createTable(missing), exact: true }).check();
+      await compared.getByRole('button', { name: structureText.previewCreation, exact: true }).click();
+      const apply = compared.getByRole('button', { name: structureText.applyCreation, exact: true });
+      await expect(apply).toBeDisabled();
+      await compared.getByLabel(structureText.confirmTarget, { exact: true }).fill(reverse ? name + '.public.' + missing : mysqlDb + '.' + missing);
+      await apply.click();
+      await expect(mode(missing)).toHaveValue('append');
+      await expect(mode(parent)).toHaveValue('reference');
+      expect(await targetRows(`SELECT * FROM ${targetName(missing)}`)).toEqual([]);
+      await transfer.getByRole('button', { name: text.preview, exact: true }).click();
+      await transfer.getByRole('button', { name: text.apply, exact: true }).click();
+      await expect(transfer.getByRole('status').filter({ hasText: text.committed })).toContainText(text.totalRows(2));
+      expect(await targetRows(`SELECT id,memo,generated_value FROM ${targetName(existing)} ORDER BY id`)).toEqual([
+        { id: 1, memo: '异名字段', generated_value: 2 }, { id: 7, memo: '保留', generated_value: 8 },
+      ]);
+      expect(await targetRows(`SELECT id,remark,parent_id FROM ${targetName(missing)}`)).toEqual([{ id: 2, remark: '留到数据传输', parent_id: 5 }]);
+      expect(await targetRows(`SELECT id FROM ${targetName(parent)} ORDER BY id`)).toEqual([{ id: 5 }, { id: 6 }]);
+      await expect(targetQuery(`UPDATE ${targetName(missing)} SET parent_id = 99 WHERE id = 2`))
+        .rejects.toMatchObject({ code: reverse ? '23503' : 'ER_NO_REFERENCED_ROW_2' });
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 test('跨库同步删除 PostgreSQL 独有字段前复核整批依赖', async ({}, info) => {

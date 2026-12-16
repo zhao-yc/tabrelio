@@ -1753,6 +1753,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
     {crossEngineWorkspace && <PostgresMysqlTransferDialog purpose={crossEngineWorkspace}
+      onContinueToTransfer={() => setCrossEngineWorkspace('transfer')}
       postgres={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
       mysql={networkConnections.filter(profile => !profile.pendingFiles?.length)} onClose={() => setCrossEngineWorkspace(undefined)}
       onBusy={setPostgresMysqlTransferBusy} onCommitted={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))}/>}

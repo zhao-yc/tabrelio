@@ -85,15 +85,14 @@ const transferTables = <Row extends z.ZodType<{ target: string }>>(row: Row, cas
 const referencesHaveCreations = ({ tables }: { tables: readonly { mode?: MysqlPostgresTransferMode }[] }) =>
   !tables.some(table => table.mode === 'reference') || tables.some(table => crossTransferCreatesTable(table.mode));
 const referenceError = '引用已有父表须与本批新建的子表一起预览';
-const postgresMysqlTransferConfigurationSchema = endpoints.extend({
-  tables: transferTables(table, true),
-}).refine(referencesHaveCreations, referenceError).refine(filtersInBudget, '来源与目标筛选超过字节上限');
-const mysqlPostgresTransferConfigurationSchema = reverseEndpoints.extend({
-  tables: transferTables(reverseTable),
-}).refine(referencesHaveCreations, referenceError).refine(filtersInBudget, '来源与目标筛选超过字节上限');
+const filterBudgetError = '来源与目标筛选超过字节上限';
+const postgresMysqlTransferConfigurationSchema = endpoints.extend({ tables: transferTables(table, true) })
+  .refine(referencesHaveCreations, referenceError).refine(filtersInBudget, filterBudgetError);
+const mysqlPostgresTransferConfigurationSchema = reverseEndpoints.extend({ tables: transferTables(reverseTable) })
+  .refine(referencesHaveCreations, referenceError).refine(filtersInBudget, filterBudgetError);
 export const crossEngineTransferConfigurationSchema = z.union([postgresMysqlTransferConfigurationSchema, mysqlPostgresTransferConfigurationSchema]);
 
-// 核对设置只随本机方案和方案文件保存。传输预览继续使用严格的写入配置。
+// 核对设置和当前未参与建表的父表配对可以随方案保留，传输预览继续使用严格的写入配置。
 const existingComparison = (pair: { mode?: MysqlPostgresTransferMode; compareKey?: string[]; compareTargetFilter?: unknown }) =>
   !crossTransferCreatesTable(pair.mode) && pair.mode !== 'reference' || !pair.compareKey && !pair.compareTargetFilter;
 const compareTargetScope = (pair: { mode?: MysqlPostgresTransferMode; compareTargetFilter?: unknown }) =>
@@ -105,8 +104,8 @@ const forwardProfileTable = table.safeExtend({ compareKey, compareTargetFilter: 
 const reverseProfileTable = reverseTable.safeExtend({ compareKey, compareTargetFilter: filter.optional() })
   .refine(mappedCompareKey, compareKeyError).refine(existingComparison, comparisonTableError).refine(compareTargetScope, compareTargetScopeError);
 export const crossEngineTransferSavedConfigurationSchema = z.union([
-  postgresMysqlTransferConfigurationSchema.safeExtend({ tables: transferTables(forwardProfileTable, true) }),
-  mysqlPostgresTransferConfigurationSchema.safeExtend({ tables: transferTables(reverseProfileTable) }),
+  endpoints.extend({ tables: transferTables(forwardProfileTable, true) }).refine(filtersInBudget, filterBudgetError),
+  reverseEndpoints.extend({ tables: transferTables(reverseProfileTable) }).refine(filtersInBudget, filterBudgetError),
 ]);
 const task = { taskId: z.uuid() };
 export const postgresMysqlTransferPreviewSchema = postgresMysqlTransferConfigurationSchema.safeExtend(task);

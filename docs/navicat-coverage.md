@@ -172,6 +172,8 @@ MySQL／MariaDB 到 PostgreSQL 的结构同步可单独勾选或按删除类别�
 
 PostgreSQL 到 MySQL／MariaDB 的结构同步也支持单表及批量即时删除目标独有普通字段。每张 InnoDB 表的所选字段合用一条原生语句，执行前核对依赖，执行后保留原生表编号并回读其余定义。M02 继续为部分覆盖。[删除目标独有字段](user-guide.md)
 
+PostgreSQL 与 MySQL／MariaDB 之间，可从独立的结构比较沿用已配置的库、表和异名字段去预览数据传输。传输清单中的「新建表并复制数据」也可先独立比较和补建结构，建成空表后沿用配对继续写入。M01、M02 继续为部分覆盖。[跨库结构比较和数据传输](user-guide.md)
+
 MySQL／MariaDB 到 PostgreSQL 的结构同步可为已配对的异名字段同步来源名称。同批其它结构变更执行完后原位改名，回读字段编号、索引、外键和其它目录依赖，更新当前传输清单及筛选。M01、M02 继续为部分覆盖。[同步字段名](user-guide.md)
 
 PostgreSQL 到 MySQL／MariaDB 的结构同步也可原位改名已配对的 InnoDB 字段。同表改名合用一条 ALTER，视图和触发器依赖在执行前拦截，完成后回读原生表编号、索引与入向和出向外键。M01、M02 继续为部分覆盖。[InnoDB 字段改名](user-guide.md)
