@@ -46,6 +46,17 @@ cases.push({ scope: { family: 'sqlite', area: 'view-structure' }, configuration:
   pairs: [{ source: 'detail', target: 'report', action: 'replace' }, { source: 'summary', target: 'rollup', action: 'create' }],
   tablePairs: [{ source: 'old_items', target: 'live_items' }],
 } });
+const crossScope = { family: 'cross-engine', area: 'structure' } as const;
+const pgEnd = { connectionId: 'postgresql-origin', database: 'staging' };
+const mysqlEnd = { connectionId: 'mysql-destination', database: 'archive' };
+const forwardStructure = { ...crossScope, source: pgEnd, target: mysqlEnd, tables: [
+  { source: '"public"."stock"', target: 'inventory', fields: [{ source: 'code', target: 'old_code' }] },
+  { source: '"public"."detail"', target: 'new_detail', create: true, fields: [{ source: 'id', target: 'id' }] },
+  { source: '"public"."parent"', target: 'parent', referenceOnly: true, fields: [{ source: 'id', target: 'id' }] },
+] };
+cases.push({ scope: crossScope, configuration: forwardStructure },
+  { scope: crossScope, configuration: { ...crossScope, direction: 'mysql-to-postgres', source: mysqlEnd, target: pgEnd,
+    tables: [{ source: 'inventory', target: '"public"."stock"', fields: [{ source: 'old_code', target: 'code' }] }] } });
 
 let root: string, path: string, store: LocalStore, service: DataCompareProfileFiles;
 const owner = { document: {}, assertCurrent() {} }, anotherOwner = { document: {}, assertCurrent() {} };
@@ -75,12 +86,28 @@ it.each(cases)('往返 $scope.family $scope.area 比较配置并绑定本机连�
   const preview = (await service.inspect(owner, scope, async () => path))!;
   const ids = ['replacement-' + profile.configuration.source.connectionId, 'replacement-' + profile.configuration.target.connectionId] as const;
   const request = { token: preview.token, name: '本机库存比对', sourceId: ids[0], targetId: ids[1] };
+  if (scope.family === 'cross-engine') {
+    const dialects = 'direction' in profile.configuration ? ['mysql', 'postgresql'] : ['postgresql', 'mysql'];
+    expect([preview.source.dialect, preview.target.dialect]).toEqual(dialects);
+    expect(() => service.apply(owner, { ...request, sourceId: ids[1], targetId: ids[0] })).toThrow('数据库类型匹配');
+  }
   expect(() => service.apply(anotherOwner, request)).toThrow('预览已失效');
   expect(store.listDataCompareProfiles(scope)).toEqual([selected]);
   const { profiles } = service.apply(owner, request);
   expect(store.readDataCompareProfile({ ...scope, selected: profiles[1] })).toEqual(bindCompareProfileFile(profile.configuration, ids));
   expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(profile.configuration);
   expect(() => service.apply(owner, request)).toThrow('预览已失效');
+});
+
+it('跨库结构方案拒绝写入参数、旧计划和来源类型错误的连接', () => {
+  const add = (configuration: unknown) => store.mutateDataCompareProfiles({
+    ...crossScope, kind: 'add', profile: { name: '结构核对', configuration },
+  });
+  expect(() => add({ ...forwardStructure, taskId: '旧执行任务' })).toThrow();
+  expect(() => add({ ...forwardStructure, tables: [{ ...forwardStructure.tables[0], mode: 'replace' }] })).toThrow();
+  expect(() => add({ ...forwardStructure, tables: [{ ...forwardStructure.tables[0], create: true, referenceOnly: true }] })).toThrow();
+  expect(() => add({ ...forwardStructure, source: mysqlEnd, target: pgEnd })).toThrow('连接不可用');
+  expect(store.listDataCompareProfiles(crossScope)).toEqual([]);
 });
 
 it('拒绝跨入口文件、运行状态、连接变更和已释放的预览', async () => {

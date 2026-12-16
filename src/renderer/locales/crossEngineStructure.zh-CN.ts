@@ -1,9 +1,20 @@
+import { schemaCompareBatchProfilesZh } from './schemaCompareBatch.zh-CN';
+
+export const crossEngineStructureProfilesZh = {
+  ...schemaCompareBatchProfilesZh,
+  hint: '保存两端数据库、表与字段配对及补建目标。载入后会核对两侧目录，再由你重新比较和选择差异。',
+};
+
 export const crossEngineStructureZh = {
+  direction: '比较方向', postgresToMysql: 'PostgreSQL → MySQL／MariaDB', mysqlToPostgres: 'MySQL／MariaDB → PostgreSQL',
+  pairType: '目标表状态', existingPair: '比较已有表', newPair: '补建缺失表', currentPairType: '沿用当前目标表状态',
+  rebindReady: (count: number) => `已切换数据库，保留 ${count} 对表。请重新比较。`,
   compare: '比较两端表结构', title: '跨库结构比较结果', close: '收起结构比较',
   reverseCompare: '反向比较表结构',
   reverseCompareScope: '反向比较范围',
   reverseExistingPairs: '全部已有表配对',
   originalCompare: '按传输清单重新比较',
+  recompare: '按当前配对重新比较',
   reverseSkippedCreations: (count: number) => `${count} 张待补建表需建成后才能反向比较。`,
   reverseCompareSingle: '同一来源存在多个配对，请选择一对表换向。',
   scope: '字段类型按跨库建表规则转换。核对已配对表的字段、备注、键和 CHECK 约束。',

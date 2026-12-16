@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { dataCompareProfileReadSchema, dataCompareProfileSchema, dataCompareProfileScope, matchesDataCompareProfileScope,
+import { dataCompareProfileDialects, dataCompareProfileReadSchema, dataCompareProfileSchema, dataCompareProfileScope, matchesDataCompareProfileScope,
   type DataCompareProfileConfiguration } from './dataCompareProfiles';
 import { profileFileConnectionNamesSchema, profileFileSlots, type ProfileFileEnd } from './profileFile';
 
@@ -20,10 +20,11 @@ export function bindCompareProfileFile(configuration: DataCompareProfileConfigur
 }
 
 export function compareProfileFileEnds(file: CompareProfileFile): [ProfileFileEnd, ProfileFileEnd] {
-  const { family, source, target } = file.profile.configuration;
+  const { source, target } = file.profile.configuration;
+  const [sourceDialect, targetDialect] = dataCompareProfileDialects(file.profile.configuration);
   const location = (end: { database: string; table?: string }) => end.table ? end.database + '.' + end.table : end.database;
-  return [{ name: file.connectionNames[0], location: location(source), dialect: family },
-    { name: file.connectionNames[1], location: location(target), dialect: family }];
+  return [{ name: file.connectionNames[0], location: location(source), dialect: sourceDialect },
+    { name: file.connectionNames[1], location: location(target), dialect: targetDialect }];
 }
 
 export const compareProfileFileZh = {

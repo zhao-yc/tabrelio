@@ -314,7 +314,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [postgresStructureCompare, setPostgresStructureCompare] = useState(false);
   const [postgresStructureCompareBusy, setPostgresStructureCompareBusy] = useState(false);
   const [mysqlDataTransfer, setMysqlDataTransfer] = useState(false);
-  const [postgresMysqlTransfer, setPostgresMysqlTransfer] = useState(false);
+  const [crossEngineWorkspace, setCrossEngineWorkspace] = useState<'transfer' | 'structure'>();
   const [postgresMysqlTransferBusy, setPostgresMysqlTransferBusy] = useState(false);
   const stagedNetworkRef = useRef<StagedNetworkTransfer | undefined>(undefined);
   const [stagedNetwork, setStagedNetwork] = useState<StagedNetworkTransfer>();
@@ -1426,6 +1426,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   }, enabled: available && enabled, ...(checked === undefined ? {} : { checked }) });
   const showObjectInformation = objectInformation !== 'closed' && !workbench.snapshot.document.focusMode;
   const expandedObjectInformation = showObjectInformation && objectInformation === 'expanded';
+  const canUseCrossEngineTools = connections.some(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length) &&
+    networkConnections.some(profile => !profile.pendingFiles?.length);
   const appCommands: Partial<Record<UiCommandId, UiCommandHandler>> = {
     'new-connection': handler(() => setConnectionDialog('new')),
     'new-query': handler(openNewQueryDialog, !!connections.length),
@@ -1450,9 +1452,11 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     // 全库搜索仍提供离线保存查询入口；数据库搜索由弹窗内的真实连接能力限制。
     'mysql-data-transfer': handler(() => setMysqlDataTransfer(true), networkConnections.some(profile => !profile.pendingFiles?.length)),
     'postgres-mysql-transfer': handler(() => {
-      if (!document.querySelector(appModalSelector)) setPostgresMysqlTransfer(true);
-    }, connections.some(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length) &&
-      networkConnections.some(profile => !profile.pendingFiles?.length)),
+      if (!document.querySelector(appModalSelector)) setCrossEngineWorkspace('transfer');
+    }, canUseCrossEngineTools),
+    'cross-engine-structure-compare': handler(() => {
+      if (!document.querySelector(appModalSelector)) setCrossEngineWorkspace('structure');
+    }, canUseCrossEngineTools),
     'staged-draft-transfer': handler(() => {
       if (incomingQuery && incomingQuery === readIncomingQuery() && !document.querySelector(appModalSelector))
         setStagedDraftChoice(stagedRecordTransferInput(incomingQuery));
@@ -1748,8 +1752,9 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={() => setSqliteTableTransfer(false)}/>}
     {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
-    {postgresMysqlTransfer && <PostgresMysqlTransferDialog postgres={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
-      mysql={networkConnections.filter(profile => !profile.pendingFiles?.length)} onClose={() => setPostgresMysqlTransfer(false)}
+    {crossEngineWorkspace && <PostgresMysqlTransferDialog purpose={crossEngineWorkspace}
+      postgres={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
+      mysql={networkConnections.filter(profile => !profile.pendingFiles?.length)} onClose={() => setCrossEngineWorkspace(undefined)}
       onBusy={setPostgresMysqlTransferBusy} onCommitted={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))}/>}
     {stagedNetwork && <ResultInsertDialog fixed={stagedNetwork.fixed} intent={stagedNetwork.intent}
       onActivity={delta => setStagedNetworkBusy(delta === 1)}

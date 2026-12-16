@@ -132,12 +132,13 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   </details>;
 }
 
-export function CrossEngineStructureResults({ result, direction, targetDatabase, locked, reverseScope, onReverse, onOriginal,
+export function CrossEngineStructureResults({ result, direction, targetDatabase, locked, reverseScope, onReverse, onOriginal, originalLabel = text.originalCompare,
   onClose, onSave, onSaveReport, onApply, onBatchApply }: {
   result: CrossEngineStructureComparison; direction: string; targetDatabase: string; locked: boolean; onClose(): void;
   reverseScope: { indexes: number[]; together: boolean };
   onReverse(index?: number): void;
   onOriginal?(): void;
+  originalLabel?: string;
   onSave(selections: CrossEngineStructureTableSelection[]): void;
   onSaveReport(index?: number): void;
   onApply(index: number, selected: string[], confirmation: string): void;
@@ -215,7 +216,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
       </select></label>}
       <button type="button" disabled={locked || !reverseScope.indexes.length}
         onClick={() => onReverse(reverseIndex ? Number(reverseIndex) : undefined)}>{text.reverseCompare}</button>
-      {onOriginal && <button type="button" disabled={locked} onClick={onOriginal}>{text.originalCompare}</button>}
+      {onOriginal && <button type="button" disabled={locked} onClick={onOriginal}>{originalLabel}</button>}
     </div>
     {reverseScope.indexes.length < result.tables.length &&
       <p>{text.reverseSkippedCreations(result.tables.length - reverseScope.indexes.length)}</p>}

@@ -13,10 +13,13 @@ import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataCom
 import { sqliteNewTableCopyDataSchema, sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
 import { sqliteColumnsLimits, sqliteColumnsTargetSchema, sqlitePairedColumnAttributeSchema } from './sqliteColumns';
 import { sqliteObjectsTargetSchema, sqliteViewBatchLimit } from './sqliteObjects';
+import { crossEngineStructureProfileConfigurationSchema } from './postgresMysqlTransfer';
 
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
 const family = z.enum(['mysql', 'postgresql', 'sqlite']);
-export const dataCompareProfileScope = z.object({ family, area: z.enum(['batch', 'structure', 'view-structure']).optional() }).strict();
+export const dataCompareProfileScope = z.object({ family: z.enum([...family.options, 'cross-engine']),
+  area: z.enum(['batch', 'structure', 'view-structure']).optional() }).strict()
+  .refine(scope => scope.family !== 'cross-engine' || scope.area === 'structure', '跨库结构方案须使用结构比较入口');
 export type DataCompareProfileScope = z.infer<typeof dataCompareProfileScope>;
 export type DataCompareProfileFamily = z.infer<typeof family>;
 const network = tableDataCompareRequestSchema.omit({ taskId: true, summaryOnly: true });
@@ -152,9 +155,15 @@ export type SqliteViewBatchConfiguration = z.infer<typeof sqliteViewBatchConfigu
 
 const profileConfiguration = z.union([dataCompareConfigurationSchema, dataCompareBatchConfigurationSchema,
   schemaCompareBatchConfigurationSchema, postgresStructureBatchConfigurationSchema, sqliteStructureBatchConfigurationSchema,
-  sqliteViewBatchConfigurationSchema]);
+  sqliteViewBatchConfigurationSchema, crossEngineStructureProfileConfigurationSchema]);
 export type DataCompareProfileConfiguration = z.infer<typeof profileConfiguration>;
 export const dataCompareProfileSchema = z.object({ name, configuration: profileConfiguration }).strict();
+
+/** 同一方案的连接绑定与文件导入使用相同的端点类型。mysql 代表 MySQL 和 MariaDB 系列。 */
+export function dataCompareProfileDialects(configuration: DataCompareProfileConfiguration): [DataCompareProfileFamily, DataCompareProfileFamily] {
+  if (configuration.family !== 'cross-engine') return [configuration.family, configuration.family];
+  return 'direction' in configuration ? ['mysql', 'postgresql'] : ['postgresql', 'mysql'];
+}
 
 export function matchesDataCompareProfileScope(scope: DataCompareProfileScope, configuration: DataCompareProfileConfiguration): boolean {
   const area = 'area' in configuration ? configuration.area : 'pairs' in configuration ? 'batch' : undefined;

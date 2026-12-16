@@ -2,11 +2,13 @@ import { Client } from 'pg';
 import mysql from 'mysql2/promise';
 import type { ConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
-import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { crossEngineStructureProfilesZh as structureProfiles, crossEngineStructureZh as structure } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
 import { crossEngineTransferProfilesZh as profiles, postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { roundTripCompareProfile } from './compare-profile-file-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_MYSQL_TRANSFER !== '1', '需要 PostgreSQL 和 MySQL／MariaDB 隔离回环实例');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -20,7 +22,7 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
     info.config.workers !== 1 || info.retry || !/^tabrelio_xfer_[a-f0-9]{12}$/.test(pgDb) || !/^[a-f0-9]{64}$/.test(password) ||
     (dialect !== 'mysql' && dialect !== 'mariadb') || pgPort === mysqlPort ||
     [pgPort, mysqlPort].some(port => !Number.isInteger(port) || port < 1025 || port > 65535)) throw Error('需要本轮独占回环数据库');
-  const { page } = ownedDesktopResources(info);
+  const { page, application } = ownedDesktopResources(info);
   const login = { host: '127.0.0.1', user: pgDb, password };
   const pg = new Client({ ...login, database: pgDb, port: pgPort });
   let network: Awaited<ReturnType<typeof mysql.createConnection>> | undefined;
@@ -166,6 +168,106 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
     await expect(reverse.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(1, 1));
     expect((await pg.query('SELECT id,memo FROM public.profile_pg_dst ORDER BY id')).rows).toEqual([{ id: 1, memo: '已回写' }]);
     expect((await pg.query('SELECT count(*) FROM profile_archive.profile_shape')).rows).toEqual([{ count: '0' }]);
+
+    await network.query('CREATE TABLE profile_mysql_structure (item_id BIGINT PRIMARY KEY, old_note VARCHAR(30), extra VARCHAR(15)) ENGINE=InnoDB');
+    await network.query("INSERT INTO profile_mysql_structure VALUES (9,'来源值','不复制')");
+    await pg.query(`CREATE TABLE public.profile_pg_structure (id bigint PRIMARY KEY, memo varchar(30));
+      INSERT INTO public.profile_pg_structure VALUES (7,'保留原值')`);
+    const openStructure = async () => {
+      await page.reload();
+      await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: crossEngineStructureMenu, exact: true })).click();
+    };
+    await openStructure();
+    const dialog = page.getByRole('dialog', { name: crossEngineStructureMenu, exact: true });
+    const compareStructure = dialog.getByRole('button', { name: structure.compare, exact: true });
+    const results = dialog.getByRole('region', { name: structure.title, exact: true });
+    await expect(compareStructure).toBeDisabled();
+    await expect(dialog.getByLabel(text.targetMode, { exact: true })).toHaveCount(0);
+    await dialog.getByLabel(structure.direction, { exact: true }).selectOption('reverse');
+    await dialog.getByLabel(text.mysqlSource + endpoint.connection, { exact: true }).selectOption(ids[1]);
+    await dialog.getByLabel(text.postgresTarget + endpoint.connection, { exact: true }).selectOption(ids[0]);
+    await dialog.getByLabel(text.mysqlSource + endpoint.database, { exact: true }).selectOption(mysqlDb);
+    await dialog.getByLabel(text.postgresTarget + endpoint.database, { exact: true }).selectOption(pgDb);
+    await dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption('profile_mysql_structure');
+    await dialog.getByLabel(text.postgresTarget + endpoint.table, { exact: true }).selectOption('"public"."profile_pg_structure"');
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    const field = (name: string) => dialog.getByLabel('"public"."profile_pg_structure" ' + name + ' ' + text.targetField, { exact: true });
+    await field('item_id').selectOption('id');
+    await field('old_note').selectOption('memo');
+    await dialog.getByLabel(structure.pairType, { exact: true }).selectOption('create-structure');
+    await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption('profile_archive');
+    await dialog.getByLabel(text.targetTableName, { exact: true }).fill('profile_structure_empty');
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await expect(dialog.getByText(/profile_mysql_structure →.*profile_structure_empty/)).toBeVisible();
+    await expect(dialog.getByRole('button', { name: text.compareTarget, exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: text.previewTransfer, exact: true })).toHaveCount(0);
+
+    const structurePanel = dialog.locator('details').filter({ has: page.getByText(structureProfiles.title, { exact: true }) });
+    await structurePanel.getByText(structureProfiles.title, { exact: true }).click();
+    await structurePanel.getByLabel(structureProfiles.name, { exact: true }).fill('跨库结构巡检');
+    await structurePanel.getByRole('button', { name: structureProfiles.add, exact: true }).click();
+    await expect(structurePanel.getByText(structureProfiles.saved, { exact: true })).toBeVisible();
+    const structureFile = await roundTripCompareProfile(structurePanel, application, info, {
+      filename: '跨库结构比较方案.json', savedName: '跨库结构巡检', importedName: '重新绑定的巡检', sourceId: ids[1], targetId: ids[0],
+    });
+    expect(structureFile.profile.configuration).toMatchObject({
+      family: 'cross-engine', direction: 'mysql-to-postgres',
+      tables: [{ fields: [{ source: 'item_id', target: 'id' }, { source: 'old_note', target: 'memo' }] }, { create: true }],
+    });
+    await openStructure();
+    await structurePanel.getByText(structureProfiles.title, { exact: true }).click();
+    await load(structurePanel, '重新绑定的巡检');
+    await expect(field('old_note')).toHaveValue('memo');
+    await expect(dialog.getByLabel(structure.direction, { exact: true })).toHaveValue('reverse');
+    await compareStructure.click();
+    await expect(results.getByText(structure.reverseSkippedCreations(1), { exact: true })).toBeVisible();
+    await results.getByRole('button', { name: structure.reverseCompare, exact: true }).click();
+    await expect(results.getByRole('button', { name: structure.recompare, exact: true })).toBeVisible();
+    await results.getByRole('button', { name: structure.recompare, exact: true }).click();
+    await expect(results.getByText(structure.reverseSkippedCreations(1), { exact: true })).toBeVisible();
+    const category = results.getByLabel(structure.differenceCategory, { exact: true });
+    const selectChanges = results.getByRole('button', { name: structure.selectMatchedChanges, exact: true });
+    await category.selectOption('columns');
+    await selectChanges.click();
+    await category.selectOption('create');
+    await selectChanges.click();
+    await results.getByRole('button', { name: structure.previewBatchSql, exact: true }).click();
+    const sql = results.getByRole('region', { name: structure.batchSqlTitle, exact: true });
+    await expect(sql).toContainText('ADD COLUMN "extra"');
+    await expect(sql).toContainText('CREATE TABLE "profile_archive"."profile_structure_empty"');
+    await expect(sql.getByRole('button', { name: structure.applyBatch, exact: true })).toBeDisabled();
+    await sql.getByLabel(structure.confirmBatchDatabase, { exact: true }).fill(pgDb);
+    await sql.getByRole('button', { name: structure.applyBatch, exact: true }).click();
+    await expect(dialog.getByText(structure.batchVerified(2), { exact: true })).toBeVisible();
+    expect((await pg.query('SELECT id,memo,extra FROM public.profile_pg_structure')).rows).toEqual([{ id: '7', memo: '保留原值', extra: null }]);
+    expect((await pg.query('SELECT count(*) FROM profile_archive.profile_structure_empty')).rows).toEqual([{ count: '0' }]);
+
+    await load(structurePanel, '重新绑定的巡检');
+    await expect(structurePanel.getByRole('alert')).toContainText('已被占用');
+    await expect(field('old_note')).toHaveValue('memo');
+
+    await pg.query(`CREATE TABLE public.profile_pg_forward (id int PRIMARY KEY, stage varchar(16));
+      INSERT INTO public.profile_pg_forward VALUES (13,'不复制')`);
+    await network.query('CREATE TABLE profile_mysql_forward (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await network.query('INSERT INTO profile_mysql_forward VALUES (17)');
+    await openStructure();
+    await dialog.getByLabel(text.source + endpoint.connection, { exact: true }).selectOption(ids[0]);
+    await dialog.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption(ids[1]);
+    await dialog.getByLabel(text.source + endpoint.database, { exact: true }).selectOption(pgDb);
+    await dialog.getByLabel(text.target + endpoint.database, { exact: true }).selectOption(mysqlDb);
+    await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption('"public"."profile_pg_forward"');
+    await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption('profile_mysql_forward');
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await compareStructure.click();
+    await results.getByLabel(structure.differenceCategory, { exact: true }).selectOption('columns');
+    await results.getByRole('button', { name: structure.selectMatchedChanges, exact: true }).click();
+    await results.getByText(structure.addMissing, { exact: true }).click();
+    await results.getByRole('button', { name: structure.previewAddition, exact: true }).click();
+    await expect(results.locator('pre')).toContainText('ADD COLUMN `stage`');
+    await results.getByLabel(structure.confirmTarget, { exact: true }).fill(mysqlDb + '.profile_mysql_forward');
+    await results.getByRole('button', { name: structure.applyAddition, exact: true }).click();
+    await expect(dialog.getByText(structure.added(1), { exact: true })).toBeVisible();
+    expect((await network.query('SELECT id,stage FROM profile_mysql_forward'))[0]).toEqual([{ id: 17, stage: null }]);
     expect(pageErrors).toEqual([]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await network?.end(); await pg.end(); }

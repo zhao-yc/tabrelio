@@ -5,6 +5,7 @@ import { crossEngineCompareReportZh as reportText, type CrossEngineCompareReport
 import { crossEngineStructureReportZh as structureReportText } from '../../shared/crossEngineStructureReport';
 import type { CrossEngineStructureBatchResult, CrossEngineStructureComparison, CrossEngineStructurePlan } from '../../shared/crossEngineStructureCompare';
 import { sameCompareScope } from '../../shared/dataCompareBatch';
+import { dataCompareProfileLimits } from '../../shared/dataCompareProfiles';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { mysqlDataTransferLimits as limits } from '../../shared/mysqlDataTransfer';
@@ -14,7 +15,8 @@ import { postgresIdentifier, postgresRelationName } from '../../shared/postgresS
 import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema,
   crossEngineStructureReverseScope, crossEngineTransferConfigurationSchema, crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey,
   reverseCrossEngineCompareRequest, reverseCrossEngineStructureRequest,
-  mysqlPostgresTransferTitle, postgresMysqlTransferTitle, type CrossEngineCompareFillResult, type CrossEngineSyncRow,
+  crossEngineStructureMenu, crossEngineStructureProfileConfigurationSchema, mysqlPostgresTransferTitle, postgresMysqlTransferTitle,
+  type CrossEngineStructureProfileConfiguration, type CrossEngineCompareFillResult, type CrossEngineSyncRow,
   type CrossEngineStructureCompareInput, type CrossEngineStructureTableSelection, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareResult,
   type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
@@ -25,9 +27,10 @@ import { readCrossEngineParents } from '../crossEngineTransferDependencies';
 import { suggestCrossEngineMixedPairs, suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
 import { errorMessage, invoke, uid } from '../lib';
 import { dataCompareResultZh as reviewText } from '../locales/dataCompareResult.zh-CN';
-import { crossEngineStructureZh as structureText } from '../locales/crossEngineStructure.zh-CN';
+import { crossEngineStructureProfilesZh as structureProfileText, crossEngineStructureZh as structureText } from '../locales/crossEngineStructure.zh-CN';
 import { crossEngineTransferProfilesZh as profileText, postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
 import type { NamedProfileChange } from './NamedProfiles';
+import { CompareNamedProfiles } from './CompareNamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
 import { CrossEngineCompareDetails } from './CrossEngineCompareDetails';
@@ -48,6 +51,11 @@ type Pair = { source: string; target: string; fields: { source: string; target: 
   filters: FilterRule[]; mode: FilterMode; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string; replacement: Replacement;
   compareKey?: string[]; compareTargetFilter?: { rules: FilterRule[]; mode: FilterMode } };
 type PairSettings = Omit<Pair, 'targets' | 'targetColumns' | 'keys' | 'selectedKey'> & { key?: Key };
+function structurePair(pair: Pair) {
+  const fields = pair.fields.filter(field => field.target);
+  return { source: pair.source, target: pair.target, fields: fields.length ? fields : undefined,
+    ...(pair.destination === 'create-structure' ? { create: true as const } : {}) };
+}
 type Route = { source: Endpoint; target: Endpoint };
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
 type TransferRoute = { source: ReturnType<typeof scope>; target: ReturnType<typeof scope>; direction?: 'mysql-to-postgres' };
@@ -58,6 +66,14 @@ type SuggestedPair = CrossEngineTablePair & { destination: MysqlPostgresTransfer
 type Suggestions = { pairs: SuggestedPair[]; mode: keyof typeof suggestionModes; schema: string; schemas: string[] };
 const suggestionPageSize = 20;
 const listProfiles = () => invoke('crossEngineTransferProfiles.list', {});
+const structureProfileScope = { family: 'cross-engine', area: 'structure' } as const;
+const listStructureProfiles = () => invoke('dataCompareProfiles.list', structureProfileScope);
+
+function mutateStructureProfiles(input: NamedProfileChange<CrossEngineStructureProfileConfiguration>) {
+  if (input.kind === 'delete') return invoke('dataCompareProfiles.mutate', { ...structureProfileScope, ...input });
+  const { profile: { name, options: configuration }, ...change } = input;
+  return invoke('dataCompareProfiles.mutate', { ...structureProfileScope, ...change, profile: { name, configuration } });
+}
 function mutateProfiles(input: NamedProfileChange<CrossEngineTransferProfileConfiguration>) {
   if (input.kind === 'delete') return invoke('crossEngineTransferProfiles.mutate', input);
   const { profile: { name, options }, ...change } = input;
@@ -76,9 +92,11 @@ function matchingKeys(table: PostgresStructureResult): Key[] {
 }
 
 /** 添加配对和恢复方案共用实际目录；只有目标新表可以暂时没有字段目录。 */
-async function readPairCatalogue(reverse: boolean, source: Endpoint, target: Endpoint, destination: MysqlPostgresTransferMode, taskId: string) {
+async function readPairCatalogue(reverse: boolean, source: Endpoint, target: Endpoint, destination: MysqlPostgresTransferMode, taskId: string,
+  structureOnly: boolean) {
   const creating = crossTransferCreatesTable(destination);
-  const referenceOnly = destination === 'reference';
+  // 结构比较也可以对照生成列，数据传输的映射仍限于可写字段。
+  const includeGenerated = structureOnly || destination === 'reference';
   const network = reverse ? source : target, postgres = reverse ? target : source;
   const [networkResult, postgresResult] = await Promise.allSettled([
     creating && !reverse ? Promise.resolve(undefined) : invoke('mysql.dataTransfer.fields', { ...network, taskId }),
@@ -90,8 +108,8 @@ async function readPairCatalogue(reverse: boolean, source: Endpoint, target: End
   if (mysqlTable && (mysqlTable.objectKind !== 'table' || mysqlTable.engine.toUpperCase() !== 'INNODB' || !mysqlTable.columns.length) ||
     postgresTable && !Array.isArray(postgresTable) && !['r', 'p'].includes(postgresTable.kind)) throw Error(text.invalid);
   const fields = Array.isArray(postgresTable) ? postgresTable : mysqlTable?.columns.map(column => column.name) ?? [];
-  const catalogue = !postgresTable ? [] : Array.isArray(postgresTable) ? mysqlTable?.columns.filter(column => referenceOnly || !column.generated) ?? [] :
-    postgresTable.columns.filter(column => referenceOnly || !column.generation);
+  const catalogue = !postgresTable ? [] : Array.isArray(postgresTable) ? mysqlTable?.columns.filter(column => includeGenerated || !column.generated) ?? [] :
+    postgresTable.columns.filter(column => includeGenerated || !column.generation);
   if (!fields.length || !creating && (!catalogue.length || catalogue.length > limits.columns) || creating && fields.length > limits.columns) throw Error(text.invalid);
   const targets = catalogue.map(({ name, type }) => ({ name, type }));
   const targetColumns = (reverse && postgresTable && !Array.isArray(postgresTable) ? postgresTable.columns : mysqlTable?.columns ?? [])
@@ -101,18 +119,19 @@ async function readPairCatalogue(reverse: boolean, source: Endpoint, target: End
 }
 
 /** 单张添加和同名批量添加使用同一份字段目录及默认同名映射。 */
-async function readNewPair(reverse: boolean, source: Endpoint, target: Endpoint, destination: MysqlPostgresTransferMode, taskId: string): Promise<Pair> {
-  const { fields, targets, keys, targetColumns } = await readPairCatalogue(reverse, source, target, destination, taskId);
+async function readNewPair(reverse: boolean, source: Endpoint, target: Endpoint, destination: MysqlPostgresTransferMode, taskId: string,
+  structureOnly: boolean): Promise<Pair> {
+  const { fields, targets, keys, targetColumns } = await readPairCatalogue(reverse, source, target, destination, taskId, structureOnly);
   const names = new Set(targets.map(column => column.name)), creating = crossTransferCreatesTable(destination);
   return { source: source.table, target: target.table, targets, targetColumns, destination, mode: 'all', filters: [], keys, replacement: emptyReplacement,
     fields: fields.map(field => ({ source: field, target: creating || names.has(field) ? field : '' })) };
 }
 
 /** 恢复方案和换库共用目录校验。新出现的来源字段留空，已有映射继续按明确的原字段名绑定。 */
-async function readConfiguredPair(reverse: boolean, route: Route, settings: PairSettings, taskId: string): Promise<Pair> {
+async function readConfiguredPair(reverse: boolean, route: Route, settings: PairSettings, taskId: string, structureOnly: boolean): Promise<Pair> {
   const { key, ...pair } = settings;
   const { fields, targets, keys, targetColumns } = await readPairCatalogue(reverse, { ...route.source, table: pair.source },
-    { ...route.target, table: pair.target }, pair.destination, taskId);
+    { ...route.target, table: pair.target }, pair.destination, taskId, structureOnly);
   const mapped = new Map(pair.fields.filter(field => field.target).map(field => [field.source, field.target]));
   const available = new Set(fields);
   for (const name of [...mapped.keys(), ...pair.filters.map(rule => rule.column)])
@@ -128,10 +147,11 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
   return { ...pair, targets, targetColumns, keys, selectedKey: key?.name, fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
 }
 
-export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommitted, onBusy }: {
-  postgres: readonly Connection[]; mysql: readonly Connection[];
+export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transfer', onClose, onCommitted, onBusy }: {
+  postgres: readonly Connection[]; mysql: readonly Connection[]; purpose?: 'transfer' | 'structure';
   onClose(): void; onCommitted(id: string): void; onBusy(busy: boolean): void;
 }) {
+  const structureOnly = purpose === 'structure';
   const [source, setSource] = useState<Endpoint>(blank), [target, setTarget] = useState<Endpoint>(blank);
   const [reverse, setReverse] = useState(false);
   const [destination, setDestination] = useState<MysqlPostgresTransferMode>('append');
@@ -252,7 +272,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   }
   function addPair() {
     void runPairRead(async (nextTaskId, current) => {
-      const next = await readNewPair(reverse, source, { ...target, table: selectedTarget }, destination, nextTaskId());
+      const next = await readNewPair(reverse, source, { ...target, table: selectedTarget }, destination, nextTaskId(), structureOnly);
       if (!current()) return false;
       invalidate();
       setPairs(items => [...items, next]);
@@ -306,7 +326,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       }
       const next: Pair[] = [];
       for (const pair of selectedSuggestions) {
-        next.push(await readNewPair(reverse, { ...source, table: pair.source }, { ...target, table: pair.target }, pair.destination, nextTaskId()));
+        next.push(await readNewPair(reverse, { ...source, table: pair.source }, { ...target, table: pair.target }, pair.destination, nextTaskId(), structureOnly));
         if (!current()) return false;
       }
       invalidate(); setPairs(items => [...items, ...next]); resetSuggestions();
@@ -324,7 +344,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       if (!additions.length) { setPairNotice(text.parentsSatisfied); return; }
       const next: Pair[] = [];
       for (const parent of additions) {
-        const pair = await readNewPair(reverse, { ...source, table: parent.source }, { ...target, table: parent.target }, parent.destination, nextTask());
+        const pair = await readNewPair(reverse, { ...source, table: parent.source }, { ...target, table: parent.target }, parent.destination, nextTask(), structureOnly);
         check();
         const mapped = new Set(pair.fields.filter(field => field.target).map(field => field.source));
         const missing = [...parent.requiredColumns].filter(name => !mapped.has(name));
@@ -358,40 +378,53 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     }),
   });
 
+  const structureProfileOptions = structureOnly ? crossEngineStructureProfileConfigurationSchema.safeParse({
+    ...structureProfileScope, source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
+    tables: pairs.map(pair => ({
+      ...structurePair(pair),
+      ...(pair.destination === 'reference' ? { referenceOnly: true } : {}),
+    })),
+  }).data : undefined;
+
+  /** 核对待补建表的位置，失败时保留原表单和比较结果。 */
+  async function checkNewTargets(reverse: boolean, route: Route, names: string[], nextTaskId: () => string, current: () => boolean) {
+    if (!names.length) return true;
+    if (reverse) {
+      const allowed = new Set(await invoke('postgres.createTable.schemas', scope(route.target)));
+      if (!current()) return false;
+      for (const name of names) {
+        const { schema } = postgresRelationName(name);
+        if (!allowed.has(schema)) throw Error(profileText.schemaMissing(schema));
+      }
+      const occupied = await invoke('postgres.structureCompare.catalogue', { ...scope(route.target), taskId: nextTaskId(), occupiedNames: names });
+      if (!current()) return false;
+      if (occupied.length) throw Error(text.routeTargetOccupied(occupied[0].name));
+    } else {
+      const catalogue = await invoke('mysql.schemaCompare.catalogue', { ...scope(route.target), taskId: nextTaskId() });
+      if (!current()) return false;
+      const occupied = new Set(catalogue.map(item => item.name.toLowerCase()));
+      const conflict = names.find(name => occupied.has(name.toLowerCase()));
+      if (conflict) throw Error(text.routeTargetOccupied(conflict));
+    }
+    return true;
+  }
+
   /** 新路由的所有表均核对后才释放旧预览。中途失败或取消时保留两端及完整清单。 */
   function rebindRoute() {
     if (!routeDraft || !canRebind || active.current) return;
     const route = routeDraft;
     void runPairRead(async (nextTaskId, current) => {
       const names = pairs.filter(pair => crossTransferCreatesTable(pair.destination)).map(pair => pair.target);
-      if (names.length) {
-        if (reverse) {
-          const allowed = new Set(await invoke('postgres.createTable.schemas', scope(route.target)));
-          if (!current()) return false;
-          for (const name of names) {
-            const { schema } = postgresRelationName(name);
-            if (!allowed.has(schema)) throw Error(profileText.schemaMissing(schema));
-          }
-          const occupied = await invoke('postgres.structureCompare.catalogue', { ...scope(route.target), taskId: nextTaskId(), occupiedNames: names });
-          if (!current()) return false;
-          if (occupied.length) throw Error(text.routeTargetOccupied(occupied[0].name));
-        } else {
-          const catalogue = await invoke('mysql.schemaCompare.catalogue', { ...scope(route.target), taskId: nextTaskId() });
-          if (!current()) return false;
-          const occupied = new Set(catalogue.map(item => item.name.toLowerCase()));
-          const conflict = names.find(name => occupied.has(name.toLowerCase()));
-          if (conflict) throw Error(text.routeTargetOccupied(conflict));
-        }
-      }
+      if (!await checkNewTargets(reverse, route, names, nextTaskId, current)) return false;
       const next: Pair[] = [];
       for (const { selectedKey, keys, targets: _targets, targetColumns: _targetColumns, ...pair } of pairs) {
         const key = keys.find(item => item.name === selectedKey);
-        next.push(await readConfiguredPair(reverse, route, { ...pair, key }, nextTaskId()));
+        next.push(await readConfiguredPair(reverse, route, { ...pair, key }, nextTaskId(), structureOnly));
         if (!current()) return false;
       }
       invalidate(); resetSuggestions(); setNewName(undefined);
       setSource(route.source); setTarget(route.target); setPairs(next);
-      setRouteDraft(undefined); setPairNotice(text.routeChanged(next.length));
+      setRouteDraft(undefined); setPairNotice((structureOnly ? structureText.rebindReady : text.routeChanged)(next.length));
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
@@ -423,10 +456,34 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         next.push(await readConfiguredPair(reversed, route, { source: pair.source, target: pair.target, fields: pair.fields, key: pair.key, destination,
           replacement: savedReplacement ? { scope: savedReplacement.scope, filters: targetFilter?.rules ?? [], mode: targetFilter?.mode ?? 'all' } : emptyReplacement,
           mode: pair.filter?.mode ?? 'all', filters: pair.filter?.rules ?? [], compareKey: pair.compareKey,
-          compareTargetFilter: pair.compareTargetFilter }, nextTaskId()));
+          compareTargetFilter: pair.compareTargetFilter }, nextTaskId(), false));
         if (!current()) return false;
       }
       await invoke('crossEngineTransferProfiles.read', { selected });
+      if (!current()) return false;
+      invalidate(); resetSuggestions(); setReverse(reversed); setDestination('append'); setNewName(undefined);
+      setSource(route.source); setTarget(route.target); setPairs(next);
+    });
+  }
+
+  /** 恢复方向和字段配对前先读取真实目录，更新表单前再次检查方案修订。 */
+  function applyStructureProfile(selected: DataTransferProfileSummary) {
+    return runPairRead(async (nextTaskId, current) => {
+      const input = { ...structureProfileScope, selected };
+      const saved = crossEngineStructureProfileConfigurationSchema.parse(await invoke('dataCompareProfiles.read', input));
+      if (!current()) return false;
+      const reversed = 'direction' in saved;
+      const route = { source: { ...saved.source, table: '' }, target: { ...saved.target, table: '' } };
+      const names = saved.tables.filter(pair => pair.create).map(pair => pair.target);
+      if (!await checkNewTargets(reversed, route, names, nextTaskId, current)) return false;
+      const next: Pair[] = [];
+      for (const pair of saved.tables) {
+        const destination = pair.create ? 'create-structure' : pair.referenceOnly ? 'reference' : 'append';
+        next.push(await readConfiguredPair(reversed, route, { source: pair.source, target: pair.target, fields: pair.fields ?? [],
+          destination, replacement: emptyReplacement, mode: 'all', filters: [] }, nextTaskId(), true));
+        if (!current()) return false;
+      }
+      await invoke('dataCompareProfiles.read', input);
       if (!current()) return false;
       invalidate(); resetSuggestions(); setReverse(reversed); setDestination('append'); setNewName(undefined);
       setSource(route.source); setTarget(route.target); setPairs(next);
@@ -475,10 +532,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     if (active.current || routeDraft) return;
     const route: TransferRoute = { source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}) };
     const taskId = uid();
-    const request = crossEngineStructureCompareSchema.safeParse({ ...route, taskId, tables: structurePairs.map(pair => ({
-      source: pair.source, target: pair.target, fields: pair.fields.some(field => field.target) ? pair.fields.filter(field => field.target) : undefined,
-      ...(pair.destination === 'create-structure' ? { create: true } : {}),
-    })) });
+    const request = crossEngineStructureCompareSchema.safeParse({ ...route, taskId, tables: structurePairs.map(structurePair) });
     if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
     runStructureComparison(request.data);
   }
@@ -530,7 +584,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       ...pair, fields: [...fields].map(([source, target]) => ({ source, target })),
       destination: created ? 'append' : pair.destination,
       key: created ? undefined : pair.keys.find(key => key.name === pair.selectedKey),
-    }, taskId);
+    }, taskId, structureOnly);
     if (alive.current) setPairs(current => current.map(value => value === pair ? updated : value));
   }
 
@@ -757,7 +811,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
               try {
                 refreshed.set(pair.target, await readConfiguredPair(false, {
                   source: { ...route.source, table: pair.source }, target: { ...route.target, table: pair.target },
-                }, { ...pair, destination: 'append' }, uid()));
+                }, { ...pair, destination: 'append' }, uid(), false));
               } catch { refreshFailed = true; }
             }
             if (alive.current) {
@@ -817,23 +871,35 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const pageCount = Math.max(1, Math.ceil(matching.length / suggestionPageSize)), page = Math.min(suggestionPage, pageCount - 1);
   const shown = matching.slice(page * suggestionPageSize, (page + 1) * suggestionPageSize);
   const checkedOutsideFilter = new Set(selectedSuggestions.filter(pair => !matching.includes(pair)).map(pair => pair.target));
-  return <Modal title={reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle} wide onClose={close}><div className="modal-content schema-compare-content">
-    <TransferNamedProfiles kind="cross_engine" options={profileConfiguration.data} disabled={locked} limits={dataTransferProfileLimits} text={profileText}
-      list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
-    <Field label={text.direction}><select aria-label={text.direction} value={reverse ? 'reverse' : 'forward'} disabled={locked} onChange={event => {
+  const directionLabel = structureOnly ? structureText.direction : text.direction;
+  const modeLabel = structureOnly ? structureText.pairType : text.targetMode;
+  const pairMode = (mode: MysqlPostgresTransferMode) => structureOnly && mode === 'create-structure' ? structureText.newPair : modeText[mode];
+  return <Modal title={structureOnly ? crossEngineStructureMenu : reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle}
+    wide onClose={close}><div className="modal-content schema-compare-content">
+    {structureOnly ? <CompareNamedProfiles scope={structureProfileScope} options={structureProfileOptions} disabled={locked} limits={dataCompareProfileLimits}
+      text={structureProfileText} list={listStructureProfiles} mutate={mutateStructureProfiles} onApply={applyStructureProfile}/> :
+      <TransferNamedProfiles kind="cross_engine" options={profileConfiguration.data} disabled={locked} limits={dataTransferProfileLimits}
+        text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>}
+    <Field label={directionLabel}><select aria-label={directionLabel} value={reverse ? 'reverse' : 'forward'} disabled={locked} onChange={event => {
       if (active.current) return;
       invalidate(); resetSuggestions(); setPairs([]); setSource(blank); setTarget(blank); setDestination('append'); setNewName(undefined); setReverse(event.target.value === 'reverse');
-    }}><option value="forward">{postgresMysqlTransferTitle}</option><option value="reverse">{mysqlPostgresTransferTitle}</option></select></Field>
-    <Field label={text.targetMode}><select aria-label={text.targetMode} value={destination} disabled={locked} onChange={event => {
+    }}>
+      <option value="forward">{structureOnly ? structureText.postgresToMysql : postgresMysqlTransferTitle}</option>
+      <option value="reverse">{structureOnly ? structureText.mysqlToPostgres : mysqlPostgresTransferTitle}</option>
+    </select></Field>
+    <Field label={modeLabel}><select aria-label={modeLabel} value={destination} disabled={locked} onChange={event => {
       resetSuggestions(); setDestination(event.target.value as MysqlPostgresTransferMode);
     }}>
-      <option value="append">{text.append}</option>
-      {(['merge', 'update-existing', 'skip-existing'] as const).map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
-      <option value="replace">{text.replace}</option>
-      <option value="reference">{text.reference}</option>
-      <option value="create">{text.create}</option><option value="create-structure">{text.createStructure}</option>
+      <option value="append">{structureOnly ? structureText.existingPair : text.append}</option>
+      {!structureOnly && <>
+        {(['merge', 'update-existing', 'skip-existing'] as const).map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
+        <option value="replace">{text.replace}</option>
+        <option value="reference">{text.reference}</option>
+        <option value="create">{text.create}</option>
+      </>}
+      <option value="create-structure">{pairMode('create-structure')}</option>
     </select></Field>
-    {!creating && destination !== 'replace' && <p>{destination === 'reference' ? text.referenceHint :
+    {!structureOnly && !creating && destination !== 'replace' && <p>{destination === 'reference' ? text.referenceHint :
       crossTransferUsesKey(destination) ? reverse ? text.postgresKeyed : text.mysqlKeyed : reverse ? text.postgresExisting : text.keepExisting}</p>}
     <div className="schema-compare-endpoints">
       <CompareEndpoint label={reverse ? text.mysqlSource : text.source} dialect={reverse ? 'mysql' : 'postgres'} connections={reverse ? mysql : postgres} disabled={locked} value={source}
@@ -878,7 +944,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     {suggestions && <fieldset disabled={locked} className="schema-compare-results"><legend>{text.suggestedPairs}</legend>
       <Field label={text.suggestionMode}><select aria-label={text.suggestionMode} value={suggestions.mode}
         onChange={event => loadSuggestions(event.target.value as Suggestions['mode'], suggestions.schema)}>
-        {Object.entries(suggestionModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        {Object.entries(suggestionModes).filter(([value]) => !structureOnly || value !== 'create').map(([value, label]) =>
+          <option key={value} value={value}>{structureOnly && value === 'current' ? structureText.currentPairType : label}</option>)}
       </select></Field>
       {suggestions.schemas.length > 0 && <Field label={text.suggestionSchema}><select aria-label={text.suggestionSchema} value={suggestions.schema}
         onChange={event => loadSuggestions(suggestions.mode, event.target.value)}>
@@ -892,7 +959,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
           const next = new Set(checkedSuggestions);
           if (event.target.checked) next.add(pair.target); else next.delete(pair.target);
           setCheckedSuggestions(next);
-        }}/>{pair.source} → {pair.target}{suggestions.mode !== 'current' && ' · ' + modeText[pair.destination]}</label></li>)}</ul> : <p>{text.noSuggestedPairs}</p>}
+        }}/>{pair.source} → {pair.target}{suggestions.mode !== 'current' && (!structureOnly || pair.destination !== 'append') &&
+          ' · ' + pairMode(pair.destination)}</label></li>)}</ul> : <p>{text.noSuggestedPairs}</p>}
       {pageCount > 1 && <div className="inline-field">
         <button type="button" disabled={!page} onClick={() => setSuggestionPage(page - 1)}>{text.previousPairs}</button>
         <span>{text.pairPage(page + 1, pageCount)}</span>
@@ -907,7 +975,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       </div>
     </fieldset>}
     {!!pairs.length && <fieldset className="schema-compare-results" disabled={locked}><legend>{text.slots}</legend>
-      {pairs.map(pair => <details key={pair.target} open><summary>{pair.source} → {pair.target}{pair.destination !== 'append' && ' · ' + modeText[pair.destination]}</summary>
+      {pairs.map(pair => <details key={pair.target} open><summary>{pair.source} → {pair.target}{pair.destination !== 'append' && ' · ' + pairMode(pair.destination)}</summary>
         {crossTransferUsesKey(pair.destination) && <Field label={text.key}><select aria-label={pair.target + ' ' + text.key} value={pair.selectedKey ?? ''}
           onChange={event => updatePair(pair.target, { selectedKey: event.target.value || undefined })}>
           <option value="">{text.primary}</option>{pair.keys.map(key => <option key={key.name} value={key.name}
@@ -930,7 +998,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
               disabled={field.target !== column.name && pair.fields.some(item => item.target === column.name)}>{column.name} ({column.type})</option>)}</select>}
           </td></tr>)}
         </tbody></table>
-        {!crossTransferCreatesTable(pair.destination) && crossTransferReadsRows(pair.destination) && pair.fields.some(field => field.target) && <details>
+        {!structureOnly && !crossTransferCreatesTable(pair.destination) && crossTransferReadsRows(pair.destination) && pair.fields.some(field => field.target) && <details>
           <summary>{pair.compareKey?.length ? text.selectedCompareKey(pair.compareKey) : text.compareKey}</summary>
           <p>{text.compareKeyHint}</p>
           <div className="cross-compare-key-fields">{pair.fields.filter(field => field.target).map(({ source, target }) => <label key={target}>
@@ -940,9 +1008,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
             }}/>{source} → {target}
           </label>)}</div>
         </details>}
-        {crossTransferReadsRows(pair.destination) && <details><summary>{text.filter}</summary><TableFilterPanel columns={pair.fields.map(field => field.source)} filters={pair.filters} mode={pair.mode}
+        {!structureOnly && crossTransferReadsRows(pair.destination) && <details><summary>{text.filter}</summary><TableFilterPanel columns={pair.fields.map(field => field.source)} filters={pair.filters} mode={pair.mode}
           disabled={locked} onFiltersChange={filters => updatePair(pair.target, { filters })} onModeChange={mode => updatePair(pair.target, { mode })}/></details>}
-        {existingPairs.includes(pair) && pair.destination !== 'replace' && <details><summary>{text.compareTargetFilter}</summary>
+        {!structureOnly && existingPairs.includes(pair) && pair.destination !== 'replace' && <details><summary>{text.compareTargetFilter}</summary>
           <TableFilterPanel columns={pair.targetColumns} filters={pair.compareTargetFilter?.rules ?? []} mode={pair.compareTargetFilter?.mode ?? 'all'} disabled={locked}
             onFiltersChange={rules => updatePair(pair.target, { compareTargetFilter: { mode: pair.compareTargetFilter?.mode ?? 'all', rules } })}
             onModeChange={mode => updatePair(pair.target, { compareTargetFilter: { mode, rules: pair.compareTargetFilter?.rules ?? [] } })}/>
@@ -954,7 +1022,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       targetDatabase={structureRun.request.target.database}
       direction={text.comparisonDirection(describeEndpoint(structureRun.request.source), describeEndpoint(structureRun.request.target))}
       reverseScope={crossEngineStructureReverseScope(structureRun.request)} onReverse={reverseStructureComparison}
-      onOriginal={structureRun.derived ? compareStructure : undefined}
+      onOriginal={structureRun.derived ? compareStructure : undefined} originalLabel={structureOnly ? structureText.recompare : undefined}
       onClose={() => setStructureRun(undefined)} onSave={exportStructureSql} onSaveReport={exportStructureReport}
       onApply={applyStructure} onBatchApply={applyStructureBatch}/>}
     {structureStatus && <div role="status">{structureStatus}</div>}
@@ -1049,9 +1117,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   </div><footer className="modal-footer">
     <button type="button" disabled={busy} onClick={close}>{text.close}</button>
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
-    {!!structurePairs.length && <button type="button" disabled={locked} onClick={compareStructure}>{structureText.compare}</button>}
-    {!!existingPairs.length && <button type="button" disabled={locked} onClick={compare}>{text.compareTarget}</button>}
-    <button type="button" disabled={locked || !pairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>
+    {(structureOnly || !!structurePairs.length) && <button type="button" disabled={locked || !structurePairs.length} onClick={compareStructure}>{structureText.compare}</button>}
+    {!structureOnly && !!existingPairs.length && <button type="button" disabled={locked} onClick={compare}>{text.compareTarget}</button>}
+    {!structureOnly && <button type="button" disabled={locked || !pairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>}
     {preview && <button type="button" className="primary" disabled={locked || !!preview.confirmation && confirmation !== preview.confirmation ||
       !preview.records && !hasCreations && !preview.tables.some(table => table.replacement?.deleted || table.deleted)}
       onClick={apply}>{syncPreview ? text.compareSyncApply : preview.confirmation ? text.applyReplace : generalTransfer ? text.applyTransfer : text.apply}</button>}

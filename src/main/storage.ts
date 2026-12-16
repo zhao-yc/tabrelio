@@ -58,7 +58,7 @@ import { historySaveBatchLimits, type HistoryPagePosition, type HistoryPageInput
 import { emptyWorkbench, workbenchDocumentSchema, workbenchSaveSchema, type WorkbenchSnapshot } from '../shared/workbench';
 import { queryCreateSchema, queryUpdateSourceSchema, sameSavedQueryContext, savedQueryOriginContext, type QuerySaveContent, type QuerySaveResult } from '../shared/queryBinding';
 import { bindSavedQuery, queryConnectionDigest } from './queryBinding';
-import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope, readDataCompareProfiles,
+import { dataCompareProfileDialects, dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope, readDataCompareProfiles,
   type DataCompareProfileConfiguration, type DataCompareProfileScope, type DataCompareProfileSummary, type StoredDataCompareProfile } from '../shared/dataCompareProfiles';
 import type { MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileMutationSchema, readMysqlDataTransferProfiles } from '../shared/mysqlDataTransferProfiles';
@@ -1646,15 +1646,16 @@ export class LocalStore {
   /** 复用实际连接的公开路由摘要。连接改名可继续使用，改目标或替换文件配置必须重新确认。 */
   private dataCompareBindings(configuration: DataCompareProfileConfiguration): [string, string] {
     const profiles = this.connections();
-    const bind = (endpoint: DataCompareProfileConfiguration['source']) => {
+    const [sourceDialect, targetDialect] = dataCompareProfileDialects(configuration);
+    const bind = (endpoint: DataCompareProfileConfiguration['source'], dialect: typeof sourceDialect) => {
       const profile = profiles.find(item => item.id === endpoint.connectionId);
-      if (!profile || profile.pendingFiles?.length || (configuration.family === 'mysql'
-        ? profile.dialect !== 'mysql' && profile.dialect !== 'mariadb' : profile.dialect !== configuration.family) ||
+      if (!profile || profile.pendingFiles?.length || (dialect === 'mysql'
+        ? profile.dialect !== 'mysql' && profile.dialect !== 'mariadb' : profile.dialect !== dialect) ||
         profile.dialect === 'sqlite' && !profile.sqlite.filePath)
         throw Error('比较方案的连接不可用，请重新选择连接');
       return queryConnectionDigest(profile);
     };
-    return [bind(configuration.source), bind(configuration.target)];
+    return [bind(configuration.source, sourceDialect), bind(configuration.target, targetDialect)];
   }
   readDataCompareProfile(raw: unknown): DataCompareProfileConfiguration {
     const { selected, ...scope } = dataCompareProfileReadSchema.parse(raw);

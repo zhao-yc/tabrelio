@@ -3,7 +3,7 @@ import { sqliteStructureCompareTitle } from './sqliteIndexes';
 import { postgresStructureCompareZh } from './postgresStructureCompare';
 import { postgresTableTransferZh } from './postgresTableTransfer';
 import { mysqlDataTransferTitle } from './mysqlDataTransfer';
-import { postgresMysqlTransferMenu } from './postgresMysqlTransfer';
+import { crossEngineStructureMenu, postgresMysqlTransferMenu } from './postgresMysqlTransfer';
 import { mysqlDatabaseBackupTitle } from './mysqlDatabaseBackup';
 import { mysqlSqlFileTitle } from './mysqlSqlFile';
 import { mysqlDataCompareZh } from './mysqlDataCompare';
@@ -19,6 +19,7 @@ import type { UiCommandId } from './uiCommands';
 /** 菜单文案集中维护，分类不重复散落在主进程与页面中。 */
 export const uiCommandLabels: Record<UiCommandId, string> = {
   'postgres-mysql-transfer': postgresMysqlTransferMenu,
+  'cross-engine-structure-compare': crossEngineStructureMenu,
   'new-connection': '新建连接', 'new-query': '新建查询', 'open-sql-file': '打开 SQL 文件',
   'recent-sql-file': '最近 SQL 文件', 'save-query': '保存查询', 'save-sql-file': '另存 SQL 文件',
   'save-current-statement': '另存当前语句',

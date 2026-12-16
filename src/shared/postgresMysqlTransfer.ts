@@ -11,6 +11,7 @@ import { postgresTableReplacementSchema } from './postgresTableTransfer';
 export const postgresMysqlTransferTitle = 'PostgreSQL → MySQL／MariaDB 数据传输';
 export const mysqlPostgresTransferTitle = 'MySQL／MariaDB → PostgreSQL 数据传输';
 export const postgresMysqlTransferMenu = 'PostgreSQL 与 MySQL／MariaDB 数据传输';
+export const crossEngineStructureMenu = 'PostgreSQL 与 MySQL／MariaDB 结构比较';
 const postgresEndpoint = postgresTableTargetSchema.omit({ table: true, tabId: true });
 const endpoints = z.object({ source: postgresEndpoint, target: mysqlDataTransferEndpointSchema }).strict();
 const reverseEndpoints = z.object({ direction: z.literal('mysql-to-postgres'), source: mysqlDataTransferEndpointSchema,
@@ -136,6 +137,17 @@ const forwardStructure = endpoints.extend({ ...task, tables: transferTables(forw
 const reverseStructure = reverseEndpoints.extend({ ...task, tables: transferTables(reverseStructurePair) });
 export const crossEngineStructureCompareSchema = z.union([forwardStructure, reverseStructure]);
 export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
+
+const structureProfilePair = <T extends typeof forwardStructurePair | typeof reverseStructurePair>(pair: T) =>
+  pair.safeExtend({ referenceOnly: z.literal(true).optional() })
+    .refine(value => !value.referenceOnly || !value.create && !!value.fields?.length, '已有父表引用需要字段配对');
+const structureProfileScope = { family: z.literal('cross-engine'), area: z.literal('structure') };
+/** 结构比较只恢复目录配对。待补建意图和仅引用的父表须随原方向保留。 */
+export const crossEngineStructureProfileConfigurationSchema = z.union([
+  endpoints.extend({ ...structureProfileScope, tables: transferTables(structureProfilePair(forwardStructurePair), true) }),
+  reverseEndpoints.extend({ ...structureProfileScope, tables: transferTables(structureProfilePair(reverseStructurePair)) }),
+]);
+export type CrossEngineStructureProfileConfiguration = z.infer<typeof crossEngineStructureProfileConfigurationSchema>;
 
 /** 待补建目标还没有来源目录。按换向后的目标标识符判重，避免同一张表被批量同步两次。 */
 export function crossEngineStructureReverseScope(input: CrossEngineStructureCompareInput) {
