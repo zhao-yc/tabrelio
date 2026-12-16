@@ -111,6 +111,10 @@ export const crossEngineStructureZh = {
   selectedChanges: '已选变更',
   bulkSelection: '批量勾选变更',
   filterTables: '筛选表配对',
+  searchOperations: '搜索可同步项',
+  operationMatchColumn: '命中变更',
+  operationMatches: (matches: number, selectedOutside: number) =>
+    `命中 ${matches} 项可同步变更。` + (selectedOutside ? `搜索范围外还有 ${selectedOutside} 项已勾选。` : ''),
   differenceCategory: '变更类别',
   bulkCategories: { all: '全部可同步变更', create: '补建表', columns: '字段', keys: '键和索引', foreign: '外键',
     check: 'CHECK 约束', comments: '备注' },

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { chooseCrossEngineStructureDifferences } from '../../src/renderer/crossEngineStructureSelection';
+import { chooseCrossEngineStructureDifferences, matchesCrossEngineDifference } from '../../src/renderer/crossEngineStructureSelection';
 import {
   crossEngineStructureChangeLimit, type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
   type CrossEngineStructureTableComparison,
@@ -61,4 +61,33 @@ it('整批检查每表上限和父表计划，任何失败都保留原来的勾�
   expect(chooseCrossEngineStructureDifferences(tables.slice(0, 1), selection, new Set([0]), 'foreign', true))
     .toEqual({ error: 'parent', table: 'parent' });
   expect(selection).toEqual(new Map([['other', [comment.id]]]));
+});
+
+it('字段别名、键列与外键父表都能命中，SQL 正文不参与字面搜索', () => {
+  const renamed = { ...add, name: '旧编号', target: 'new.id' };
+  const index: CrossEngineStructureOperation = { kind: 'key', key: 'index', id: 'key:1', name: 'idx_id', target: 'idx_id',
+    columns: ['new.id'], checkNotNull: [], requires: [], clause: 'ADD INDEX idx_id (`new.id`)' };
+  expect(matchesCrossEngineDifference(renamed, 'columns', '旧编号')).toBe(true);
+  expect(matchesCrossEngineDifference(renamed, 'columns', 'new.id')).toBe(true);
+  expect(matchesCrossEngineDifference(index, 'keys', 'new.id')).toBe(true);
+  expect(matchesCrossEngineDifference(index, 'keys', 'newxid')).toBe(false);
+  expect(matchesCrossEngineDifference(foreign, 'foreign', 'parent')).toBe(true);
+  expect(matchesCrossEngineDifference(foreign, 'foreign', 'ref')).toBe(true);
+  expect(matchesCrossEngineDifference(foreign, 'check', 'parent')).toBe(false);
+  expect(matchesCrossEngineDifference(check, 'all', '> 0')).toBe(false);
+});
+
+it('按关键词批选及取消时保留其它命中条件之外的选项和依赖', () => {
+  const selection = new Map([['child', [add.id, check.id]], ['other', [comment.id]]]);
+  const selected = chooseCrossEngineStructureDifferences(tables, selection, new Set([0, 1, 2]), 'all', true, ' PARENT_FK ');
+  expect(selected).toEqual({ changed: 3, dependencies: 2, selection: new Map([
+    ['child', [add.id, check.id, foreign.id]], ['parent', ['create:0']], ['root', ['create:0']], ['other', [comment.id]],
+  ]) });
+  if ('error' in selected) throw Error('未完成批选');
+  expect(chooseCrossEngineStructureDifferences(tables, selected.selection, new Set([0]), 'columns', false, ' REF'))
+    .toEqual({ changed: 0, dependencies: 1, selection: selected.selection });
+  expect(chooseCrossEngineStructureDifferences(tables, selected.selection, new Set([0]), 'all', false, 'POSITIVE'))
+    .toEqual({ changed: 1, dependencies: 0, selection: new Map([
+      ['child', [add.id, foreign.id]], ['parent', ['create:0']], ['root', ['create:0']], ['other', [comment.id]],
+    ]) });
 });

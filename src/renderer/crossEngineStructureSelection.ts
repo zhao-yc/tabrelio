@@ -5,14 +5,23 @@ import {
 
 export type CrossEngineDifferenceCategory = 'all' | 'create' | 'columns' | 'keys' | 'foreign' | 'check' | 'comments';
 
-export function matchesCrossEngineDifference(field: CrossEngineStructureOperation, category: CrossEngineDifferenceCategory) {
-  if (category === 'all') return true;
+function matchesCategory(field: CrossEngineStructureOperation, category: CrossEngineDifferenceCategory) {
   switch (field.kind) {
     case 'add': case 'default': case 'nullability': case 'widen': case 'narrow': return category === 'columns';
     case 'key': return category === 'keys';
     case 'column-comment': case 'table-comment': return category === 'comments';
     default: return field.kind === category;
   }
+}
+
+/** 按对象和键列的名称做字面搜索。SQL 表达式与默认值仍在明细中查看。 */
+export function matchesCrossEngineDifference(field: CrossEngineStructureOperation, category: CrossEngineDifferenceCategory, search = '') {
+  if (category !== 'all' && !matchesCategory(field, category)) return false;
+  if (!search) return true;
+  const names = [field.name, field.target];
+  if (field.kind === 'key') names.push(...field.columns);
+  if (field.kind === 'foreign') names.push(field.definition.parent, ...field.definition.columns, ...field.definition.parentColumns);
+  return names.some(name => name.toLowerCase().includes(search));
 }
 
 type BulkChoice =
@@ -26,6 +35,7 @@ export function chooseCrossEngineStructureDifferences(
   scope: ReadonlySet<number>,
   category: CrossEngineDifferenceCategory,
   selecting: boolean,
+  search = '',
 ): BulkChoice {
   const rows = tables.flatMap((table, index) => table.plan ? [{ table, plan: table.plan, inScope: scope.has(index) }] : []);
   const slots = rows.flatMap(row => row.plan.fields.map(field => ({
@@ -34,7 +44,8 @@ export function chooseCrossEngineStructureDifferences(
   const byKey = new Map(slots.map(slot => [slot.key, slot]));
   const creating = new Map(slots.filter(slot => slot.field.kind === 'create').map(slot => [slot.row.table.target, slot]));
   const previous = new Set(slots.filter(({ row, field }) => selection.get(row.plan.stamp)?.includes(field.id)).map(slot => slot.key));
-  const matches = new Set(slots.filter(({ row, field }) => row.inScope && matchesCrossEngineDifference(field, category))
+  const query = search.trim().toLowerCase();
+  const matches = new Set(slots.filter(({ row, field }) => row.inScope && matchesCrossEngineDifference(field, category, query))
     .map(slot => slot.key));
   const pending = slots.filter(slot => selecting ? matches.has(slot.key) : previous.has(slot.key) && !matches.has(slot.key));
   const retained = new Set<string>();

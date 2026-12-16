@@ -3127,6 +3127,7 @@ async function stubCrossEngineSqlSave(info: TestInfo, filePath: string, canceled
 
 async function bulkChooseMissingStructureParent(comparison: Locator, child: string, parent: string, existing: string) {
   const filter = comparison.getByRole('searchbox', { name: structureText.filterTables, exact: true });
+  const search = comparison.getByRole('searchbox', { name: structureText.searchOperations, exact: true });
   const category = comparison.getByRole('combobox', { name: structureText.differenceCategory, exact: true });
   const select = comparison.getByRole('button', { name: structureText.selectMatchedChanges, exact: true });
   const clear = comparison.getByRole('button', { name: structureText.clearMatchedChanges, exact: true });
@@ -3141,10 +3142,19 @@ async function bulkChooseMissingStructureParent(comparison: Locator, child: stri
   await expect(feedback).toHaveText(structureText.bulkCleared(0, 1));
   await filter.fill(existing);
   await category.selectOption('columns');
+  await search.fill('不存在的字段');
+  await expect(select).toBeDisabled();
+  await expect(clear).toBeDisabled();
+  await expect(comparison.getByText(structureText.operationMatches(0, 4), { exact: true })).toBeVisible();
+  await search.fill('EXTRA');
+  await expect(comparison.getByRole('button', { name: `${structureText.selectTable} ${existing}`, exact: true }))
+    .toHaveAttribute('aria-pressed', 'true');
+  await expect(comparison.getByText(structureText.operationMatches(1, 3), { exact: true })).toBeVisible();
   await clear.click();
   await expect(feedback).toHaveText(structureText.bulkCleared(1, 0));
   await select.click();
   await expect(feedback).toHaveText(structureText.bulkSelected(1, 0));
+  await search.fill('');
   await filter.fill('');
 }
 
