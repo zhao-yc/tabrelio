@@ -3,6 +3,7 @@ import { isCivilDate, readCivilClock, splitCivilDatetime } from '../shared/civil
 import { postgresDdlLiteral, postgresDdlText } from '../shared/postgresCreateTable';
 import { readControlledTimestampDefault, readControlledUtcTimestampDefault, type ReadColumnDefault } from '../shared/tableColumnPatches';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
+import { crossEngineJsonProof } from './crossEngineJson';
 import { canonicalCrossEngineTime, mysqlCrossEngineTime, mysqlTimePrecision, postgresClockOrInterval } from './crossEngineTime';
 import { stringLiteral } from './sql';
 
@@ -171,6 +172,13 @@ export function projectStructureDefault(value: Default, postgresTarget: boolean,
 }
 
 export function sameStructureDefault(left: Default, right: Default) {
+  if (left?.kind === 'json' && right?.kind === 'json') {
+    if (left.value === right.value) return true;
+    if (!left.binary || !right.binary) return false;
+    try { return crossEngineJsonProof(left.value) === crossEngineJsonProof(right.value); }
+    catch { return false; }
+  }
+  if (left?.kind === 'json' && right?.kind === 'text') return !left.binary && left.value === right.value;
   if (left?.kind === 'timestamp' && right?.kind === 'timestamp')
     return left.value === right.value && left.clock === right.clock && left.precision === right.precision;
   if (left?.kind === 'temporal' && right?.kind === 'temporal') return left.type === right.type && left.value === right.value;

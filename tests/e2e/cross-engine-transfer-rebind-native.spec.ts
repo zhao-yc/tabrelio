@@ -1087,6 +1087,87 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库同步已有 JSON 默认值 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 设置、清除和补列`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const maria = process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb';
+    const table = reverse ? 'json_default_existing_reverse' : 'json_default_existing_forward', qualified = `"public"."${table}"`;
+    const source = reverse ? table : qualified, target = reverse ? qualified : table;
+    const document = '{ "n":9007199254740993, "s":"引号\'😀" }';
+    const raw = reverse && !maria ? '{ "k":9007199254740993 }' : '{ "k":1, "k":9007199254740993 }';
+    const pgValue = (text: string) => "'" + text.replaceAll("'", "''") + "'";
+    const mysqlValue = (text: string) => `(CONVERT(0x${Buffer.from(text).toString('hex')} USING utf8mb4))`;
+    const incompatible = !reverse && !maria || reverse && maria;
+    const postgres = pg(name);
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified}(id int PRIMARY KEY,
+        doc jsonb ${reverse ? "DEFAULT '{}'" : `NOT NULL DEFAULT ${pgValue(document)}`},
+        clear_doc jsonb ${reverse ? "DEFAULT 'null'" : ''},
+        raw_doc json ${reverse ? "DEFAULT '{}'" : `DEFAULT ${pgValue(raw)}`},
+        reject_doc ${reverse ? 'jsonb' : 'json'} ${!reverse && incompatible ? `DEFAULT ${pgValue(raw)}` : ''}, reject_long_doc jsonb
+        ${reverse ? '' : ", extra_doc jsonb NOT NULL DEFAULT 'null'"})`);
+      const mysqlRawType = !reverse && !maria ? 'LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' : 'JSON';
+      await mysql.query(`CREATE TABLE ${table}(id int PRIMARY KEY,
+        doc JSON ${reverse ? `NOT NULL DEFAULT ${mysqlValue(document)}` : `DEFAULT ${mysqlValue('{}')}`},
+        clear_doc JSON ${reverse ? '' : `DEFAULT ${mysqlValue('null')}`},
+        raw_doc ${mysqlRawType} DEFAULT ${mysqlValue(reverse ? raw : '{}')} ${reverse ? "COMMENT '保留原文'" : ''},
+        reject_doc JSON ${reverse && incompatible ? `DEFAULT ${mysqlValue('{"n":1e200000}')}` : ''},
+        reject_long_doc JSON ${reverse && maria ? `DEFAULT ${mysqlValue('{"n":1e5000}')}` : ''}
+        ${reverse ? `, extra_doc JSON NOT NULL DEFAULT ${mysqlValue('null')}` : ''}) ENGINE=InnoDB`);
+      if (!reverse) await postgres.query(`COMMENT ON COLUMN ${qualified}.raw_doc IS '保留原文'`);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await targetSql(`INSERT INTO ${target}(id,doc,clear_doc,raw_doc) VALUES (1,'{"old":7}','[]','{}')`);
+      const dialog = await open(reverse);
+      const alert = dialog.getByRole('alert');
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+      await compare.click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      await result.getByText(structureText.syncFields, { exact: true }).click();
+      await result.getByRole('checkbox', { name: `doc · ${structureText.setDefault}`, exact: true }).check();
+      await result.getByRole('checkbox', { name: `doc · ${structureText.requireValue}`, exact: true }).check();
+      await result.getByRole('checkbox', { name: `clear_doc · ${structureText.dropDefault}`, exact: true }).check();
+      await result.getByRole('checkbox', { name: `raw_doc · ${structureText.setDefault}`, exact: true }).check();
+      await result.getByRole('checkbox', { name: `raw_doc · ${structureText.setColumnComment}`, exact: true }).check();
+      await result.getByRole('checkbox', { name: 'extra_doc', exact: true }).check();
+      if (incompatible) {
+        await expect(result.getByRole('row').filter({ hasText: 'reject_doc' })).toContainText('目标无法无损保存该 JSON 默认值');
+        await expect(result.getByRole('checkbox', { name: /reject_doc/ })).toHaveCount(0);
+      }
+      if (reverse && maria) {
+        await expect(result.getByRole('row').filter({ hasText: 'reject_long_doc' })).toContainText('目标无法无损保存该 JSON 默认值');
+        await expect(result.getByRole('checkbox', { name: /reject_long_doc/ })).toHaveCount(0);
+      }
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      if (!reverse) await expect(result.locator('pre')).toContainText('ALGORITHM=COPY');
+      await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? `${name}.public.${table}` : `${mysqlDb}.${table}`);
+      await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: structureText.defaultsChanged(3) }).or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+
+      await targetSql(`INSERT INTO ${target}(id) VALUES (2)`);
+      const read = await targetSql(reverse ? `SELECT id, doc::text, clear_doc::text, raw_doc::text, extra_doc::text FROM ${target} ORDER BY id` :
+        `SELECT id, CAST(doc AS CHAR) AS doc, CAST(clear_doc AS CHAR) AS clear_doc, CAST(raw_doc AS CHAR) AS raw_doc,
+          CAST(extra_doc AS CHAR) AS extra_doc FROM ${target} ORDER BY id`);
+      const rows = ('rows' in read ? read.rows : read[0]) as Record<string, string | number | null>[];
+      expect(rows).toMatchObject([{ id: 1, clear_doc: '[]', raw_doc: '{}', extra_doc: 'null' }, { id: 2, clear_doc: null, extra_doc: 'null' }]);
+      expect(rows[0].doc).toContain('7');
+      expect(rows[1].doc).toContain('9007199254740993');
+      expect(rows[1].doc).toContain('😀');
+      if (!reverse || maria) expect(rows[1].raw_doc).toBe(raw);
+      await compare.click();
+      // 回读后的默认值、可空性及新增列已经与来源对齐。
+      await expect(result.getByRole('checkbox', { name: /^(doc |clear_doc |raw_doc |extra_doc$)/ })).toHaveCount(0);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库文本与原生 JSON ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 预检、追加及按键同步`, async ({}, info) => {
     test.setTimeout(150000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

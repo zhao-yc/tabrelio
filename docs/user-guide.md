@@ -836,7 +836,9 @@ MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也
 
 PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` 列，MySQL／MariaDB 的 `JSON` 也可以写入已有 PostgreSQL `jsonb` 列。写入二进制 JSON 前会核对重复对象成员、目标能保存的字符和精确数值。MySQL 的转换结果若改变数值或内容，应用会在预览中指出字段。新建 MySQL 表时，PostgreSQL `jsonb` 使用原生 `JSON`，PostgreSQL `json` 使用 `LONGTEXT` 保留原文。新建 MariaDB 表时使用保留文本的 `JSON` 别名。[MySQL JSON](https://dev.mysql.com/doc/refman/8.4/en/json.html) · [PostgreSQL JSON 类型](https://www.postgresql.org/docs/18/datatype-json.html)
 
-双向新建表和结构同步补建缺表时，可迁移从来源目录确认的 JSON 常量默认值，包括 JSON `null`。MySQL／MariaDB 的 `JSON_OBJECT()` 和 `JSON_ARRAY()` 空容器也可以迁移。预览核对常量在目标端的表示，建表后回读默认值定义。涉及列引用、复杂表达式或目录无法确认原文时，预览会提示在目标重新配置。已有字段的 JSON 默认值仍通过目标表单独配置。[MySQL 默认值](https://dev.mysql.com/doc/refman/8.4/en/data-type-defaults.html) · [MariaDB JSON](https://mariadb.com/docs/server/reference/data-types/string-data-types/json)
+双向新建表和结构同步补建缺表时，可迁移从来源目录确认的 JSON 常量默认值，包括 JSON `null`。MySQL／MariaDB 的 `JSON_OBJECT()` 和 `JSON_ARRAY()` 空容器也可以迁移。预览核对常量在目标端的表示，建表后回读默认值定义。涉及列引用、复杂表达式或目录无法确认原文时，预览会提示在目标重新配置。[MySQL 默认值](https://dev.mysql.com/doc/refman/8.4/en/data-type-defaults.html) · [MariaDB JSON](https://mariadb.com/docs/server/reference/data-types/string-data-types/json)
+
+在已有表的结构比较中，可以设置或清除已配对字段的 JSON 常量默认值，也可补建带默认值的 JSON 字段。更新已有字段的默认值只影响后续使用默认值的写入。清除可空字段的文档默认值后，省略该字段会写入 SQL `NULL`。补列会给已有记录填入所选默认值。同步预览会标出目标无法无损保存的常量，其它字段仍可选。MySQL 补建带默认值的 JSON 字段，或 MariaDB 重述 JSON 字段的可空性及备注时，预览会列出 `ALGORITHM=COPY` 和锁表提示。[MySQL 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html)
 
 已有表的字段映射也可将文本列中保存的 JSON 文档写入原生 JSON 列，或将原生 JSON 列写入文本列。预览会指出不符合目标类型的文档，整批确认前不写入记录。MariaDB `JSON` 和 PostgreSQL `json` 接收合法原文，保留空白和重复成员。MySQL `JSON` 和 PostgreSQL `jsonb` 采用各自的原生表示，预览会拦截重复成员丢失或数字精度变化。SQL `NULL` 与 JSON `null` 分开保留。数据核对及按键同步使用相同的转换规则。
 

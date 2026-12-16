@@ -95,6 +95,7 @@ export const crossEngineStructureZh = {
   allowNull: '允许 NULL',
   requireValue: '设为非空',
   additionScope: '逐表追加普通字段。已有记录的新增字段使用预览中的常量默认值，无默认值的可空字段填入 NULL。',
+  jsonDefaultCopyScope: '所选 JSON 字段变更会在锁定目标表后复制表。',
   defaultScope: '已有字段的默认值同步适用于之后使用默认值的写入。',
   timestampDefaultScope: '时间默认值按目标语句开始时间计算，沿用预览中的字段精度和时区规则。',
   nullabilityScope: '设为非空前会锁定目标表并检查已有记录。',

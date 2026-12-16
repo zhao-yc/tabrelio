@@ -8,6 +8,7 @@ import { planGeneratedExpressionChange, structureTokensMentionColumn as mentions
 import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
 import type { CrossEngineStructureDefault } from '../shared/crossEngineStructureCompare';
 import { timestampStructureDefaultSql } from './crossEngineStructureDefaults';
+import { mysqlJsonDefaultSql } from './crossEngineJsonDefaults';
 
 export interface ColumnPatchPlanOptions {
   database: string; serverVersion: string;
@@ -104,13 +105,15 @@ function assertDependencies(document: TableColumnDefinitionDocument, column: Tab
 /** 同一位置插入先合并，现有属性按精确源范围逆序替换，保留其他原始文本。 */
 export function modifiedColumnDefinitionSql(column: TableColumnDefinition, changes: Alter['changes'], document: TableColumnDefinitionDocument,
   largeDefaultUnsupported: boolean, retainedEncoding?: TableEncodingPair,
-  timestampDefault?: Extract<CrossEngineStructureDefault, { kind: 'timestamp' }>): string {
+  controlledDefault?: Extract<CrossEngineStructureDefault, { kind: 'timestamp' | 'json' }>): string {
   const replacements: { range: DefinitionRange; value: string }[] = [], insertions = new Map<number, string>();
   const insert = (at: number, value: string): void => { insertions.set(at, (insertions.get(at) ?? '') + value); };
   const last = column.attributes.at(-1)?.range.end ?? column.type.range.end;
+  const inlineCheck = document.context.dialect === 'mariadb' ? column.attributes.find(item => item.kind === 'check') : undefined;
   const attribute = (kind: 'nullable' | 'default' | 'comment' | 'on-update', value: string): void => {
     const existing = column.attributes.find(item => item.kind === kind);
     if (existing) replacements.push({ range: existing.range, value });
+    else if (value && kind !== 'nullable' && inlineCheck) insert(inlineCheck.range.start, value + ' ');
     else if (value) insert(kind === 'nullable' ? column.type.range.end : last, ' ' + value);
   };
   if (changes.name !== undefined) replacements.push({ range: column.nameRange, value: identifier(changes.name) });
@@ -123,11 +126,12 @@ export function modifiedColumnDefinitionSql(column: TableColumnDefinition, chang
     insert(column.type.range.end, ' CHARACTER SET ' + charset + ' COLLATE ' + collation);
   }
   if (changes.nullable !== undefined) attribute('nullable', changes.nullable ? 'NULL' : 'NOT NULL');
-  if (changes.default || timestampDefault) {
+  if (changes.default || controlledDefault) {
     const type = changes.type ? typeSql(changes.type, document.context.mode.noBackslashEscapes) : column.type.raw;
-    const sql = timestampDefault ? timestampStructureDefaultSql(timestampDefault, type, false) :
-      columnDefaultSql(changes.default!, type, changes.nullable ?? column.nullable, document, largeDefaultUnsupported);
-    if (timestampDefault && !sql) throw Error('目标列无法保持时间默认值和精度');
+    const sql = controlledDefault?.kind === 'json' ? mysqlJsonDefaultSql(controlledDefault.value) :
+      controlledDefault ? timestampStructureDefaultSql(controlledDefault, type, false) :
+        columnDefaultSql(changes.default!, type, changes.nullable ?? column.nullable, document, largeDefaultUnsupported);
+    if (controlledDefault && !sql) throw Error('目标列无法保持默认值');
     attribute('default', sql === undefined ? '' : 'DEFAULT ' + sql);
   }
   if (changes.comment !== undefined) attribute('comment', 'COMMENT ' + stringLiteral(changes.comment, document.context.mode.noBackslashEscapes));

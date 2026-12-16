@@ -15,6 +15,8 @@ import type { TableCheckTarget } from '../shared/tableChecks';
 import { columnRestateAccess, tableColumnDefaultRisks, type ColumnTypePatch, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { assertCrossEngineCapacityIndexes, assertCrossEngineCapacityValues, crossEngineCapacityIncrease,
   crossEngineCapacityPlan, crossEngineCapacityType, crossEngineMysqlCapacityType } from './crossEngineStructureCapacity';
+import { crossEngineJsonProof } from './crossEngineJson';
+import { mysqlJsonDefaultSql, nativeMysqlJsonDefaults, readMysqlHexJsonDefault, readMysqlJsonDefault, readPostgresJsonDefault } from './crossEngineJsonDefaults';
 import { mysqlCheckText, nativeCrossEngineCheck, planCrossEngineChecks, readPostgresCheckText,
   type CheckDialect, type CheckText, type CrossEngineCheckFact } from './crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment, readCrossEngineCommentBudgets, type CrossEngineCommentBudgets } from './crossEngineStructureComments';
@@ -61,9 +63,10 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   checks?: CrossEngineCheckFact[]; checkDialect?: CheckDialect; utf8CheckText?: boolean; canAddChecks?: boolean; constraintNames?: string[];
   stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean; emptyStringIsNull?: boolean; constantAddition?: boolean;
   keyNames?: string[]; namespace?: string[]; mysqlChildKeys?: string[][]; descendingIndexes?: boolean;
+  blockedJsonDefaults?: ReadonlySet<string>;
   mysqlKeyRebuilds?: ReadonlySet<string>;
   enumAdditions?: ReadonlyMap<string, TransferEnumPlan<PostgresEnumDefinition>>;
-  mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; commentBudgets?: CrossEngineCommentBudgets; utcDefaults: boolean;
+  mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; commentBudgets?: CrossEngineCommentBudgets; expressionDefaults: boolean;
     foreignRanges: Map<string, number>; provenTextDefaults?: ReadonlySet<string> } };
 type MysqlCreation = { blueprint: MysqlTransferCreation; target: Awaited<ReturnType<typeof targetFacts>>; notes: string[] };
 type ComparedPair = { pair: Pair; source: Catalogue; target: Catalogue; table: CrossEngineStructureTableComparison;
@@ -139,6 +142,13 @@ function pairedColumnProjection(column: Column, existing: Column | undefined, ta
   return column.projection;
 }
 
+function pairedStructureDefault(column: Column, type: string | undefined, target: Catalogue): CrossEngineStructureDefault | undefined {
+  const value = column.defaultValue;
+  if (value?.kind !== 'json') return projectStructureDefault(value, target.dialect === 'postgresql', type);
+  if (target.blockedJsonDefaults?.has(column.name)) return { kind: 'manual' };
+  return { ...value, binary: type === 'jsonb' || target.dialect === 'mysql' && type?.toUpperCase() === 'JSON' };
+}
+
 /** 按两端目录顺序核对。显式映射优先，其余字段只配对到尚未使用的同名目标。 */
 export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, target: Catalogue): CrossEngineStructureTableComparison {
   const sourceName = (name: string) => source.dialect === 'postgresql' ? name : name.toLowerCase();
@@ -173,12 +183,12 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
       if (left.comment !== existing.comment) changes.push('comment');
       if (left.generated !== existing.generated) changes.push('generated');
       if (left.identity !== existing.identity) changes.push('identity');
-      const expectedDefault = projectStructureDefault(left.defaultValue, target.dialect === 'postgresql', projection?.type);
+      const expectedDefault = pairedStructureDefault(column, projection?.type, target);
       if (expectedDefault?.kind === 'manual' || existing.defaultValue?.kind === 'manual') changes.push('unsupported-default');
       else if (!sameStructureDefault(expectedDefault, existing.defaultValue)) changes.push('default');
     }
     columns.push({ source: left, ...(existing ? { target: columnFacts(existing) } : {}), expectedName,
-      expectedType: projection?.type, note: projection?.note, changes });
+      expectedType: projection?.type, note: target.blockedJsonDefaults?.has(left.name) ? '目标无法无损保存该 JSON 默认值' : projection?.note, changes });
   }
   for (const column of targetColumns.values()) columns.push({ target: columnFacts(column), changes: ['target-only'] });
 
@@ -244,7 +254,9 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     } catch { /* 不可转换的来源列仍参与结构比较。 */ }
     const postgresEnum = enums.get(column.name), enumLabels = postgresEnum?.type.labels;
     const enumDefault = enumLabels && readPostgresCastText(column.defaultExpression, column.type);
-    const defaultValue: CrossEngineStructureDefault | undefined = enumDefault !== undefined && enumLabels?.includes(enumDefault) ?
+    const jsonDefault = readPostgresJsonDefault(column.defaultExpression, column.type);
+    const defaultValue: CrossEngineStructureDefault | undefined = jsonDefault !== undefined ?
+      { kind: 'json', value: jsonDefault, binary: column.type === 'jsonb' } : enumDefault !== undefined && enumLabels?.includes(enumDefault) ?
       { kind: 'text', value: enumDefault } : readPostgresStructureDefault(column.defaultExpression, column.type);
     return { name: column.name, type: column.type, position: index + 1, nullable: column.nullable,
       comment: column.comment ?? '', generated: !!column.generation, identity: !!column.identity, projection,
@@ -365,7 +377,13 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
       enumLabels = recovered.labels;
       enumDefault = recovered.defaultMember?.label;
     }
-    const defaultValue: CrossEngineStructureDefault | undefined = enumDefault !== undefined && enumLabels?.includes(enumDefault) ?
+    const verified = verifiedDefaults.get(column.name);
+    const jsonDefault = typeName === 'JSON' ? (verified?.kind === 'text' ? verified.value : readMysqlJsonDefault(column.default, read.context)) : undefined;
+    const hexText = typeName === 'LONGTEXT' && encodings.get(column.name)?.charset === 'utf8mb4' && column.default.kind === 'expression' ?
+      readMysqlHexJsonDefault(column.default.sql) : undefined;
+    const defaultValue: CrossEngineStructureDefault | undefined = jsonDefault !== undefined ?
+      { kind: 'json', value: jsonDefault, binary: read.context.dialect === 'mysql' } : hexText !== undefined ? { kind: 'text', value: hexText } :
+      enumDefault !== undefined && enumLabels?.includes(enumDefault) ?
       { kind: 'text', value: enumDefault } : verifiedDefaults.get(column.name) ?? readMysqlStructureDefault(column.default,
         typeName === 'JSON' ? 'JSON' : type, encodings.get(column.name)?.charset);
     columns.push({ name: column.name, type: typeName === 'JSON' ? 'JSON' : type, position: index + 1, nullable, comment: column.comment ?? '',
@@ -387,7 +405,7 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
   const { checks, canAddChecks } = await mysqlCrossEngineChecks(context, { ...endpoint, table: name }, document, read.serverVersion, jsonAliases);
   const [major, minor, patch] = read.serverVersion.replace(/^5\.5\.5-/, '').match(/^\d+\.\d+\.\d+/)?.[0].split('.').map(Number) ?? [];
   const descendingIndexes = read.context.dialect === 'mysql' ? major >= 8 : major > 10 || major === 10 && minor >= 8;
-  const utcDefaults = read.context.dialect === 'mysql' ? major === 8 && (minor === 4 || minor === 0 && patch >= 13) :
+  const expressionDefaults = read.context.dialect === 'mysql' ? major === 8 && (minor === 4 || minor === 0 && patch >= 13) :
     major === 10 && minor === 11 || major === 11 && minor === 4;
   const keys = indexes.map((index): Key => {
     const ordinary = index.kind !== 'primary' && index.kind !== 'unique';
@@ -417,14 +435,19 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, [...verifiedDefaults], commentBudgets, meta, checks, canAddChecks,
       columns.flatMap(column => column.enumLabels ? [[column.name, column.enumLabels, column.defaultValue]] : [])],
     noBackslashEscapes: read.context.mode.noBackslashEscapes,
-    mysql: { mode: read.normalizedMode, database: endpoint.database, document, commentBudgets, foreignRanges, utcDefaults,
+    mysql: { mode: read.normalizedMode, database: endpoint.database, document, commentBudgets, foreignRanges, expressionDefaults,
       provenTextDefaults: new Set(verifiedDefaults.keys()) } };
 }
 
 function targetStructureDefaultSql(target: Catalogue, value: CrossEngineStructureDefault, type: string, labels?: readonly string[]) {
   const pg = target.dialect === 'postgresql';
+  if (value.kind === 'json') {
+    if (pg) return type === 'json' || type === 'jsonb' ? postgresDdlLiteral(value.value) + '::pg_catalog.' + type : undefined;
+    if (target.mysql?.expressionDefaults && /^(JSON|LONGTEXT)$/i.test(type)) return mysqlJsonDefaultSql(value.value);
+    return;
+  }
   if (value.kind === 'timestamp') {
-    if (!pg && value.value === 'utc' && !target.mysql?.utcDefaults) return;
+    if (!pg && value.value === 'utc' && !target.mysql?.expressionDefaults) return;
     return timestampStructureDefaultSql(value, type, pg);
   }
   return structureDefaultSql(value, type, pg, target.noBackslashEscapes, target.emptyStringIsNull, labels,
@@ -495,7 +518,8 @@ function structureComment(target: Catalogue, value: string, tableName: string, c
       canSyncMysqlColumnComment(value, commentBudgets?.column)) {
     const { charset, collation } = field.target;
     const encoding = charset && collation ? { charset, collation } : undefined;
-    return { ...item, clause: mysqlStructureModifiedColumn(document, column,
+    return { ...item, ...(target.dialect === 'mariadb' && field.target.type === 'JSON' ? { copyTable: true as const } : {}),
+      clause: mysqlStructureModifiedColumn(document, column,
       { comment: value, retainedDefault: field.target.defaultValue, type: enumType }, encoding) };
   }
 }
@@ -655,7 +679,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
     if (!diff.source || !diff.expectedName) continue;
     const sourceColumn = byName.get(diff.source.name);
     if (!sourceColumn) continue;
-    const value = projectStructureDefault(sourceColumn.defaultValue, pg, diff.expectedType);
+    const value = pairedStructureDefault(sourceColumn, diff.expectedType, target);
     if (diff.target) {
       const existing = targetColumns.get(diff.target.name);
       if (!existing) continue;
@@ -673,25 +697,31 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
         const resizing = typeChanged ? structureCapacityChange(target, existing, sourceColumn, quoted, diff, canRebuild && canRestate, value) : undefined;
         if (resizing) selected.push(resizing);
         if (!typeChanged || resizing) {
-          if (diff.changes.includes('default') && !resizing?.replacementDefault) {
+          const jsonDefault = value?.kind === 'json' || existing.defaultValue?.kind === 'json';
+          if (diff.changes.includes('default') && !resizing?.replacementDefault && (!jsonDefault || pg || canRestate)) {
             const timestamp = value?.kind === 'timestamp' ? value : undefined;
             const literal = value && targetStructureDefaultSql(target, value, projection.type, existing.enumLabels);
             if (!value || literal) {
               // 时间表达式须与目标列精度一致，常量则须落在目标当前取值范围内。
               const currentType = pg || timestamp ? existing.type : portableTypeKey(existing.type, target.dialect);
               const requiresResize = resizing && value && !targetStructureDefaultSql(target, value, currentType);
-              // InnoDB 可空列显式恢复 DEFAULT NULL，保持省略该列时的 INSERT 语义。
-              const action = literal ? ' SET DEFAULT ' + literal : !pg && existing.nullable ? ' SET DEFAULT NULL' : ' DROP DEFAULT';
+              // MySQL 大对象的 ALTER COLUMN DROP DEFAULT 会取消省略插入能力，SET DEFAULT NULL 又被引擎拒绝。
+              // 对可空列用完整原生定义恢复 DEFAULT NULL，继续区分 SQL NULL 和文档 null。
+              const restoreNullableDefault = target.dialect === 'mysql' && !value && existing.nullable && /^(JSON|LONGTEXT)$/i.test(existing.type);
+              const action = literal ? ' SET DEFAULT ' + literal :
+                !pg && existing.nullable && !/^(JSON|LONGTEXT)$/i.test(existing.type) ? ' SET DEFAULT NULL' : ' DROP DEFAULT';
               const change = { kind: 'default' as const, id: 'default:' + sourceColumn.position, name: sourceColumn.name,
                 target: existing.name, value, clause: 'ALTER COLUMN ' + quoted + action,
                 ...(requiresResize ? { requires: [resizing.id] } : {}) };
-              if (pg || !timestamp) selected.push(change);
+              if (pg || !timestamp && !restoreNullableDefault) selected.push(change);
               else {
-                // InnoDB 用一份完整列定义同时应用时间默认值、可空性和备注。
                 const column = my?.document.columnsByName.get(existing.name);
+                const { charset, collation } = existing;
+                const encoding = charset && collation ? { charset, collation } : undefined;
                 if (my && canRestate && column?.access.default.editable)
                   selected.push({ ...change, clause: mysqlStructureModifiedColumn(my.document, column,
-                    { defaultChange: change, type: requiresResize ? crossEngineMysqlCapacityType(resizing.type) : undefined }) });
+                    { defaultChange: change, currentNullable: existing.nullable,
+                      type: requiresResize ? crossEngineMysqlCapacityType(resizing.type) : undefined }, encoding) });
               }
             }
           }
@@ -705,7 +735,8 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
               if (canRebuild && my && column?.access.nullable.editable && (!/^enum\b/i.test(existing.type) || enumType)) {
                 const { charset, collation } = existing;
                 const encoding = charset && collation ? { charset, collation } : undefined;
-                selected.push({ ...change, clause: mysqlStructureModifiedColumn(my.document, column,
+                selected.push({ ...change, ...(target.dialect === 'mariadb' && existing.type === 'JSON' ? { copyTable: true as const } : {}),
+                  clause: mysqlStructureModifiedColumn(my.document, column,
                   { nullable, retainedDefault: existing.defaultValue, type: enumType }, encoding) });
               }
             }
@@ -722,7 +753,8 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
     if (!addType || diff.changes.length !== 1 || diff.changes[0] !== 'source-only') continue;
     const defaultSql = value && target.constantAddition &&
       targetStructureDefaultSql(target, value, addType, sourceColumn.enumLabels);
-    if (value ? !defaultSql : !sourceColumn.nullable) continue;
+    const copyTable = target.dialect === 'mysql' && value?.kind === 'json';
+    if ((value ? !defaultSql : !sourceColumn.nullable) || copyTable && (!canRebuild || !canRestate)) continue;
     const name = diff.expectedName, remark = sourceColumn.comment;
     if (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(name).success || !postgresDdlText.safeParse(remark).success ||
         !pg && [...remark].length > 1024) continue;
@@ -736,6 +768,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
     const enumSql = target.enumAdditions?.get(sourceColumn.name)?.sql;
     fields.push({ kind: 'add', id: 'add:' + sourceColumn.position, name: sourceColumn.name, target: name, type: addType,
       ...(enumSql?.length ? { enumSql } : {}),
+      ...(copyTable ? { copyTable: true as const } : {}),
       ...(encoding ? { charset: 'utf8mb4' } : {}),
       clause: 'ADD COLUMN ' + quoted + ' ' + addType + encoding + nullable + defaultClause + inline, comment });
   }
@@ -828,8 +861,8 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       reviewOnly ||= changes.some(change => change.kind === 'narrow');
       if (plan.mysql) {
         await verifyMysqlDefaultEncoding(context, compared.target, changes, probeEnums);
-        strict ||= changes.some(change => ['create', 'widen', 'key', 'foreign', 'check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
-          change.kind === 'default' && change.value?.kind === 'timestamp');
+      strict ||= changes.some(change => ['create', 'widen', 'key', 'foreign', 'check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
+          change.kind === 'default' && change.value?.kind === 'timestamp' || change.copyTable);
       }
     }
     const { database } = compare.target;
@@ -853,6 +886,57 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
   });
 }
 
+/** 在目录事务中验证目标原生表示。一项常量无法迁移时，其它字段仍可比较和选择。 */
+async function verifyPairedJsonDefaults(context: TransferContext, connection: PostgresConnection, source: Catalogue, target: Catalogue,
+  table: CrossEngineStructureTableComparison) {
+  const byName = new Map(source.columns.map(column => [column.name, column]));
+  const targets = new Map(target.columns.map(column => [column.name, column]));
+  const blocked = new Set<string>();
+  for (const diff of table.columns) {
+    const column = diff.source && byName.get(diff.source.name), type = diff.expectedType;
+    const value = column?.defaultValue;
+    if (!column?.plain || value?.kind !== 'json' || !type || diff.changes.includes('type')) continue;
+    const document = { name: column.name, value: value.value };
+    try {
+      // 原生 MySQL 的字面量可能经服务端重新排序或调整空白，迁往文本型 JSON 时保留其实际序列化。
+      if (source.dialect === 'mysql') {
+        const [normalized] = await nativeMysqlJsonDefaults(context, 'mysql', [document]);
+        if (!postgresDdlText.safeParse(normalized).success) {
+          blocked.add(column.name);
+          continue;
+        }
+        document.value = normalized;
+        column.defaultValue = { ...value, value: normalized };
+      }
+      if (target.dialect === 'postgresql') {
+        if (type !== 'json' && type !== 'jsonb') continue;
+        if (type === 'jsonb') crossEngineJsonProof(document.value, true);
+      } else if (type.toUpperCase() === 'JSON') {
+        await nativeMysqlJsonDefaults(context, target.dialect, [document]);
+      } else if (type.toUpperCase() === 'LONGTEXT' && diff.target && targets.get(diff.target.name)?.charset !== 'utf8mb4') {
+        blocked.add(column.name);
+      }
+    } catch {
+      context.checkCancelled();
+      blocked.add(column.name);
+      continue;
+    }
+    if (target.dialect !== 'postgresql' || type !== 'json' && type !== 'jsonb') continue;
+    // PostgreSQL 的数字范围及数据库编码以目标为准。用保存点隔离类型拒绝，连接失败仍终止任务。
+    await connection.query('SAVEPOINT tabrelio_json_default', undefined, noRows);
+    try {
+      const result = await connection.query('SELECT $1::pg_catalog.' + type + '::pg_catalog.text', [document.value], { rows: 1, bytes: 24 * 1024 });
+      if (result.truncated || !postgresDdlText.safeParse(result.rows[0]?.c0).success) blocked.add(column.name);
+    } catch (reason) {
+      if (!/^22/.test((reason as { postgresSqlState?: string })?.postgresSqlState ?? '')) throw reason;
+      await connection.query('ROLLBACK TO SAVEPOINT tabrelio_json_default', undefined, noRows);
+      blocked.add(column.name);
+    }
+    await connection.query('RELEASE SAVEPOINT tabrelio_json_default', undefined, noRows);
+  }
+  target.blockedJsonDefaults = blocked;
+}
+
 async function readCrossEnginePair(context: TransferContext, connection: PostgresConnection,
   mysql: { connectionId: string; database: string }, pair: Pair, reverse: boolean, commentBudgets?: CrossEngineCommentBudgets,
   probeEnums = false): Promise<ComparedPair> {
@@ -860,6 +944,10 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
   const postgres = await readPostgresCatalogue(connection, reverse ? pair.target : pair.source, network.dialect, reverse ? network : undefined);
   const [source, target] = reverse ? [network, postgres] : [postgres, network];
   let table = compareCrossEngineStructurePair(pair, source, target);
+  if (source.columns.some(column => column.defaultValue?.kind === 'json')) {
+    await verifyPairedJsonDefaults(context, connection, source, target, table);
+    table = compareCrossEngineStructurePair(pair, source, target);
+  }
   if (reverse && postgres.editable) {
     const { schema } = postgresRelationName(pair.target);
     const missing = new Set(table.columns.filter(diff => diff.changes.includes('source-only')).map(diff => diff.source?.name));
@@ -1084,8 +1172,11 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
       comment: remarks.get(column.name) ?? column.comment,
       defaultValue: defaults.has(column.name) ? defaults.get(column.name) : column.defaultValue };
   });
-  const original = after.columns.slice(0, before.columns.length).map(column =>
-    resizing.has(column.name) ? decoded(column, column.type) : column);
+  const original = after.columns.slice(0, before.columns.length).map((column, index) => {
+    const projected = resizing.has(column.name) ? decoded(column, column.type) : column;
+    const value = expected[index].defaultValue;
+    return value?.kind === 'json' && sameStructureDefault(value, column.defaultValue) ? { ...projected, defaultValue: value } : projected;
+  });
   const result = compareCrossEngineStructurePair(pair, source, after);
   const preserveMysql = resizing.size || remarks.size || tableRemark || keys.size || foreignKeys.size || checks.size;
   const retainedMysqlConstraints = (catalogue: Catalogue, beforeAlter: boolean) => {
@@ -1114,7 +1205,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
       !['comment', 'charset', 'collation'].includes(attribute.kind) &&
       !(attribute.kind === 'nullable' && nullability.has(name)) &&
       !(attribute.kind === 'default' && (defaults.has(name) || nullability.has(name) || before.mysql?.provenTextDefaults?.has(name) ||
-        before.columns.some(field => field.name === name && field.enumLabels))))
+        before.columns.some(field => field.name === name && (field.enumLabels || field.defaultValue?.kind === 'json')))))
       .map(attribute => [attribute.kind, attribute.raw]);
   };
   if (after.columns.length !== before.columns.length + additions.length || JSON.stringify(original) !== JSON.stringify(expected) ||
@@ -1388,7 +1479,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           await verifyMysqlDefaultEncoding(context, target, changes);
           const checkIndexes = changes.some(change => ['widen', 'narrow', 'key', 'foreign'].includes(change.kind));
           if (!checkIndexes && !changes.some(change => ['check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
-            change.kind === 'default' && change.value?.kind === 'timestamp')) continue;
+            change.kind === 'default' && change.value?.kind === 'timestamp' || change.copyTable)) continue;
           if (!target.mysql) throw Error('无法核对目标原生表定义');
           rebuilds.add(index);
           await assertNoNullForStructure(changes, relationSql(pair), identifier,

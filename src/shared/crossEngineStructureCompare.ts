@@ -2,6 +2,7 @@ import { postgresIdentifier, postgresRelationName } from './postgresSql';
 
 export type CrossEngineStructureDefault =
   | { kind: 'number' | 'text' | 'boolean'; value: string }
+  | { kind: 'json'; value: string; binary: boolean }
   | { kind: 'timestamp'; value: 'local' | 'instant' | 'utc'; clock: 'transaction' | 'statement'; precision: number }
   | { kind: 'temporal'; type: 'date' | 'local' | 'instant' | 'clock' | 'duration'; value: string }
   | { kind: 'manual' };
@@ -108,7 +109,7 @@ export interface CrossEngineStructureComparison {
 
 export const crossEngineStructureChangeLimit = 32;
 
-type StructureFieldOperation = { id: string; name: string; target: string };
+type StructureFieldOperation = { id: string; name: string; target: string; copyTable?: true };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
 type StructureResizeOperation = ({ kind: 'widen' } | { kind: 'narrow' }) & { clause: string; type: string;
   replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string }; comment?: never };
@@ -226,7 +227,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     const foreignKeys = changes.filter(field => field.kind === 'foreign');
     const supports = new Set(foreignKeys.flatMap(field => field.support ? [field.support.clause] : []));
     clauses.push(...supports, ...foreignKeys.map(field => field.clause));
-    const algorithm = changes.some(field => ['widen', 'narrow', 'foreign', 'check'].includes(field.kind)) ? 'COPY' :
+    const algorithm = changes.some(field => ['widen', 'narrow', 'foreign', 'check'].includes(field.kind) || field.copyTable) ? 'COPY' :
       changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key'].includes(field.kind) ||
         field.kind === 'default' && field.value?.kind === 'timestamp') ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);

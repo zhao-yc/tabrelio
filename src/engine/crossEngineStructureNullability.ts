@@ -13,10 +13,11 @@ export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocu
     retainedDefault?: CrossEngineStructureDefault; type?: ColumnTypePatch; comment?: string },
   encoding?: TableEncodingPair): string {
   const { nullable, defaultChange, retainedDefault, type, comment } = changes;
-  const timestampDefault = defaultChange?.value?.kind === 'timestamp' ? defaultChange.value : undefined;
+  const value = defaultChange?.value;
+  const controlledDefault = value?.kind === 'timestamp' || value?.kind === 'json' ? value :
+    !defaultChange && retainedDefault?.kind === 'json' ? retainedDefault : undefined;
   let nextDefault: ColumnDefaultPatch | undefined;
-  if (defaultChange && !timestampDefault) {
-    const value = defaultChange.value;
+  if (defaultChange && !controlledDefault) {
     if (value && value.kind !== 'text' && value.kind !== 'number' && value.kind !== 'temporal')
       throw Error('无法同步目标字段的默认值');
     nextDefault = value ? { kind: 'literal', valueType: value.kind === 'number' ? 'number' : 'text', value: value.value } :
@@ -33,7 +34,7 @@ export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocu
     nextDefault = { kind: nullable ? 'null' : 'none' };
   }
   return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(column, { nullable, default: nextDefault, type, comment },
-    document, true, encoding, timestampDefault).trimStart();
+    document, true, encoding, controlledDefault).trimStart();
 }
 
 /** 目标锁内只读寻找第一条不满足非空约束的记录，结果仅用于指出冲突字段。 */

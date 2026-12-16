@@ -117,6 +117,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
       })}</div>
       <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
+        {plan.fields.some(field => field.copyTable && selected.includes(field.id)) && <p>{text.jsonDefaultCopyScope}</p>}
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
         {!!missingParents.length && <p>{text.missingParents(missingParents)}</p>}
         <button type="button" disabled={!!missingParents.length} onClick={onSave}>{reviewOnly ? text.exportNarrowReview : scriptText.exportSql}</button>
@@ -245,6 +246,8 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
         setBatchReview(value => !value); setBatchConfirmation('');
       }}>{text.previewBatchSql}</button>
       {batchReview && <section aria-label={text.batchSqlTitle}>
+        {reviewed.some(({ plan, selection }) => plan.fields.some(field => field.copyTable &&
+          selection.selected.includes(field.id))) && <p>{text.jsonDefaultCopyScope}</p>}
         <p>{text.batchSqlScope(reviewed.length, reviewed[0].plan.mysql)}</p>
         {!!creating.size && <p>{reviewed[0].plan.mysql ? text.mysqlCreationBatchOrder : text.creationBatchOrder}</p>}
         {reviewed.map(({ plan, selection }) => {
