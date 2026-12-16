@@ -806,6 +806,8 @@ SQLite 的 JSON 文本和原生 JSONB 可映射到 PostgreSQL 的 `json` 或 `js
 
 SQLite 整数、实数、文本和字节分别映射为 PostgreSQL 的 bigint、double precision、text 和 bytea。混合存储类型或包含 NUL 的文本使用带类型标记的 json 保留原值，SQL NULL 单独保留。仅结构或该列没有非空值时按来源声明推断。新表按选择的字段和主键构建，默认值、索引、外键和触发器可在目标库单独设置。每次最多传输 200 个字段、10 万行和 256 MiB，单个编码行最多 4 MiB。执行后可在「任务中心」查看目标表和提交行数。
 
+从 SQLite 创建目标表时，可显式将 JSON 文本或原生 JSONB 映射为 PostgreSQL 的 `json`、`jsonb`，或 MySQL／MariaDB 的 `JSON`。若同时复制数据，应用会在目标库预检所选行的文档，通过后才提供建表确认。PostgreSQL `json` 和 MariaDB `JSON` 保留合法文档的原文。PostgreSQL `jsonb` 和 MySQL `JSON` 会拦截重复成员丢失。SQL `NULL` 与文档 `null` 分别保留。
+
 在已有 MySQL 或 MariaDB 的 InnoDB 表打开「从 SQLite 表传输数据」。选择已保存的 SQLite 连接和普通表，设置来源筛选并核对字段映射。可选择追加、按键合并、仅更新匹配记录或仅补入缺失记录。按键写入须映射完整主键或唯一键。确认时重新读取 SQLite 来源，按实际存储类型转换，并在目标事务内回读验证。目标表不能有触发器，连接须具备读取目标目录、回读及所选写入方式的权限。来源记录与目标回读共用 10 万行和 256 MiB 的校验预算，转换后的单行最多 1 MiB。
 
 SQLite 的 JSON 文本和原生 JSONB 可映射到目标 `JSON` 列。预览会在目标库检查文档。写入 MySQL 原生 `JSON` 时，重复成员丢失或数值精度变化会使预览失败。MariaDB 的 `JSON` 别名保留通过校验的文本原文。映射到原生 JSON 列时，普通 BLOB 和同时可解释为 JSONB 与文本 JSON 的 BLOB 会被拦截。映射到二进制列时保留 BLOB 原字节。[SQLite BLOB 兼容规则](https://sqlite.org/json1.html#the_json_blob_input_bug) · [MySQL JSON](https://dev.mysql.com/doc/refman/8.4/en/json.html) · [MariaDB JSON](https://mariadb.com/docs/server/reference/data-types/string-data-types/json)

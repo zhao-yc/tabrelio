@@ -31,13 +31,15 @@ test('SQLite 到 PostgreSQL 新表传输核对全量类型、筛选、仅结构�
     try { db.exec(sql); } finally { db.close(); }
   }
   sourceSql(`
-    CREATE TABLE source_rows(id INTEGER PRIMARY KEY, memo TEXT, payload BLOB, reading REAL, mixed, picked INTEGER, ignored TEXT);
+    CREATE TABLE source_rows(id INTEGER PRIMARY KEY, memo TEXT, payload BLOB, reading REAL, mixed, picked INTEGER, ignored TEXT, doc_text TEXT, doc_blob BLOB);
     WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 133)
     INSERT INTO source_rows SELECT 9007199254740992+n,
       CASE WHEN n=1 THEN 'a'||char(0)||'b' WHEN n=2 THEN '' END,
       CASE WHEN n=1 THEN X'00ff' WHEN n=2 THEN X'' END, n/2.0,
-      CASE WHEN n=1 THEN 9007199254740993 WHEN n=2 THEN X'ff' WHEN n=4 THEN '001' END, 1, '不传输' FROM seq;
-    INSERT INTO source_rows VALUES(1, '筛选掉', X'01', 2.5, '其他', 0, NULL);
+      CASE WHEN n=1 THEN 9007199254740993 WHEN n=2 THEN X'ff' WHEN n=4 THEN '001' END, 1, '不传输',
+      CASE n WHEN 1 THEN '{ "n":1, "n":9007199254740993 }' WHEN 2 THEN 'null' END,
+      CASE n WHEN 1 THEN jsonb('{"n":9007199254740993,"s":"😀"}') WHEN 2 THEN jsonb('null') END FROM seq;
+    INSERT INTO source_rows VALUES(1, '筛选掉', X'01', 2.5, '其他', 0, NULL, NULL, NULL);
   `);
   await observer.connect();
   const exists = async (name: string) => (await observer.query('SELECT to_regclass($1) AS rel', ['public."' + name + '"'])).rows[0].rel !== null;
@@ -112,19 +114,30 @@ test('SQLite 到 PostgreSQL 新表传输核对全量类型、筛选、仅结构�
     await dialog.getByLabel(text.primary('id'), { exact: true }).check();
     await dialog.getByLabel(text.primary('picked'), { exact: true }).check();
     await dialog.getByRole('button', { name: pg.keyOrderUp(pg.primaryOrder, 2), exact: true }).click();
+    const textType = dialog.getByLabel(text.storage('doc_text'), { exact: true });
+    await textType.selectOption('jsonb');
+    await previewButton.click();
+    await expect(dialog.getByRole('alert')).toContainText('重复的对象成员名', { timeout: 20000 });
+    expect(await exists('selected_rows')).toBe(false);
+    await textType.selectOption('json');
+    await dialog.getByLabel(text.storage('doc_blob'), { exact: true }).selectOption('jsonb');
     await preview('selected_rows', text.count(133));
     await expect(sql).toContainText('PRIMARY KEY ("picked", "source_id")');
     await expect(sql).toContainText('"memo" json');
+    await expect(sql).toContainText('"doc_text" json');
+    await expect(sql).toContainText('"doc_blob" jsonb');
     await expect(sql).not.toContainText('"ignored"');
     await commit('public.selected_rows');
     await expectCreated('selected_rows');
     const result = await observer.query(`SELECT source_id::text, memo::text, encode(payload, 'hex') AS bytes,
-      reading, mixed::text FROM public.selected_rows ORDER BY source_id`);
+      reading, mixed::text, doc_text::text, doc_blob::text FROM public.selected_rows ORDER BY source_id`);
     expect(result.rows).toHaveLength(133);
     expect(result.rows[0]).toEqual({ source_id: '9007199254740993', memo: JSON.stringify({ type: 'text', value: 'a\0b' }),
-      bytes: '00ff', reading: 0.5, mixed: JSON.stringify({ type: 'integer', value: '9007199254740993' }) });
-    expect(result.rows[1]).toMatchObject({ bytes: '', memo: JSON.stringify({ type: 'text', value: '' }), mixed: '{"type":"binary","base64":"/w=="}' });
-    expect(result.rows[2]).toMatchObject({ bytes: null, memo: null, mixed: null });
+      bytes: '00ff', reading: 0.5, mixed: JSON.stringify({ type: 'integer', value: '9007199254740993' }),
+      doc_text: '{ "n":1, "n":9007199254740993 }', doc_blob: '{"n": 9007199254740993, "s": "😀"}' });
+    expect(result.rows[1]).toMatchObject({ bytes: '', memo: JSON.stringify({ type: 'text', value: '' }), mixed: '{"type":"binary","base64":"/w=="}',
+      doc_text: 'null', doc_blob: 'null' });
+    expect(result.rows[2]).toMatchObject({ bytes: null, memo: null, mixed: null, doc_text: null, doc_blob: null });
     expect(result.rows[3].mixed).toBe('{"type":"text","value":"001"}');
     expect(result.rows.at(-1)).toMatchObject({ source_id: '9007199254741125', reading: 66.5 });
     expect((await observer.query(`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
@@ -132,9 +145,11 @@ test('SQLite 到 PostgreSQL 新表传输核对全量类型、筛选、仅结构�
 
     await open('空.结构');
     await dialog.getByLabel(text.mode, { exact: true }).selectOption('structure');
+    await dialog.getByLabel(text.storage('doc_blob'), { exact: true }).selectOption('jsonb');
     await preview('空.结构', text.schemaOnly);
     await expect(sql).toContainText('"memo" text');
     await expect(sql).toContainText('"payload" bytea');
+    await expect(sql).toContainText('"doc_blob" jsonb');
     await commit('public."空.结构"');
     await expectCreated('空.结构');
     expect((await observer.query('SELECT count(*) FROM public."空.结构"')).rows[0].count).toBe('0');

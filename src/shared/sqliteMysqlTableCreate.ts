@@ -8,7 +8,7 @@ import { sqlitePostgresSourceSchema } from './postgresTable';
 export const sqliteMysqlCreatePreviewSchema = z.object({
   connectionId: mysqlStagedTableReleaseSchema.shape.connectionId, database: mysqlBackupTableName, table: mysqlBackupTableName,
   taskId: z.uuid(), source: sqlitePostgresSourceSchema, mode: z.enum(['structure', 'data']),
-  columns: z.array(z.object({ source: sqlitePostgresSourceSchema.shape.table, name: mysqlStagedColumnName }).strict())
+  columns: z.array(z.object({ source: sqlitePostgresSourceSchema.shape.table, name: mysqlStagedColumnName, jsonType: z.literal('json').optional() }).strict())
     .min(1).max(mysqlDataTransferLimits.columns, '选中的字段超过 InnoDB 传输上限'),
   primaryKey: z.array(mysqlStagedColumnName).max(16),
 }).strict().superRefine((input, context) => {

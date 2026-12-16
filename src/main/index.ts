@@ -1361,16 +1361,24 @@ async function runSqliteNetworkCreate(family: 'postgres' | 'mysql',
   postgresScopedTaskOwners.set(taskId, invocation!);
   preparingTasks.set(taskId, preparing);
   let spool: Awaited<ReturnType<typeof createSqlitePostgresSpool>> | undefined;
+  const snapshotFile = async (source: SqlitePostgresPreview): Promise<SqliteMysqlSnapshot | undefined> => {
+    if (!spool) return undefined;
+    await spool.close();
+    return source.records ? { sqliteSnapshot: true, options: sqlitePostgresImportOptions,
+      path: spool.path, header: source.header, bytes: source.bytes, sha256: source.sha256, records: source.records, schemaKey: source.schemaKey } : undefined;
+  };
   let receipt: SqliteMysqlCreateOutcome | undefined;
   let transfer: DataTransferReceipt | undefined;
   let sent = false;
   sqliteNetworkCreates.delete(document);
   try {
     if (previewing) {
-      const snapshot = await capture();
+      if (request.mode === 'data' && request.columns.some(field => field.jsonType)) spool = await createSqlitePostgresSpool();
+      const snapshot = await capture(spool?.write);
+      const file = await snapshotFile(snapshot);
       check();
       const result: PostgresCreateTablePreview & { confirmation?: string } = await broker.request(`${family}.createTable.sqlite.preview`, { ...request, profile, owner,
-        connectionRevision: revision, facts: { records: snapshot.records, types: snapshot.types, widths: snapshot.widths } });
+        connectionRevision: revision, facts: { records: snapshot.records, types: snapshot.types, widths: snapshot.widths }, snapshot: file });
       const confirmation = 'schema' in request ? sqlitePostgresCreateConfirmation(request.schema, request.name) : result.confirmation;
       try {
         check();
@@ -1394,10 +1402,8 @@ async function runSqliteNetworkCreate(family: 'postgres' | 'mysql',
         verified.bytes !== original.bytes || verified.sha256 !== original.sha256 ||
         verified.types?.some((type, index) => type !== original.types?.[index]))
       throw Error('SQLite 来源在预览后已变化，请重新预览');
-    await spool?.close();
+    const snapshot = await snapshotFile(verified);
     check();
-    const snapshot: SqliteMysqlSnapshot | undefined = spool && { sqliteSnapshot: true, options: sqlitePostgresImportOptions,
-      path: spool.path, header: original.header, bytes: original.bytes, sha256: original.sha256, records: original.records, schemaKey: original.schemaKey };
     preparingTasks.delete(taskId);
     sent = true;
     receipt = await broker.request(`${family}.createTable.sqlite.apply`, { ...input, profile, owner, connectionRevision: revision, snapshot });

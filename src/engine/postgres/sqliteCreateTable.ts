@@ -22,24 +22,66 @@ function jsonField(target: string): MysqlPostgresField {
 export function sqlitePostgresTablePlan(raw: unknown, facts: { types: unknown; records: unknown }) {
   const draft = sqlitePostgresCreatePreviewSchema.parse(raw);
   const { schema, name, columns, primaryKey } = draft;
-  const types = z.array(sqlitePostgresCreateType).length(columns.length).parse(facts.types);
+  const inferred = z.array(sqlitePostgresCreateType).length(columns.length).parse(facts.types);
+  const types = columns.map((column, index) => column.jsonType ?? inferred[index]);
   const records = z.number().int().min(0).max(100_000).parse(facts.records);
   if (draft.mode === 'structure' && records) throw Error('仅建表的预览不能包含来源记录');
   if (columns.some((column, index) => types[index] === 'json' && primaryKey.includes(column.name)))
-    throw Error('混合存储或无固定类型的 JSON 字段不能作为 PostgreSQL 主键');
+    throw Error('PostgreSQL json 字段不能作为主键，请选择其他字段或使用适用的 jsonb');
   const table = postgresIdentifier(schema) + '.' + postgresIdentifier(name);
   const names = columns.map(column => postgresIdentifier(column.name));
   const definitions = names.map((column, index) => column + ' ' + types[index]);
   if (primaryKey.length) definitions.push('PRIMARY KEY (' + primaryKey.map(postgresIdentifier).join(', ') + ')');
   const statements = [`CREATE TABLE ${table} (\n  ${definitions.join(',\n  ')}\n)`];
-  const fields = columns.map(({ source, name }, index) => {
-    const type = types[index];
+  const fields = columns.map(({ source, name, jsonType }, index) => {
+    if (jsonType) return sqlitePostgresField(source, name, jsonType === 'jsonb' ? '3802' : '114');
+    const type = inferred[index];
     return type === 'json' ? jsonField(name) : sqlitePostgresField(source, name, oids[type]);
   });
+  const jsonFields = fields.flatMap((field, index) => field.jsonInput ? [index] : []);
+  const checkedSnapshot = (source?: PostgresSqliteImportSource) => {
+    if (!source?.sqliteSnapshot || source.records !== records || source.header.length !== columns.length ||
+        columns.some((field, index) => field.source !== source.header[index])) throw Error('SQLite 来源快照与原字段映射不同');
+    return source;
+  };
   return {
     table, statements, statementTimeout: '120s' as const,
     success: draft.mode === 'structure' ? 'PostgreSQL 新表已确认创建' : 'PostgreSQL 新表及来源记录已核对并提交',
     preflight: (connection: PostgresConnection) => preflightPostgresNewRelation(connection, draft, name, columns.map(field => field.name), '表'),
+    async validateDocuments(connection: PostgresConnection, source: PostgresSqliteImportSource | undefined, check: () => void) {
+      if (!records || !jsonFields.length) return;
+      const documents: Record<'json' | 'jsonb', string[]> = { json: [], jsonb: [] };
+      let bytes = 0;
+      async function flush() {
+        if (!documents.json.length && !documents.jsonb.length) return;
+        check();
+        // 只读试转原值。通过外层字符串数组绑定，每个文档的精确数字和对象成员仍由目标类型解析。
+        const result = await connection.query(`SELECT
+          (SELECT pg_catalog.count(value::pg_catalog.json) FROM pg_catalog.json_array_elements_text($1::pg_catalog.json)),
+          (SELECT pg_catalog.count(value::pg_catalog.jsonb) FROM pg_catalog.json_array_elements_text($2::pg_catalog.json))`,
+        [JSON.stringify(documents.json), JSON.stringify(documents.jsonb)], budget(), undefined, 'extended').catch(() => {
+          check();
+          throw Error('目标 PostgreSQL 无法转换本批 JSON 文档');
+        });
+        if (result.truncated || result.rows.length !== 1 || result.rows[0].c0 !== String(documents.json.length) ||
+            result.rows[0].c1 !== String(documents.jsonb.length)) throw Error('未确认目标 PostgreSQL 的全部 JSON 文档');
+        documents.json.length = 0;
+        documents.jsonb.length = 0;
+        bytes = 0;
+      }
+      for await (const [row] of readSqlitePostgresSnapshot(checkedSnapshot(source), jsonFields, check, jsonFields.map(() => true))) {
+        check();
+        for (const [slot, raw] of row.entries()) {
+          if (raw === null) continue;
+          const field = fields[jsonFields[slot]], document = field.convert(raw).input;
+          const length = Buffer.byteLength(document);
+          if (bytes + length > 512 * 1024 || documents.json.length + documents.jsonb.length >= 64) await flush();
+          documents[field.jsonInput!].push(document);
+          bytes += length;
+        }
+      }
+      await flush();
+    },
     async loadRows(connection: PostgresConnection, source: PostgresSqliteImportSource | undefined, check: () => void) {
       if (!records) {
         if (source) throw Error('SQLite 来源快照与空表预览不同');
@@ -48,9 +90,8 @@ export function sqlitePostgresTablePlan(raw: unknown, facts: { types: unknown; r
         if (state.rows[0]?.c0 !== 't') throw Error('实际新表含有计划以外的记录');
         return draft.mode === 'data' ? 0 : undefined;
       }
-      if (!source?.sqliteSnapshot || source.records !== records || source.header.length !== columns.length ||
-          columns.some((field, index) => field.source !== source.header[index])) throw Error('SQLite 来源快照与原字段映射不同');
-      const batches = readSqlitePostgresSnapshot(source, columns.map((_, index) => index), check);
+      const batches = readSqlitePostgresSnapshot(checkedSnapshot(source), columns.map((_, index) => index), check,
+        fields.map(field => field.jsonInput !== undefined));
       const { stage, values, wanted } = await stageMysqlPostgresInput(connection, 0, fields, batches, records, check);
       check();
       const result = await connection.query(`INSERT INTO ${table} (${names.join(', ')}) SELECT ${values} FROM ${stage}`, undefined, budget());

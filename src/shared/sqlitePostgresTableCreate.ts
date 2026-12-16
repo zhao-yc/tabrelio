@@ -4,7 +4,7 @@ import { postgresStagedColumnName, postgresStagedTableLimits } from './postgresS
 import { sqlitePostgresSourceSchema } from './postgresTable';
 
 const mapping = z.object({ source: z.string().min(1).max(1024).refine(name => !name.includes('\0')),
-  name: postgresStagedColumnName }).strict();
+  name: postgresStagedColumnName, jsonType: z.enum(['json', 'jsonb']).optional() }).strict();
 const columns = z.array(mapping).min(1).max(postgresStagedTableLimits.columns);
 export const sqlitePostgresCreatePreviewSchema = postgresCreateTableSchemasSchema.extend({
   schema: postgresNewIdentifier, name: postgresNewIdentifier, taskId: z.uuid(),

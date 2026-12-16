@@ -31,14 +31,16 @@ test('SQLite 新建 InnoDB 表，核对筛选、完整主键、精确值及发�
     try { db.exec(sql); } finally { db.close(); }
   }
   sourceSql(`
-    CREATE TABLE source_rows(id INTEGER PRIMARY KEY, label TEXT, memo TEXT, payload BLOB, reading REAL, mixed, special REAL, picked INTEGER, ignored TEXT);
+    CREATE TABLE source_rows(id INTEGER PRIMARY KEY, label TEXT, memo TEXT, payload BLOB, reading REAL, mixed, special REAL, picked INTEGER, ignored TEXT, doc_text TEXT, doc_blob BLOB);
     WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 133)
     INSERT INTO source_rows SELECT 9007199254740992+n, '组'||n,
       CASE WHEN n=1 THEN 'a'||char(0)||'b' WHEN n=2 THEN '' END,
       CASE WHEN n=1 THEN X'00ff' WHEN n=2 THEN X'' END, n/2.0,
       CASE WHEN n=1 THEN 9007199254740993 WHEN n=2 THEN X'ff' WHEN n=4 THEN '001' END,
-      CASE WHEN n=1 THEN 1e999 WHEN n=2 THEN 2.25 END, 1, '不传输' FROM seq;
-    INSERT INTO source_rows VALUES(1,'筛选掉','其他',X'01',2.5,NULL,NULL,0,NULL);
+      CASE WHEN n=1 THEN 1e999 WHEN n=2 THEN 2.25 END, 1, '不传输',
+      CASE n WHEN 1 THEN '{ "n":9007199254740993 }' WHEN 2 THEN 'null' END,
+      CASE n WHEN 1 THEN jsonb('{"n":9007199254740993,"s":"😀"}') WHEN 2 THEN jsonb('null') END FROM seq;
+    INSERT INTO source_rows VALUES(1,'筛选掉','其他',X'01',2.5,NULL,NULL,0,NULL,NULL,NULL);
   `);
   const profile = { host: '127.0.0.1', port, database, user: database, password };
   const observer = await createConnection({ ...profile, supportBigNumbers: true, bigNumberStrings: true });
@@ -113,21 +115,33 @@ test('SQLite 新建 InnoDB 表，核对筛选、完整主键、精确值及发�
     await dialog.getByLabel(text.primary('id'), { exact: true }).check();
     await dialog.getByLabel(text.primary('label'), { exact: true }).check();
     await dialog.getByRole('button', { name: keys.keyOrderUp(keys.primaryOrder, 2), exact: true }).click();
+    const payloadType = dialog.getByLabel(text.storage('payload'), { exact: true });
+    await payloadType.selectOption('json');
+    await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(dialog.getByRole('alert')).toContainText('BLOB 不是有效的 SQLite JSONB', { timeout: 20000 });
+    expect(await tables()).toEqual([]);
+    await payloadType.selectOption('');
+    await dialog.getByLabel(text.storage('doc_text'), { exact: true }).selectOption('json');
+    await dialog.getByLabel(text.storage('doc_blob'), { exact: true }).selectOption('json');
     await preview('selected_rows', text.count(133));
     await expect(sql).toContainText('PRIMARY KEY (`label`, `source_id`)');
     await expect(sql).toContainText('`label` VARCHAR(4) NOT NULL');
+    await expect(sql).toContainText('`doc_text` JSON');
+    await expect(sql).toContainText('`doc_blob` JSON');
     await expect(sql).not.toContainText('`ignored`');
     await commit('selected_rows');
     await created('selected_rows');
     const [rows] = await observer.query<RowDataPacket[]>(`SELECT CAST(source_id AS CHAR) AS id, label, memo, HEX(payload) AS bytes,
-      reading, mixed, special FROM selected_rows ORDER BY source_id`);
+      reading, mixed, special, CAST(doc_text AS CHAR) AS doc_text, CAST(doc_blob AS CHAR) AS doc_blob FROM selected_rows ORDER BY source_id`);
     expect(rows).toHaveLength(133);
     expect(rows[0]).toEqual({ id: '9007199254740993', label: '组1', memo: JSON.stringify({ type: 'text', value: 'a\0b' }),
       bytes: '00FF', reading: 0.5, mixed: JSON.stringify({ type: 'integer', value: '9007199254740993' }),
-      special: JSON.stringify({ type: 'real', value: 'Infinity' }) });
+      special: JSON.stringify({ type: 'real', value: 'Infinity' }),
+      doc_text: dialect === 'mysql' ? '{"n": 9007199254740993}' : '{ "n":9007199254740993 }',
+      doc_blob: dialect === 'mysql' ? '{"n": 9007199254740993, "s": "😀"}' : '{"n":9007199254740993,"s":"😀"}' });
     expect(rows[1]).toMatchObject({ bytes: '', memo: JSON.stringify({ type: 'text', value: '' }),
-      mixed: '{"type":"binary","base64":"/w=="}' });
-    expect(rows[2]).toMatchObject({ bytes: null, memo: null, mixed: null });
+      mixed: '{"type":"binary","base64":"/w=="}', doc_text: 'null', doc_blob: 'null' });
+    expect(rows[2]).toMatchObject({ bytes: null, memo: null, mixed: null, doc_text: null, doc_blob: null });
     expect(rows[3].mixed).toBe('{"type":"text","value":"001"}');
     const [primary] = await observer.execute<RowDataPacket[]>(`SELECT COLUMN_NAME AS name FROM information_schema.STATISTICS
       WHERE TABLE_SCHEMA=? AND TABLE_NAME='selected_rows' AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_INDEX`, [database]);
@@ -135,8 +149,10 @@ test('SQLite 新建 InnoDB 表，核对筛选、完整主键、精确值及发�
 
     await open('structure_rows');
     await dialog.getByLabel(text.mode, { exact: true }).selectOption('structure');
+    await dialog.getByLabel(text.storage('doc_blob'), { exact: true }).selectOption('json');
     await preview('structure_rows', text.schemaOnly);
     await expect(sql).toContainText('`payload` LONGBLOB');
+    await expect(sql).toContainText('`doc_blob` JSON');
     await commit('structure_rows');
     await created('structure_rows');
     expect((await observer.query<RowDataPacket[]>('SELECT COUNT(*) AS n FROM structure_rows'))[0][0].n).toBe('0');

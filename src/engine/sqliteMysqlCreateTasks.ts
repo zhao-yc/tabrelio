@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { mysqlDataTransferLimits } from '../shared/mysqlDataTransfer';
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
@@ -41,12 +41,14 @@ function compile(request: SqliteMysqlCreateInput, metadata: Facts, target: Creat
   const records = z.number().int().min(0).max(mysqlDataTransferLimits.rows).parse(metadata.records);
   if (records && request.mode === 'structure') throw Error('仅建表的预览不能包含来源记录');
   const primary = new Set(request.primaryKey);
-  const fields = request.columns.map(({ source, name }, index) => {
-    const type = inferred[index], binary = type === 'bytea', nullable = !primary.has(name), quoted = identifier(name);
+  const fields = request.columns.map(({ source, name, jsonType }, index) => {
+    // JSONB 已在快照读取时解码成文档文本，绑定方式以目标类型为准。
+    const type = inferred[index], binary = !jsonType && type === 'bytea', nullable = !primary.has(name), quoted = identifier(name);
     let { kind, bytes }: { kind: string; bytes: number } = types[type];
+    if (jsonType) kind = 'JSON';
     let declaration = kind;
     if (!nullable) {
-      if (type === 'json') throw Error('带类型标记的 JSON 字段不能作为 InnoDB 主键');
+      if (jsonType || type === 'json') throw Error('JSON 字段不能作为 InnoDB 主键');
       if (type === 'text' || binary) {
         const length = records ? Math.max(widths[index], 1) : binary ? 255 : 191;
         kind = binary ? 'VARBINARY' : 'VARCHAR';
@@ -64,7 +66,13 @@ function compile(request: SqliteMysqlCreateInput, metadata: Facts, target: Creat
     sql: 'PRIMARY KEY (' + request.primaryKey.map(identifier).join(', ') + ')' }] : [];
   const blueprint: MysqlTransferCreation = { target: request.table, fields, indexes, foreign: [],
     write: { name: request.table, columns: fields.map(field => field.column), dialect: target.dialect } };
-  return { blueprint, tagged: inferred.map(type => type === 'json'), records };
+  return { blueprint, tagged: inferred.map((type, index) => !request.columns[index].jsonType && type === 'json'), records };
+}
+
+function checkedSnapshot(snapshot: SqliteMysqlSnapshot | undefined, names: readonly string[], records: number): SqliteMysqlSnapshot {
+  if (!snapshot?.sqliteSnapshot || snapshot.records !== records || snapshot.header.length !== names.length ||
+      names.some((name, index) => name !== snapshot.header[index])) throw Error('SQLite 来源快照与原预览不同');
+  return snapshot;
 }
 
 /** 一次性新表预览只保留结构，执行时从 Main 复核的来源快照写入并发布。 */
@@ -79,14 +87,14 @@ export class SqliteMysqlCreateTasks {
         plan.revision === revision) this.plans.delete(token);
   }
 
-  async preview(raw: unknown, metadata: Facts, owner: string, revision: number): Promise<SqlitePostgresCreatePreview> {
+  async preview(raw: unknown, metadata: Facts, owner: string, revision: number, snapshot?: SqliteMysqlSnapshot): Promise<SqlitePostgresCreatePreview> {
     const request = sqliteMysqlCreatePreviewSchema.parse(raw);
     for (const [token, plan] of this.plans) if (plan.expires <= Date.now()) this.plans.delete(token);
     if (!owner || this.plans.size + this.pending >= 8) throw Error('SQLite 新表传输预览已达上限');
     ++this.pending;
     try {
       const endpoint = { connectionId: request.connectionId, database: request.database };
-      const { facts, stamp, name } = await this.ports.target(endpoint, request.taskId, async context => {
+      const { facts, stamp, compiled } = await this.ports.target(endpoint, request.taskId, async context => {
         const result = await targetFacts(context, endpoint);
         await assertPrimaryPolicy(context, request.primaryKey);
         const name = result.storesLowercase
@@ -94,10 +102,18 @@ export class SqliteMysqlCreateTasks {
             'SELECT LOWER(?) AS name', undefined, [request.table])).rows[0]?.name)
           : request.table;
         await assertVacant(context, endpoint, [name], result.fold);
-        return { ...result, name };
+        request.table = name;
+        const compiled = compile(request, metadata, result.facts);
+        if (compiled.records && request.columns.some(column => column.jsonType)) {
+          const names = request.columns.map(column => column.source), key = randomBytes(32);
+          try {
+            // 与发布前使用同一转换，MySQL 保真比较和 MariaDB JSON_VALID 均在目标连接执行。
+            await readSqliteMysqlRows(checkedSnapshot(snapshot, names, compiled.records), names, compiled.blueprint.write,
+              key, context, undefined, compiled.tagged);
+          } finally { key.fill(0); }
+        }
+        return { ...result, compiled };
       });
-      request.table = name;
-      const compiled = compile(request, metadata, facts);
       const sql = mysqlTransferCreationSql(compiled.blueprint, request.database, facts, new Map([[request.table, request.table]]));
       const token = randomUUID();
       this.plans.set(token, { request, ...compiled, stamp, revision, owner, expires: Date.now() + 300_000 });
@@ -120,11 +136,10 @@ export class SqliteMysqlCreateTasks {
           await assertPrimaryPolicy(context, request.primaryKey);
           const names = request.columns.map(field => field.source);
           if (!records && !snapshot) return { plans: [blueprint], evidence: [{ rows: { records: 0, bytes: 0, digest: '0' } }] };
-          if (!snapshot?.sqliteSnapshot || snapshot.records !== records || snapshot.header.length !== names.length ||
-            names.some((name, index) => name !== snapshot.header[index])) throw Error('SQLite 来源快照与原预览不同');
+          const source = checkedSnapshot(snapshot, names, records);
           const check = context.checkCancelled;
           const rows = await staging.stageRows(check, accept =>
-            readSqliteMysqlRows(snapshot, names, blueprint.write, staging.digestKey, context, accept, tagged));
+            readSqliteMysqlRows(source, names, blueprint.write, staging.digestKey, context, accept, tagged));
           return { plans: [blueprint], evidence: [{ rows, slot: 0 }] };
         });
       return result.status === 'committed'

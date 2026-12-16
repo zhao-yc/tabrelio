@@ -1926,7 +1926,14 @@ export class PostgresEngine {
         }
         if (command === 'postgres.createTable.sqlite.preview') {
           const { profile: _profile, ...draft } = input;
-          return this.creations.prepareSqliteTable(draft as Parameters<PostgresCreateTableWorkspace['prepareSqliteTable']>[0], connect);
+          const request = draft as Parameters<PostgresCreateTableWorkspace['prepareSqliteTable']>[0];
+          if (request.snapshot) return this.trackedRead(request.taskId, profile, 'SQLite 新表 JSON 预检', (read, check) =>
+            this.creations.prepareSqliteTable(request, action => read(request.database, async connection => {
+              const result = await action(connection);
+              check();
+              return result;
+            }), check));
+          return this.creations.prepareSqliteTable(request, connect);
         }
         if (command === 'postgres.createTable.sqlite.release')
           return this.creations.releaseStagedTable(input as Parameters<PostgresCreateTableWorkspace['releaseStagedTable']>[0], 'sqliteTable');

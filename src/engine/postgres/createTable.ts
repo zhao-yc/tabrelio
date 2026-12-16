@@ -382,10 +382,18 @@ export class PostgresCreateTableWorkspace {
     }));
   }
 
-  /** 暂存 SQLite 字段定义与行数，原数据在确认后才进入事务。 */
-  prepareSqliteTable(input: Scoped<SqlitePostgresCreateInput> & { facts: { types: unknown; records: unknown } }, connect: Connect) {
-    const { owner: _owner, connectionRevision: _revision, facts, ...draft } = input;
-    return this.prepareRelation(input, 'sqliteTable', connect, () => sqlitePostgresTablePlan(draft, facts));
+  /** 选择原生 JSON 时在只读预览中试转全批文档，令牌只保存计划。 */
+  prepareSqliteTable(input: Scoped<SqlitePostgresCreateInput> & { facts: { types: unknown; records: unknown }; snapshot?: PostgresSqliteImportSource },
+    connect: Connect, check = () => {}) {
+    const { owner: _owner, connectionRevision: _revision, facts, snapshot, ...draft } = input;
+    return this.prepareRelation(input, 'sqliteTable', connect, () => {
+      const plan = sqlitePostgresTablePlan(draft, facts);
+      return async connection => {
+        const preparedStamp = await plan.preflight(connection);
+        await plan.validateDocuments(connection, snapshot, check);
+        return { ...plan, preparedStamp };
+      };
+    });
   }
 
   /** 只释放原文档的对应预览，迟到的释放不能撤销新批次。 */

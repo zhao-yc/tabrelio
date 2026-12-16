@@ -3,6 +3,7 @@ import type { PostgresCreateTableTarget } from '../../shared/postgresCreateTable
 import { sqlitePostgresCreatePreviewSchema, type SqlitePostgresCreateInput,
   type SqlitePostgresCreatePreview } from '../../shared/sqlitePostgresTableCreate';
 import { sqliteMysqlCreatePreviewSchema } from '../../shared/sqliteMysqlTableCreate';
+import { sqliteTableImportAffinity } from '../../shared/sqliteTableImport';
 import { errorMessage, invoke } from '../lib';
 import { postgresCreateTableZh as pg } from '../locales/postgresCreateTable.zh-CN';
 import { sqlitePostgresCreateZh as text } from '../locales/sqlitePostgresCreate.zh-CN';
@@ -13,7 +14,7 @@ import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTr
 import { ErrorBox, Field, Modal, Spinner } from './ui';
 import './PostgresCreateTableDialog.css';
 
-type Mapping = { source: string; name: string; enabled: boolean };
+type Mapping = { source: string; name: string; enabled: boolean; jsonAvailable: boolean; jsonType?: 'json' | 'jsonb' };
 type Active = { id: string; cancelled: boolean };
 const emptyFilter = (): SqliteTransferFilterDraft => ({ mode: 'and', filters: [] });
 
@@ -74,6 +75,7 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
     void invoke('metadata.tableElements', { connectionId, database: 'main', table }).then(result => {
       if (alive) setMapping({ key: mappingKey, fields: result.columns.map(column => ({
         source: column.name, name: column.name, enabled: true,
+        jsonAvailable: ['blob', 'text'].includes(sqliteTableImportAffinity(column.type)) || /^(?:jsonb?|any)$/i.test(column.type),
       })), keys: [] });
     }).catch(reason => { if (alive) setError(errorMessage(reason)); });
     return () => { alive = false; };
@@ -122,7 +124,7 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
       const parsed = mode === 'data' ? sqliteTableDraft({ connectionId, database: 'main', table }, 1, filter.mode, filter.filters, []) : undefined;
       const request = { ...target, taskId: operation.id,
         source: { connectionId, table, mode: parsed?.mode ?? 'and', filters: parsed?.filters ?? [] }, mode,
-        columns: design.fields.filter(field => field.enabled).map(({ source, name }) => ({ source, name })),
+        columns: design.fields.filter(field => field.enabled).map(({ source, name, jsonType }) => ({ source, name, ...(jsonType && { jsonType }) })),
         primaryKey: design.keys.map(id => design.fields.find(field => field.source === id)!.name),
       };
       const input = postgres
@@ -237,12 +239,23 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
             title={text.filter} draft={filter} disabled={disabled} onChange={setFilter}/>}
           <fieldset>
             <legend>{text.columns}</legend>
+            {design.fields.some(field => field.jsonAvailable) && <p>{text.jsonHint}</p>}
             {design.fields.map(field => <div className="pg-create-field" key={field.source}>
               <label><input type="checkbox" aria-label={text.enabled(field.source)} checked={field.enabled}
                 onChange={event => updateField(field, { enabled: event.target.checked })}/>{field.source}</label>
               <input aria-label={text.name(field.source)} value={field.name} disabled={!field.enabled}
                 onChange={event => updateField(field, { name: event.target.value })}/>
-              <label><input type="checkbox" aria-label={text.primary(field.source)} disabled={!field.enabled}
+              {field.jsonAvailable && <select aria-label={text.storage(field.source)} value={field.jsonType ?? ''} disabled={!field.enabled}
+                onChange={event => {
+                  const selected = event.target.value;
+                  updateField(field, { jsonType: selected === 'jsonb' ? 'jsonb' : selected === 'json' ? 'json' : undefined },
+                    selected === 'json' ? false : undefined);
+                }}>
+                <option value="">{text.inferred}</option>
+                <option value="json">{postgres ? 'json' : 'JSON'}</option>
+                {postgres && <option value="jsonb">jsonb</option>}
+              </select>}
+              <label><input type="checkbox" aria-label={text.primary(field.source)} disabled={!field.enabled || field.jsonType === 'json'}
                 checked={design.keys.includes(field.source)} onChange={event => updateField(field, {}, event.target.checked)}/>{pg.primary}</label>
             </div>)}
           </fieldset>

@@ -805,7 +805,7 @@ export class Engine {
           !Number.isSafeInteger(connectionRevision)) throw Error('缺少可信的 MySQL／MariaDB 目标连接');
         this.copySourceProfile({ connectionId: request.connectionId, profile });
         return this.withConnectionUse(request.connectionId, async () => command === 'mysql.createTable.sqlite.preview'
-          ? this.sqliteMysqlCreates.preview(request, facts, owner, connectionRevision)
+          ? this.sqliteMysqlCreates.preview(request, facts, owner, connectionRevision, snapshot)
           : this.sqliteMysqlCreates.apply(request, snapshot, owner, connectionRevision));
       }
       case 'mysql.createTable.sqlite.release':
