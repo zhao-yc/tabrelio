@@ -35,6 +35,22 @@ describe('跨库结构比较', () => {
     ]);
   });
 
+  it('超出原容量的默认值依赖同列扩容，PostgreSQL 在扩容后设置默认值', () => {
+    const plan: CrossEngineStructurePlan = { stamp: 'stamp', confirmation: 'base.public.x', tableSql: 'ONLY "public"."x"', mysql: false,
+      fields: [
+        { id: 'widen:1', name: 'a', target: 'a', kind: 'widen', type: 'bigint', clause: 'ALTER COLUMN "a" TYPE bigint' },
+        { id: 'default:1', name: 'a', target: 'a', kind: 'default', value: { kind: 'number', value: '2147483648' },
+          clause: 'ALTER COLUMN "a" SET DEFAULT 2147483648', requires: ['widen:1'] },
+        { id: 'nullability:1', name: 'a', target: 'a', kind: 'nullability', nullable: false, clause: 'ALTER COLUMN "a" SET NOT NULL' },
+      ] };
+    expect(() => crossEngineStructureStatements(plan, ['default:1', 'nullability:1'])).toThrow('请一并选择依赖的字段或键变更');
+    expect(crossEngineStructureStatements(plan, ['nullability:1'])).toEqual(['ALTER TABLE ONLY "public"."x"\n  ALTER COLUMN "a" SET NOT NULL']);
+    expect(crossEngineStructureStatements(plan, ['default:1', 'widen:1', 'nullability:1'])).toEqual([
+      'ALTER TABLE ONLY "public"."x"\n  ALTER COLUMN "a" TYPE bigint,\n  ALTER COLUMN "a" SET NOT NULL',
+      'ALTER TABLE ONLY "public"."x"\n  ALTER COLUMN "a" SET DEFAULT 2147483648',
+    ]);
+  });
+
   it('反向比较已有表时交换异名字段，保留待建表给原比较方向', () => {
     const first = { source: '"public"."orders"', target: 'orders_copy', fields: [{ source: 'price', target: 'total' }] };
     const creation = { source: '"public"."pending"', target: 'pending_copy', create: true as const,

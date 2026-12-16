@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
-import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey, crossEngineStructureStatements, type CrossEngineStructureKeyOperation,
+import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey, crossEngineStructureDependencies, crossEngineStructureStatements, type CrossEngineStructureKeyOperation,
   type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureApplyResult, CrossEngineStructureBatchResult, CrossEngineStructureBatchRow, CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
   CrossEngineStructureComparison, CrossEngineStructureDefault, CrossEngineStructureIndexOrder, CrossEngineStructureKey, CrossEngineStructureKeyDifference,
@@ -393,7 +393,8 @@ function structureCombinations(document: TableColumnDefinitionDocument, existing
   const { charset, collation } = existing;
   const encoding = charset && collation ? { charset, collation } : undefined;
   const subsets = fields.reduce<CrossEngineStructureOperation[][]>((sets, field) => [...sets, ...sets.map(set => [...set, field])], [[]]);
-  return subsets.filter(set => set.length > 1).map(set => {
+  return subsets.filter(set => set.length > 1 && set.every(field => crossEngineStructureDependencies(field)
+    .every(required => set.some(change => change.id === required)))).map(set => {
     const resizing = set.find(change => change.kind === 'widen' || change.kind === 'narrow');
     const clause = mysqlStructureModifiedColumn(document, column, {
       nullable: set.find(change => change.kind === 'nullability')?.nullable,
@@ -550,19 +551,24 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
         if (remark) selected.push(remark);
       }
       if (sourceColumn.plain && projection && existing.plain) {
-        if (diff.changes.includes('type')) {
-          const resizing = structureCapacityChange(target, existing, sourceColumn, quoted, diff, canRebuild && canRestate, value);
-          if (resizing) selected.push(resizing);
-        } else {
-          if (diff.changes.includes('default')) {
+        const typeChanged = diff.changes.includes('type');
+        const resizing = typeChanged ? structureCapacityChange(target, existing, sourceColumn, quoted, diff, canRebuild && canRestate, value) : undefined;
+        if (resizing) selected.push(resizing);
+        if (!typeChanged || resizing) {
+          if (diff.changes.includes('default') && !(resizing?.kind === 'narrow' && resizing.replacementDefault)) {
             const timestamp = value?.kind === 'timestamp' ? value : undefined;
             const literal = timestamp ? timestampStructureDefaultSql(timestamp, existing.type, pg) :
               value && structureDefaultSql(value, projection.type, pg, target.noBackslashEscapes, target.emptyStringIsNull);
             if (!value || literal) {
+              // 新默认值超出目标现有容量时，预览和执行都要求先选中同列扩容。
+              const currentType = pg ? existing.type : portableTypeKey(existing.type, target.dialect);
+              const requiresWidening = resizing?.kind === 'widen' && value &&
+                !structureDefaultSql(value, currentType, pg, target.noBackslashEscapes, target.emptyStringIsNull);
               // InnoDB 可空列显式恢复 DEFAULT NULL，保持省略该列时的 INSERT 语义。
               const action = literal ? ' SET DEFAULT ' + literal : !pg && existing.nullable ? ' SET DEFAULT NULL' : ' DROP DEFAULT';
               const change = { kind: 'default' as const, id: 'default:' + sourceColumn.position, name: sourceColumn.name,
-                target: existing.name, value, clause: 'ALTER COLUMN ' + quoted + action };
+                target: existing.name, value, clause: 'ALTER COLUMN ' + quoted + action,
+                ...(requiresWidening ? { requires: [resizing.id] } : {}) };
               if (pg || !timestamp) selected.push(change);
               else {
                 // InnoDB 用一份完整列定义同时应用时间默认值、可空性和备注。

@@ -98,7 +98,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
               setReview(false); setConfirmation('');
             }}/>
           {field.kind === 'create' ? text.createTable(field.target) : field.name === field.target ? field.target : field.name + ' → ' + field.target}
-          {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}</span>}
+          {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}{field.requires?.length ? `（${text.defaultRequiresWidening}）` : ''}</span>}
           {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
           {(field.kind === 'widen' || field.kind === 'narrow') && <span>· {field.kind === 'widen' ? text.widenTo : text.narrowTo} <code>{field.type}</code></span>}
           {field.kind === 'narrow' && field.replacementDefault && <span>{field.replacementDefault.value ? text.narrowSetSourceDefault : text.narrowDropDefault}</span>}

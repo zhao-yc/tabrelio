@@ -89,6 +89,7 @@ export const crossEngineStructureZh = {
   narrowSetSourceDefault: '并同步来源默认值',
   narrowDropDefault: '并清除默认值',
   setDefault: '设置默认值',
+  defaultRequiresWidening: '需一并扩容',
   dropDefault: '清除默认值',
   allowNull: '允许 NULL',
   requireValue: '设为非空',

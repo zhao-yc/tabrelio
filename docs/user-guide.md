@@ -844,7 +844,7 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 已有普通字段出现「可空性不同」时，可勾选「允许 NULL」或「设为非空」。默认值、补列及可空性变更可以分别勾选，并在同一张表的预览中确认。设为非空前，应用锁定目标表并检查已有记录。发现 NULL 时会指出冲突字段并拒绝整批变更。InnoDB 可空性修改采用严格模式和 `ALGORITHM=INPLACE`，执行期间会持有目标写锁并重建表。预览会列出目标表、字段与执行算法。[PostgreSQL 可空性修改](https://www.postgresql.org/docs/18/sql-altertable.html) · [MySQL InnoDB 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB InnoDB INPLACE DDL](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-inplace-alter-algorithm)
 
-在「同步字段扩容」或「同步字段差异」中可按来源加宽已有 `VARCHAR`、有符号整数及精确小数。小数扩容须同时容纳原整数位和小数位。扩容保留目标字段的值、默认值、可空性、备注及排序规则，也可与其他字段的变更同批确认。同一字段还有默认值或可空性差异时，类型一致后重新比较即可选择。InnoDB 使用 `ALGORITHM=COPY`，在目标写锁内复核索引键长度。PostgreSQL 也会锁定目标表，类型变化可能重写数据和索引。[MySQL 字段在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html)
+在「同步字段扩容」或「同步字段差异」中可按来源加宽已有 `VARCHAR`、有符号整数及精确小数。小数扩容须同时容纳原整数位和小数位。单独扩容会保留目标字段原值、默认值、可空性、备注及排序规则。同一字段的默认值、可空性和备注也可按需勾选，一起预览并确认。若来源默认值超出目标字段的原容量，勾选默认值时会自动补选同列扩容。InnoDB 使用 `ALGORITHM=COPY`，在目标写锁内复核索引键长度。PostgreSQL 也会锁定目标表，类型变化可能重写数据和索引。[MySQL 字段在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html)
 
 在「同步字段容量」或「同步字段差异」中可选择受支持的无损缩容。若目标的旧默认值超出新类型容量，选项会标明「并同步来源默认值」或「并清除默认值」。两项变更一起预览和执行。应用仍在目标表锁内核对已有记录，发现超长、越界或需要舍入的值时会拒绝变更。另存的缩容 SQL 用于审阅。
 

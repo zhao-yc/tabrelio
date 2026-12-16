@@ -559,9 +559,10 @@ for (const reverse of [false, true]) {
     try {
       await postgres.connect(); mysql = await network(mysqlDb);
       const source = "source_code varchar(90) DEFAULT 'new', amount decimal(12,4), quantity bigint, " +
+        'late_amount decimal(12,4) NOT NULL DEFAULT 12345678.1234, ' +
         `narrow varchar(3), rounding decimal(14,1), indexed_cap varchar(${reverse ? 48 : 280}), fresh int`;
       const target = "amount decimal(8,2) DEFAULT 2.12, quantity int NOT NULL DEFAULT 7, narrow varchar(15), " +
-        'rounding decimal(7,3), indexed_cap varchar(48)';
+        'rounding decimal(7,3), indexed_cap varchar(48), late_amount decimal(8,2) DEFAULT 2.12';
       const pgColumns = reverse ? `local_code varchar(20) COLLATE "C" NOT NULL DEFAULT '旧', ${target}, UNIQUE (local_code)` : source;
       const mysqlColumns = reverse ? source : "local_code varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '旧' COMMENT 'keep', " +
         target + ', UNIQUE KEY keep_index (indexed_cap), UNIQUE KEY keep_local_code (local_code)';
@@ -598,6 +599,9 @@ for (const reverse of [false, true]) {
         expect(JSON.stringify(unmodified)).not.toContain('fresh');
         expect(JSON.stringify(unmodified)).toContain('varchar(48)');
       }
+      await preview([/^source_code → local_code.*设置默认值/]);
+      await expect(result.getByRole('checkbox', { name: /^source_code → local_code.*扩容至/ })).not.toBeChecked();
+      await expect(result.locator('pre')).toContainText(reverse ? `ALTER COLUMN "local_code" SET DEFAULT E'new'` : "ALTER COLUMN `local_code` SET DEFAULT 'new'");
       await preview(fields);
       await expect(result.locator('pre')).toContainText(reverse ? /TYPE varchar\(90\) COLLATE pg_catalog\."C"/ : /ALGORITHM=COPY/);
       if (reverse) await postgres.query(`COMMENT ON TABLE ${pgTable} IS 'changed'`);
@@ -633,6 +637,41 @@ for (const reverse of [false, true]) {
         (await mysql.query(`SELECT COLLATION_NAME AS collation,COLUMN_COMMENT AS remark FROM information_schema.COLUMNS
           WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='local_code'`, [mysqlDb, table]))[0];
       expect(metadata).toEqual([{ collation: reverse ? 'C' : 'utf8mb4_bin', remark: 'keep' }]);
+
+      const targetSql = reverse ? pgTable : table;
+      const change = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await change(`UPDATE ${targetSql} SET late_amount=NULL WHERE id=1`);
+      const required = /^late_amount.*设置默认值.*需一并扩容/, notNull = /^late_amount.*设为非空/;
+      await preview([notNull]);
+      await expect(result.getByRole('checkbox', { name: /^late_amount.*扩容至/ })).not.toBeChecked();
+      await preview([required, notNull]);
+      await expect(result.getByRole('checkbox', { name: /^late_amount.*扩容至/ })).toBeChecked();
+      const sql = await result.locator('pre').innerText();
+      if (reverse) {
+        expect(sql).toMatch(/ALTER COLUMN "late_amount" TYPE[\s\S]*ALTER COLUMN "late_amount" SET DEFAULT 12345678\.1234/);
+      } else {
+        expect(sql).toMatch(/MODIFY COLUMN `late_amount` DECIMAL\(12,4\) NOT NULL DEFAULT 12345678\.1234/i);
+        expect(sql.match(/MODIFY COLUMN `late_amount`/g)).toHaveLength(1);
+      }
+      await confirm.click();
+      const alert = dialog.getByRole('alert');
+      await expect(alert).toContainText('目标字段「late_amount」仍含 NULL');
+      await change(`INSERT INTO ${targetSql}(id,local_code) VALUES (5,'同列旧默认值')`);
+      const lateDefaults = async () => {
+        const cast = reverse ? 'late_amount::text' : 'CAST(late_amount AS CHAR)';
+        const read = await change(`SELECT id,${cast} AS amount FROM ${targetSql} WHERE id IN (5,6) ORDER BY id`);
+        return Array.isArray(read) ? read[0] : read.rows;
+      };
+      expect(await lateDefaults()).toEqual([{ id: 5, amount: '2.12' }]);
+      await change(`UPDATE ${targetSql} SET late_amount=-1.23 WHERE id=1`);
+      await preview([required, notNull]);
+      await confirm.click();
+      const combined = dialog.getByRole('status').filter({ hasText: structureText.widened(1) });
+      await expect(combined.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(combined).toContainText(structureText.defaultsChanged(1));
+      await change(`INSERT INTO ${targetSql}(id,local_code) VALUES (6,'同列新默认值')`);
+      expect(await lateDefaults()).toEqual([{ id: 5, amount: '2.1200' }, { id: 6, amount: '12345678.1234' }]);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);

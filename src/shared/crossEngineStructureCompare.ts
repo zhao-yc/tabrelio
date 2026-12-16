@@ -112,7 +112,7 @@ type StructureCommentOperation = { value: string } & ({ clause: string; comment?
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string }
-  | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; comment?: never }
+  | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; requires?: string[]; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
   | { kind: 'widen'; clause: string; type: string; comment?: never }
   | { kind: 'narrow'; clause: string; type: string; replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string }; comment?: never }
@@ -174,7 +174,7 @@ export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineS
   fields.map(field => field.id).sort().join('+');
 
 export const crossEngineStructureDependencies = (field: CrossEngineStructureOperation): readonly string[] =>
-  field.kind === 'key' || field.kind === 'foreign' || field.kind === 'check' ? field.requires : [];
+  field.kind === 'key' || field.kind === 'foreign' || field.kind === 'check' ? field.requires : field.kind === 'default' ? field.requires ?? [] : [];
 
 /** 待补建的父表必须一同选中。已存在的父表沿用原引用配对即可。 */
 export function crossEngineMissingParents(plan: CrossEngineStructurePlan, ids: readonly string[], creating: ReadonlySet<string>): string[] {
@@ -202,7 +202,9 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const lateKeys = new Set(changes.flatMap(field => field.kind === 'key' && field.key === 'unique' && field.createIndex ? [field.id] : []));
   // PostgreSQL 独立唯一索引在扩容和增列后创建，依赖它的本批新外键随后安装。
   const deferred = new Set(changes.filter(field => field.kind === 'foreign' && field.requires.some(id => lateKeys.has(id))));
-  let clauses = changes.flatMap(field => field.clause && !deferred.has(field) ? [field.clause] : []);
+  const resizeTargets = new Set(changes.filter(field => field.kind === 'widen' || field.kind === 'narrow').map(field => field.target));
+  const newDefaults = new Set(plan.mysql ? [] : changes.filter(field => field.kind === 'default' && resizeTargets.has(field.target)));
+  let clauses = changes.flatMap(field => field.clause && !deferred.has(field) && !newDefaults.has(field) ? [field.clause] : []);
   if (plan.mysql) {
     const groups = new Map<string, CrossEngineStructureOperation[]>();
     for (const field of changes) {
@@ -229,7 +231,8 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   }
   const defaults = plan.mysql ? [] : changes.flatMap(field => field.kind === 'narrow' && field.replacementDefault ?
     [{ column: postgresIdentifier(field.target), ...field.replacementDefault }] : []);
-  const setDefaults = defaults.flatMap(({ column, literal }) => literal ? ['ALTER COLUMN ' + column + ' SET DEFAULT ' + literal] : []);
+  const setDefaults = [...defaults.flatMap(({ column, literal }) => literal ? ['ALTER COLUMN ' + column + ' SET DEFAULT ' + literal] : []),
+    ...[...newDefaults].map(field => field.clause)];
   // PostgreSQL 会按内部阶段重排同一条 ALTER。旧默认值须在类型转换前移除，新默认值随后安装。
   return [...(defaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' +
     defaults.map(({ column }) => 'ALTER COLUMN ' + column + ' DROP DEFAULT').join(',\n  ')] : []),
