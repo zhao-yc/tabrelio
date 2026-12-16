@@ -890,6 +890,103 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库同步时间精度 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 核对存量和默认值`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = reverse ? 'time_precision_reverse' : 'time_precision_forward', pgTable = `"public"."${table}"`;
+    const postgres = pg(name), target = reverse ? pgTable : table;
+    const time = '2028-02-29 07:08:09.';
+    const columns = (postgres: boolean, source: boolean) => {
+      const ordinary = (precision: number) => postgres ? `timestamp(${precision}) without time zone` : `DATETIME(${precision})`;
+      const precision = source ? 6 : 3;
+      const clock = postgres ? `timestamp(${precision}) with time zone` : reverse ? `TIMESTAMP(${precision}) NULL` : `DATETIME(${precision})`;
+      return `id int PRIMARY KEY,
+        shrink_at ${ordinary(source ? 3 : 6)} DEFAULT '${time}${source ? '222' : '123456'}',
+        grow_clock ${clock} DEFAULT CURRENT_TIMESTAMP(${precision}),
+        grow_const ${ordinary(precision)} DEFAULT '${time}${source ? '654321' : '654'}',
+        keep_at ${ordinary(source ? 3 : 6)} DEFAULT '${time}${source ? '666' : '444000'}'`;
+    };
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query("SET TIME ZONE 'UTC'");
+      await mysql.query("SET SESSION time_zone = '+00:00'");
+      await postgres.query(`CREATE TABLE ${pgTable} (${columns(true, !reverse)})`);
+      await mysql.query(`CREATE TABLE ${table} (${columns(false, reverse)}) ENGINE=InnoDB`);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const read = async (sql: string) => {
+        const result = await targetSql(sql);
+        return 'rows' in result ? result.rows : result[0];
+      };
+      await targetSql(`CREATE INDEX ${table}_index ON ${target}(grow_const)`);
+      await targetSql(`INSERT INTO ${target}(id, shrink_at, grow_clock) VALUES (1, '${time}987654', '${time}333')`);
+      const precision = () => read(reverse ?
+        `SELECT column_name AS name, datetime_precision::int AS digits FROM information_schema.columns
+          WHERE table_schema='public' AND table_name='${table}' AND datetime_precision IS NOT NULL ORDER BY ordinal_position` :
+        `SELECT column_name AS name, CAST(datetime_precision AS UNSIGNED) AS digits FROM information_schema.columns
+          WHERE table_schema='${mysqlDb}' AND table_name='${table}' AND datetime_precision IS NOT NULL ORDER BY ordinal_position`);
+      const value = (field: string) => reverse ? `to_char(${field}, 'YYYY-MM-DD HH24:MI:SS.US')` : `DATE_FORMAT(${field},'%Y-%m-%d %H:%i:%s.%f')`;
+      const readRows = () => read(`SELECT id, ${['shrink_at', 'grow_clock', 'grow_const', 'keep_at']
+        .map(column => value(column) + ' AS ' + column).join(', ')} FROM ${target} ORDER BY id`);
+      const nativeClockDefault = async () => {
+        const rows = await read(`SELECT column_default AS default_expression FROM information_schema.columns WHERE
+          table_schema='${reverse ? 'public' : mysqlDb}' AND table_name='${table}' AND column_name='grow_clock'`) as { default_expression: string }[];
+        return rows[0].default_expression;
+      };
+
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const alert = dialog.getByRole('alert');
+      const preview = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(alert).first()).toBeVisible();
+        expect(await alert.allTextContents()).toEqual([]);
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        for (const field of [/^shrink_at.*缩容至.*并同步来源默认值$/, /^grow_clock.*扩容至.*并同步来源默认值$/, /^keep_at.*缩容至/])
+          await result.getByRole('checkbox', { name: field }).check();
+        await result.getByRole('checkbox', { name: /^grow_const.*设置默认值.*需一并扩容/ }).check();
+        await expect(result.getByRole('checkbox', { name: /^grow_const.*扩容至/ })).toBeChecked();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        const sql = result.locator('pre');
+        await expect(sql).toContainText(reverse ? /ALTER COLUMN "grow_clock" TYPE timestamptz\(6\)/ : /MODIFY COLUMN `grow_clock` DATETIME\(6\)/i);
+        await expect(sql).toContainText(reverse ? /SET DEFAULT pg_catalog\.statement_timestamp\(\)/ : /DEFAULT \(UTC_TIMESTAMP\(6\)\)/i);
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const original = await precision(), originalRows = await readRows(), originalClock = await nativeClockDefault();
+      await preview();
+      await apply.click();
+      await expect(alert).toContainText('目标字段「shrink_at」存在无法无损存入新类型的值');
+      expect(await precision()).toEqual(original);
+      expect(await readRows()).toEqual(originalRows);
+      expect(await nativeClockDefault()).toBe(originalClock);
+
+      await targetSql(`UPDATE ${target} SET shrink_at='${time}987000' WHERE id=1`);
+      await preview();
+      await apply.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.narrowed(2) });
+      await expect(status.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(status).toContainText(structureText.widened(2));
+      await expect(status).toContainText(structureText.defaultsChanged(3));
+      expect(await precision()).toEqual([
+        { name: 'shrink_at', digits: 3 }, { name: 'grow_clock', digits: 6 }, { name: 'grow_const', digits: 6 }, { name: 'keep_at', digits: 3 },
+      ]);
+      expect(await nativeClockDefault()).toMatch(reverse ? /statement_timestamp\(\)/ : /utc_timestamp\(6\)/i);
+      await targetSql(`INSERT INTO ${target}(id) VALUES (2)`);
+      expect(await readRows()).toEqual([
+        { id: 1, shrink_at: time + '987000', grow_clock: time + '333000', grow_const: time + '654000', keep_at: time + '444000' },
+        { id: 2, shrink_at: time + '222000', grow_clock: expect.stringMatching(/\.\d{6}$/), grow_const: time + '654321', keep_at: time + '444000' },
+      ]);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库同步时间默认值 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保持本地及 UTC 时钟`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

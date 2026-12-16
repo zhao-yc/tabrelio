@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStructureCompare';
-import { crossEngineCapacityIncrease } from '../../src/engine/crossEngineStructureCapacity';
+import { assertCrossEngineCapacityValues, crossEngineCapacityIncrease, crossEngineCapacityPlan } from '../../src/engine/crossEngineStructureCapacity';
 import { planCrossEngineChecks, projectCrossEngineCheck } from '../../src/engine/crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment } from '../../src/engine/crossEngineStructureComments';
 import { postgresCrossEngineKeyNames } from '../../src/engine/crossEngineStructureKeys';
@@ -424,6 +424,24 @@ describe('跨库结构比较', () => {
     expect(validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['widen:4'] })).toMatchObject({ selected: ['widen:4'] });
     expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['add:1', 'add:1'] })).toThrow();
     expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, sql: 'ALTER TABLE a' })).toThrow();
+  });
+
+  it('时间精度仅在原生类型内转换，缩减精度预检小数秒', async () => {
+    expect(crossEngineCapacityPlan('DATETIME', 'DATETIME(6)')).toMatchObject({ kind: 'widen', type: { precision: 6 } });
+    expect(crossEngineCapacityPlan('timestamp with time zone', 'timestamptz(3)')).toMatchObject({ kind: 'narrow', type: { precision: 3 } });
+    expect(crossEngineCapacityPlan('timestamp(3) without time zone', 'timestamp(6) with time zone')).toBeUndefined();
+    expect(crossEngineCapacityPlan('TIMESTAMP(6)', 'DATETIME(3)')).toBeUndefined();
+    for (const pg of [true, false]) {
+      const type = pg ? 'timestamp(3) with time zone' : 'DATETIME(3)';
+      const oldType = pg ? 'timestamp(6) with time zone' : 'DATETIME(6)';
+      const operation = { kind: 'narrow' as const, id: 'narrow:1', name: 'captured', target: 'captured', type, clause: '' };
+      const check = assertCrossEngineCapacityValues([operation], [{ ...facts, name: 'captured', type: oldType }], 'records', pg, async sql => {
+        expect(sql).toContain(pg ? 'pg_catalog.isfinite("captured")' : 'MICROSECOND(`captured`)');
+        expect(sql).toContain(', 1000)');
+        return [{ c0: 1 }];
+      });
+      await expect(check).rejects.toThrow('目标字段「captured」存在无法无损存入新类型的值');
+    }
   });
 
   it('只同步字符容量及整数或定点数声明的无损增量', () => {

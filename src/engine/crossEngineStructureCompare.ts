@@ -14,7 +14,7 @@ import type { CrossEngineStructureApplyInput, CrossEngineStructureBatchApplyInpu
 import type { TableCheckTarget } from '../shared/tableChecks';
 import { columnRestateAccess, tableColumnDefaultRisks, type ColumnTypePatch, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { assertCrossEngineCapacityIndexes, assertCrossEngineCapacityValues, crossEngineCapacityIncrease,
-  crossEngineCapacityPlan, crossEngineCapacityType } from './crossEngineStructureCapacity';
+  crossEngineCapacityPlan, crossEngineCapacityType, crossEngineMysqlCapacityType } from './crossEngineStructureCapacity';
 import { mysqlCheckText, nativeCrossEngineCheck, planCrossEngineChecks, readPostgresCheckText,
   type CheckDialect, type CheckText, type CrossEngineCheckFact } from './crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment, readCrossEngineCommentBudgets, type CrossEngineCommentBudgets } from './crossEngineStructureComments';
@@ -402,19 +402,29 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
       provenTextDefaults: new Set(verifiedDefaults.keys()) } };
 }
 
-/** 缩容保留兼容的目标默认值。原值无法保留时，将已校验的来源默认值和类型列为同一项。 */
+function targetStructureDefaultSql(target: Catalogue, value: CrossEngineStructureDefault, type: string, labels?: readonly string[]) {
+  const pg = target.dialect === 'postgresql';
+  if (value.kind === 'timestamp') {
+    if (!pg && value.value === 'utc' && !target.mysql?.utcDefaults) return;
+    return timestampStructureDefaultSql(value, type, pg);
+  }
+  return structureDefaultSql(value, type, pg, target.noBackslashEscapes, target.emptyStringIsNull, labels);
+}
+
+/** 原默认值无法随新类型保留时，将已校验的来源默认值和精度变更列为同一项。 */
 function structureCapacityChange(target: Catalogue, existing: Column, source: Column, quoted: string,
   difference: CrossEngineStructureColumnDifference, canCopy: boolean,
-  value: CrossEngineStructureDefault | undefined): CrossEngineStructureOperation | undefined {
+  value: CrossEngineStructureDefault | undefined): Extract<CrossEngineStructureOperation, { kind: 'widen' | 'narrow' }> | undefined {
   const type = source.projection?.type;
-  if (!type || source.projection?.note || !source.projection?.addType || !crossEngineCapacityType(source.type)) return;
+  const sourceType = crossEngineCapacityType(source.type);
+  if (!type || !source.projection?.addType || !sourceType || (source.projection.note && sourceType.kind !== 'timestamp')) return;
   const plan = crossEngineCapacityPlan(existing.type, type);
   if (!plan) return;
   const pg = target.dialect === 'postgresql';
   let replacementDefault: { value?: CrossEngineStructureDefault; literal?: string } | undefined;
-  if (plan.kind === 'narrow' && existing.defaultValue &&
-      !structureDefaultSql(existing.defaultValue, type, pg, target.noBackslashEscapes, target.emptyStringIsNull)) {
-    const literal = value && structureDefaultSql(value, type, pg, target.noBackslashEscapes, target.emptyStringIsNull);
+  if ((plan.kind === 'narrow' || existing.defaultValue?.kind === 'timestamp') && existing.defaultValue &&
+      !targetStructureDefaultSql(target, existing.defaultValue, type)) {
+    const literal = value && targetStructureDefaultSql(target, value, type);
     if (value && !literal) {
       difference.note = '目标默认值无法无损保留，来源默认值也无法自动同步';
       return;
@@ -428,14 +438,15 @@ function structureCapacityChange(target: Catalogue, existing: Column, source: Co
   } else {
     const document = target.mysql?.document;
     const column = document?.columnsByName.get(existing.name);
-    if (!canCopy || !document || !column?.access.type.editable) return;
+    const mysqlType = crossEngineMysqlCapacityType(type);
+    if (!canCopy || !document || !column?.access.type.editable || !mysqlType) return;
     const encoding = existing.charset && existing.collation ? { charset: existing.charset, collation: existing.collation } : undefined;
-    if (plan.type.kind === 'string' && !encoding) return;
-    clause = mysqlStructureModifiedColumn(document, column, { type: plan.type, currentNullable: existing.nullable,
+    if (mysqlType.kind === 'string' && !encoding) return;
+    clause = mysqlStructureModifiedColumn(document, column, { type: mysqlType, currentNullable: existing.nullable,
       defaultChange: replacementDefault, retainedDefault: existing.defaultValue }, encoding);
   }
   const field = { id: plan.kind + ':' + source.position, name: source.name, target: existing.name, type, clause };
-  return plan.kind === 'narrow' ? { ...field, kind: 'narrow', replacementDefault } : { ...field, kind: 'widen' };
+  return { ...field, kind: plan.kind, ...(replacementDefault ? { replacementDefault } : {}) };
 }
 
 /** 备注沿用异名配对，字段类型差异不影响单独更新备注。 */
@@ -483,9 +494,9 @@ function structureCombinations(document: TableColumnDefinitionDocument, existing
     const clause = mysqlStructureModifiedColumn(document, column, {
       nullable: set.find(change => change.kind === 'nullability')?.nullable,
       currentNullable: existing.nullable,
-      defaultChange: resizing?.kind === 'narrow' && resizing.replacementDefault || set.find(change => change.kind === 'default'),
+      defaultChange: resizing?.replacementDefault ?? set.find(change => change.kind === 'default'),
       retainedDefault: existing.defaultValue,
-      type: resizing ? crossEngineCapacityType(resizing.type) : enumType,
+      type: resizing ? crossEngineMysqlCapacityType(resizing.type) : enumType,
       comment: set.find(change => change.kind === 'column-comment')?.value,
     }, encoding);
     return [crossEngineStructureCombinationKey(set), clause] as const;
@@ -642,26 +653,25 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
         const resizing = typeChanged ? structureCapacityChange(target, existing, sourceColumn, quoted, diff, canRebuild && canRestate, value) : undefined;
         if (resizing) selected.push(resizing);
         if (!typeChanged || resizing) {
-          if (diff.changes.includes('default') && !(resizing?.kind === 'narrow' && resizing.replacementDefault)) {
+          if (diff.changes.includes('default') && !resizing?.replacementDefault) {
             const timestamp = value?.kind === 'timestamp' ? value : undefined;
-            const literal = timestamp ? timestampStructureDefaultSql(timestamp, existing.type, pg) :
-              value && structureDefaultSql(value, projection.type, pg, target.noBackslashEscapes, target.emptyStringIsNull, existing.enumLabels);
+            const literal = value && targetStructureDefaultSql(target, value, projection.type, existing.enumLabels);
             if (!value || literal) {
-              // 新默认值超出目标现有容量时，预览和执行都要求先选中同列扩容。
-              const currentType = pg ? existing.type : portableTypeKey(existing.type, target.dialect);
-              const requiresWidening = resizing?.kind === 'widen' && value &&
-                !structureDefaultSql(value, currentType, pg, target.noBackslashEscapes, target.emptyStringIsNull);
+              // 时间表达式须与目标列精度一致，常量则须落在目标当前取值范围内。
+              const currentType = pg || timestamp ? existing.type : portableTypeKey(existing.type, target.dialect);
+              const requiresResize = resizing && value && !targetStructureDefaultSql(target, value, currentType);
               // InnoDB 可空列显式恢复 DEFAULT NULL，保持省略该列时的 INSERT 语义。
               const action = literal ? ' SET DEFAULT ' + literal : !pg && existing.nullable ? ' SET DEFAULT NULL' : ' DROP DEFAULT';
               const change = { kind: 'default' as const, id: 'default:' + sourceColumn.position, name: sourceColumn.name,
                 target: existing.name, value, clause: 'ALTER COLUMN ' + quoted + action,
-                ...(requiresWidening ? { requires: [resizing.id] } : {}) };
+                ...(requiresResize ? { requires: [resizing.id] } : {}) };
               if (pg || !timestamp) selected.push(change);
               else {
                 // InnoDB 用一份完整列定义同时应用时间默认值、可空性和备注。
                 const column = my?.document.columnsByName.get(existing.name);
-                if (my && canRestate && column?.access.default.editable && (timestamp.value !== 'utc' || my.utcDefaults))
-                  selected.push({ ...change, clause: mysqlStructureModifiedColumn(my.document, column, { defaultChange: change }) });
+                if (my && canRestate && column?.access.default.editable)
+                  selected.push({ ...change, clause: mysqlStructureModifiedColumn(my.document, column,
+                    { defaultChange: change, type: requiresResize ? crossEngineMysqlCapacityType(resizing.type) : undefined }) });
               }
             }
           }
@@ -1009,7 +1019,8 @@ async function verifyMysqlDefaultEncoding(context: TransferContext, target: Cata
     }
   }
   const checks = changes.flatMap(change => {
-    const value = change.kind === 'default' ? change.value : change.kind === 'narrow' ? change.replacementDefault?.value : undefined;
+    const value = change.kind === 'default' ? change.value :
+      change.kind === 'widen' || change.kind === 'narrow' ? change.replacementDefault?.value : undefined;
     if (value?.kind !== 'text') return [];
     const column = columns.get(change.target), hex = Buffer.from(value.value, 'utf8').toString('hex').toUpperCase();
     if (column && target.dialect === 'mariadb' && portableTypeKey(column.type, target.dialect) === 'uuid')
@@ -1032,7 +1043,8 @@ async function verifyMysqlDefaultEncoding(context: TransferContext, target: Cata
 function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue, after: Catalogue, changes: CrossEngineStructureOperation[]) {
   const additions = changes.filter(change => change.kind === 'add');
   const defaults = new Map(changes.flatMap(change => {
-    const edit = change.kind === 'default' ? change : change.kind === 'narrow' ? change.replacementDefault : undefined;
+    const edit = change.kind === 'default' ? change :
+      change.kind === 'widen' || change.kind === 'narrow' ? change.replacementDefault : undefined;
     return edit ? [[change.target, edit.value] as const] : [];
   }));
   const nullability = new Map(changes.filter(change => change.kind === 'nullability').map(change => [change.target, change.nullable]));

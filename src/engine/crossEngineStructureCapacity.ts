@@ -1,6 +1,7 @@
 import { isExactSchemaNumericType, schemaColumnCapacityChange } from '../shared/schemaCompare';
 import type { CrossEngineStructureColumn, CrossEngineStructureOperation } from '../shared/crossEngineStructureCompare';
 import type { ColumnTypePatch, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
+import { crossEngineTimestampType } from './crossEngineStructureDefaults';
 import { assertInnoDbIndexCapacity, readInnoDbIndexCharsetWidths } from './innodbIndexCapacity';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
@@ -10,25 +11,38 @@ import { postgresIdentifier } from '../shared/postgresSql';
 import { identifier } from './sql';
 
 /** 两端统一到已有容量模型，只接受可原样保留业务值和符号属性的普通类型。 */
-export function crossEngineCapacityType(type: string): ColumnTypePatch | undefined {
+export function crossEngineCapacityType(type: string) {
   const name = type.toUpperCase().replace(/^CHARACTER VARYING\b/, 'VARCHAR').replace(/^INTEGER\b/, 'INT').replace(/\s+/g, '');
   const integer = /^(TINYINT|SMALLINT|MEDIUMINT|INT|BIGINT)(?:\(\d+\))?$/.exec(name)?.[1];
-  if (integer) return { kind: 'integer', type: integer as 'TINYINT' | 'SMALLINT' | 'MEDIUMINT' | 'INT' | 'BIGINT', unsigned: false };
+  if (integer) return { kind: 'integer', type: integer as 'TINYINT' | 'SMALLINT' | 'MEDIUMINT' | 'INT' | 'BIGINT', unsigned: false } as const;
   const text = /^VARCHAR\(([1-9]\d{0,4})\)$/.exec(name);
-  if (text && Number(text[1]) <= 65535) return { kind: 'string', type: 'VARCHAR', length: Number(text[1]) };
+  if (text && Number(text[1]) <= 65535) return { kind: 'string', type: 'VARCHAR', length: Number(text[1]) } as const;
   const fixed = /^(?:DECIMAL|NUMERIC)\(([1-9]\d?),([0-9]{1,2})\)$/.exec(name);
   const precision = Number(fixed?.[1]), scale = Number(fixed?.[2]);
-  if (precision <= 65 && scale <= 38 && scale <= precision) return { kind: 'decimal', precision, scale, unsigned: false };
+  if (precision <= 65 && scale <= 38 && scale <= precision) return { kind: 'decimal', precision, scale, unsigned: false } as const;
+  return crossEngineTimestampType(type);
 }
 
-export function crossEngineCapacityIncrease(before: string, after: string): ColumnTypePatch | undefined {
+export function crossEngineMysqlCapacityType(type: string): ColumnTypePatch | undefined {
+  const parsed = crossEngineCapacityType(type);
+  if (parsed?.kind !== 'timestamp') return parsed;
+  if (parsed.engine === 'mysql') return { kind: 'temporal', type: parsed.zone === 'instant' ? 'TIMESTAMP' : 'DATETIME', precision: parsed.precision };
+}
+
+export function crossEngineCapacityIncrease(before: string, after: string) {
   const plan = crossEngineCapacityPlan(before, after);
   return plan?.kind === 'widen' ? plan.type : undefined;
 }
 
 export function crossEngineCapacityPlan(before: string, after: string) {
-  const type = crossEngineCapacityType(after);
-  const direction = schemaColumnCapacityChange(crossEngineCapacityType(before), type);
+  const original = crossEngineCapacityType(before), type = crossEngineCapacityType(after);
+  if (original?.kind === 'timestamp' || type?.kind === 'timestamp') {
+    if (original?.kind === 'timestamp' && type?.kind === 'timestamp' &&
+        original.engine === type.engine && original.zone === type.zone && original.precision !== type.precision)
+      return { kind: type.precision > original.precision ? 'widen' as const : 'narrow' as const, type };
+    return;
+  }
+  const direction = schemaColumnCapacityChange(original, type);
   if (type && (direction === 'increase' || direction === 'reduce'))
     return { kind: direction === 'increase' ? 'widen' as const : 'narrow' as const, type };
 }
@@ -42,11 +56,19 @@ export async function assertCrossEngineCapacityValues(changes: readonly CrossEng
   const types = new Map(columns.map(column => [column.name, column.type]));
   const predicates = edits.map(field => {
     const oldType = types.get(field.target);
-    const before = oldType && crossEngineCapacityType(oldType), after = crossEngineCapacityType(field.type);
-    if (!before || !after || schemaColumnCapacityChange(before, after) !== 'reduce') throw Error('目标字段容量已变化，请重新比较');
+    const plan = oldType ? crossEngineCapacityPlan(oldType, field.type) : undefined;
+    if (plan?.kind !== 'narrow') throw Error('目标字段容量已变化，请重新比较');
+    const after = plan.type;
     const column = (pg ? postgresIdentifier : identifier)(field.target);
+    if (after.kind === 'timestamp') {
+      const divisor = 10 ** (6 - after.precision);
+      // 缩减的小数位必须全为零。PostgreSQL 的无穷时间按原值保留，旧版本的 EXTRACT 结果先转成整微秒。
+      return pg ? `CASE WHEN pg_catalog.isfinite(${column}) THEN pg_catalog.mod(CAST(EXTRACT(MICROSECONDS FROM ${column}) AS bigint), ${divisor}) <> 0 ELSE FALSE END` :
+        `${column} IS NOT NULL AND COALESCE(MOD(MICROSECOND(${column}), ${divisor}), 1) <> 0`;
+    }
     if (after.kind === 'string') return 'CHAR_LENGTH(' + column + ') > ' + after.length;
-    if (isExactSchemaNumericType(before) && isExactSchemaNumericType(after)) {
+    const before = oldType ? crossEngineCapacityType(oldType) : undefined;
+    if (before?.kind !== 'timestamp' && isExactSchemaNumericType(before) && isExactSchemaNumericType(after)) {
       const outside = numericCapacityPredicate(column, before, after, false, pg ? 'pg_catalog.trunc' : 'TRUNCATE');
       // PostgreSQL 的定点数缩容可以原样保留 NaN，只有有限数值受声明的精度限制。
       return pg && before.kind === 'decimal' ? '(' + outside + ') AND ' + column + " <> 'NaN'::pg_catalog.numeric" : outside;
@@ -86,7 +108,7 @@ export async function assertCrossEngineCapacityIndexes(context: StructureTaskCon
   assertInnoDbIndexCapacity(indexes, name => {
     const column = document.columnsByName.get(name), addition = added.get(name), next = types.get(name) ?? addition?.type;
     const charset = addition?.charset ?? charsets.get(name) ?? null;
-    if (next) return { rawType: next, charset, parsed: crossEngineCapacityType(next) };
+    if (next) return { rawType: next, charset, parsed: crossEngineMysqlCapacityType(next) };
     return column && { rawType: column.type.raw, charset, parsed: editableColumnType(column, document.context) };
   }, pageSize, format, widths, '目标键长度上限');
 }

@@ -98,10 +98,13 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
               setReview(false); setConfirmation('');
             }}/>
           {field.kind === 'create' ? text.createTable(field.target) : field.name === field.target ? field.target : field.name + ' → ' + field.target}
-          {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}{field.requires?.length ? `（${text.defaultRequiresWidening}）` : ''}</span>}
+          {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}{field.requires?.length ?
+            `（${plan.fields.some(operation => operation.kind === 'narrow' && field.requires?.includes(operation.id)) ?
+              text.defaultRequiresNarrowing : text.defaultRequiresWidening}）` : ''}</span>}
           {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
           {(field.kind === 'widen' || field.kind === 'narrow') && <span>· {field.kind === 'widen' ? text.widenTo : text.narrowTo} <code>{field.type}</code></span>}
-          {field.kind === 'narrow' && field.replacementDefault && <span>{field.replacementDefault.value ? text.narrowSetSourceDefault : text.narrowDropDefault}</span>}
+          {(field.kind === 'widen' || field.kind === 'narrow') && field.replacementDefault &&
+            <span>{field.replacementDefault.value ? text.resizeSetSourceDefault : text.resizeDropDefault}</span>}
           {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :

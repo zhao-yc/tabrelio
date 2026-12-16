@@ -21,6 +21,18 @@ const intLimits = new Map<string, readonly [bigint, bigint]>([
   ['BIGINT', [-9223372036854775808n, 9223372036854775807n]],
 ]);
 
+/** PostgreSQL 缺省保留六位小数秒，InnoDB 缺省为零。简写类型与目录中的完整类型归为同一类。 */
+export function crossEngineTimestampType(type: string, postgres?: boolean) {
+  const pg = postgres === false ? null : postgresTimeType.exec(type);
+  const alias = postgres === false ? null : /^timestamp(tz)?(?:\(([0-6])\))?$/i.exec(type);
+  if (pg || alias && (postgres || alias[1])) return { kind: 'timestamp', engine: 'postgresql',
+    zone: (pg ? pg[2].toLowerCase() === 'with' : !!alias?.[1]) ? 'instant' : 'local',
+    precision: Number(pg?.[1] ?? alias?.[2] ?? 6) } as const;
+  const mysql = postgres === true ? null : mysqlTimeType.exec(type);
+  if (mysql) return { kind: 'timestamp', engine: 'mysql', zone: mysql[1].toLowerCase() === 'timestamp' ? 'instant' : 'local',
+    precision: Number(mysql[2] ?? 0) } as const;
+}
+
 function numeric(value: string): CrossEngineStructureDefault {
   if (value.length > 128) return manual;
   const match = exactNumber.exec(value);
@@ -149,16 +161,12 @@ export function sameStructureDefault(left: Default, right: Default) {
 /** 本地时间用目标会话时区，UTC 的 DATETIME 不受会话时区影响。 */
 export function timestampStructureDefaultSql(value: Extract<CrossEngineStructureDefault, { kind: 'timestamp' }>,
   type: string, postgres: boolean): string | undefined {
+  const temporal = crossEngineTimestampType(type, postgres);
+  if (!temporal || temporal.precision !== value.precision || (value.value === 'instant') !== (temporal.zone === 'instant')) return;
   if (postgres) {
-    const temporal = postgresTimeType.exec(type);
-    if (!temporal || Number(temporal[1] ?? 6) !== value.precision ||
-        (value.value === 'instant') !== (temporal[2].toLowerCase() === 'with')) return;
     if (value.value === 'utc') return "pg_catalog.timezone('UTC', pg_catalog.statement_timestamp())";
     return value.clock === 'transaction' ? 'CURRENT_TIMESTAMP' : 'pg_catalog.statement_timestamp()';
   }
-  const temporal = mysqlTimeType.exec(type);
-  if (!temporal || Number(temporal[2] ?? 0) !== value.precision ||
-      (value.value === 'instant') !== (temporal[1].toLowerCase() === 'timestamp')) return;
   const precision = value.precision ? '(' + value.precision + ')' : '';
   if (value.value === 'utc') return '(UTC_TIMESTAMP(' + (value.precision || '') + '))';
   return 'CURRENT_TIMESTAMP' + precision;
@@ -170,15 +178,10 @@ export function structureDefaultSql(value: CrossEngineStructureDefault, type: st
   if (value.kind === 'temporal') {
     if (enumLabels) return;
     const date = /^date$/i.test(type);
-    // PostgreSQL 的补列计划使用简写类型，目录回读使用完整类型名。
-    const pg = postgresTarget ? postgresTimeType.exec(type.replace(/^timestamp(tz)?(\([0-6]\))?$/i,
-      (_, zoned, precision) => 'timestamp' + (precision ?? '') + (zoned ? ' with time zone' : ' without time zone'))) : null;
-    const mysql = postgresTarget ? null : mysqlTimeType.exec(type);
-    if (!date && !pg && !mysql) return;
-    const instant = pg?.[2].toLowerCase() === 'with' || mysql?.[1].toLowerCase() === 'timestamp';
-    const kind = date ? 'date' : instant ? 'instant' : 'local';
-    if (kind !== value.type || !postgresTarget && (instant || !isCivilDate(value.value.slice(0, 10), 1000))) return;
-    const precision = Number(pg ? pg[1] ?? 6 : mysql?.[2] ?? 0);
+    const timestamp = crossEngineTimestampType(type, postgresTarget);
+    const kind = date ? 'date' : timestamp?.zone;
+    if (kind !== value.type || !postgresTarget && (kind === 'instant' || !isCivilDate(value.value.slice(0, 10), 1000))) return;
+    const precision = timestamp?.precision ?? 0;
     if (temporalLiteral(value.value, value.type, precision).kind !== 'temporal') return;
     if (!postgresTarget) return stringLiteral(value.value, noBackslashEscapes);
     const cast = date ? 'date' : value.type === 'instant' ? 'timestamp with time zone' : 'timestamp without time zone';

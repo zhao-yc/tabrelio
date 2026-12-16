@@ -110,13 +110,14 @@ export const crossEngineStructureChangeLimit = 32;
 
 type StructureFieldOperation = { id: string; name: string; target: string };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
+type StructureResizeOperation = ({ kind: 'widen' } | { kind: 'narrow' }) & { clause: string; type: string;
+  replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string }; comment?: never };
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[] }
   | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; requires?: string[]; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
-  | { kind: 'widen'; clause: string; type: string; comment?: never }
-  | { kind: 'narrow'; clause: string; type: string; replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string }; comment?: never }
+  | StructureResizeOperation
   | ({ kind: 'column-comment' } & StructureCommentOperation)
   | ({ kind: 'table-comment' } & StructureCommentOperation)
   | ({ kind: 'key'; key: CrossEngineStructureKeyDifference['kind']; columns: string[]; requires: string[]; checkNotNull: string[];
@@ -230,7 +231,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
         field.kind === 'default' && field.value?.kind === 'timestamp') ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
   }
-  const defaults = plan.mysql ? [] : changes.flatMap(field => field.kind === 'narrow' && field.replacementDefault ?
+  const defaults = plan.mysql ? [] : changes.flatMap(field => (field.kind === 'widen' || field.kind === 'narrow') && field.replacementDefault ?
     [{ column: postgresIdentifier(field.target), ...field.replacementDefault }] : []);
   const setDefaults = [...defaults.flatMap(({ column, literal }) => literal ? ['ALTER COLUMN ' + column + ' SET DEFAULT ' + literal] : []),
     ...[...newDefaults].map(field => field.clause)];
