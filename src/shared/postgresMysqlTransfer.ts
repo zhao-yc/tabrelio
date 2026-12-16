@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { crossEngineStructureChangeLimit } from './crossEngineStructureCompare';
+import { dataCompareKeySearchLimit } from './dataCompareValues';
 import type { FileImportConflictCounts } from './fileImportConflict';
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferEndpointSchema, mysqlDataTransferLimits as limits } from './mysqlDataTransfer';
@@ -239,8 +240,10 @@ const crossEngineCompareDetailSchema = crossEngineCompareReleaseSchema.extend({
   tableIndex: z.number().int().min(0).max(limits.tables - 1), side: z.enum(['source', 'target', 'changed']),
 });
 export const crossEngineComparePageSize = 20;
+const keySearch = z.string().max(dataCompareKeySearchLimit).optional();
 export const crossEngineComparePageSchema = crossEngineCompareDetailSchema.extend({
   page: z.number().int().min(0).max(Math.ceil(limits.rows / crossEngineComparePageSize) - 1),
+  keySearch,
 });
 export const crossEngineCompareRecordSchema = crossEngineCompareDetailSchema.extend({
   rowIndex: z.number().int().min(0).max(limits.rows - 1),
@@ -253,7 +256,7 @@ const crossEngineSyncRows = z.array(crossEngineSyncRow).max(crossEngineSyncLimit
 const crossEngineSyncSelection = crossEngineCompareReleaseSchema.extend({
   rows: crossEngineSyncRows.min(1),
 });
-export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows });
+export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows, keySearch });
 export const crossEngineCompareSelectionPageSchema = crossEngineSyncSelection.extend({
   page: z.number().int().nonnegative().max(Math.ceil(crossEngineSyncLimit / crossEngineComparePageSize) - 1),
 });

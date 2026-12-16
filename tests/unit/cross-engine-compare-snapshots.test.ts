@@ -66,6 +66,33 @@ describe('跨库反向核对请求', () => {
 });
 
 describe('跨库数据核对快照', () => {
+  it('按完整复合键搜索全部差异，并保留原始页与完整记录的序号', async () => {
+    const store = new CrossEngineCompareSnapshots();
+    const fields = [{ source: 'a', target: 'account' }, { source: 'old_id', target: 'id' }, { source: 'note', target: 'memo' }];
+    const formats = ['text', 'text', 'text'] as const;
+    const rows = [
+      packCompareRow([hex('Other'), hex('11'), hex('末尾😀')]),
+      ...Array.from({ length: 21 }, (_, index) => packCompareRow([hex('Account ' + index), hex('9007199254740993'), hex('改前')])),
+      packCompareRow([hex(large), hex('9007199254740993'), hex('末段记录')]),
+    ];
+    const { snapshotId } = await store.capture('窗口一', 4, async () => ({
+      tables: [{ source: '来源', target: '目标', fields, compareKey: ['id', 'account'], equal: 0, sourceOnly: rows.length, targetOnly: 0, changed: 1 }],
+      details: [{ source: { rows, formats: [...formats] }, target: { rows: [], formats: [...formats] },
+        changed: [{ source: rows[22], target: rows[22], fieldIndexes: Uint8Array.of(2) }] }],
+    }));
+    const input = { ...first, snapshotId: snapshotId!, keySearch: '  9007199254740993 / ACCOUNT  ' };
+    expect(store.page(input, '窗口一', 4).groups).toBe(21);
+    expect(store.page({ ...input, page: 1 }, '窗口一', 4).records.map(row => row.rowIndex)).toEqual([21]);
+    expect(store.page({ ...input, keySearch: '末尾😀' }, '窗口一', 4)).toEqual({ groups: 0, records: [] });
+    const tail = store.page({ ...input, side: 'changed', keySearch: '😀完整字段' }, '窗口一', 4);
+    expect(tail.records).toMatchObject([{ rowIndex: 0, shortened: [0] }]);
+    expect(store.record({ snapshotId: snapshotId!, tableIndex: 0, side: 'source', rowIndex: 22 }, '窗口一', 4).values[0]).toBe(large);
+    expect(validateCommand('mysql.dataTransfer.crossComparePage', input)).toEqual(input);
+    expect(() => validateCommand('mysql.dataTransfer.crossComparePage', { ...input, keySearch: 'a'.repeat(4097) })).toThrow();
+    expect(() => store.page(input, '窗口二', 4)).toThrow('快照已失效');
+    store.clear();
+  });
+
   it('从原快照导出跨表完整差异，按 UTF-8 拒绝超限文件并保护快照身份', async () => {
     const fields = [{ source: 'id', target: 'serial' }, { source: 'note', target: 'memo' }, { source: 'data', target: 'payload' }];
     const pairs = [
@@ -269,6 +296,12 @@ describe('跨库数据核对快照', () => {
     expect(filled.added).toEqual(Array.from({ length: 97 }, (_, rowIndex) => ({ tableIndex: 0, side: 'source', rowIndex })));
     expect(filled.remaining).toBe(12);
     expect(store.fillSelection({ ...request, selected: [...request.selected, ...filled.added] }, '窗口一', 4)).toEqual({ added: [], remaining: 12 });
+    const filtered = { ...request, keySearch: '11' };
+    expect(validateCommand('mysql.dataTransfer.crossCompareFillSelection', filtered)).toEqual(filtered);
+    expect(store.fillSelection(filtered, '窗口一', 4)).toEqual({
+      added: [1, ...Array.from({ length: 9 }, (_, index) => index + 100)].map(rowIndex => ({ tableIndex: 0, side: 'source', rowIndex })), remaining: 0,
+    });
+    expect(store.fillSelection({ ...filtered, keySearch: '不存在的键' }, '窗口一', 4)).toEqual({ added: [], remaining: 0 });
     const review = crossEngineCompareSelectionPageSchema.parse({ snapshotId, rows: [...request.selected, ...filled.added], page: 0 });
     const firstPage = store.selectionPage(review, '窗口一', 4);
     expect(firstPage).toHaveLength(crossEngineComparePageSize);

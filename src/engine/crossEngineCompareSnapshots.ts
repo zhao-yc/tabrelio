@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossEngineCompareReport, type CrossEngineCompareReportConnection,
   type CrossEngineCompareReportInput } from '../shared/crossEngineCompareReport';
 import { dataCompareReportBytes } from '../shared/dataCompareReport';
+import { createDataCompareKeyMatcher } from '../shared/dataCompareValues';
 import { crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLimit, type CrossEngineCompareFillInput,
   type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
   type CrossEngineCompareRecord, type CrossEngineCompareRecordInput, type CrossEngineCompareSelectedRow, type CrossEngineCompareSelectionPageInput,
@@ -96,6 +97,7 @@ interface Snapshot extends CompletedCrossEngineCompare {
   revision: number;
   reportRoute?: CompareReportRoute;
   timer: NodeJS.Timeout;
+  keyMatches?: { tableIndex: number; side: CrossEngineSyncRow['side']; query: string; indexes: number[] };
 }
 
 function differenceRows(table: CompareTableSnapshot, side: CrossEngineSyncRow['side']) {
@@ -139,11 +141,16 @@ export class CrossEngineCompareSnapshots {
   }
 
   page(input: CrossEngineComparePageInput, owner: string, revision: number): CrossEngineComparePage {
-    const { table, rows } = this.selection(input, owner, revision);
+    const { snapshot, table, rows, formats } = this.selection(input, owner, revision);
+    const indexes = this.matchingIndexes(snapshot, input, rows, formats);
+    const groups = indexes?.length ?? rows.length;
     const start = input.page * crossEngineComparePageSize;
-    if (start >= rows.length && input.page !== 0) throw Error('差异记录页超出范围');
-    return { groups: rows.length, records: rows.slice(start, start + crossEngineComparePageSize)
-      .map((row, index) => previewDifference(row, table, input.side, start + index)) };
+    if (start >= groups && input.page !== 0) throw Error('差异记录页超出范围');
+    const records = Array.from({ length: Math.min(crossEngineComparePageSize, groups - start) }, (_, index) => {
+      const rowIndex = indexes?.[start + index] ?? start + index;
+      return previewDifference(rows[rowIndex], table, input.side, rowIndex);
+    });
+    return { groups, records };
   }
 
   /** 复用核对快照，仅返回本页选中记录的字段摘要。完整原值由记录详情读取。 */
@@ -218,11 +225,14 @@ export class CrossEngineCompareSnapshots {
     return { json: chunks.join(''), tableCount: indexes.length };
   }
 
-  /** 从当前表和类别跨页补选。仅返回位置，跳过放不下的行，保留原勾选。 */
+  /** 跨页补选当前表和类别的匹配项，仍按原始序号计量并保留范围外的勾选。 */
   fillSelection(input: CrossEngineCompareFillInput, owner: string, revision: number): CrossEngineCompareFillResult {
     const { snapshotId, tableIndex, side, selected } = input;
     const snapshot = this.get(snapshotId, owner, revision);
-    const { proof, rows } = syncScope(snapshot, input);
+    const { proof, table, rows } = syncScope(snapshot, input);
+    const formats = (side === 'target' ? table.target : table.source).formats;
+    const indexes = this.matchingIndexes(snapshot, input, rows, formats);
+    const groups = indexes?.length ?? rows.length;
     const marked = new Set<number>();
     let bytes = 0;
     for (const entry of selected) {
@@ -232,14 +242,16 @@ export class CrossEngineCompareSnapshots {
       if (entry.tableIndex === tableIndex && entry.side === side) marked.add(entry.rowIndex);
     }
     const added: CrossEngineSyncRow[] = [];
-    for (let rowIndex = 0; rowIndex < rows.length && selected.length + added.length < crossEngineSyncLimit; rowIndex++) {
+    for (let index = 0; index < groups && selected.length + added.length < crossEngineSyncLimit; index++) {
+      const rowIndex = indexes?.[index] ?? index;
       if (marked.has(rowIndex)) continue;
       const size = syncRow(rows[rowIndex], proof).bytes;
       if (bytes + size > crossEngineSyncByteLimit) continue;
       bytes += size;
       added.push({ tableIndex, side, rowIndex });
     }
-    return { added, remaining: rows.length - marked.size - added.length };
+    const alreadySelected = indexes ? indexes.filter(index => marked.has(index)).length : marked.size;
+    return { added, remaining: groups - alreadySelected - added.length };
   }
 
   /** 将行位置解析为引擎保存的原值，不从界面接收字段、匹配键或写入内容。 */
@@ -293,7 +305,36 @@ export class CrossEngineCompareSnapshots {
     const table = snapshot.details[input.tableIndex];
     if (!table) throw Error('核对表配对已变化，请重新核对');
     const side = input.side === 'target' ? table.target : table.source;
-    return { table, rows: differenceRows(table, input.side), formats: side.formats };
+    return { snapshot, table, rows: differenceRows(table, input.side), formats: side.formats };
+  }
+
+  /** 只解码完整键值，匹配结果保留原序号。每份快照只缓存最近一次搜索，供翻页和补选复用。 */
+  private matchingIndexes(snapshot: Snapshot, { tableIndex, side, keySearch }: Pick<CrossEngineComparePageInput, 'tableIndex' | 'side' | 'keySearch'>,
+    rows: readonly (PackedCompareRow | PackedChangedRow)[], formats: CompareValueFormat[]) {
+    const query = keySearch?.trim().toLowerCase();
+    if (!query) return;
+    const cached = snapshot.keyMatches;
+    if (cached?.tableIndex === tableIndex && cached.side === side && cached.query === query) return cached.indexes;
+    const summary = snapshot.tables[tableIndex];
+    if (!summary.compareKey?.length) throw Error('按键搜索须先设置核对匹配键');
+    const fields = summary.compareKey.map((name, position) => ({ field: summary.fields.findIndex(column => column.target === name), position }))
+      .sort((left, right) => left.field - right.field);
+    if (fields.some(({ field }) => field < 0 || field >= formats.length)) throw Error('核对匹配键已变化，请重新核对');
+    const matches = createDataCompareKeyMatcher(query, (value: string) => value);
+    const values = new Array<string>(fields.length);
+    const indexes: number[] = [];
+    for (const [rowIndex, row] of rows.entries()) {
+      const { bytes } = 'fieldIndexes' in row ? row.source : row;
+      let offset = 0, column = 0;
+      for (const { field, position } of fields) {
+        for (; column < field; column++) offset += 4 + Math.max(0, bytes.readInt32LE(offset));
+        const length = bytes.readInt32LE(offset);
+        values[position] = length < 0 ? 'NULL' : decodeValue(bytes.subarray(offset + 4, offset + 4 + length), formats[field]);
+      }
+      if (matches(values)) indexes.push(rowIndex);
+    }
+    snapshot.keyMatches = { tableIndex, side, query, indexes };
+    return indexes;
   }
 
   private get(id: string, owner: string, revision: number) {

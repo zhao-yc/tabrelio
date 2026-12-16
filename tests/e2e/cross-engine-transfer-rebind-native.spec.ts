@@ -2746,23 +2746,43 @@ for (const reverse of [false, true]) {
       await category.selectOption('target');
       await expect(recordTable.getByRole('checkbox', { checked: true })).toHaveCount(2);
       await category.selectOption('source');
-      await fill.click();
-      await expect(details.getByText(text.compareSelectionFilled(97, 23), { exact: true })).toBeVisible();
+      await recordTable.getByRole('checkbox', { name: text.compareSyncRow(2), exact: true }).check();
+      const keySearch = details.getByRole('searchbox', { name: text.compareKeySearch, exact: true });
+      const search = details.getByRole('button', { name: text.findCompareKey, exact: true });
+      await keySearch.fill('新增');
+      await search.click();
+      await expect(details.getByText(text.noCompareKeyMatches, { exact: true })).toBeVisible();
+      await expect(recordTable).toHaveCount(0);
+      await keySearch.fill('1');
+      await search.click();
+      const matching = Array.from({ length: 120 }, (_, index) => index + 1).filter(id => String(id).includes('1'));
+      const pages = Math.ceil(matching.length / 20);
+      await expect(details.getByText(text.differencePage(1, pages, matching.length), { exact: true })).toBeVisible();
+      await details.getByRole('button', { name: text.fillCompareMatches, exact: true }).click();
+      await expect(details.getByText(text.compareMatchSelectionFilled(matching.length, 0), { exact: true })).toBeVisible();
+      for (let index = 1; index < pages; index++) await details.getByRole('button', { name: text.nextDifferences, exact: true }).click();
+      await expect(recordTable.getByRole('checkbox', { name: text.compareSyncRow(120), exact: true })).toBeChecked();
+      await details.getByRole('button', { name: text.clearCompareKeySearch, exact: true }).click();
+      await expect(details.getByText(text.differencePage(1, 6, 120), { exact: true })).toBeVisible();
+      await expect(recordTable.getByRole('checkbox', { name: text.compareSyncRow(2), exact: true })).toBeChecked();
+      const inserted = [...matching, 2].sort((a, b) => a - b);
       await review.click();
+      await expect(preview).toContainText(text.keyCounts({ inserted: inserted.length, matchedUpdates: 0, skippedExisting: 0, skippedMissing: 0 }));
       const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
       await expect(apply).toBeDisabled();
       await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
       await apply.click();
-      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(98, 2));
-      const summary = `SELECT COUNT(*) AS total, SUM(CASE WHEN id = 200 AND note = '目标原值' THEN 1 ELSE 0 END) AS untouched,
-        SUM(CASE WHEN id IN (300,301) THEN 1 ELSE 0 END) AS deleted FROM ${primary.target}`;
-      const after = reverse ? (await postgres.query(summary)).rows : (await mysql.query<import('mysql2').RowDataPacket[]>(summary))[0];
-      expect([Number(after[0].total), Number(after[0].untouched), Number(after[0].deleted)]).toEqual([98, 1, 0]);
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(inserted.length + 1, 2));
+      const sql = `SELECT id,note FROM ${primary.target} ORDER BY id`;
+      const after = reverse ? (await postgres.query(sql)).rows : (await mysql.query<import('mysql2').RowDataPacket[]>(sql))[0];
+      expect(after.map(row => ({ id: Number(row.id), note: row.note }))).toEqual([
+        ...inserted.map(id => ({ id, note: '新增' })), { id: 200, note: '目标原值' },
+      ]);
       const other = reverse ? (await postgres.query(`SELECT note FROM ${secondary.target}`)).rows :
         (await mysql.query<import('mysql2').RowDataPacket[]>(`SELECT note FROM ${secondary.target}`))[0];
       expect(other).toEqual([{ note: '另一表' }]);
       await dialog.getByRole('button', { name: text.compareRemaining, exact: true }).click();
-      await expect(comparison.getByRole('row').nth(1).getByRole('cell')).toHaveText(['97', '23', '0', '1', text.openDifferences]);
+      await expect(comparison.getByRole('row').nth(1).getByRole('cell')).toHaveText([String(inserted.length), String(120 - inserted.length), '0', '1', text.openDifferences]);
       await expect(comparison.getByRole('row').nth(2).getByRole('cell')).toHaveText(['1', '0', '0', '0', '']);
       await expect(review).toBeDisabled();
       expect(pageErrors).toEqual([]);
