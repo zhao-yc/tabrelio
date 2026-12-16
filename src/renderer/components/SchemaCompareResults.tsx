@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { schemaCompareLimits, schemaCompareRenameAttributeChoices, type SchemaCompareColumnPair, type SchemaCompareDifference, type SchemaCompareRenameSelection, type SchemaCompareResult } from '../../shared/schemaCompare';
 import { schemaCompareZh as labels } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareResultsZh as text } from '../locales/schemaCompareResults.zh-CN';
-import { defaultEncodingSelection, defaultSchemaCompareResultsFilter, isSchemaCompareSelectable, projectSchemaCompareResults, schemaCompareResultsId, type SchemaCompareCollationChange, type SchemaCompareResultsFilter, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
+import { defaultEncodingSelection, defaultSchemaCompareResultsFilter, isSchemaCompareSelectable, projectSchemaCompareResults, schemaCompareResultsId, type SchemaCompareCollationChange, type SchemaCompareNameScope, type SchemaCompareResultsFilter, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
 import { Field } from './ui';
 import '../schemaCompareResults.css';
 
@@ -11,6 +11,7 @@ export interface SchemaCompareResultsProps {
   selectedIds: readonly string[];
   disabled: boolean;
   syncTriggers?: boolean;
+  scope?: SchemaCompareNameScope;
   onSelectionChange(event: SchemaCompareResultsSelection): void;
 }
 
@@ -105,13 +106,13 @@ export function SchemaCompareResults(props: SchemaCompareResultsProps) {
 }
 
 /** 当前渲染绑定同时约束筛选和选择事件，旧报告、旧筛选与卸载后的回调均失效。 */
-function Results({ report, selectedIds, disabled, syncTriggers, onSelectionChange }: SchemaCompareResultsProps) {
+function Results({ report, selectedIds, disabled, syncTriggers, scope, onSelectionChange }: SchemaCompareResultsProps) {
   const [filter, setFilter] = useState<SchemaCompareResultsFilter>(defaultSchemaCompareResultsFilter);
   const live = useRef<object | null>(null), mounted = useRef(true), binding = {};
   live.current = binding;
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; live.current = null; }; }, []);
   const current = () => mounted.current && live.current === binding;
-  const view = projectSchemaCompareResults(report, filter, selectedIds), selected = new Set(selectedIds);
+  const view = projectSchemaCompareResults(report, filter, selectedIds, scope), selected = new Set(selectedIds);
   const visibleSelectableIds = view.rows.filter(row => isSchemaCompareSelectable(row, syncTriggers)).map(schemaCompareResultsId);
   const selectVisibleIds = [...new Set([...selectedIds, ...visibleSelectableIds])];
   const selectedVisibleIds = visibleSelectableIds.filter(id => selected.has(id));

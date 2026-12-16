@@ -10,6 +10,7 @@ import { roundTripCompareProfile } from './compare-profile-file-fixture';
 import { sqliteStructureBatchProfilesZh as profiles, sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
+import { structureDifferenceSearchZh as searchText } from '../../src/renderer/locales/structureDifferenceSearch.zh-CN';
 import { structureScriptExportZh } from '../../src/shared/structureScriptExport';
 import { sqliteTableRebuildMessages as rebuild } from '../../src/shared/sqliteTableRebuild';
 import { sqliteColumnsMessages as columnMessages } from '../../src/shared/sqliteColumns';
@@ -2449,6 +2450,7 @@ test('SQLite 多表结构差异按类别跨页选择并联合提交，默认保�
   try {
     const dialog = await openBatchFromFiles(sourcePath, targetPath);
     const search = dialog.getByLabel(batch.search, { exact: true });
+    const differenceName = dialog.getByLabel(searchText.name, { exact: true });
     const category = dialog.getByLabel(batch.differenceCategory, { exact: true });
     const selectDifferences = dialog.getByRole('button', { name: batch.selectFilteredDifferences, exact: true });
     const clearDifferences = dialog.getByRole('button', { name: batch.deselectFilteredDifferences, exact: true });
@@ -2493,6 +2495,13 @@ test('SQLite 多表结构差异按类别跨页选择并联合提交，默认保�
     await selectDifferences.click();
     await expect(field('bulk_44', 'obsolete')).toBeChecked();
     await expect(dialog.getByText(batch.differencesSelected(4), { exact: true })).toBeVisible();
+    await differenceName.fill(' ADDED ');
+    await expect(dialog.getByText(searchText.matches(2), { exact: false })).toBeVisible();
+    await expect(field('bulk_44', 'obsolete')).toHaveCount(0);
+    await clearDifferences.click();
+    await expect(clearDifferences).toBeDisabled();
+    await differenceName.fill('');
+    await expect(field('bulk_44', 'obsolete')).toBeChecked();
     await clearDifferences.click();
     await expect(field('bulk_44', 'added')).not.toBeChecked();
     await expect(field('bulk_44', 'obsolete')).not.toBeChecked();

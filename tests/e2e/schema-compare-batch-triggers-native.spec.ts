@@ -5,6 +5,7 @@ import { structureSyncReceiptZh as receiptText } from '../../src/shared/structur
 import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { schemaCompareZh as single } from '../../src/renderer/locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as text } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
+import { structureDifferenceSearchZh as searchText } from '../../src/renderer/locales/structureDifferenceSearch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -58,7 +59,9 @@ test('批量预检共享依赖，依次同步表结构和触发器，并回读�
     }
     const run = batch.getByRole('button', { name: text.run, exact: true });
     const select = batch.getByRole('button', { name: text.selectFilteredReviews, exact: true });
+    const clear = batch.getByRole('button', { name: text.clearFilteredReviews, exact: true });
     const category = batch.getByLabel(text.reviewCategory, { exact: true });
+    const differenceName = batch.getByLabel(searchText.name, { exact: true });
     const plan = batch.getByRole('button', { name: text.batchPlan, exact: true });
     const receipt = batch.getByRole('region', { name: text.batchReceipt, exact: true });
     const preview = async (mixed: boolean) => {
@@ -69,6 +72,14 @@ test('批量预检共享依赖，依次同步表结构和触发器，并回读�
       await category.selectOption('triggers');
       await select.click();
       if (mixed) {
+        await differenceName.fill(' STAMP_B ');
+        await expect(batch.getByText(searchText.matches(1), { exact: false })).toBeVisible();
+        await clear.click();
+        await expect(clear).toBeDisabled();
+        await select.click();
+        await differenceName.fill('stamp_a');
+        await expect(clear).toBeEnabled();
+        await differenceName.fill('');
         await category.selectOption('tableOptions');
         await select.click();
       }

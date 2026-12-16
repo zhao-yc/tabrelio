@@ -5,7 +5,8 @@ import { dataCompareProfileLimits, postgresStructureBatchConfigurationSchema, ty
 import { postgresStructureBatchCreateLimit, postgresStructureColumnDifferenceId, postgresStructureColumnPairAvailable, postgresStructureColumnPairsSchema,
   postgresStructureCompareZh, postgresStructureSchemaPairSchema, postgresStructureSelectionLimit,
   type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput, type PostgresStructureCatalogueObject, type PostgresStructureCompareInput,
-  type PostgresStructureComparison, type PostgresStructureCreationPair, type PostgresStructureSchemaPair, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
+  type PostgresStructureComparison, type PostgresStructureCreationPair, type PostgresStructureDifference,
+  type PostgresStructureSchemaPair, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { parsePostgresCatalogName } from '../../shared/postgresSql';
 import { postgresViewBatchLimits, type PostgresViewComparison, type PostgresViewPair, type PostgresViewStaged, type PostgresViewSyncAction } from '../../shared/postgresViewCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
@@ -26,6 +27,9 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { capturePostgresStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
+import { postgresViewCompareZh } from '../locales/postgresViewCompare.zh-CN';
+import { structureDifferenceSearchZh as searchText } from '../locales/structureDifferenceSearch.zh-CN';
+import { matchesStructureDifferenceName, structureDifferenceQuery } from '../structureDifferenceSearch';
 
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
 type Staged = PostgresStructureBatchPreviewInput['tables'][number];
@@ -172,6 +176,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
   const [differenceSearch, setDifferenceSearch] = useState('');
+  const [differenceName, setDifferenceName] = useState('');
   const [bulkCategory, setBulkCategory] = useState<BulkCategory>('all');
   const [includeTargetOnly, setIncludeTargetOnly] = useState(false);
   const [results, setResults] = useState<ReadonlyMap<string, Result>>(() => new Map());
@@ -218,23 +223,34 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const needle = filter.trim().toLowerCase();
   const matches = (name: string) => name.toLowerCase().includes(needle);
   const differenceNeedle = differenceSearch.trim().toLowerCase();
-  const filteredCompared = comparedPairs.filter(({ pair }) =>
-    pair.source.toLowerCase().includes(differenceNeedle) || pair.target.toLowerCase().includes(differenceNeedle));
+  const nameNeedle = structureDifferenceQuery(differenceName);
+  const matchesTableDifference = (row: PostgresStructureDifference) => (bulkCategory === 'all' || row.category === bulkCategory) &&
+    matchesStructureDifferenceName(nameNeedle, row.name, row.foreignBinding?.source, row.foreignBinding?.target);
+  const matchesViewDifference = (pair: ComparePair, action: PostgresViewSyncAction) => (bulkCategory === 'all' || bulkCategory === 'view') &&
+    matchesStructureDifferenceName(nameNeedle, pair.source, pair.target, postgresViewCompareZh.actions[action]);
+  const filteredCompared = comparedPairs.filter(({ kind, pair }) => {
+    if (!matchesStructureDifferenceName(differenceNeedle, pair.source, pair.target)) return false;
+    if (!nameNeedle) return true;
+    const result = results.get(resultKey(kind, pair.source));
+    if (!result || 'error' in result) return false;
+    return result.kind === 'table' ? result.report.differences.some(matchesTableDifference) :
+      result.report.differences.some(row => matchesViewDifference(pair, row.action));
+  });
   const bulkObjects = filteredCompared.flatMap((item): BulkObject[] => {
     const result = results.get(resultKey(item.kind, item.pair.source));
     if (!result || 'error' in result) return [];
     if (item.kind === 'table' && result.kind === 'table') {
       const { stamp, differences } = result.report;
-      const choices = differences.filter(row => !row.blocked && (bulkCategory === 'all' || row.category === bulkCategory))
+      const choices = differences.filter(row => !row.blocked && matchesTableDifference(row))
         .map(row => ({ key: row.id, targetOnly: row.source === undefined }));
       const plan = staged.find(plan => plan.source === item.pair.source && plan.target === item.pair.target && plan.comparison === stamp) ??
         { source: item.pair.source, target: item.pair.target, comparison: stamp, selected: [] };
       if (plan.columnPairs?.length) return [];
       return choices.length ? [{ kind: 'table', plan, choices }] : [];
     }
-    if (item.kind !== 'view' || result.kind !== 'view' || bulkCategory !== 'all' && bulkCategory !== 'view') return [];
+    if (item.kind !== 'view' || result.kind !== 'view') return [];
     const { stamp, differences, source } = result.report;
-    const choices = differences.filter(row => !row.blocked)
+    const choices = differences.filter(row => !row.blocked && matchesViewDifference(item.pair, row.action))
       .map(row => ({ key: row.action, targetOnly: row.action === 'comment' && source.comment === null }));
     const selected = stagedViews.find(plan => plan.source === item.pair.source && plan.target === item.pair.target &&
       plan.create === item.pair.create && plan.comparison === stamp)?.selected ?? [];
@@ -852,6 +868,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         <div className="inline-field">
           <Field label={text.differenceSearch}><input aria-label={text.differenceSearch} value={differenceSearch} disabled={busy}
             onChange={event => setDifferenceSearch(event.target.value)}/></Field>
+          <Field label={searchText.name}><input type="search" aria-label={searchText.name} value={differenceName} disabled={busy}
+            onChange={event => setDifferenceName(event.target.value)}/></Field>
           <Field label={text.differenceCategory}><select aria-label={text.differenceCategory} value={bulkCategory} disabled={busy || unknown}
             onChange={event => setBulkCategory(event.target.value as BulkCategory)}>
             <option value="all">{text.allDifferences}</option>
@@ -865,7 +883,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           {!!unstagedColumnPairs.length && <button type="button" disabled={busy || unknown}
             onClick={stageSavedColumnPairs}>{text.stageSavedColumnPairs}</button>}
         </div>
-        <p>{text.selectedFilteredDifferences(bulkSelectedCount)}</p>
+        <p aria-live="polite">{nameNeedle && searchText.matches(bulkObjects.reduce((count, item) => count + item.choices.length, 0))}
+          {text.selectedFilteredDifferences(bulkSelectedCount)}</p>
         {!filteredCompared.length && <p>{text.noMatches}</p>}
         {filteredCompared.map(item => {
           const { kind, pair } = item, key = resultKey(kind, pair.source);
@@ -877,7 +896,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
             const selected = staged.find(plan => plan.source === pair.source && plan.comparison === result.report.stamp);
             if (selected?.columnPairs?.length) return <p key={key}>{label} · {postgresStructureCompareZh.renameColumns}</p>;
             return <ComparedObjectDetails key={key} label={label}>
-              <PostgresTableStructureDifferences key={result.report.stamp} differences={result.report.differences} selected={selected?.selected ?? []}
+              <PostgresTableStructureDifferences key={result.report.stamp} differences={nameNeedle ? result.report.differences.filter(matchesTableDifference) : result.report.differences}
+                selected={selected?.selected ?? []}
                 partitionPolicyScope={result.report.partitionPolicyScope}
                 disabled={disabled || !selected && workCount >= batchPairLimit} pick={(id, checked) => pickTableDifference(pair, result.report, id, checked)}
                 partitionCopies={{ selected: selected?.copyPartitions ?? [], pick: (id, checked) => pickPartitionCopy(pair.source, result.report, id, checked) }}/>
@@ -886,7 +906,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           if (item.kind !== 'view') return null;
           const selected = stagedViews.find(plan => plan.source === pair.source && plan.comparison === result.report.stamp);
           return <ComparedObjectDetails key={key} label={label}>
-            <PostgresViewStructureDifferences report={result.report} selected={selected?.selected ?? []}
+            <PostgresViewStructureDifferences report={nameNeedle ? { ...result.report,
+              differences: result.report.differences.filter(row => matchesViewDifference(item.pair, row.action)) } : result.report} selected={selected?.selected ?? []}
               disabled={disabled || !selected && workCount >= batchPairLimit} pick={(action, checked) => pickViewDifference(item.pair, result.report, action, checked)}/>
           </ComparedObjectDetails>;
         })}

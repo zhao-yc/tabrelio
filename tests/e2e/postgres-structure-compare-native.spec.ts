@@ -6,6 +6,7 @@ import { postgresStructureCompareZh as text } from '../../src/shared/postgresStr
 import { postgresTableTransferZh as transferText } from '../../src/shared/postgresTableTransfer';
 import { postgresStructureBatchZh as batchText } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { schemaCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
+import { structureDifferenceSearchZh as searchText } from '../../src/renderer/locales/structureDifferenceSearch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -514,6 +515,21 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
         differences: [expect.objectContaining({ category: 'column', name: 'marker', status: 'added' })] }) }),
     ]));
     await expect(right.query(`SELECT marker FROM ${batchMain}`)).rejects.toThrow(/does not exist/i);
+
+    const differenceName = batch.getByLabel(searchText.name, { exact: true });
+    const chooseMatches = batch.getByRole('button', { name: batchText.selectFilteredDifferences, exact: true });
+    const clearMatches = batch.getByRole('button', { name: batchText.clearFilteredDifferences, exact: true });
+    await batch.getByLabel(batchText.differenceCategory, { exact: true }).selectOption('column');
+    await differenceName.fill(' LABEL ');
+    await expect(batch.getByText(searchText.matches(1), { exact: false })).toBeVisible();
+    await chooseMatches.click();
+    await differenceName.fill('marker');
+    await expect(clearMatches).toBeDisabled();
+    await chooseMatches.click();
+    await clearMatches.click();
+    await differenceName.fill('');
+    await expect(batch.getByText(batchText.selectedFilteredDifferences(1), { exact: true })).toBeVisible();
+    await clearMatches.click();
 
     await batchRow(batchMain).getByRole('button', { name: batchText.inspect, exact: true }).click();
     await expect(batch).toHaveCount(0);

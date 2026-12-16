@@ -10,8 +10,9 @@ import { errorMessage, invoke } from '../lib';
 import { collectMysqlStructureDependencies, mysqlStructureTriggerBindings } from '../mysqlStructureDependencies';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
 import { mysqlSchemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
-import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, changeSchemaCompareColumnPairs, isSchemaCompareSelectable, restoreSchemaCompareColumnPairs,
-  saveSchemaCompareColumnPairs, schemaComparePreviewInput, schemaCompareResultsId, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
+import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, changeSchemaCompareColumnPairs, isSchemaCompareSelectable, matchesSchemaCompareScope,
+  restoreSchemaCompareColumnPairs, saveSchemaCompareColumnPairs, schemaComparePreviewInput, schemaCompareResultsId, synchronizationWarnings,
+  type SchemaCompareCollationChange, type SchemaCompareNameScope, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
 import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { mysqlStructureCreationIssue, SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
@@ -23,6 +24,8 @@ import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { captureMysqlStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
 import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
+import { structureDifferenceSearchZh as searchText } from '../locales/structureDifferenceSearch.zh-CN';
+import { matchesStructureDifferenceName, structureDifferenceQuery } from '../structureDifferenceSearch';
 
 type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
 type Review = { report: SchemaCompareResult; selection: SchemaCompareSelection };
@@ -44,8 +47,8 @@ function collectSelectedReviews(pairs: readonly ComparePair[], results: Readonly
 }
 
 /** 只在展开后挂载差异行，避免同时渲染本批所有表的定义。 */
-function SchemaCompareBatchReview({ pair, review, disabled, onSelect, onCollation, onColumnPairs }: {
-  pair: ComparePair; review: Review; disabled: boolean;
+function SchemaCompareBatchReview({ pair, review, disabled, scope, onSelect, onCollation, onColumnPairs }: {
+  pair: ComparePair; review: Review; disabled: boolean; scope?: SchemaCompareNameScope;
   onSelect(event: SchemaCompareResultsSelection): void;
   onCollation(change: SchemaCompareCollationChange): void;
   onColumnPairs(pairs: SchemaCompareColumnPair[], attributes: SchemaCompareRenameSelection[]): void;
@@ -58,7 +61,8 @@ function SchemaCompareBatchReview({ pair, review, disabled, onSelect, onCollatio
     {expanded && <>
       <SchemaCompareColumnPairFields report={review.report} selection={review.selection} disabled={disabled} onChange={onColumnPairs}/>
       {!review.selection.columnPairs?.length && <>
-        <SchemaCompareResults report={review.report} selectedIds={review.selection.ids} disabled={disabled} syncTriggers onSelectionChange={onSelect}/>
+        <SchemaCompareResults report={review.report} selectedIds={review.selection.ids} disabled={disabled}
+          scope={scope} syncTriggers onSelectionChange={onSelect}/>
         <SchemaCompareCollationFields report={review.report} selection={review.selection} disabled={disabled} onChange={onCollation}/>
       </>}
     </>}
@@ -112,6 +116,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
   const [reviewSearch, setReviewSearch] = useState('');
+  const [reviewName, setReviewName] = useState('');
   const [reviewCategory, setReviewCategory] = useState<SchemaCompareCategory | 'all'>('all');
   const [includeTargetOnly, setIncludeTargetOnly] = useState(false);
   const [results, setResults] = useState(() => new Map<ComparePair, Result>());
@@ -145,20 +150,21 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const selectedReviews = collectSelectedReviews(pairs, results, staged);
   const previewSize = staged.length + selectedReviews.length;
   const lockedTargets = new Set(staged.map(item => item.target.table.toLowerCase()));
-  const reviewNeedle = reviewSearch.trim().toLowerCase();
+  const reviewNeedle = structureDifferenceQuery(reviewSearch);
+  const nameScope = { name: structureDifferenceQuery(reviewName), category: reviewCategory };
   const allReviews = pairs.flatMap(pair => {
     const result = results.get(pair);
     return result && 'counts' in result && result.review ? [{ pair, review: result.review, locked: lockedTargets.has(pair.target.toLowerCase()) }] : [];
   });
-  const visibleReviews = allReviews.filter(({ pair }) =>
-    pair.source.toLowerCase().includes(reviewNeedle) || pair.target.toLowerCase().includes(reviewNeedle));
+  const visibleReviews = allReviews.filter(({ pair, review }) => matchesStructureDifferenceName(reviewNeedle, pair.source, pair.target) &&
+    (!nameScope.name || review.report.rows.some(row => row.status !== 'same' && matchesSchemaCompareScope(row, nameScope))));
   const restorableReviews = visibleReviews.filter(({ pair, review, locked }) => !locked && !review.selection.ids.length && savedColumns.has(pair));
   const reviewScopes = visibleReviews.flatMap(({ pair, review, locked }) => {
     if (locked || review.selection.columnPairs?.length) return [];
-    const rows = review.report.rows.filter(row => isSchemaCompareSelectable(row, true) && (reviewCategory === 'all' || row.category === reviewCategory));
+    const rows = review.report.rows.filter(row => isSchemaCompareSelectable(row, true) && matchesSchemaCompareScope(row, nameScope));
     const selected = new Set(review.selection.ids);
     return [{
-      pair, review,
+      pair, review, matches: rows.length,
       toSelect: rows.filter(row => includeTargetOnly || row.status !== 'removed').map(schemaCompareResultsId).filter(id => !selected.has(id)),
       toClear: rows.map(schemaCompareResultsId).filter(id => selected.has(id)),
     }];
@@ -875,6 +881,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         <div className="inline-field">
           <Field label={text.reviewSearch}><input type="search" aria-label={text.reviewSearch} disabled={busy} value={reviewSearch}
             onChange={event => setReviewSearch(event.target.value)}/></Field>
+          <Field label={searchText.name}><input type="search" aria-label={searchText.name} disabled={busy} value={reviewName}
+            onChange={event => setReviewName(event.target.value)}/></Field>
           <Field label={text.reviewCategory}><select aria-label={text.reviewCategory} disabled={busy} value={reviewCategory}
             onChange={event => setReviewCategory(event.target.value as SchemaCompareCategory | 'all')}>
             <option value="all">{text.reviewAllCategories}</option>
@@ -889,11 +897,12 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           {!!restorableReviews.length && <button type="button" disabled={busy || !services.planBatch || !services.applyBatch}
             onClick={useSavedColumnPairs}>{text.useSavedColumnPairs}</button>}
         </div>
-        <p>{text.filteredReviewSelected(reviewSelectedCount)}</p>
+        <p aria-live="polite">{nameScope.name && searchText.matches(reviewScopes.reduce((count, scope) => count + scope.matches, 0))}
+          {text.filteredReviewSelected(reviewSelectedCount)}</p>
         {!visibleReviews.length && <p>{text.reviewNoMatches}</p>}
         {visibleReviews.map(({ pair, review, locked }) => {
           const disabled = busy || !services.planBatch || !services.applyBatch || locked;
-          return <SchemaCompareBatchReview key={review.report.snapshotId} pair={pair} review={review} disabled={disabled}
+          return <SchemaCompareBatchReview key={review.report.snapshotId} pair={pair} review={review} disabled={disabled} scope={nameScope.name ? nameScope : undefined}
             onSelect={event => changeReview(pair, review.report, selection => {
               if (selection.columnPairs?.length) return selection;
               const ids = applySchemaCompareResultsSelection(review.report, selection.ids, event, true);

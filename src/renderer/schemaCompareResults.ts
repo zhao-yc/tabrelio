@@ -1,6 +1,7 @@
 import { isSchemaPrimaryKeyChange, schemaCompareColumnPairsSchema, schemaCompareDefaultEncoding, schemaCompareLimits, schemaCompareRenameAttributeChoices, schemaCompareTriggerChange, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareRenameSelection, type SchemaCompareResult, type SchemaCompareStatus } from '../shared/schemaCompare';
 import { schemaCompareZh as text } from './locales/schemaCompare.zh-CN';
 import type { SchemaCompareSavedColumnPair } from '../shared/dataCompareProfiles';
+import { matchesStructureDifferenceName } from './structureDifferenceSearch';
 
 export interface SchemaCompareResultsFilter {
   category: 'all' | SchemaCompareCategory;
@@ -8,6 +9,11 @@ export interface SchemaCompareResultsFilter {
   name: string;
 }
 export const defaultSchemaCompareResultsFilter: SchemaCompareResultsFilter = { category: 'all', status: 'differences', name: '' };
+export type SchemaCompareNameScope = Pick<SchemaCompareResultsFilter, 'name' | 'category'>;
+
+export function matchesSchemaCompareScope(row: SchemaCompareDifference, scope: SchemaCompareNameScope): boolean {
+  return (scope.category === 'all' || row.category === scope.category) && matchesStructureDifferenceName(scope.name, row.name);
+}
 export type SchemaCompareResultsSelection = { snapshotId: string } & (
   | { kind: 'toggle'; id: string; checked: boolean }
   | { kind: 'selectVisible'; ids: readonly string[] }
@@ -118,11 +124,13 @@ export function synchronizationWarnings(statements: SchemaComparePreview['statem
 }
 
 /** 只投影当前报告，不排序或修改输入；名称为普通子串，绝不解释为正则或 SQL。 */
-export function projectSchemaCompareResults(report: SchemaCompareResult, filter: SchemaCompareResultsFilter, selectedIds: readonly string[]) {
+export function projectSchemaCompareResults(report: SchemaCompareResult, filter: SchemaCompareResultsFilter, selectedIds: readonly string[],
+  scope?: SchemaCompareNameScope) {
   const name = filter.name.toLowerCase();
   const rows = report.rows.filter(row => (filter.category === 'all' || row.category === filter.category)
     && (filter.status === 'all' || (filter.status === 'differences' ? row.status !== 'same' : row.status === filter.status))
-    && row.name.toLowerCase().includes(name));
+    && row.name.toLowerCase().includes(name)
+    && (!scope || matchesSchemaCompareScope(row, scope)));
   const visible = new Set(rows.map(schemaCompareResultsId));
   return { rows, total: report.rows.length, hiddenSelectedIds: [...new Set(selectedIds)].filter(id => !visible.has(id)) };
 }
