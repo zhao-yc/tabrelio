@@ -77,7 +77,7 @@ export async function beginMysqlTransferSource(context: TransferContext) {
 type Row = Record<string, unknown>;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const word = (token: { kind: string; value: string } | undefined) => token?.kind === 'word' ? token.value.toUpperCase() : '';
-const supportedType = /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|CHAR|VARCHAR|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|DATE|TIME|DATETIME|TIMESTAMP|YEAR|BIT|ENUM|SET|JSON)\b/i;
+const supportedType = /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|CHAR|VARCHAR|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|DATE|TIME|DATETIME|TIMESTAMP|YEAR|BIT|ENUM|SET|JSON|UUID)\b/i;
 const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const floatingType = (type: string) => type === 'FLOAT' || type === 'DOUBLE';
 const floatingBytes = 8;
@@ -171,7 +171,11 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
       tableDefinitionTokens(read.source, read.context).some(token => token.kind === 'executable' &&
         !verified.some(({ parsed }) => parsed.enforced === false && parsed.range.start <= token.start && token.end <= parsed.range.end)))
     throw Error('表 ' + name + ' 含当前数据传输不支持的字段、索引或约束');
-  assertTableStructureExportable(doc, read.normalizedMode);
+  // 读取记录和写入已有表时，原生 UUID() 继续由 MariaDB 执行。保真重建原表仍沿用默认表达式校验。
+  const uuidDefaults = new Set(doc.columns.filter(column => !preserveTableOptions && read.context.dialect === 'mariadb' &&
+    /^uuid$/i.test(column.type.raw) && column.default.kind === 'expression' &&
+    /^(?:uuid\(\s*\)|\(\s*uuid\(\s*\)\s*\))$/i.test(column.default.sql)));
+  assertTableStructureExportable({ ...doc, columns: doc.columns.filter(column => !uuidDefaults.has(column)) }, read.normalizedMode);
   const generated = new Map((await readVerifiedGeneratedColumns(context, { ...endpoint, table: name }, doc, read.columnExtras)).map(column => {
     if (doc.context.dialect === 'mariadb' && !isPortableMariaExpression(tableDefinitionTokens(column.expression, doc.context)))
       throw Error('生成列「' + column.name + '」依赖无法验证可重复计算的表达式');
@@ -330,7 +334,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     indexes: indexes.indexes, foreignKeys: [...keysByOffset.values()], checks, columns,
     mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
     serverIdentity: read.namespace?.serverIdentity ?? '', context: read.context,
-    safeDefaults: doc.columns.every(column => column.default.kind !== 'expression' ||
+    safeDefaults: doc.columns.every(column => column.default.kind !== 'expression' || uuidDefaults.has(column) ||
       !!readControlledTimestampDefault(column.default.sql) || !!readControlledUtcTimestampDefault(column.default.sql, column.type.raw)),
     legacyFloatingWarnings, definitionKey: digest([canonical, nonEncodingOptions, read.encodings, read.tableEncoding, read.nullability]) };
 }

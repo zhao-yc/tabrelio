@@ -20,7 +20,7 @@ export function portableTransferInteger(raw: string): string | undefined {
 
 /** 现有表传输沿用目标排序规则。建表另行核对要保留的排序规则。 */
 export function portableTransferType(raw: string, typeName: string, tokens: TableDefinitionToken[], charset: string | null): string | undefined {
-  if (typeName === 'JSON' || !rowCharsets.has(charset) || tokens.some(token => word(token) === 'ZEROFILL')) return;
+  if (typeName === 'JSON' || typeName === 'UUID' || !rowCharsets.has(charset) || tokens.some(token => word(token) === 'ZEROFILL')) return;
   const integer = portableTransferInteger(raw);
   if (integer) return integer;
   if ((typeName === 'FLOAT' || typeName === 'DOUBLE') && tokens.length !== 1) return;

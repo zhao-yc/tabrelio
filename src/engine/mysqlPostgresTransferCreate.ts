@@ -5,6 +5,7 @@ import type { ReadColumnDefault } from '../shared/tableColumnPatches';
 import type { MysqlPostgresTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import { projectCrossEngineCheck } from './crossEngineStructureChecks';
 import { readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
+import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import type { TransferTable } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
 import { preflightPostgresNewRelation } from './postgres/relationPreflight';
@@ -40,6 +41,7 @@ export function mysqlPostgresCreateType(column: Pick<Column, 'type' | 'typeName'
       return { ...plain('varchar(' + length + ')', '1043', 'character varying(' + length + ')'), character: true };
   }
   if (/^(TINY|MEDIUM|LONG)?TEXT$/.test(kind)) return { ...plain('text', '25'), character: true };
+  if (kind === 'UUID') return plain('uuid', '2950');
   if (column.binary) return plain('bytea', '17');
   if (kind === 'DECIMAL' || kind === 'NUMERIC') {
     const match = /^(?:decimal|numeric)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)/i.exec(type);
@@ -69,6 +71,10 @@ export function mysqlPostgresCreateType(column: Pick<Column, 'type' | 'typeName'
 
 function literalDefault(value: ReadColumnDefault, column: Column, target: ProjectedType): string | undefined {
   if (value.kind !== 'literal') return;
+  if (target.oid === '2950') {
+    const uuid = value.valueType === 'text' ? canonicalTransferUuid(value.value) : undefined;
+    return uuid === undefined ? undefined : postgresDdlLiteral(uuid) + '::uuid';
+  }
   if (value.valueType === 'binary' && column.binary && value.encoding === 'hex' && /^(?:[\da-f]{2})*$/i.test(value.value))
     return postgresDdlLiteral('\\x' + value.value) + '::bytea';
   if (target.oid === '1560' && value.valueType === 'binary' && value.encoding === 'bits' && /^[01]+$/.test(value.value))

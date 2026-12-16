@@ -42,6 +42,26 @@ const pg: PostgresTableColumn = { name: '目标值', type: 'text', key: 'c0', nu
 const hex = (value: string) => Buffer.from(value).toString('hex');
 
 describe('MySQL／MariaDB 到 PostgreSQL 的原值投影', () => {
+  it('以 PostgreSQL 回读的 UUID 作为匹配键，文本格式差异不改变键值', () => {
+    const uuid = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+    const source = mysql('VARCHAR'), native = mysql('UUID');
+    const textField = mysqlPostgresColumn(source, pg, '2950'), nativeField = mysqlPostgresColumn(native, pg, '2950');
+    for (const value of [uuid, uuid.toUpperCase(), uuid.replaceAll('-', ''), '{A0EE-BC99-9C0B4EF8-BB6D6BB9-BD380A11}'])
+      expect(textField.convert(hex(value))).toEqual({ input: uuid });
+    for (const invalid of ['', uuid + '\n', ' ' + uuid, '{' + uuid, uuid + '}', uuid.replace('a0ee', 'a-0ee'), uuid.replace('-', '--')])
+      expect(() => textField.convert(hex(invalid))).toThrow('无法完整写入');
+    expect(mysqlPostgresCopyLine([textField, nativeField], [null, hex(uuid)])).toBe('\\N\t' + uuid + '\n');
+    expect(mysqlPostgresColumn(source, pg, '25').convert(hex(uuid.toUpperCase())).input).toBe(uuid.toUpperCase());
+    expect(mysqlPostgresSourceKeyWhere([source], [textField], [[hex(uuid)]]))
+      .toContain("LOWER(REPLACE(REPLACE(REPLACE(CONVERT(`来源值` USING utf8mb4), '-', ''), '{', ''), '}', '')) = 'a0eebc999c0b4ef8bb6d6bb9bd380a11'");
+    expect(mysqlPostgresSourceKeyWhere([native], [nativeField], [[hex(uuid)]]))
+      .toContain("`来源值` = CAST('" + uuid + "' AS UUID)");
+    expect(mysqlPostgresSourceKeyWhere([source], [textField], [[hex("'非法")]])).toBeUndefined();
+    const predicate = postgresSyncDeletePredicate([textField]);
+    expect(predicate).toContain('::pg_catalog.uuid)');
+    expect(predicate).toContain(`pg_catalog.convert_to((destination."目标值"::pg_catalog.text), 'UTF8') =`);
+  });
+
   it('目标删除键同时保留可走索引的原生比较和原始字节校验', () => {
     const fields = [
       mysqlPostgresColumn(mysql('BIGINT'), { name: '原"编号' }, '1700'),

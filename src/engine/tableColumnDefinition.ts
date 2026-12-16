@@ -121,14 +121,15 @@ function readDefault(source: string, tokens: Token[], start: number): { value: R
 }
 
 /** 提取列属性但不重新生成 SQL；未知片段让该列相关修改保持只读。 */
-function readColumn(source: string, tokens: Token[], range: DefinitionRange, ordinal: number): TableColumnDefinition {
+function readColumn(source: string, tokens: Token[], range: DefinitionRange, ordinal: number, dialect: TableDefinitionContext['dialect']): TableColumnDefinition {
   const name = tokens[0], base = tokens[1];
   if (!name || !['identifier', 'word'].includes(name.kind) || !name.value || name.value.includes('\0') || base?.kind !== 'word') throw new Error('无法识别字段名称或类型');
   let cursor = 2;
   if (word(base) === 'DOUBLE' && word(tokens[cursor]) === 'PRECISION') cursor++;
   if (isSymbol(tokens[cursor], '(')) cursor = groupEnd(tokens, cursor);
   while (['UNSIGNED', 'SIGNED', 'ZEROFILL'].includes(word(tokens[cursor]))) cursor++;
-  const type = { ...fragment(source, base.start, tokens[cursor - 1].end), known: knownTypes.has(word(base)) };
+  const known = knownTypes.has(word(base)) || dialect === 'mariadb' && word(base) === 'UUID' && cursor === 2;
+  const type = { ...fragment(source, base.start, tokens[cursor - 1].end), known };
   const result: TableColumnDefinition = { kind: 'column', ...fragment(source, range.start, range.end), name: name.value, nameRange: { start: name.start, end: name.end }, ordinal, type, nullable: undefined, default: { kind: 'none' }, comment: undefined, attributes: [], access: Object.fromEntries(editableAttributes.map(key => [key, { editable: true }])) as TableColumnDefinition['access'] };
   const seen = new Set<string>();
   /** 普通属性重复必须拒绝；合法的多个列级CHECK分别保留，不以最后一项覆盖。 */
@@ -195,7 +196,7 @@ export function parseTableColumnDefinition(source: string, context: TableDefinit
     const range = { start: segmentStart, end };
     if (constraintStarts.has(word(part[0]))) items.push({ kind: 'constraint', constraintKind: word(part[0]), ...fragment(source, range.start, range.end) });
     else {
-      const column = readColumn(source, part, range, columns.length);
+      const column = readColumn(source, part, range, columns.length, context.dialect);
       if (folded.has(column.name.toLowerCase())) throw new Error('表定义包含重复或大小写不明确的字段名称');
       if (columns.length >= limits.columns) throw new Error('表定义字段数量超过 4096');
       columns.push(column); columnsByName.set(column.name, column); folded.add(column.name.toLowerCase()); items.push(column);

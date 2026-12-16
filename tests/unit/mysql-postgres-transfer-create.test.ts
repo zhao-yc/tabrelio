@@ -24,6 +24,7 @@ describe('跨引擎新建 PostgreSQL 表的类型推导', () => {
       sql: 'timestamptz(6)', display: 'timestamp(6) with time zone', oid: '1184',
     });
     expect(mysqlPostgresCreateType(origin('JSON', 'longtext'))).toMatchObject({ sql: 'json', oid: '114' });
+    expect(mysqlPostgresCreateType(origin('UUID', 'uuid'))).toEqual({ sql: 'uuid', display: 'uuid', oid: '2950' });
     expect(() => mysqlPostgresCreateType(origin('ENUM', "enum('待结算','已结算')"))).toThrow('无法转换');
   });
 });

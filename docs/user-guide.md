@@ -826,6 +826,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 从 PostgreSQL 传输到 MySQL／MariaDB 时，可在同一清单为缺表选择「新建表并复制数据」或「仅新建表结构」，同时为已有表选择追加、按键写入或替换。预览会同时显示新表定义、外键配对和已有表的记录预计变更。确认后核对来源和目标，先发布空的新表，再按外键顺序在一个 InnoDB 事务内写入和回读全部记录。若记录写入失败，已发布的表结构仍会保留，任务中心分别显示结构和数据事务的结果。对已经发布的新表，窗口会刷新为已有表配对，已完成的仅结构配对会移出本次写入清单。[MySQL 隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html) · [MariaDB 隐式提交](https://mariadb.com/docs/server/reference/sql-statements/transactions/sql-statements-that-cause-an-implicit-commit)
 
+MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也可作为数据核对和同步的匹配键。按 PostgreSQL 的 UUID 输入规则校验后，大小写、连字符和成对花括号的写法会统一成标准格式。MariaDB 原生 `UUID` 可与 PostgreSQL `uuid` 双向传输，从 MariaDB 新建 PostgreSQL 表时保留原生类型。通过 `DEFAULT UUID()` 生成的已有值随数据迁移，新表的生成规则需在 PostgreSQL 配置。[PostgreSQL UUID 格式](https://www.postgresql.org/docs/18/datatype-uuid.html) · [MariaDB UUID 类型](https://mariadb.com/docs/server/reference/data-types/string-data-types/uuid-data-type)
+
 在 PostgreSQL 与 MySQL／MariaDB 双向新建表时，已启用且可等价转换的 CHECK 会随建表迁移，沿用字段配对和目标名称。建表 SQL 会展示迁移的约束，确认后回读目标定义。缺少引用字段、未验证或涉及复杂表达式的 CHECK 会在预览中提示手工配置。涉及级联外键子键的来源 CHECK 迁往 InnoDB 时也会提示手工配置。[MySQL CHECK 与外键限制](https://dev.mysql.com/doc/refman/8.4/en/create-table-check-constraints.html)
 
 在「按同名批量配对」的「配对范围」中，可以选择同时加入已有表和缺表，并为缺表选择仅建结构或同时复制数据。已有表沿用当前的写入方式，当前为新建方式时则追加到已有表。PostgreSQL 作为目标时，两类候选均在选定的目标 schema 内配对。候选逐表显示实际写入方式，勾选后可一次加入清单。如果待建名称已被占用，刷新候选后再添加。
@@ -898,9 +900,9 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 MySQL／MariaDB 批量传输进行中也可查看回执。已确认创建的表和视图、已核验的外键及触发器，以及已提交的行数随执行进度保存。应用意外退出后，重启可查看最后收到的确认结果，并按待核对条目检查目标库。
 
-从 PostgreSQL 普通表或本地分区表追加到无触发器的已有 InnoDB 表时，记录上限计入原有目标行。可映射布尔值到整数、整数到整数或定点数、定点数到定点数、文本或 UUID 到变长文本、字节数组到变长二进制、日期到日期，以及无时区时间戳到 DATETIME。浮点字段须能精确保留原值。
+从 PostgreSQL 普通表或本地分区表追加到无触发器的已有 InnoDB 表时，记录上限计入原有目标行。可映射布尔值到整数、整数到整数或定点数、定点数到定点数、文本或 UUID 到变长文本、UUID 到 MariaDB 原生 UUID、字节数组到变长二进制、日期到日期，以及无时区时间戳到 DATETIME。浮点字段须能精确保留原值。
 
-从 MySQL 或 MariaDB InnoDB 表追加到已有 PostgreSQL 普通表或本地分区表时，可映射无符号大整数到 `numeric`、`0`／`1` 到布尔值、变长文本和二进制到对应 PostgreSQL 字段。DATETIME 按无时区时间传输，TIMESTAMP 按 UTC 写入带时区时间戳。回读比较包括数值精度、小数秒、文本、空值、字节和有限浮点数。目标舍入、截断或约束拒绝会回滚整批记录。
+从 MySQL 或 MariaDB InnoDB 表追加到已有 PostgreSQL 普通表或本地分区表时，可映射无符号大整数到 `numeric`、`0`／`1` 到布尔值、变长文本和二进制到对应 PostgreSQL 字段，以及有效的文本 UUID 或 MariaDB 原生 UUID 到 `uuid`。DATETIME 按无时区时间传输，TIMESTAMP 按 UTC 写入带时区时间戳。回读比较包括数值精度、小数秒、文本、空值、字节、UUID 和有限浮点数。目标舍入、截断或约束拒绝会回滚整批记录。
 
 传入已有 PostgreSQL 表时，还可逐表选择「按键合并到已有表」「仅更新匹配行」或「仅新增未匹配行」，并与追加方式组合。默认使用目标主键，也可选择完整非空的唯一键，并映射其全部列。来源键按目标数据库的比较规则判重。更新保留目标主键、匹配键、序列和生成字段。预览按表列出新增、更新和两类跳过行数。确认前会复核匹配记录的版本，来源数据或匹配目标变化时需重新预览。写入、回读或约束核验失败时整批回滚。
 

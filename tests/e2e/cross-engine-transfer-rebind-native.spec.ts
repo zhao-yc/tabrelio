@@ -61,6 +61,112 @@ function fixture(info: TestInfo) {
   return { page, name, mysqlDb, pgAlt, mysqlAlt, pg, network, open };
 }
 
+for (const direction of ['文本 → PostgreSQL', 'MariaDB → PostgreSQL', 'PostgreSQL → MariaDB'] as const) {
+  test(`跨库 UUID 匹配键 ${direction} 可核对、写入并复查待删除项`, async ({}, info) => {
+    const textSource = direction === '文本 → PostgreSQL', reverse = direction !== 'PostgreSQL → MariaDB';
+    test.skip(!textSource && process.env.DBARK_TRANSFER_TARGET_DIALECT !== 'mariadb', '需要 MariaDB 原生 UUID');
+    test.setTimeout(150000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = textSource ? 'uuid_text_transfer' : reverse ? 'uuid_native_reverse' : 'uuid_native_forward';
+    const postgres = pg(name), qualified = `"public"."${table}"`;
+    const copyNative = reverse && !textSource;
+    const [updated, inserted, deleted, defaultId] = [
+      'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+      'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'd0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+    ];
+    const compact = (uuid: string) => uuid.replaceAll('-', '').toUpperCase();
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified} (id uuid PRIMARY KEY, note varchar(40)${copyNative ? ', generated_id uuid' : ''})`);
+      await mysql.query(`CREATE TABLE ${table} (id ${textSource ? 'VARCHAR(42)' : 'UUID'} DEFAULT ${reverse ? `'${defaultId}'` : 'uuid()'} PRIMARY KEY,
+        note VARCHAR(40)${copyNative ? ', generated_id UUID DEFAULT uuid()' : ''}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+      const pgInsert = (id: string, note: string) => postgres.query(`INSERT INTO ${qualified}(id, note) VALUES ($1,$2)`, [id, note]);
+      const mysqlInsert = (id: string, note: string) => mysql!.query(`INSERT INTO ${table}(id, note) VALUES (?,?)`, [id, note]);
+      const readTarget = async () => reverse ? (await postgres.query(`SELECT id::text, note FROM ${qualified} ORDER BY note`)).rows :
+        (await mysql!.query(`SELECT CAST(id AS CHAR) AS id, note FROM ${table} ORDER BY note`))[0];
+      const writeSource = reverse ? mysqlInsert : pgInsert, writeTarget = reverse ? pgInsert : mysqlInsert;
+      await writeSource(textSource ? `{${updated.toUpperCase()}}` : updated, '更新');
+      await writeSource(textSource ? compact(inserted) : inserted, '新增');
+      await writeTarget(updated, '旧值');
+      await writeTarget(deleted, '仅目标有');
+      const before = await readTarget();
+
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : qualified);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(reverse ? qualified : table);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByText(text.compareKey, { exact: true }).click();
+      await dialog.getByRole('checkbox', { name: 'id → id', exact: true }).check();
+      const compare = dialog.getByRole('button', { name: text.compareTarget, exact: true });
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      const selected = details.getByRole('table', { name: text.differenceRows, exact: true }).locator('tbody tr').getByRole('checkbox');
+      const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+      const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+      const previewSync = async () => {
+        await compare.click();
+        const differences = comparison.getByRole('button', { name: text.openDifferences, exact: true });
+        await expect(differences).toBeVisible({ timeout: 15000 });
+        await differences.click();
+        for (const side of ['changed', 'source', 'target']) {
+          await details.getByLabel(text.differenceSide).selectOption(side);
+          await expect(selected).toHaveCount(1);
+          await selected.check();
+        }
+        await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+        await expect(preview).toContainText(text.keyCounts({ inserted: 1, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }), { timeout: 15000 });
+        await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
+      };
+
+      if (textSource) {
+        await mysqlInsert('非法 UUID', '无效');
+        await compare.click();
+        await expect(dialog.getByRole('alert')).toContainText('无法完整写入目标字段', { timeout: 15000 });
+        expect(await readTarget()).toEqual(before);
+        await mysql.query(`DELETE FROM ${table} WHERE id = ?`, ['非法 UUID']);
+      }
+      await previewSync();
+      const appeared = textSource ? compact(deleted) : deleted;
+      await writeSource(appeared, '来源已有');
+      await apply.click();
+      await expect(dialog.getByRole('alert')).toContainText('待删除记录的匹配键已出现在来源', { timeout: 15000 });
+      expect(await readTarget()).toEqual(before);
+      if (reverse) await mysql.query(`DELETE FROM ${table} WHERE id = ?`, [appeared]);
+      else await postgres.query(`DELETE FROM ${qualified} WHERE id = $1`, [appeared]);
+
+      await previewSync();
+      await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(2, 1), { timeout: 15000 });
+      const written = await readTarget();
+      expect(written).toHaveLength(2);
+      expect(written).toEqual(expect.arrayContaining([{ id: updated, note: '更新' }, { id: inserted, note: '新增' }]));
+
+      if (copyNative) {
+        const [sourceRows] = await mysql.query(`SELECT CAST(id AS CHAR) AS id, CAST(generated_id AS CHAR) AS generated_id
+          FROM ${table} ORDER BY BINARY CAST(id AS CHAR)`);
+        const copy = await open(true);
+        await copy.getByLabel(text.targetMode, { exact: true }).selectOption('create');
+        await copy.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption(table);
+        await copy.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+        await copy.getByLabel(text.targetTableName, { exact: true }).fill('uuid_copy');
+        await copy.getByRole('button', { name: text.add, exact: true }).click();
+        await copy.getByRole('button', { name: text.previewTransfer, exact: true }).click();
+        await copy.getByRole('button', { name: text.applyTransfer, exact: true }).click();
+        await expect(copy.getByRole('status').filter({ hasText: text.created(1, 2) })).toBeVisible({ timeout: 15000 });
+        expect((await postgres.query('SELECT id::text, pg_typeof(id)::text AS type FROM public.uuid_copy ORDER BY id')).rows)
+          .toEqual([{ id: updated, type: 'uuid' }, { id: inserted, type: 'uuid' }]);
+        expect((await postgres.query('SELECT id::text, generated_id::text FROM public.uuid_copy ORDER BY id')).rows).toEqual(sourceRows);
+        expect((await postgres.query("INSERT INTO public.uuid_copy(note) VALUES ('使用来源默认值') RETURNING id::text, generated_id")).rows)
+          .toEqual([{ id: defaultId, generated_id: null }]);
+      }
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 for (const reverse of [false, true]) {
   test(`只读比较${reverse ? ' MySQL／MariaDB → PostgreSQL' : ' PostgreSQL → MySQL／MariaDB'} 的配对表结构和键列`, async ({}, info) => {
     test.setTimeout(120000);

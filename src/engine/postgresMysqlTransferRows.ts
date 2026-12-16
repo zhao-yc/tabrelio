@@ -6,6 +6,7 @@ import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import type { PostgresMysqlTransferTable } from '../shared/postgresMysqlTransfer';
 import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareSync';
+import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import { addTransferRowDigest, type TransferContext, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
 import { PostgresConnection } from './postgres/connection';
 import { inPostgresCompareSnapshot } from './postgres/dataCompare';
@@ -32,6 +33,7 @@ export function postgresMysqlColumn(oid: string, name: string, target: Column, c
   const text = (convert: (value: string) => string) => output(asText, raw => hex(convert(Buffer.from(raw, 'hex').toString('utf8'))));
   if (textOids.has(oid) && textTypes.has(kind) || oid === '17' && binaryTypes.has(kind) || creating && oid === '1700' && kind === 'LONGTEXT')
     return output(oid === '17' ? field : asText, exact);
+  if (oid === '2950' && kind === 'UUID') return output(asText, exact);
   const bits = integers.get(kind);
   if (oid === '16' && bits) return text(value => {
     if (value !== 'true' && value !== 'false') throw incompatible();
@@ -131,6 +133,8 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
     const oid = relation.typeOids[position], column = quote(name), decoded = Buffer.from(raw, 'hex').toString('utf8');
     const binary = `pg_catalog.decode('${raw}', 'hex')`;
     if (oid === '17') return column + ' = ' + binary;
+    if (oid === '2950' && canonicalTransferUuid(decoded) === decoded)
+      return column + ' = ' + postgresDdlLiteral(decoded) + '::pg_catalog.uuid';
     if (textOids.has(oid)) {
       if (connection.serverEncoding === 'UTF8' && (oid === '25' || oid === '1043') && !decoded.includes('\0') &&
           Buffer.from(decoded, 'utf8').toString('hex') === raw.toLowerCase())

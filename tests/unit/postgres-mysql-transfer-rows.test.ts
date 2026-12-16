@@ -9,6 +9,16 @@ const encoded = (value: string) => Buffer.from(value).toString('hex');
 const decoded = (value: string) => Buffer.from(value, 'hex').toString();
 
 describe('PostgreSQL 到 MySQL／MariaDB 的精确字段转换', () => {
+  it('通过 PostgreSQL UUID 文本传入 MariaDB 原生 UUID 和已有字符列', () => {
+    const uuid = '123e4567-e89b-12d3-a456-426655440000';
+    for (const target of ['UUID', 'VARCHAR']) {
+      const field = postgresMysqlColumn('2950', '来源', column(target));
+      expect(field.sql).toContain(`"来源"::pg_catalog.text`);
+      expect(decoded(field.convert(encoded(uuid)))).toBe(uuid);
+    }
+    expect(() => postgresMysqlColumn('25', '来源', column('UUID'))).toThrow('不支持无损追加');
+  });
+
   it('保留大整数及定点数，拦截越界值和舍入', () => {
     const integer = postgresMysqlColumn('20', '来源', column('BIGINT')).convert;
     expect(decoded(integer(encoded('9223372036854775807')))).toBe('9223372036854775807');

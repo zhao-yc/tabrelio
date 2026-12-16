@@ -2,6 +2,7 @@ import { Readable } from 'node:stream';
 import type { PostgresTableColumn } from '../shared/postgresTable';
 import { postgresIdentifier as quote } from '../shared/postgresSql';
 import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareSync';
+import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import type { TransferRowTable, TransferValues } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
 import { identifier } from './sql';
@@ -22,6 +23,13 @@ export function mysqlPostgresSourceKeyWhere(columns: MysqlColumn[], fields: Mysq
     const column = identifier(name), decoded = utf8.decode(Buffer.from(hex, 'hex'));
     if (binary && field.cast === 'pg_catalog.bytea' && /^\\x(?:[0-9a-f]{2})*$/i.test(decoded))
       return column + " = UNHEX('" + decoded.slice(2) + "')";
+    if (field.cast === 'pg_catalog.uuid') {
+      if (canonicalTransferUuid(decoded) !== decoded) return;
+      if (typeName === 'UUID') return `${column} = CAST('${decoded}' AS UUID)`;
+      // 文本键可能带括号、连字符或大写。候选允许多取，再沿原转换逐个核对。
+      const text = `CONVERT(${column} USING utf8mb4)`;
+      return `LOWER(REPLACE(REPLACE(REPLACE(${text}, '-', ''), '{', ''), '}', '')) = '${decoded.replaceAll('-', '')}'`;
+    }
     if (textTypes.has(typeName) && field.cast === 'pg_catalog.text') {
       const [, charset, collation] = JSON.parse(typeSignature) as unknown[];
       if (charset === 'utf8mb4' && typeof collation === 'string' && /^[a-z0-9_]+$/i.test(collation))
@@ -66,10 +74,17 @@ export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTa
     actual: qualifier => representation(qualifier ? qualifier + '.' + name : name),
     convert: raw => ({ input: convert(utf8.decode(Buffer.from(raw, 'hex'))) }),
   });
-  if (textTypes.has(kind) && ['25', '1043'].includes(oid)) return field('text', value => {
-    if (value.includes('\0')) throw incompatible();
-    return value;
-  });
+  if (textTypes.has(kind) || kind === 'UUID') {
+    if (oid === '2950') return field('uuid', value => {
+      const uuid = canonicalTransferUuid(value);
+      if (uuid === undefined) throw incompatible();
+      return uuid;
+    });
+    if (oid === '25' || oid === '1043') return field('text', value => {
+      if (value.includes('\0')) throw incompatible();
+      return value;
+    });
+  }
   if (source.binary && oid === '17') return {
     ...field('bytea', value => value), convert: raw => ({ input: '\\x' + raw.toLowerCase() }),
   };

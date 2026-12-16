@@ -194,6 +194,7 @@ function mergeKeyCondition(keyColumns: TransferRowTable['columns'], target: stri
     if (column.binary) return original + ' = UNHEX(' + incoming + ')';
     const exact = transferColumnExpression(original, column.typeName, column.binary) + ' = ' + incoming;
     const text = 'CONVERT(UNHEX(' + incoming + ') USING utf8mb4)';
+    if (column.typeName === 'UUID') return original + ' = CAST(' + text + ' AS UUID) AND ' + exact;
     if (/^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)$/.test(column.typeName))
       return original + ' = CAST(' + text + ' AS DECIMAL(20,0)) AND ' + exact;
     if (column.typeName === 'CHAR' || column.typeName === 'VARCHAR') {

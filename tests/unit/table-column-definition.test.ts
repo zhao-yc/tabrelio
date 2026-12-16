@@ -19,6 +19,17 @@ const fixtures = [
 ] as const;
 
 describe('SHOW CREATE 字段定义的保偏移读取', () => {
+  it('只识别 MariaDB 的无类型修饰 UUID，保留原始默认值和主键定义', () => {
+    const source = "CREATE TABLE t (`id` uuid NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', PRIMARY KEY (`id`)) ENGINE=InnoDB";
+    const definition = parseTableColumnDefinition(source, maria);
+    expect(definition.columns[0]).toMatchObject({ type: { raw: 'uuid', known: true }, default: {
+      kind: 'literal', valueType: 'text', value: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+    } });
+    expect(replay(definition)).toBe(source);
+    expect(parseTableColumnDefinition(source, mysql).columns[0].type.known).toBe(false);
+    expect(parseTableColumnDefinition('CREATE TABLE t (id uuid(16))', maria).columns[0].type.known).toBe(false);
+  });
+
   for (const [label, context, source] of fixtures) it(`${label} 规范形态保留列、复杂约束与表尾，可精确回放`, () => {
     const definition = parseTableColumnDefinition(source, context);
     expect(replay(definition)).toBe(source); expect(definition.columnsByName.get('id')?.ordinal).toBe(0);
