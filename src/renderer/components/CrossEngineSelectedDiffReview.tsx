@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useState } from 'react';
+import { crossEngineCompareReportZh as reportText } from '../../shared/crossEngineCompareReport';
 import { crossEngineComparePageSize, crossEngineSyncRowId, type CrossEngineCompareRecord, type CrossEngineCompareSelectedRow,
   type CrossEngineSyncRow, type CrossEngineTransferCompareTable } from '../../shared/postgresMysqlTransfer';
 import { errorMessage, invoke } from '../lib';
@@ -9,9 +10,9 @@ import { ErrorBox } from './ui';
 
 type SelectedRows = ReadonlyMap<string, CrossEngineSyncRow>;
 
-export function CrossEngineSelectedDiffReview({ snapshotId, tables, selected, locked, onRemove }: {
+export function CrossEngineSelectedDiffReview({ snapshotId, tables, selected, locked, onRemove, onExport }: {
   snapshotId: string; tables: readonly CrossEngineTransferCompareTable[]; selected: SelectedRows; locked: boolean;
-  onRemove(row: CrossEngineSyncRow): void;
+  onRemove(row: CrossEngineSyncRow): void; onExport(): void;
 }) {
   const [requestedPage, setRequestedPage] = useState(0);
   const [loaded, setLoaded] = useState<{ selected: SelectedRows; page: number; records?: CrossEngineCompareSelectedRow[]; error?: string }>();
@@ -47,6 +48,7 @@ export function CrossEngineSelectedDiffReview({ snapshotId, tables, selected, lo
 
   return <section className="cross-compare-details" aria-label={reviewText.review}>
     <p>{selected.size ? text.compareSelectionSummary(totals.source, totals.changed, totals.target) : text.noSelectedChanges}</p>
+    {!!selected.size && <button type="button" disabled={locked} onClick={onExport}>{reportText.saveSelected}</button>}
     <ErrorBox message={current?.error ?? ''}/>
     {!!selected.size && !current && <p role="status">{text.working}</p>}
     {current?.records && <>

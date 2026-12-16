@@ -2758,6 +2758,10 @@ for (const reverse of [false, true]) {
       const matching = Array.from({ length: 120 }, (_, index) => index + 1).filter(id => String(id).includes('1'));
       const pages = Math.ceil(matching.length / 20);
       await expect(details.getByText(text.differencePage(1, pages, matching.length), { exact: true })).toBeVisible();
+      const matchedReport = await saveCrossEngineReport(dialog, details.getByRole('button', { name: reportText.saveMatches, exact: true }), info, '搜索结果');
+      expect(matchedReport.scope).toEqual({ mode: 'filtered', side: 'source', keySearch: '1', groups: matching.length });
+      expect(matchedReport.tables[0]).toMatchObject({ source: primary.source, target: primary.target, sourceOnly: 120, targetOnly: 2,
+        differences: matching.map(id => ({ side: 'source', source: [String(id), '新增'], copies: 1 })) });
       await details.getByRole('button', { name: text.fillCompareMatches, exact: true }).click();
       await expect(details.getByText(text.compareMatchSelectionFilled(matching.length, 0), { exact: true })).toBeVisible();
       for (let index = 1; index < pages; index++) await details.getByRole('button', { name: text.nextDifferences, exact: true }).click();
@@ -2766,6 +2770,16 @@ for (const reverse of [false, true]) {
       await expect(details.getByText(text.differencePage(1, 6, 120), { exact: true })).toBeVisible();
       await expect(recordTable.getByRole('checkbox', { name: text.compareSyncRow(2), exact: true })).toBeChecked();
       const inserted = [...matching, 2].sort((a, b) => a - b);
+      await comparison.getByRole('button', { name: reviewText.review, exact: true }).click();
+      const selectedReport: CrossEngineCompareReport = JSON.parse(await saveCrossEngineReportFile(dialog,
+        selected.getByRole('button', { name: reportText.saveSelected, exact: true }), info, '跨表已选差异', reportText, 2));
+      expect(selectedReport.scope).toEqual({ mode: 'selected', groups: matching.length + 4 });
+      expect(selectedReport.tables.map(entry => entry.target)).toEqual(pairs.map(pair => pair.target));
+      expect(selectedReport.tables[0].differences).toEqual([
+        ...[300, 301].map(id => ({ side: 'target', target: [String(id), '目标独有'], copies: 1 })),
+        ...[2, ...matching].map(id => ({ side: 'source', source: [String(id), '新增'], copies: 1 })),
+      ]);
+      expect(selectedReport.tables[1].differences).toEqual([{ side: 'source', source: ['999', '另一表'], copies: 1 }]);
       await review.click();
       await expect(preview).toContainText(text.keyCounts({ inserted: inserted.length, matchedUpdates: 0, skippedExisting: 0, skippedMissing: 0 }));
       const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });

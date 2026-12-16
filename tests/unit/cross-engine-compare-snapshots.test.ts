@@ -111,6 +111,7 @@ describe('跨库数据核对快照', () => {
         source: { rows: [{ ...packCompareRow([hex('9007199254740993'), hex(large), '']), copies: 2 }], formats: ['text', 'text', 'mysql-binary'] },
         target: { rows: [packCompareRow([hex('3'), null, 'ff'])], formats: ['text', 'text', 'mysql-binary'] },
         changed: [{ source: packCompareRow([hex('2'), hex('行\n"甲"'), '00ff']), target: packCompareRow([hex('2'), '', '00ff']), fieldIndexes: Uint8Array.of(1) }],
+        sync: { stamp: '目标身份', sourceStamp: '来源身份', target: { records: 2, bytes: 1, digest: '1' } },
       }, { source: { rows: [], formats: [] }, target: { rows: [], formats: [] } }],
       sync: { input, targetKey: 'private-hmac-key' },
     };
@@ -129,6 +130,30 @@ describe('跨库数据核对快照', () => {
       { side: 'changed', source: ['2', '行\n"甲"', '0x00ff'], target: ['2', '', '0x00ff'], changedFields: [1], copies: 1 },
     ] });
     expect(report.tables[0].differences[0]).not.toHaveProperty('target');
+    expect(report).not.toHaveProperty('scope');
+    const filtered = { ...request, tableIndex: 0, scope: { mode: 'filtered', side: 'source', keySearch: '9007199254740993' } } as const;
+    const onlyMatches = store.report(filtered, '窗口一', 4);
+    expect(JSON.parse(onlyMatches.json)).toMatchObject({
+      scope: { ...filtered.scope, groups: 1 },
+      tables: [{ sourceOnly: 2, targetOnly: 1, differences: [report.tables[0].differences[0]] }],
+    });
+    expect(store.report(filtered, '窗口一', 4, Buffer.byteLength(onlyMatches.json))).toEqual(onlyMatches);
+    expect(() => store.report(request, '窗口一', 4, Buffer.byteLength(onlyMatches.json))).toThrow(crossEngineCompareReportZh.budget);
+    const noMatches = store.report({ ...filtered, scope: { ...filtered.scope, keySearch: '未找到' } }, '窗口一', 4);
+    expect(JSON.parse(noMatches.json)).toMatchObject({ scope: { groups: 0 }, tables: [{ differences: [] }] });
+    const selected = { ...request, scope: { mode: 'selected' as const, rows: [
+      { tableIndex: 0, side: 'changed' as const, rowIndex: 0 }, { tableIndex: 0, side: 'target' as const, rowIndex: 0 },
+    ] } };
+    expect(JSON.parse(store.report(selected, '窗口一', 4).json)).toMatchObject({
+      scope: { mode: 'selected', groups: 2 }, tables: [{ differences: [report.tables[0].differences[2], report.tables[0].differences[1]] }],
+    });
+    expect(validateCommand('dataCompare.crossEngineReport.save', filtered)).toEqual(filtered);
+    expect(validateCommand('dataCompare.crossEngineReport.save', selected)).toEqual(selected);
+    expect(() => validateCommand('dataCompare.crossEngineReport.save', { ...request, scope: filtered.scope })).toThrow('报告范围与表配对不一致');
+    expect(() => validateCommand('dataCompare.crossEngineReport.save', { ...selected, tableIndex: 0 })).toThrow('报告范围与表配对不一致');
+    expect(() => validateCommand('dataCompare.crossEngineReport.save', { ...selected, scope: { mode: 'selected', rows: [selected.scope.rows[0], selected.scope.rows[0]] } })).toThrow();
+    expect(() => store.report({ ...selected, scope: { mode: 'selected', rows: [{ ...selected.scope.rows[0], rowIndex: 1 }] } }, '窗口一', 4))
+      .toThrow('所选差异记录不存在');
     const single = store.report({ ...request, tableIndex: 1 }, '窗口一', 4);
     expect(single.tableCount).toBe(1);
     expect(JSON.parse(single.json).tables).toEqual([report.tables[1]]);

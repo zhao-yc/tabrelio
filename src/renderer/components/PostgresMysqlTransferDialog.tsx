@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { crossEngineTransferProfileConfigurationSchema, type CrossEngineTransferProfileConfiguration } from '../../shared/crossEngineTransferProfiles';
-import { crossEngineCompareReportZh as reportText } from '../../shared/crossEngineCompareReport';
+import { crossEngineCompareReportZh as reportText, type CrossEngineCompareReportInput } from '../../shared/crossEngineCompareReport';
 import { crossEngineStructureReportZh as structureReportText } from '../../shared/crossEngineStructureReport';
 import type { CrossEngineStructureBatchResult, CrossEngineStructureComparison, CrossEngineStructurePlan } from '../../shared/crossEngineStructureCompare';
 import { sameCompareScope } from '../../shared/dataCompareBatch';
@@ -642,12 +642,12 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     } catch (reason) { setError(errorMessage(reason)); }
   }
 
-  function exportComparisonReport(tableIndex?: number) {
+  function exportComparisonReport(selection: Omit<CrossEngineCompareReportInput, 'snapshotId'> = {}) {
     const snapshotId = comparisonRun?.result.snapshotId;
     if (active.current || routeDraft || !snapshotId) return;
     setReportStatus('');
     void run(async () => {
-      const saved = await invoke('dataCompare.crossEngineReport.save', { snapshotId, ...(tableIndex === undefined ? {} : { tableIndex }) });
+      const saved = await invoke('dataCompare.crossEngineReport.save', { snapshotId, ...selection });
       if (alive.current && saved) setReportStatus(reportText.saved(saved.tableCount));
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
@@ -1008,10 +1008,12 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       snapshotId={comparison.snapshotId} tableIndex={comparisonTable} table={comparison.tables[comparisonTable]} locked={locked}
       selected={selectedChanges} fillResult={fillResult?.tableIndex === comparisonTable ? fillResult : undefined} onSelect={selectChange}
       onFill={(side, keySearch) => fillChanges(comparisonTable, side, keySearch)} onClear={side => clearChanges(comparisonTable, side)}
-      onExport={() => exportComparisonReport(comparisonTable)}
+      onExport={() => exportComparisonReport({ tableIndex: comparisonTable })}
+      onExportFiltered={(side, keySearch) => exportComparisonReport({ tableIndex: comparisonTable, scope: { mode: 'filtered', side, keySearch } })}
       onClose={() => setComparisonTable(undefined)}/></div>}
     {comparison?.snapshotId && reviewingSelection && <CrossEngineSelectedDiffReview snapshotId={comparison.snapshotId}
-      tables={comparison.tables} selected={selectedChanges} locked={locked} onRemove={row => selectChange(row, false)}/>}
+      tables={comparison.tables} selected={selectedChanges} locked={locked} onRemove={row => selectChange(row, false)}
+      onExport={() => exportComparisonReport({ scope: { mode: 'selected', rows: [...selectedChanges.values()] } })}/>}
     {reportStatus && <p role="status">{reportStatus}</p>}
     {preview && <section className="schema-compare-results" aria-label={syncPreview ? text.compareSyncPreview : generalTransfer ? text.previewTransfer : text.previewTitle}>
       <p>{syncRoute ? (syncDeletes ? text.compareSyncDeleteScope : text.compareSyncScope)(describeEndpoint(syncRoute.target)) :

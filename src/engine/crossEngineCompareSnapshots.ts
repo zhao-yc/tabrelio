@@ -180,11 +180,33 @@ export class CrossEngineCompareSnapshots {
   }
 
   /** 直接从原快照逐行编码完整值，达到字节上限即拒绝整份报告。 */
-  report({ snapshotId, tableIndex }: CrossEngineCompareReportInput, owner: string, revision: number, maxBytes = dataCompareReportBytes) {
-    const { tables, details, sync, reportRoute } = this.get(snapshotId, owner, revision);
+  report({ snapshotId, tableIndex, scope }: CrossEngineCompareReportInput, owner: string, revision: number, maxBytes = dataCompareReportBytes) {
+    const captured = this.get(snapshotId, owner, revision);
+    const { tables, details, sync, reportRoute } = captured;
     if (!sync || !reportRoute) throw Error(expired);
     if (tableIndex !== undefined && !tables[tableIndex]) throw Error('核对表配对已变化，请重新核对');
-    const indexes = tableIndex === undefined ? tables.map((_, index) => index) : [tableIndex];
+    const selectedByTable = new Map<number, CrossEngineSyncRow[]>();
+    let filtered: { side: CrossEngineSyncRow['side']; rows: ReturnType<typeof differenceRows>; matches?: number[] } | undefined;
+    let reportScope: CrossEngineCompareReport['scope'];
+    if (scope?.mode === 'filtered') {
+      if (tableIndex === undefined) throw Error('请选择要导出的差异表');
+      const { side, keySearch } = scope, table = details[tableIndex];
+      const rows = differenceRows(table, side);
+      const matches = this.matchingIndexes(captured, { tableIndex, side, keySearch }, rows, table[side === 'target' ? 'target' : 'source'].formats);
+      filtered = { side, rows, matches };
+      reportScope = { ...scope, groups: matches?.length ?? rows.length };
+    } else if (scope?.mode === 'selected') {
+      for (const entry of scope.rows) {
+        const { rows } = syncScope(captured, entry);
+        if (!rows[entry.rowIndex]) throw Error('所选差异记录不存在，请重新核对');
+        const group = selectedByTable.get(entry.tableIndex);
+        if (group) group.push(entry);
+        else selectedByTable.set(entry.tableIndex, [entry]);
+      }
+      reportScope = { mode: 'selected', groups: scope.rows.length };
+    }
+    const indexes = tableIndex === undefined ? tables.flatMap((_, index) =>
+      scope?.mode !== 'selected' || selectedByTable.has(index) ? [index] : []) : [tableIndex];
     const chunks: string[] = [];
     let bytes = 0;
     function append(chunk: string) {
@@ -196,6 +218,7 @@ export class CrossEngineCompareSnapshots {
       format: crossEngineCompareReportFormat, version: 1, snapshot: 'separate',
       source: { ...reportRoute.source, database: sync.input.source.database },
       target: { ...reportRoute.target, database: sync.input.target.database },
+      ...(reportScope ? { scope: reportScope } : {}),
     };
     append(JSON.stringify(header).slice(0, -1) + ',"tables":[');
     for (const [position, index] of indexes.entries()) {
@@ -208,17 +231,26 @@ export class CrossEngineCompareSnapshots {
       };
       append((position ? ',' : '') + JSON.stringify(metadata).slice(0, -1) + ',"differences":[');
       let separator = '';
-      const write = (row: CrossEngineCompareReport['tables'][number]['differences'][number]) => {
-        append(separator + JSON.stringify(row));
+      const write = (side: CrossEngineSyncRow['side'], row: PackedCompareRow | PackedChangedRow) => {
+        const difference: CrossEngineCompareReport['tables'][number]['differences'][number] = 'fieldIndexes' in row ? {
+          side: 'changed', copies: row.source.copies, changedFields: [...row.fieldIndexes],
+          source: displayRow(row.source, snapshot.source.formats, 0, false).values,
+          target: displayRow(row.target, snapshot.target.formats, 0, false).values,
+        } : side === 'target' ? { side, copies: row.copies, target: displayRow(row, snapshot.target.formats, 0, false).values } :
+          { side: 'source', copies: row.copies, source: displayRow(row, snapshot.source.formats, 0, false).values };
+        append(separator + JSON.stringify(difference));
         separator = ',';
       };
-      for (const row of snapshot.source.rows) write({ side: 'source', copies: row.copies, source: displayRow(row, snapshot.source.formats, 0, false).values });
-      for (const row of snapshot.target.rows) write({ side: 'target', copies: row.copies, target: displayRow(row, snapshot.target.formats, 0, false).values });
-      for (const row of snapshot.changed ?? []) write({
-        side: 'changed', copies: row.source.copies, changedFields: [...row.fieldIndexes],
-        source: displayRow(row.source, snapshot.source.formats, 0, false).values,
-        target: displayRow(row.target, snapshot.target.formats, 0, false).values,
-      });
+      if (filtered) {
+        const { side, rows, matches } = filtered;
+        if (matches) for (const rowIndex of matches) write(side, rows[rowIndex]);
+        else for (const row of rows) write(side, row);
+      } else if (scope?.mode === 'selected') {
+        for (const entry of selectedByTable.get(index)!) write(entry.side, differenceRows(snapshot, entry.side)[entry.rowIndex]);
+      } else {
+        for (const side of ['source', 'target', 'changed'] as const)
+          for (const row of differenceRows(snapshot, side)) write(side, row);
+      }
       append(']}');
     }
     append(']}\n');
