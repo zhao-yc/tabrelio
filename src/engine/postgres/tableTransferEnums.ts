@@ -67,7 +67,8 @@ export async function preparePostgresTransferEnums(connection: PostgresConnectio
 }
 
 /** 跨引擎的来源没有 PostgreSQL OID，仍使用同一套目标类型身份和有序成员校验。 */
-export async function preparePostgresEnumDefinitions<Source extends PostgresEnumDefinition>(connection: PostgresConnection, types: readonly Source[]) {
+export async function preparePostgresEnumDefinitions<Source extends PostgresEnumDefinition>(connection: PostgresConnection,
+  types: readonly Source[], skipUnavailable = false): Promise<TransferEnumPlan<Source>[]> {
   if (!types.length) return [];
   if (!connection.standardStrings) throw Error('枚举标签的字符串模式未确认');
   const result = await connection.query(`
@@ -79,24 +80,28 @@ export async function preparePostgresEnumDefinitions<Source extends PostgresEnum
     LEFT JOIN pg_catalog.pg_type e ON e.typnamespace=n.oid AND e.typname::text COLLATE pg_catalog."C"=requested.item->>'name'
     ORDER BY requested.position`, [JSON.stringify(types.map(({ schema, name }) => ({ schema, name })))], budget());
   if (result.truncated || result.rows.length !== types.length) throw Error('目标枚举目录未完整返回');
-  return types.map((source, index): TransferEnumPlan<Source> => {
+  return types.flatMap((source, index): TransferEnumPlan<Source>[] => {
     const row = result.rows[index], name = qualified(source);
-    if (typeof row.c0 !== 'string') throw Error('目标缺少枚举所在 schema：' + name);
+    const unavailable = (reason: string) => {
+      if (skipUnavailable) return [];
+      throw Error(reason + '：' + name);
+    };
+    if (typeof row.c0 !== 'string') return unavailable('目标缺少枚举所在 schema');
     if (row.c1 !== null) {
       const existing = row.c1 === 'e' ? enumeration.parse(JSON.parse(String(row.c2))) : undefined;
-      if (!existing?.usable || !sameEnum(source, existing)) throw Error('目标枚举类型或成员顺序不兼容：' + name);
-      return { source, namespace: row.c0, existing, sql: [] };
+      if (!existing?.usable || !sameEnum(source, existing)) return unavailable('目标枚举类型或成员顺序不兼容');
+      return [{ source, namespace: row.c0, existing, sql: [] }];
     }
-    if (source.managed) throw Error('目标需已有与来源扩展匹配的枚举：' + name);
+    if (source.managed) return unavailable('目标需已有与来源扩展匹配的枚举');
     if (row.c3 !== 't' || source.schema.startsWith('pg_') || source.schema === 'information_schema')
-      throw Error('目标 schema 缺少新建枚举的权限：' + name);
+      return unavailable('目标 schema 缺少新建枚举的权限');
     const limit = Number(row.c4);
-    if (Buffer.byteLength(source.name) > limit) throw Error('枚举类型名超过目标标识符长度：' + name);
+    if (Buffer.byteLength(source.name) > limit) return unavailable('枚举类型名超过目标标识符长度');
     if (connection.serverEncoding === 'UTF8' && source.labels.some(label => Buffer.byteLength(label) > limit))
-      throw Error('枚举成员超过目标允许的字节长度：' + name);
+      return unavailable('枚举成员超过目标允许的字节长度');
     const sql = ['CREATE TYPE ' + name + ' AS ENUM (' + source.labels.map(postgresDdlLiteral).join(', ') + ')'];
     if (source.comment !== null) sql.push('COMMENT ON TYPE ' + name + ' IS ' + postgresDdlLiteral(source.comment));
-    return { source, namespace: row.c0, sql };
+    return [{ source, namespace: row.c0, sql }];
   });
 }
 

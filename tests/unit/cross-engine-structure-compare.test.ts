@@ -18,6 +18,22 @@ const scope = { source: { connectionId: 'pg', database: 'a' }, target: { connect
   taskId: '34cb9707-5af6-4f74-a888-c8ce5efe67cf' };
 
 describe('跨库结构比较', () => {
+  it('原生枚举比较使用完整有序标签，常量默认值要求精确成员', () => {
+    const pair = { source: '"public"."items"', target: 'items_copy' };
+    const labels = ['待办', '1', '', '😀'];
+    const source = { dialect: 'postgresql' as const, keys: [], comment: '', columns: [
+      { ...facts, name: 'state', type: '"public"."state"', enumLabels: labels, defaultValue: { kind: 'text' as const, value: '😀' } },
+    ] };
+    const target = { dialect: 'mysql' as const, keys: [], comment: '', columns: [
+      { ...facts, name: 'state', type: "ENUM('待办','1','','?')", enumLabels: labels, defaultValue: { kind: 'text' as const, value: '1' } },
+    ] };
+    expect(compareCrossEngineStructurePair(pair, source, target).columns[0].changes).toEqual(['default']);
+    const reordered = { ...target, columns: [{ ...target.columns[0], enumLabels: ['1', '待办', '', '😀'] }] };
+    expect(compareCrossEngineStructurePair(pair, source, reordered).columns[0].changes).toEqual(['type', 'default']);
+    expect(structureDefaultSql({ kind: 'text', value: '1' }, target.columns[0].type, false, false, false, labels)).toBe("'1'");
+    expect(structureDefaultSql({ kind: 'text', value: '?' }, target.columns[0].type, false, false, false, labels)).toBeUndefined();
+  });
+
   it('原生 UUID 按同一类型和规范默认值比较，并兼容 MariaDB 上已有的字符映射', () => {
     const value = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
     const pair = { source: '"public"."items"', target: 'items_copy' };

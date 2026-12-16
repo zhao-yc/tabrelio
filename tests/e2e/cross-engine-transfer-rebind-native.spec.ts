@@ -256,6 +256,84 @@ for (const mode of ['native-forward', 'native-reverse', 'text-forward'] as const
   });
 }
 
+for (const reverse of [false, true]) {
+  test(`跨库枚举结构同步 ${reverse ? 'MySQL → PostgreSQL' : 'PostgreSQL → MySQL'} 保留成员顺序与默认值`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'enum_structure_reverse' : 'enum_structure_forward', pgTable = `"public"."${table}"`;
+    const state = 'public.' + table + '_state', orderedType = 'public.' + table + '_ordered', extraType = 'public.' + table + '_extra';
+    const members = "'待办', '1', '', '😀'", extra = "'重试', '🚀'";
+    const reordered = "'1', '待办', '', '😀'";
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TYPE ${state} AS ENUM (${members});
+        CREATE TYPE ${orderedType} AS ENUM (${reverse ? reordered : members});
+        CREATE TYPE ${extraType} AS ENUM (${extra});
+        CREATE TABLE ${pgTable} (
+          row_id int PRIMARY KEY, state ${state} NOT NULL DEFAULT '${reverse ? '1' : '😀'}',
+          ordered ${orderedType} DEFAULT '${reverse ? '1' : '待办'}',
+          cleared ${state} ${reverse ? "DEFAULT '1'" : ''}${reverse ? '' :
+            `, new_state ${extraType} NOT NULL DEFAULT '🚀', next_state ${extraType} DEFAULT '重试'`});
+        ${reverse ? '' : `COMMENT ON COLUMN ${pgTable}.state IS '同步后的备注';`}`);
+      await mysql.query(`CREATE TABLE ${table} (
+        row_id int PRIMARY KEY, state ENUM(${members}) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '${reverse ? '😀' : '1'}'
+          ${reverse ? "COMMENT '同步后的备注'" : ''},
+        ordered ENUM(${reverse ? members : reordered}) DEFAULT '${reverse ? '待办' : '1'}',
+        cleared ENUM(${members}) ${reverse ? '' : "DEFAULT '1'"}${reverse ?
+          `, new_state ENUM(${extra}) NOT NULL DEFAULT '🚀', next_state ENUM(${extra}) DEFAULT '重试'` : ''})
+        ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+      const target = reverse ? pgTable : table;
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await targetSql(`INSERT INTO ${target}(row_id) VALUES (1)`);
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+      const alert = dialog.getByRole('alert');
+      await compare.click();
+      await expect(result.or(alert).first()).toBeVisible({ timeout: 15000 });
+      expect(await alert.allTextContents()).toEqual([]);
+      const differences = result.getByRole('table', { name: structureText.columnDifferences, exact: true });
+      await expect(differences.getByRole('row').filter({ hasText: /^ordered/ })).toContainText(structureText.columnChanges.type);
+      await result.getByText(structureText.syncFields, { exact: true }).click();
+      await expect(result.getByRole('checkbox', { name: /^ordered/ })).toHaveCount(0);
+      await result.getByRole('checkbox', { name: /^state.*设置默认值$/ }).check();
+      await result.getByRole('checkbox', { name: /^state.*更新字段备注$/ }).check();
+      await result.getByRole('checkbox', { name: /^cleared.*清除默认值$/ }).check();
+      for (const field of ['new_state', 'next_state']) await result.getByRole('checkbox', { name: field, exact: true }).check();
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      const sql = await result.locator('pre').textContent();
+      expect(sql).toContain('🚀');
+      if (reverse) expect(sql?.match(/CREATE TYPE/g)).toHaveLength(1);
+      await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.defaultsChanged(2) });
+      await expect(status.or(alert).first()).toBeVisible({ timeout: 15000 });
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(status).toContainText(structureText.added(2));
+      await targetSql(`INSERT INTO ${target}(row_id) VALUES (2)`);
+      const selected = ['state', 'ordered', 'cleared', 'new_state', 'next_state'].map(column => reverse ?
+        `${column}::text AS ${column}` : `CAST(${column} AS CHAR CHARACTER SET utf8mb4) AS ${column}`).join(', ');
+      const read = await targetSql(`SELECT row_id, ${selected} FROM ${target} ORDER BY row_id`);
+      const ordered = '1';
+      expect('rows' in read ? read.rows : read[0]).toEqual([
+        { row_id: 1, state: '1', ordered, cleared: '1', new_state: '🚀', next_state: '重试' },
+        { row_id: 2, state: '😀', ordered, cleared: null, new_state: '🚀', next_state: '重试' },
+      ]);
+      if (reverse) expect((await postgres.query(`SELECT pg_typeof(new_state) = pg_typeof(next_state) AS shared FROM ${pgTable} LIMIT 1`)).rows)
+        .toEqual([{ shared: true }]);
+      await compare.click();
+      await expect(result.getByRole('checkbox', { name: /设置默认值|清除默认值|更新字段备注/ })).toHaveCount(0);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 test('跨库 ENUM 匹配键按目标成员序号同步，按标签核对和复查删除', async ({}, info) => {
   test.setTimeout(120000);
   const { name, mysqlDb, pg, network, open } = fixture(info);

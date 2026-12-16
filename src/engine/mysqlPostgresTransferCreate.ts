@@ -92,7 +92,7 @@ function literalDefault(value: ReadColumnDefault, column: Column, target: Projec
   return postgresDdlLiteral(text) + '::' + target.sql;
 }
 
-function mysqlPostgresEnumDefinition(column: Column, schema: string): PostgresEnumDefinition | undefined {
+export function mysqlPostgresEnumDefinition(column: Pick<Column, 'name' | 'typeName' | 'enumLabels'>, schema: string): PostgresEnumDefinition | undefined {
   if (column.typeName !== 'ENUM') return;
   const labels = column.enumLabels;
   if (!labels?.length || labels.some(label => !postgresDdlText.safeParse(label).success))

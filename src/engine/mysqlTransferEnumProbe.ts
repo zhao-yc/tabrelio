@@ -1,9 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
-import { identifier, qualified } from './sql';
+import type { TableColumnDefinition, TableDefinitionContext } from '../shared/tableColumnPatches';
+import { identifier, qualified, stringLiteral } from './sql';
 import { structureTaskQuery as query, type StructureTaskContext } from './structureDefinition';
+import { editableColumnType } from './tableColumnDefinition';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export class MysqlEnumTemporaryProbeRequired extends Error {}
+
+/** 目录可能把无法表示的 Unicode 成员显示为问号。数量证据仍可用于原生序号回读。 */
+export function mysqlEnumCatalogue(column: TableColumnDefinition, context: TableDefinitionContext) {
+  const enumeration = editableColumnType(column, context);
+  if (enumeration?.kind !== 'enumeration' || enumeration.type !== 'ENUM') return;
+  const values = enumeration.values;
+  const labels = new Set(values).size === values.length && values.every(label => !/[?\x00\uFFFD]/u.test(label)) ? values : undefined;
+  return { count: values.length, labels };
+}
 
 function member(row: { ordinal: number | string; value: string | null }) {
   const ordinal = Number(row.ordinal);
@@ -48,5 +61,22 @@ export async function probeMysqlTransferEnum(context: StructureTaskContext, data
       }
     }
     return { labels, defaultMember };
+  } finally { await query(context, 'DROP TEMPORARY TABLE ' + temporary); }
+}
+
+/** 在 ALTER 前验证目标排序规则实际选中的成员，避免目标比较规则把标签解释为其它值。 */
+export async function assertMysqlEnumDefault(context: StructureTaskContext, database: string, labels: readonly string[],
+  charset: string, collation: string, value: string, noBackslashEscapes: boolean) {
+  const temporary = qualified(database, 'tabrelio_enum_' + randomUUID().replaceAll('-', ''));
+  const type = 'ENUM(' + labels.map(label => stringLiteral(label, noBackslashEscapes)).join(', ') + ')';
+  await query(context, 'CREATE TEMPORARY TABLE ' + temporary + ' (v ' + type + ' CHARACTER SET ' +
+    identifier(charset) + ' COLLATE ' + identifier(collation) + ' DEFAULT ' + stringLiteral(value, noBackslashEscapes) + ') ENGINE=InnoDB');
+  try {
+    const { rows: inserted } = await query<ResultSetHeader>(context, 'INSERT INTO ' + temporary + ' () VALUES ()');
+    const { rows } = await query<Parameters<typeof member>[0][]>(context,
+      'SELECT v + 0 AS ordinal, HEX(CONVERT(v USING utf8mb4)) AS value FROM ' + temporary);
+    if (inserted.warningStatus !== 0 || inserted.affectedRows !== 1 || rows.length !== 1 ||
+        member(rows[0]).label !== value || Number(rows[0].ordinal) !== labels.indexOf(value) + 1)
+      throw Error('目标 ENUM 的默认值无法在目标排序规则下按原标签保存');
   } finally { await query(context, 'DROP TEMPORARY TABLE ' + temporary); }
 }

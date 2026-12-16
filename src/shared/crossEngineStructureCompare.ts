@@ -111,7 +111,7 @@ type StructureFieldOperation = { id: string; name: string; target: string };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
-  | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string }
+  | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[] }
   | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; requires?: string[]; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
   | { kind: 'widen'; clause: string; type: string; comment?: never }
@@ -234,7 +234,8 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const setDefaults = [...defaults.flatMap(({ column, literal }) => literal ? ['ALTER COLUMN ' + column + ' SET DEFAULT ' + literal] : []),
     ...[...newDefaults].map(field => field.clause)];
   // PostgreSQL 会按内部阶段重排同一条 ALTER。旧默认值须在类型转换前移除，新默认值随后安装。
-  return [...(defaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' +
+  const enumSql = new Set(changes.flatMap(field => field.kind === 'add' ? field.enumSql ?? [] : []));
+  return [...enumSql, ...(defaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' +
     defaults.map(({ column }) => 'ALTER COLUMN ' + column + ' DROP DEFAULT').join(',\n  ')] : []),
     ...changes.flatMap(field => field.kind === 'key' && field.dropIndex ? [field.dropIndex] : []),
     ...(clauses.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  ')] : []),

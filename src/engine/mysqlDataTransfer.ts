@@ -14,7 +14,7 @@ import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
 import { readTransferChecks, type TransferCheck } from './mysqlDataTransferChecks';
 import { transferNumericValue, transferUsesUnsignedInteger } from './mysqlDataTransferIntegrity';
-import { probeMysqlTransferEnum } from './mysqlTransferEnumProbe';
+import { mysqlEnumCatalogue, MysqlEnumTemporaryProbeRequired, probeMysqlTransferEnum } from './mysqlTransferEnumProbe';
 import { isPortableMariaExpression, readVerifiedGeneratedColumns } from './tableGeneratedColumnCatalog';
 import { readExistingTransferParents, type TransferParentProof } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
@@ -75,8 +75,6 @@ export async function beginMysqlTransferSource(context: TransferContext, tempora
   await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
   await structureTaskQuery(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, ' + (temporaryEnumProbe ? 'READ WRITE' : 'READ ONLY'));
 }
-
-class MysqlEnumTemporaryProbeRequired extends Error {}
 
 /** 仅在来源目录有损时重新锁定目录。重读后只允许连接私有的枚举探测表写入。 */
 export async function withMysqlTransferEnumCatalogue<T>(context: TransferContext, read: (probe: boolean) => Promise<T>): Promise<T> {
@@ -266,13 +264,10 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
       encoding.charset, encoding.collation, typeName]);
     const computed = generated.has(column.name);
     const onUpdate = column.attributes.some(attribute => attribute.kind === 'on-update');
-    const enumeration = typeName === 'ENUM' ? editableColumnType(column, doc.context, encoding) : undefined;
-    // 只用可完整解码且成员唯一的定义建立标签和存储序号的映射。
-    const labels = enumeration?.kind === 'enumeration' && enumeration.type === 'ENUM' ? enumeration.values : undefined;
-    const enumLabels = labels && new Set(labels).size === labels.length && labels.every(label => !/[?\x00\uFFFD]/u.test(label)) ? labels : undefined;
+    const enumeration = typeName === 'ENUM' ? mysqlEnumCatalogue(column, doc.context) : undefined;
     return { name: column.name, type: column.type.raw, typeName, binary, typeSignature,
       ...(encoding.charset && encoding.collation ? { characterEncoding: { charset: encoding.charset, collation: encoding.collation } } : {}),
-      ...(labels ? { enumLabelCount: labels.length, ...(enumLabels ? { enumLabels } : {}) } : {}),
+      ...(enumeration ? { enumLabelCount: enumeration.count, ...(enumeration.labels ? { enumLabels: enumeration.labels } : {}) } : {}),
       crossFamilyType: portableTransferType(column.type.raw, typeName, tokens, encoding.charset), ...(computed ? { generated: true as const } : {}),
       ...(onUpdate ? { onUpdate: true as const } : {}),
       ...(column.attributes.some(attribute => attribute.kind === 'auto-increment') ? { autoIncrement: true as const } : {}),

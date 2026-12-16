@@ -840,11 +840,13 @@ MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也
 
 选好待建子表后可点击「补选外键父表」。应用沿已映射的外键递归补齐缺表，遇到目标已有的同名父表就加入「仅引用已有父表」配对。已有异名配对优先采用。目标为 PostgreSQL 时，自动补选沿用引用方的目标 schema。仅建结构的分支补建空表，复制数据的分支会复制所需缺表的记录，父表不沿用子表的筛选。遇到占名、多个可能的目标位置或缺失的键列映射时，应用保留原清单并提示手工配对。
 
-两端表都已存在时，点击「比较两端表结构」。应用优先采用已设置的异名字段映射，其余列按同名配对。可核对来源类型转换后的预期目标类型，以及两端可空性、常量默认值、顺序、备注、生成及自增标记、主键与唯一索引的列顺序。类型或默认值无法换算，或键含表达式、谓词、前缀时会提示手工核对。结构比较只读两端目录。
+两端表都已存在时，点击「比较两端表结构」。应用优先采用已设置的异名字段映射，其余列按同名配对。可核对来源类型转换后的预期目标类型，以及两端可空性、常量默认值、顺序、备注、生成及自增标记、主键与唯一索引的列顺序。类型或默认值无法换算，或键含表达式、谓词、前缀时会提示手工核对。
 
 在结果中展开「同步缺失字段」或「同步字段差异」，勾选可转换的普通字段，预览实际 SQL，输入显示的完整目标表名后确认。每次同步一张表的选中字段，保留可移植的字段备注及可精确转换的整数、定点数和文本常量默认值。非空字段需要可转换的常量默认值。已有记录的新增字段使用该默认值，可空且无默认值时为 NULL。补列后回读默认值、可空性等定义，并把字段加入原传输映射。目标支持可编辑的独立 PostgreSQL 表和可即时补列的未分区 InnoDB 表。PostgreSQL 11 及更新版本支持带常量默认值的补列，MySQL／MariaDB 需要目标的 ALTER 和 LOCK TABLES 权限。任一侧结构发生变化时，请重新比较。[PostgreSQL 补列说明](https://www.postgresql.org/docs/17/ddl-alter.html) · [MySQL 即时补列说明](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 即时补列说明](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/instant-add-column-for-innodb)
 
 已有普通字段的目标类型与投影类型一致，同时出现「默认值不同」时，可以在「同步默认值」勾选要设置或清除的默认值，预览 SQL 并确认目标表。同一张表需要补列和同步已有默认值时，可以从「同步字段差异」一起确认。同步沿用已配对的异名字段并回读实际列定义，MySQL／MariaDB 目标会在执行前核对文本默认值能否按目标字段字符集完整保存。清除 InnoDB 可空字段的原默认值时，预览会显示 `SET DEFAULT NULL`。此类默认值更新适用于以后使用默认值的写入。[PostgreSQL 修改默认值](https://www.postgresql.org/docs/17/ddl-alter.html) · [MySQL 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 即时 DDL](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-instant-alter-algorithm)
+
+比较原生标量枚举时，按声明顺序逐项核对成员。成员和顺序一致的已有字段可以同步可确认的常量默认值。成员内容或顺序有差异时需手工核对类型。补列保留原生成员顺序，PostgreSQL 会先建立或复用目标 schema 内的枚举类型，MySQL／MariaDB 使用 `utf8mb4_bin`。MySQL／MariaDB 目录无法完整显示标签，或目标默认值需要按列的排序规则预检时，连接需要有创建临时表的权限。
 
 跨库新建表和同步已有字段时，受支持的当前时间默认值会按字段精度转换。本地时间沿用目标会话的时区。PostgreSQL 带时区时间戳转换到 InnoDB 的 `DATETIME` 后，默认值和已复制记录都使用 UTC。MySQL／MariaDB 的语句时间默认值在 PostgreSQL 使用 `statement_timestamp()`；PostgreSQL 的事务时间默认值迁往 InnoDB 后按目标语句开始时间计算。同步已有字段的默认值只影响后续写入。[PostgreSQL 日期和时间函数](https://www.postgresql.org/docs/18/functions-datetime.html) · [MySQL 日期和时间函数](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html)
 

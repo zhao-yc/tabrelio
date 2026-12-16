@@ -12,13 +12,13 @@ import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql'
 import { postgresStructureScript } from '../shared/postgresStructureScript';
 import type { CrossEngineStructureApplyInput, CrossEngineStructureBatchApplyInput, CrossEngineStructureCompareInput, CrossEngineStructureExportInput } from '../shared/postgresMysqlTransfer';
 import type { TableCheckTarget } from '../shared/tableChecks';
-import { columnRestateAccess, tableColumnDefaultRisks, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
+import { columnRestateAccess, tableColumnDefaultRisks, type ColumnTypePatch, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { assertCrossEngineCapacityIndexes, assertCrossEngineCapacityValues, crossEngineCapacityIncrease,
   crossEngineCapacityPlan, crossEngineCapacityType } from './crossEngineStructureCapacity';
 import { mysqlCheckText, nativeCrossEngineCheck, planCrossEngineChecks, readPostgresCheckText,
   type CheckDialect, type CheckText, type CrossEngineCheckFact } from './crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment, readCrossEngineCommentBudgets, type CrossEngineCommentBudgets } from './crossEngineStructureComments';
-import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault,
+import { projectStructureDefault, readMysqlStructureDefault, readPostgresCastText, readPostgresStructureDefault, sameStructureDefault,
   structureDefaultSql, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import { crossEngineForeignIdentity, crossEngineForeignParent, planCrossEngineForeignKeys, postgresCrossForeignAction,
   type CrossEngineForeignFact, type CrossEngineForeignPair } from './crossEngineStructureForeignKeys';
@@ -27,11 +27,15 @@ import { assertNoNullForStructure, mysqlStructureModifiedColumn, prepareMysqlStr
 import { beginMysqlTransferSource, readTransferTable, withMysqlTransferEnumCatalogue, type TransferContext } from './mysqlDataTransfer';
 import { readTransferChecks } from './mysqlDataTransferChecks';
 import { readTransferTableId } from './mysqlDataTransferParents';
+import { assertMysqlEnumDefault, mysqlEnumCatalogue, MysqlEnumTemporaryProbeRequired, probeMysqlTransferEnum } from './mysqlTransferEnumProbe';
 import { assertVacant, mysqlTransferCreationSql, publishMysqlTransferCreations, targetFacts, type MysqlTransferCreation } from './mysqlTransferNewTable';
 import type { MysqlTransferTargetPort } from './mysqlDataTransferTasks';
-import { mysqlPostgresCreationTypes, mysqlPostgresCreateType, prepareMysqlPostgresCreate, type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
+import { mysqlPostgresCreationTypes, mysqlPostgresCreateType, mysqlPostgresEnumDefinition, prepareMysqlPostgresCreate,
+  type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
 import type { PostgresConnection } from './postgres/connection';
+import { postgresEnumMatchesPlan, postgresTransferEnumSql, preparePostgresEnumDefinitions, readPostgresScalarTransferEnums, type PostgresEnumDefinition,
+  type TransferEnumColumn, type TransferEnumPlan } from './postgres/tableTransferEnums';
 import { mysqlCreationObjectName, postgresMysqlCreateType, preparePostgresMysqlCreations } from './postgresMysqlTransferCreate';
 import { readLockedPostgresTransferRelation, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { readSchemaCompareForeignKeys, readSchemaComparisonTarget } from './schemaCompare';
@@ -48,7 +52,7 @@ import { readIndexStructure } from './tableIndexRead';
 type Pair = CrossEngineStructureCompareInput['tables'][number];
 type MysqlDialect = 'mysql' | 'mariadb';
 type Column = CrossEngineStructureColumn & { projection?: { type: string; note?: string; addType?: string }; plain?: boolean;
-  charset?: string | null; collation?: string | null; checkText?: CheckText };
+  charset?: string | null; collation?: string | null; checkText?: CheckText; enumLabels?: readonly string[]; postgresEnum?: TransferEnumColumn };
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind']; replaceable?: boolean; constraint?: string };
 type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys: Key[]; comment: string;
   foreignKeys?: CrossEngineForeignFact[];
@@ -57,6 +61,7 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean; emptyStringIsNull?: boolean; constantAddition?: boolean;
   keyNames?: string[]; namespace?: string[]; mysqlChildKeys?: string[][]; descendingIndexes?: boolean;
   mysqlKeyRebuilds?: ReadonlySet<string>;
+  enumAdditions?: ReadonlyMap<string, TransferEnumPlan<PostgresEnumDefinition>>;
   mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; commentBudgets?: CrossEngineCommentBudgets; utcDefaults: boolean;
     foreignRanges: Map<string, number>; provenTextDefaults?: ReadonlySet<string> } };
 type MysqlCreation = { blueprint: MysqlTransferCreation; target: Awaited<ReturnType<typeof targetFacts>>; notes: string[] };
@@ -74,13 +79,52 @@ const createdResult: CrossEngineStructureApplyResult = { created: true, added: 0
 class CrossEngineStructureReadbackError extends Error {}
 
 function columnFacts({ projection: _projection, plain: _plain, charset: _charset, collation: _collation,
-  checkText: _checkText, ...column }: Column): CrossEngineStructureColumn { return column; }
+  checkText: _checkText, enumLabels: _enumLabels, postgresEnum: _postgresEnum, ...column }: Column): CrossEngineStructureColumn { return column; }
 function keyFacts({ kind: _kind, replaceable: _replaceable, constraint: _constraint, ...key }: Key): CrossEngineStructureKey { return key; }
 
-/** 已有 MariaDB 原生 UUID 与 PostgreSQL UUID 直接配对；字符存储继续使用常规投影。 */
-function pairedColumnProjection(column: Column, existing: Column | undefined, dialect: Catalogue['dialect']): Column['projection'] {
-  if (dialect === 'mariadb' && column.type === 'uuid' && column.projection?.type === 'VARCHAR(36)' &&
-      existing && portableTypeKey(existing.type, dialect) === 'uuid') return { type: 'UUID', addType: 'UUID' };
+const sameEnumLabels = (left: readonly string[], right: readonly string[] | undefined) =>
+  !!right && left.length === right.length && left.every((label, index) => label === right[index]);
+
+/** 只重述当前模式能无损表示的枚举，避免备注或可空性变更影响其余成员。 */
+function mysqlEnumRestate(column: Column, emptyStringIsNull?: boolean): ColumnTypePatch | undefined {
+  const labels = column.enumLabels;
+  if (labels && new Set(labels).size === labels.length && labels.every(label => !label.includes('\0') && (!emptyStringIsNull || label !== '')))
+    return { kind: 'enumeration', type: 'ENUM', values: [...labels] };
+}
+
+function selectedEnumAdditions(target: Catalogue, changes: readonly CrossEngineStructureOperation[]) {
+  return changes.flatMap(change => {
+    const plan = change.kind === 'add' ? target.enumAdditions?.get(change.name) : undefined;
+    return plan ? [plan] : [];
+  });
+}
+
+function structureEnumSql(creations: readonly MysqlPostgresCreation[], additions: readonly TransferEnumPlan<PostgresEnumDefinition>[]) {
+  return postgresTransferEnumSql([...creations.flatMap(creation => creation.enumPlans), ...additions],
+    creations.flatMap(creation => creation.reserved));
+}
+
+/** 枚举类型名称可以不同，但只有每个位置的标签一致才能同步现有属性。 */
+function pairedColumnProjection(column: Column, existing: Column | undefined, target: Catalogue): Column['projection'] {
+  if (column.enumLabels) {
+    if (existing && sameEnumLabels(column.enumLabels, existing.enumLabels)) return { type: existing.type };
+    if (target.dialect === 'postgresql') {
+      const definition = target.enumAdditions?.get(column.name)?.source;
+      if (definition) {
+        const type = postgresIdentifier(definition.schema) + '.' + postgresIdentifier(definition.name);
+        return { type, addType: type };
+      }
+      if (existing) return { type: column.type, note: '目标枚举成员或顺序需核对' };
+    } else {
+      try {
+        const type = postgresMysqlCreateType('0', column.type, { dialect: target.dialect, noBackslashEscapes: target.noBackslashEscapes,
+          emptyStringIsNull: target.emptyStringIsNull }, column.enumLabels).sql;
+        return existing ? { type, note: '目标枚举成员或顺序需核对' } : { type, addType: type };
+      } catch { /* 目标不能完整保存标签时保留手工差异。 */ }
+    }
+  }
+  if (target.dialect === 'mariadb' && column.type === 'uuid' && column.projection?.type === 'VARCHAR(36)' &&
+      existing && portableTypeKey(existing.type, target.dialect) === 'uuid') return { type: 'UUID', addType: 'UUID' };
   return column.projection;
 }
 
@@ -100,7 +144,7 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
     const expectedName = explicit ?? left.name, key = targetName(expectedName);
     const conflict = !explicit && reservedTargets.has(key);
     const existing = conflict ? undefined : targetColumns.get(key);
-    const projection = pairedColumnProjection(column, existing, target.dialect);
+    const projection = pairedColumnProjection(column, existing, target);
     const changes: CrossEngineStructureColumnChange[] = [];
     if (conflict) changes.push('name-conflict');
     else {
@@ -111,7 +155,8 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
     }
     if (!projection) changes.push('unsupported-type');
     if (existing) {
-      if (projection && portableTypeKey(projection.type, target.dialect) !== portableTypeKey(existing.type, target.dialect)) changes.push('type');
+      if (projection && (column.enumLabels ? !sameEnumLabels(column.enumLabels, existing.enumLabels) :
+        portableTypeKey(projection.type, target.dialect) !== portableTypeKey(existing.type, target.dialect))) changes.push('type');
       if (left.nullable !== existing.nullable) changes.push('nullable');
       if (left.position !== existing.position) changes.push('position');
       if (left.comment !== existing.comment) changes.push('comment');
@@ -176,6 +221,7 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
   const checkText = relation.typeOids.some(type => type === '25' || type === '1043') ? await readPostgresCheckText(connection, oid) : undefined;
   const utf8CheckText = connection.serverEncoding === 'UTF8';
   const types = new Map(relation.columns.map((column, index) => [column.name, relation.typeOids[index]]));
+  const enums = await readPostgresScalarTransferEnums(connection, oid);
   const fields = output.columns.map((column, index) => {
     const oid = types.get(column.name);
     if (!oid) throw Error('无法核对 PostgreSQL 字段类型');
@@ -184,9 +230,13 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
       const converted = postgresMysqlCreateType(oid, column.type, { dialect: mysql });
       projection = { type: converted.sql, note: converted.note, addType: converted.sql };
     } catch { /* 不可转换的来源列仍参与结构比较。 */ }
+    const postgresEnum = enums.get(column.name), enumLabels = postgresEnum?.type.labels;
+    const enumDefault = enumLabels && readPostgresCastText(column.defaultExpression, column.type);
+    const defaultValue: CrossEngineStructureDefault | undefined = enumDefault !== undefined && enumLabels?.includes(enumDefault) ?
+      { kind: 'text', value: enumDefault } : readPostgresStructureDefault(column.defaultExpression, column.type);
     return { name: column.name, type: column.type, position: index + 1, nullable: column.nullable,
       comment: column.comment ?? '', generated: !!column.generation, identity: !!column.identity, projection,
-      defaultValue: readPostgresStructureDefault(column.defaultExpression, column.type), collation: column.collation,
+      defaultValue, collation: column.collation, enumLabels, postgresEnum,
       plain: !column.generation && !column.identity,
       checkText: checkText?.get(column.name) };
   });
@@ -224,7 +274,7 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     comment: output.comment ?? '', namespace,
     keyNames: [...output.indexes.map(index => index.name), ...output.constraints.map(constraint => constraint.name)],
     editable: !!output.editStamp, constantAddition: (output.serverVersion ?? 0) >= 110000,
-    stamp: [connection.serverIdentity, relation.fingerprint, output, [...standard], namespace, checkText && [...checkText]] };
+    stamp: [connection.serverIdentity, relation.fingerprint, output, [...standard], namespace, checkText && [...checkText], [...enums]] };
 }
 
 /** SHOW 与独立表目录核对后才生成 CHECK 变更，陌生表达式仍显示在比较结果中。 */
@@ -248,7 +298,7 @@ async function mysqlCrossEngineChecks(context: TransferContext, target: TableChe
 }
 
 async function readMysqlCatalogue(context: TransferContext, endpoint: { connectionId: string; database: string }, name: string,
-  commentBudgets?: CrossEngineCommentBudgets):
+  commentBudgets?: CrossEngineCommentBudgets, probeEnums = false):
   Promise<Catalogue & { dialect: MysqlDialect }> {
   const table = qualified(endpoint.database, name);
   await structureTaskQuery(context, 'SELECT 1 FROM ' + table + ' LIMIT 0');
@@ -275,7 +325,8 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
       });
     }
   }
-  const columns = document.columns.map((column, index) => {
+  const columns: Column[] = [];
+  for (const [index, column] of document.columns.entries()) {
     const type = column.type.raw, token = tableDefinitionTokens(type, read.context)[0];
     const typeName = read.context.dialect === 'mariadb' && editableColumnType(column, read.context, encodings.get(column.name))?.kind === 'json'
       ? 'JSON' : token?.value.toUpperCase() ?? '';
@@ -286,16 +337,28 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
       const converted = mysqlPostgresCreateType({ name: column.name, type, typeName, binary: binaryType.test(type) });
       projection = { type: converted.display, ...(converted.range ? { note: `来源范围 ${converted.range[0]} 至 ${converted.range[1]}` } : { addType: converted.sql }) };
     } catch { /* 不可转换的来源列仍参与结构比较。 */ }
-    return { name: column.name, type: typeName === 'JSON' ? 'JSON' : type, position: index + 1, nullable, comment: column.comment ?? '',
+    const enumeration = typeName === 'ENUM' ? mysqlEnumCatalogue(column, read.context) : undefined;
+    let enumLabels = enumeration?.labels;
+    let enumDefault = column.default.kind === 'literal' && column.default.valueType === 'text' ? column.default.value : undefined;
+    if (enumeration && !enumLabels) {
+      if (!probeEnums) throw new MysqlEnumTemporaryProbeRequired();
+      const recovered = await probeMysqlTransferEnum(context, endpoint.database, name, column.name,
+        enumeration.count, column.default.kind === 'literal');
+      enumLabels = recovered.labels;
+      enumDefault = recovered.defaultMember?.label;
+    }
+    const defaultValue: CrossEngineStructureDefault | undefined = enumDefault !== undefined && enumLabels?.includes(enumDefault) ?
+      { kind: 'text', value: enumDefault } : verifiedDefaults.get(column.name) ?? readMysqlStructureDefault(column.default,
+        typeName === 'JSON' ? 'JSON' : type, encodings.get(column.name)?.charset);
+    columns.push({ name: column.name, type: typeName === 'JSON' ? 'JSON' : type, position: index + 1, nullable, comment: column.comment ?? '',
       generated: column.attributes.some(attribute => attribute.kind === 'generated'),
       identity: column.attributes.some(attribute => attribute.kind === 'auto-increment'), projection,
-      defaultValue: verifiedDefaults.get(column.name) ?? readMysqlStructureDefault(column.default,
-        typeName === 'JSON' ? 'JSON' : type, encodings.get(column.name)?.charset),
+      defaultValue, enumLabels,
       charset: encodings.get(column.name)?.charset, collation: encodings.get(column.name)?.collation,
       checkText: mysqlCheckText(read.context.dialect, typeName === 'JSON' ? 'JSON' : type,
         encodings.get(column.name)?.charset, encodings.get(column.name)?.collation),
-      plain: column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)) };
-  });
+      plain: column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)) });
+  }
   const indexes = readSchemaCompareIndexes(document).indexes;
   const outgoing = readSchemaCompareForeignKeys(read, document);
   const foreignKeys = outgoing.foreignKeys.flatMap((key): CrossEngineForeignFact[] => key.name && key.parentTarget && key.onDelete && key.onUpdate ?
@@ -332,7 +395,8 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     constraintNames: outgoing.complete ? outgoing.foreignKeys.flatMap(key => key.name ? [key.name] : []) : undefined,
     mysqlChildKeys: outgoing.complete ? outgoing.foreignKeys.map(key => key.childColumnNames) : undefined,
     constantAddition: true, emptyStringIsNull: read.normalizedMode.split(',').includes('EMPTY_STRING_IS_NULL'),
-    stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, [...verifiedDefaults], commentBudgets, meta, checks, canAddChecks],
+    stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, [...verifiedDefaults], commentBudgets, meta, checks, canAddChecks,
+      columns.flatMap(column => column.enumLabels ? [[column.name, column.enumLabels, column.defaultValue]] : [])],
     noBackslashEscapes: read.context.mode.noBackslashEscapes,
     mysql: { mode: read.normalizedMode, database: endpoint.database, document, commentBudgets, foreignRanges, utcDefaults,
       provenTextDefaults: new Set(verifiedDefaults.keys()) } };
@@ -394,16 +458,20 @@ function structureComment(target: Catalogue, value: string, tableName: string, c
     return;
   }
   const column = document.columnsByName.get(field.target.name);
-  if (column?.access.comment.editable && columnRestateAccess(column, target.dialect).editable &&
+  const enumType = mysqlEnumRestate(field.target, target.emptyStringIsNull);
+  if (column?.access.comment.editable && (!/^enum\b/i.test(field.target.type) || enumType) &&
+      columnRestateAccess(column, target.dialect).editable &&
       canSyncMysqlColumnComment(value, commentBudgets?.column)) {
     const { charset, collation } = field.target;
     const encoding = charset && collation ? { charset, collation } : undefined;
-    return { ...item, clause: mysqlStructureModifiedColumn(document, column, { comment: value, retainedDefault: field.target.defaultValue }, encoding) };
+    return { ...item, clause: mysqlStructureModifiedColumn(document, column,
+      { comment: value, retainedDefault: field.target.defaultValue, type: enumType }, encoding) };
   }
 }
 
 /** 同一列的默认值、可空性、备注和类型变化组合为一次原生重述。 */
-function structureCombinations(document: TableColumnDefinitionDocument, existing: Column, fields: CrossEngineStructureOperation[]) {
+function structureCombinations(document: TableColumnDefinitionDocument, existing: Column, fields: CrossEngineStructureOperation[],
+  enumType: ColumnTypePatch | undefined) {
   const column = document.columnsByName.get(existing.name);
   if (fields.length < 2 || !column) return [];
   const { charset, collation } = existing;
@@ -417,7 +485,7 @@ function structureCombinations(document: TableColumnDefinitionDocument, existing
       currentNullable: existing.nullable,
       defaultChange: resizing?.kind === 'narrow' && resizing.replacementDefault || set.find(change => change.kind === 'default'),
       retainedDefault: existing.defaultValue,
-      type: resizing && crossEngineCapacityType(resizing.type),
+      type: resizing ? crossEngineCapacityType(resizing.type) : enumType,
       comment: set.find(change => change.kind === 'column-comment')?.value,
     }, encoding);
     return [crossEngineStructureCombinationKey(set), clause] as const;
@@ -560,8 +628,9 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
     if (diff.target) {
       const existing = targetColumns.get(diff.target.name);
       if (!existing) continue;
-      const projection = pairedColumnProjection(sourceColumn, existing, target.dialect);
+      const projection = pairedColumnProjection(sourceColumn, existing, target);
       const quoted = pg ? postgresIdentifier(existing.name) : identifier(existing.name);
+      const enumType = my && mysqlEnumRestate(existing, target.emptyStringIsNull);
       const selected: CrossEngineStructureOperation[] = [];
       if (diff.changes.includes('comment')) {
         const remark = structureComment(target, sourceColumn.comment, tableName, canRestate,
@@ -576,7 +645,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
           if (diff.changes.includes('default') && !(resizing?.kind === 'narrow' && resizing.replacementDefault)) {
             const timestamp = value?.kind === 'timestamp' ? value : undefined;
             const literal = timestamp ? timestampStructureDefaultSql(timestamp, existing.type, pg) :
-              value && structureDefaultSql(value, projection.type, pg, target.noBackslashEscapes, target.emptyStringIsNull);
+              value && structureDefaultSql(value, projection.type, pg, target.noBackslashEscapes, target.emptyStringIsNull, existing.enumLabels);
             if (!value || literal) {
               // 新默认值超出目标现有容量时，预览和执行都要求先选中同列扩容。
               const currentType = pg ? existing.type : portableTypeKey(existing.type, target.dialect);
@@ -603,36 +672,40 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
             if (pg) selected.push({ ...change, clause: 'ALTER COLUMN ' + quoted + (nullable ? ' DROP NOT NULL' : ' SET NOT NULL') });
             else {
               const column = my?.document.columnsByName.get(existing.name);
-              if (canRebuild && my && column?.access.nullable.editable) {
+              if (canRebuild && my && column?.access.nullable.editable && (!/^enum\b/i.test(existing.type) || enumType)) {
                 const { charset, collation } = existing;
                 const encoding = charset && collation ? { charset, collation } : undefined;
-                selected.push({ ...change, clause: mysqlStructureModifiedColumn(my.document, column, { nullable, retainedDefault: existing.defaultValue }, encoding) });
+                selected.push({ ...change, clause: mysqlStructureModifiedColumn(my.document, column,
+                  { nullable, retainedDefault: existing.defaultValue, type: enumType }, encoding) });
               }
             }
           }
         }
       }
       fields.push(...selected);
-      if (my) combinations.push(...structureCombinations(my.document, existing, selected));
+      if (my) combinations.push(...structureCombinations(my.document, existing, selected, enumType));
       continue;
     }
-    const projection = sourceColumn.projection;
+    const projection = pairedColumnProjection(sourceColumn, undefined, target);
     if (!sourceColumn.plain || !projection || value?.kind === 'timestamp') continue;
     const addType = projection.addType;
     if (!addType || diff.changes.length !== 1 || diff.changes[0] !== 'source-only') continue;
     const defaultSql = value && target.constantAddition &&
-      structureDefaultSql(value, addType, pg, target.noBackslashEscapes, target.emptyStringIsNull);
+      structureDefaultSql(value, addType, pg, target.noBackslashEscapes, target.emptyStringIsNull, sourceColumn.enumLabels);
     if (value ? !defaultSql : !sourceColumn.nullable) continue;
     const name = diff.expectedName, remark = sourceColumn.comment;
     if (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(name).success || !postgresDdlText.safeParse(remark).success ||
         !pg && [...remark].length > 1024) continue;
     const quoted = pg ? postgresIdentifier(name) : identifier(name);
-    const encoding = !pg && /^(VARCHAR\(|LONGTEXT$)/i.test(addType) ? ' CHARACTER SET utf8mb4' : '';
+    const encoding = pg ? '' : sourceColumn.enumLabels ? ' CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' :
+      /^(VARCHAR\(|LONGTEXT$)/i.test(addType) ? ' CHARACTER SET utf8mb4' : '';
     const comment = remark && pg ? 'COMMENT ON COLUMN ' + tableName + '.' + quoted + ' IS ' + postgresDdlLiteral(remark) : undefined;
     const inline = remark && !pg ? ' COMMENT ' + stringLiteral(remark, target.noBackslashEscapes) : '';
     const nullable = sourceColumn.nullable ? ' NULL' : ' NOT NULL';
     const defaultClause = defaultSql ? ' DEFAULT ' + defaultSql : '';
+    const enumSql = target.enumAdditions?.get(sourceColumn.name)?.sql;
     fields.push({ kind: 'add', id: 'add:' + sourceColumn.position, name: sourceColumn.name, target: name, type: addType,
+      ...(enumSql?.length ? { enumSql } : {}),
       ...(encoding ? { charset: 'utf8mb4' } : {}),
       clause: 'ADD COLUMN ' + quoted + ' ' + addType + encoding + nullable + defaultClause + inline, comment });
   }
@@ -671,16 +744,15 @@ export async function compareCrossEngineStructure(context: TransferContext, inpu
 }
 
 async function readCrossEngineStructure<T>(context: TransferContext, input: CrossEngineStructureCompareInput,
-  profile: PostgresConnectionProfile, complete: (pairs: ComparedPair[]) => T | Promise<T>): Promise<T> {
+  profile: PostgresConnectionProfile, complete: (pairs: ComparedPair[], probeEnums: boolean) => T | Promise<T>): Promise<T> {
   const reverse = 'direction' in input, pg = reverse ? input.target : input.source;
   await beginMysqlTransferSource(context);
   const commentBudgets = reverse ? undefined : await readCrossEngineCommentBudgets(context);
   const result = await withPostgresMysqlSource(context, pg, profile, async connection => {
     // 目录反编译时保留非内置运算符及类型的限定名。
     await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
-    const pairs = await withMysqlTransferEnumCatalogue(context, probe =>
-      readStructurePairs(context, connection, input, input.tables, reverse, commentBudgets, undefined, probe));
-    const result = await complete(pairs);
+    const result = await withMysqlTransferEnumCatalogue(context, async probe =>
+      complete(await readStructurePairs(context, connection, input, input.tables, reverse, commentBudgets, undefined, probe), probe));
     context.checkCancelled();
     return result;
   });
@@ -697,10 +769,11 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
     const pair = compare.tables[tableIndex];
     return 'create' in pair && pair.create ? [pair.target] : [];
   }));
-  return readCrossEngineStructure(context, compare, profile, async pairs => {
+  return readCrossEngineStructure(context, compare, profile, async (pairs, probeEnums) => {
     const statements: string[] = [];
     const createStatements: string[] = [], foreignStatements: string[] = [];
     const pgCreations: MysqlPostgresCreation[] = [];
+    const enumAdditions: TransferEnumPlan<PostgresEnumDefinition>[] = [];
     let strict = false, reviewOnly = false, bytes = 0;
     for (const selection of selections) {
       context.checkCancelled();
@@ -711,22 +784,26 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       bytes += Buffer.byteLength(sql.join('\n'));
       if (bytes > resultBytes) throw Error('结构同步 SQL 超过结果上限，请分批另存');
       const creation = plan.fields[0];
+      const selected = new Set(selection.selected);
+      const changes = plan.fields.filter(operation => selected.has(operation.id));
       if (creation.kind === 'create') {
         if (compared.creation) pgCreations.push(compared.creation);
         createStatements.push(...(compared.creation?.statements ?? creation.statements));
         foreignStatements.push(...creation.foreign);
-      } else statements.push(...sql);
-      const selected = new Set(selection.selected);
-      const changes = plan.fields.filter(operation => selected.has(operation.id));
+      } else {
+        enumAdditions.push(...selectedEnumAdditions(compared.target, changes));
+        const prerequisites = new Set(changes.flatMap(change => change.kind === 'add' ? change.enumSql ?? [] : []));
+        statements.push(...sql.filter(statement => !prerequisites.has(statement)));
+      }
       reviewOnly ||= changes.some(change => change.kind === 'narrow');
       if (plan.mysql) {
-        await verifyMysqlDefaultEncoding(context, compared.target, changes);
+        await verifyMysqlDefaultEncoding(context, compared.target, changes, probeEnums);
         strict ||= changes.some(change => ['create', 'widen', 'key', 'foreign', 'check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
           change.kind === 'default' && change.value?.kind === 'timestamp');
       }
     }
     const { database } = compare.target;
-    const enumSql = mysqlPostgresCreationTypes(pgCreations);
+    const enumSql = structureEnumSql(pgCreations, enumAdditions);
     if (reviewOnly) {
       // 另存的审阅稿脱离原目标表锁，不能替代实时值域检查。逐行注释后才写盘。
       const ordered = 'direction' in compare ? [...enumSql, ...createStatements, ...statements, ...foreignStatements] :
@@ -747,11 +824,29 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
 }
 
 async function readCrossEnginePair(context: TransferContext, connection: PostgresConnection,
-  mysql: { connectionId: string; database: string }, pair: Pair, reverse: boolean, commentBudgets?: CrossEngineCommentBudgets): Promise<ComparedPair> {
-  const network = await readMysqlCatalogue(context, mysql, reverse ? pair.source : pair.target, commentBudgets);
+  mysql: { connectionId: string; database: string }, pair: Pair, reverse: boolean, commentBudgets?: CrossEngineCommentBudgets,
+  probeEnums = false): Promise<ComparedPair> {
+  const network = await readMysqlCatalogue(context, mysql, reverse ? pair.source : pair.target, commentBudgets, probeEnums);
   const postgres = await readPostgresCatalogue(connection, reverse ? pair.target : pair.source, network.dialect, reverse ? network : undefined);
   const [source, target] = reverse ? [network, postgres] : [postgres, network];
-  const table = compareCrossEngineStructurePair(pair, source, target);
+  let table = compareCrossEngineStructurePair(pair, source, target);
+  if (reverse && postgres.editable) {
+    const { schema } = postgresRelationName(pair.target);
+    const missing = new Set(table.columns.filter(diff => diff.changes.includes('source-only')).map(diff => diff.source?.name));
+    const definitions = network.columns.flatMap(column => {
+      if (!missing.has(column.name) || !column.plain || !column.enumLabels?.every(label => postgresDdlText.safeParse(label).success)) return [];
+      const definition = mysqlPostgresEnumDefinition({ ...column, typeName: 'ENUM' }, schema);
+      return definition ? [{ column: column.name, definition }] : [];
+    });
+    const plans = await preparePostgresEnumDefinitions(connection, definitions.map(entry => entry.definition), true);
+    const byName = new Map(plans.map(plan => [plan.source.name, plan]));
+    postgres.enumAdditions = new Map(definitions.flatMap(({ column, definition }) => {
+      const plan = byName.get(definition.name);
+      return plan ? [[column, plan] as const] : [];
+    }));
+    postgres.stamp = [postgres.stamp, [...postgres.enumAdditions]];
+    if (postgres.enumAdditions.size) table = compareCrossEngineStructurePair(pair, source, target);
+  }
   if (!reverse && network.editable) {
     const candidates = new Map(table.keys.flatMap(diff => diff.kind !== 'index' && diff.status === 'different' && diff.target ?
       [[diff.target.name, diff] as const] : []));
@@ -826,13 +921,13 @@ async function readStructurePairs(context: TransferContext, connection: Postgres
       });
       if (!original.serverIdentity) throw Error('无法核对待补建表的实际来源');
       creations.set(pair, original);
-      const source = await readMysqlCatalogue(context, mysql, pair.source);
+      const source = await readMysqlCatalogue(context, mysql, pair.source, undefined, probeEnums);
       source.stamp = [source.stamp, original.serverIdentity, original.definitionKey, original.creationSource];
       bytes += Buffer.byteLength(JSON.stringify(source.stamp));
       const target: Catalogue = { dialect: 'postgresql', columns: [], keys: [], comment: '' };
       output.push({ pair, source, target, table: compareCrossEngineStructurePair(pair, source, target) });
     } else {
-      const bound = await readCrossEnginePair(context, connection, mysql, pair, reverse, budgets);
+      const bound = await readCrossEnginePair(context, connection, mysql, pair, reverse, budgets, probeEnums);
       bytes += Buffer.byteLength(JSON.stringify([bound.source.stamp, bound.target.stamp]));
       output.push(bound);
     }
@@ -896,8 +991,23 @@ function selectedStructurePlan(scope: Scope, selection: StructureSelection, boun
 }
 
 /** 提交前按目标原生类型回读默认常量，核对字符编码及 MariaDB 实际接受的 UUID。 */
-async function verifyMysqlDefaultEncoding(context: TransferContext, target: Catalogue, changes: CrossEngineStructureOperation[]) {
+async function verifyMysqlDefaultEncoding(context: TransferContext, target: Catalogue, changes: CrossEngineStructureOperation[], probeEnums = true) {
   const columns = new Map(target.columns.map(column => [column.name, column]));
+  const defaultChanges = new Map(changes.filter(change => change.kind === 'default').map(change => [change.target, change.value]));
+  const enumFields = new Set(changes.filter(change => ['default', 'nullability', 'column-comment'].includes(change.kind)).map(change => change.target));
+  for (const name of enumFields) {
+    const column = columns.get(name);
+    const value = defaultChanges.has(name) ? defaultChanges.get(name) : column?.defaultValue;
+    if (!column?.enumLabels || value?.kind !== 'text') continue;
+    if (!target.mysql || !column.charset || !column.collation) throw Error('无法核对目标枚举字符集：' + name);
+    // 非二进制排序规则下必须验证 DEFAULT 实际归到的成员，避免同形标签被折叠。
+    if (column.charset !== 'utf8mb4' || column.collation !== 'utf8mb4_bin') {
+      if (!mysqlEnumRestate(column, target.emptyStringIsNull)) throw Error('当前 SQL 模式无法完整重述目标枚举：' + name);
+      if (!probeEnums) throw new MysqlEnumTemporaryProbeRequired();
+      await assertMysqlEnumDefault(context, target.mysql.database, column.enumLabels, column.charset, column.collation,
+        value.value, target.noBackslashEscapes ?? false);
+    }
+  }
   const checks = changes.flatMap(change => {
     const value = change.kind === 'default' ? change.value : change.kind === 'narrow' ? change.replacementDefault?.value : undefined;
     if (value?.kind !== 'text') return [];
@@ -971,15 +1081,19 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     return column?.attributes.filter(attribute =>
       !['comment', 'charset', 'collation'].includes(attribute.kind) &&
       !(attribute.kind === 'nullable' && nullability.has(name)) &&
-      !(attribute.kind === 'default' && (defaults.has(name) || nullability.has(name) || before.mysql?.provenTextDefaults?.has(name))))
+      !(attribute.kind === 'default' && (defaults.has(name) || nullability.has(name) || before.mysql?.provenTextDefaults?.has(name) ||
+        before.columns.some(field => field.name === name && field.enumLabels))))
       .map(attribute => [attribute.kind, attribute.raw]);
   };
   if (after.columns.length !== before.columns.length + additions.length || JSON.stringify(original) !== JSON.stringify(expected) ||
       [...remarks.keys()].some(name => JSON.stringify(restatedAttributes(before, name)) !== JSON.stringify(restatedAttributes(after, name))) ||
-      additions.some(({ target: name }, index) => {
+      additions.some(({ target: name, name: sourceName }, index) => {
         const actual = after.columns[before.columns.length + index];
         const difference = result.columns.find(column => column.target?.name === name);
-        return actual.name !== name || !actual.plain || !difference || difference.changes.some(change => change !== 'position');
+        const enumPlan = before.enumAdditions?.get(sourceName);
+        return actual.name !== name || !actual.plain || !difference || difference.changes.some(change => change !== 'position') ||
+          !!enumPlan && (!actual.postgresEnum || !postgresEnumMatchesPlan(enumPlan, actual.postgresEnum)) ||
+          after.dialect !== 'postgresql' && !!actual.enumLabels && (actual.charset !== 'utf8mb4' || actual.collation !== 'utf8mb4_bin');
       })) throw new CrossEngineStructureReadbackError('目标字段定义的回读与预览不一致');
   if (preserveMysql && JSON.stringify(retainedMysqlConstraints(before, true)) !== JSON.stringify(retainedMysqlConstraints(after, false)) ||
       tableRemark && JSON.stringify(comparableOptions(before)) !== JSON.stringify(comparableOptions(after)) ||
@@ -1106,9 +1220,12 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
   const creating = new Set(selections.flatMap(({ pair }) => 'create' in pair && pair.create ? [pair.target] : []));
   const rows: CrossEngineStructureBatchRow[] = selections.map(({ tableIndex }) => ({ tableIndex, stage: 'not-sent', warnings: null }));
   const result: CrossEngineStructureBatchResult = { outcome: 'not-sent', tables: rows };
-  const readBound = async (connection: PostgresConnection, budgets?: CrossEngineCommentBudgets) => new Map(
-    (await withMysqlTransferEnumCatalogue(context, probe => readStructurePairs(context, connection, scope, needed, pgTarget, budgets, references, probe)))
-      .map(read => [read.pair, read]));
+  const readBound = async (connection: PostgresConnection, budgets?: CrossEngineCommentBudgets) => {
+    const read = (probe: boolean) => readStructurePairs(context, connection, scope, needed, pgTarget, budgets, references, probe);
+    // MySQL 目标已锁表，切换事务会释放目标锁。
+    const pairs = pgTarget ? await withMysqlTransferEnumCatalogue(context, read) : await read(true);
+    return new Map(pairs.map(pair => [pair.pair, pair]));
+  };
   let current: number | undefined;
   let currentPlan: ReturnType<typeof selectedStructurePlan> | undefined;
   const resolve = (bound: Map<Pair, ComparedPair>) => selections.map((selection, index) => {
@@ -1153,12 +1270,15 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
             }
           };
           // 所有新表和父键先就位，后安装新表的外键，允许本批互相引用。
-          for (const statement of mysqlPostgresCreationTypes(plans.flatMap(plan => plan.creation ? [plan.creation] : []))) {
-            const index = plans.findIndex(plan => plan.creation?.enumPlans.some(type => type.sql.includes(statement)));
+          const enumPlans = plans.map(plan => selectedEnumAdditions(plan.target, plan.changes));
+          const prerequisites = new Set(structureEnumSql(plans.flatMap(plan => plan.creation ? [plan.creation] : []), enumPlans.flat()));
+          for (const statement of prerequisites) {
+            const index = plans.findIndex((plan, index) => (plan.creation?.enumPlans ?? enumPlans[index]).some(type => type.sql.includes(statement)));
             await execute(index, plans[index], [statement]);
           }
           for (const [index, plan] of plans.entries()) if (plan.creation) await execute(index, plan, plan.creation.statements);
-          for (const [index, plan] of plans.entries()) if (!plan.creation) await execute(index, plan, plan.sql);
+          for (const [index, plan] of plans.entries()) if (!plan.creation)
+            await execute(index, plan, plan.sql.filter(statement => !prerequisites.has(statement)));
           for (const [index, plan] of plans.entries()) if (plan.creation) await execute(index, plan, plan.creation.foreign);
           const verified: CrossEngineStructureApplyResult[] = [];
           for (const [index, plan] of plans.entries()) {
@@ -1251,7 +1371,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
         const environment = additions[0].target;
         const verifyExisting = async () => {
           for (const pair of existing) {
-            const actual = await readMysqlCatalogue(context, scope.target, pair.target, budgets);
+            const actual = await readMysqlCatalogue(context, scope.target, pair.target, budgets, true);
             if (await readTransferTableId(context, scope.target, pair.target) !== identities.get(pair.target) ||
                 JSON.stringify(actual.stamp) !== JSON.stringify(bound.get(pair)!.target.stamp))
               throw Error('目标已有表「' + pair.target + '」已变化，请重新比较');
@@ -1275,7 +1395,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
             published: async ids => {
               for (const [name, id] of ids) {
                 identities.set(name, id);
-                publicationStamps.set(name, (await readMysqlCatalogue(context, scope.target, name)).stamp);
+                publicationStamps.set(name, (await readMysqlCatalogue(context, scope.target, name, undefined, true)).stamp);
               }
             },
           });
@@ -1289,7 +1409,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
         await lockMysql(needed);
         await verifyExisting();
         for (const { blueprint } of additions) {
-          const actual = await readMysqlCatalogue(context, scope.target, blueprint.target);
+          const actual = await readMysqlCatalogue(context, scope.target, blueprint.target, undefined, true);
           if (await readTransferTableId(context, scope.target, blueprint.target) !== identities.get(blueprint.target) ||
               JSON.stringify(actual.stamp) !== JSON.stringify(publicationStamps.get(blueprint.target)))
             throw Error('已补建目标表「' + blueprint.target + '」已变化，请重新比较');
@@ -1315,7 +1435,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           const codes = [...new Set(warnings.rows.map(warning => warning.Code).filter(Number.isInteger))];
           throw new CrossEngineStructureReadbackError('目标表重建返回未核对的警告' + (codes.length ? '（' + codes.join('、') + '）' : ''));
         }
-        const after = await readMysqlCatalogue(context, scope.target, plan.pair.target);
+        const after = await readMysqlCatalogue(context, scope.target, plan.pair.target, undefined, true);
         const changes = verifyStructureChanges(plan.pair, plan.source, plan.target, after, plan.changes);
         rows[index] = { tableIndex, changes, stage: 'verified', warnings: reply.warningStatus };
         progress?.(rows, false);

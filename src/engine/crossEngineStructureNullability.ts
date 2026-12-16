@@ -20,6 +20,9 @@ export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocu
     if (value && value.kind !== 'text' && value.kind !== 'number') throw Error('无法同步目标字段的默认值');
     nextDefault = value ? { kind: 'literal', valueType: value.kind, value: value.value } :
       { kind: (nullable ?? changes.currentNullable) ? 'null' : 'none' };
+  } else if (type?.kind === 'enumeration' && retainedDefault?.kind === 'text') {
+    // ENUM 的默认值需要按标签解析。结构显示可能把完整标签缩成问号。
+    nextDefault = { kind: 'literal', valueType: 'text', value: retainedDefault.value };
   } else if (document.context.dialect === 'mariadb' && retainedDefault?.kind === 'text' && column.default.kind === 'literal' &&
       column.default.valueType === 'text' && column.default.value !== retainedDefault.value) {
     // MariaDB 的结构显示可能损失字符。用已从 DEFAULT 核实的字节重述该文字量。

@@ -137,8 +137,12 @@ export function timestampStructureDefaultSql(value: Extract<CrossEngineStructure
 
 /** 目标声明必须精确容纳常量，避免服务端截断或舍入后才发现与预览不同。 */
 export function structureDefaultSql(value: CrossEngineStructureDefault, type: string, postgresTarget: boolean,
-  noBackslashEscapes = false, emptyStringIsNull = false): string | undefined {
+  noBackslashEscapes = false, emptyStringIsNull = false, enumLabels?: readonly string[]): string | undefined {
   if (value.kind === 'text') {
+    if (enumLabels) {
+      if (!enumLabels.includes(value.value) || !postgresTarget && emptyStringIsNull && !value.value) return;
+      return postgresTarget ? postgresDdlLiteral(value.value) + '::' + type : stringLiteral(value.value, noBackslashEscapes);
+    }
     if (/^uuid$/i.test(type)) {
       const canonical = canonicalTransferUuid(value.value);
       if (canonical === undefined) return;
