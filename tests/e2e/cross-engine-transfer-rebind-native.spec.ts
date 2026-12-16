@@ -118,6 +118,105 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库结构换向 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 在反向目标单表和批量同步`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const prefix = reverse ? 'reverse_structure_my' : 'reverse_structure_pg';
+    const tables = [prefix + '_a', prefix + '_b', prefix + '_c'];
+    const template = prefix + '_template', vacant = prefix + '_vacant';
+    const pgName = (table: string) => `"public"."${table}"`;
+    const originalTarget = (table: string) => reverse ? pgName(table) : table;
+    const formSource = (table: string) => reverse ? table : pgName(table);
+    const postgres = pg(name);
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const source = 'id int PRIMARY KEY, quantity int NOT NULL DEFAULT 2';
+      const target = 'local_id int PRIMARY KEY, quantity int NOT NULL DEFAULT 8, extra int DEFAULT 7';
+      for (const table of tables) {
+        await postgres.query(`CREATE TABLE ${pgName(table)} (${reverse ? target : source}); INSERT INTO ${pgName(table)} VALUES (1, 3)`);
+        await mysql.query(`CREATE TABLE ${table} (${reverse ? source : target}) ENGINE=InnoDB`);
+        await mysql.query(`INSERT INTO ${table} (${reverse ? 'id' : 'local_id'},quantity) VALUES (1,3)`);
+      }
+      if (reverse) await mysql.query(`CREATE TABLE ${template} (id int PRIMARY KEY) ENGINE=InnoDB`);
+      else await postgres.query(`CREATE TABLE ${pgName(template)} (id int PRIMARY KEY)`);
+      const dialog = await open(reverse);
+      const sourcePicker = dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true });
+      const targetPicker = dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true });
+      const add = dialog.getByRole('button', { name: text.add, exact: true });
+      for (const table of tables) {
+        await sourcePicker.selectOption(formSource(table));
+        await targetPicker.selectOption(originalTarget(table));
+        await add.click();
+        await dialog.getByLabel(`${originalTarget(table)} id ${text.targetField}`, { exact: true }).selectOption('local_id');
+      }
+      await dialog.getByLabel(text.targetMode, { exact: true }).selectOption('create-structure');
+      await sourcePicker.selectOption(formSource(template));
+      if (reverse) await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+      await dialog.getByLabel(text.targetTableName, { exact: true }).fill(vacant);
+      await add.click();
+      const compare = () => dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const reverseButton = result.getByRole('button', { name: structureText.reverseCompare, exact: true });
+      const reverseRange = result.getByRole('combobox', { name: structureText.reverseCompareScope, exact: true });
+      const restore = result.getByRole('button', { name: structureText.originalCompare, exact: true });
+      const assertSkipped = async () => {
+        await expect(result.getByText(structureText.reverseSkippedCreations(1), { exact: true })).toBeVisible();
+        await expect(reverseRange.getByRole('option')).toHaveCount(tables.length + 1);
+        await expect(reverseRange.getByRole('option').filter({ hasText: vacant })).toHaveCount(0);
+      };
+      await compare();
+      await assertSkipped();
+      await reverseRange.selectOption('0');
+      await reverseButton.click();
+      await expect(restore).toBeVisible();
+      await expect(result.getByText(`${originalTarget(tables[0])} → ${formSource(tables[0])}`, { exact: true })).toBeVisible();
+      await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+      const mapping = result.getByRole('table', { name: structureText.columnDifferences }).getByRole('row').filter({ hasText: 'local_id' });
+      await expect(mapping.getByRole('cell').nth(2).getByText('id', { exact: true })).toBeVisible();
+      await restore.click();
+      await assertSkipped();
+
+      await reverseRange.selectOption('0');
+      await reverseButton.click();
+      await expect(restore).toBeVisible();
+      await result.getByText(structureText.syncFields, { exact: true }).click();
+      await result.getByRole('checkbox', { name: 'extra', exact: true }).check();
+      await result.getByRole('checkbox', { name: /^quantity.*设置默认值$/ }).check();
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      await expect(result.locator('pre')).toContainText(reverse ? `ALTER TABLE \`${mysqlDb}\`.\`${tables[0]}\`` : `ALTER TABLE ONLY ${pgName(tables[0])}`);
+      await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(
+        reverse ? `${mysqlDb}.${tables[0]}` : `${name}.public.${tables[0]}`);
+      await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: structureText.added(1) })).toContainText(structureText.defaultsChanged(1));
+      await expect(dialog.getByLabel(`${originalTarget(tables[0])} extra ${text.targetField}`, { exact: true })).toHaveValue('extra');
+
+      await compare();
+      await reverseRange.selectOption('');
+      await reverseButton.click();
+      await expect(restore).toBeVisible();
+      await result.getByRole('combobox', { name: structureText.differenceCategory }).selectOption('columns');
+      await result.getByRole('button', { name: structureText.selectMatchedChanges }).click();
+      await result.getByRole('button', { name: structureText.previewBatchSql }).click();
+      const batch = result.getByRole('region', { name: structureText.batchSqlTitle });
+      await expect(batch).toContainText(structureText.batchSqlScope(2, reverse));
+      await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase }).fill(reverse ? mysqlDb : name);
+      await batch.getByRole('button', { name: structureText.applyBatch }).click();
+      await expect(dialog.getByRole('region', { name: structureText.batchReceipt }).getByRole('status'))
+        .toHaveText(structureText.batchVerified(2));
+      for (const table of tables) {
+        await expect(dialog.getByLabel(`${originalTarget(table)} extra ${text.targetField}`, { exact: true })).toHaveValue('extra');
+        const write = `INSERT INTO ${formSource(table)}(id) VALUES (2)`;
+        const read = `SELECT id,quantity,extra FROM ${formSource(table)} ORDER BY id`;
+        if (reverse) await mysql.query(write); else await postgres.query(write);
+        expect(reverse ? (await mysql.query(read))[0] : (await postgres.query(read)).rows)
+          .toEqual([{ id: 1, quantity: 3, extra: 7 }, { id: 2, quantity: 8, extra: 7 }]);
+      }
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`同步缺失字段 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 应用常量默认值并拒绝旧计划`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

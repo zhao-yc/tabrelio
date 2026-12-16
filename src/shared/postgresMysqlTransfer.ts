@@ -135,6 +135,34 @@ const forwardStructure = endpoints.extend({ ...task, tables: transferTables(forw
 const reverseStructure = reverseEndpoints.extend({ ...task, tables: transferTables(reverseStructurePair) });
 export const crossEngineStructureCompareSchema = z.union([forwardStructure, reverseStructure]);
 export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
+
+/** 待补建目标还没有来源目录。按换向后的目标标识符判重，避免同一张表被批量同步两次。 */
+export function crossEngineStructureReverseScope(input: CrossEngineStructureCompareInput) {
+  const indexes = input.tables.flatMap((pair, index) => pair.create ? [] : [index]);
+  const targets = indexes.map(index => {
+    const name = input.tables[index].source;
+    return 'direction' in input ? name.toLowerCase() : name;
+  });
+  return { indexes, together: indexes.length > 0 && new Set(targets).size === indexes.length };
+}
+
+/** 只转换新请求中的配对和字段映射。操作签名由目标目录重新生成。 */
+export function reverseCrossEngineStructureRequest(input: CrossEngineStructureCompareInput, taskId: string, tableIndex?: number) {
+  const scope = crossEngineStructureReverseScope(input);
+  if (tableIndex === undefined && !scope.together) throw Error('请选择一对已有表反向比较');
+  if (tableIndex !== undefined && !scope.indexes.includes(tableIndex)) throw Error('待补建表须完成建表后再反向比较');
+  const indexes = tableIndex === undefined ? scope.indexes : [tableIndex];
+  return crossEngineStructureCompareSchema.safeParse({
+    source: input.target, target: input.source, taskId,
+    ...('direction' in input ? {} : { direction: 'mysql-to-postgres' }),
+    tables: indexes.map(index => {
+      const pair = input.tables[index];
+      return { source: pair.target, target: pair.source,
+        ...(pair.fields ? { fields: pair.fields.map(field => ({ source: field.target, target: field.source })) } : {}) };
+    }),
+  });
+}
+
 const structureSelection = { stamp: z.string().regex(/^[a-f0-9]{64}$/),
   selected: z.array(z.string().regex(/^(?:(?:add|default|nullability|widen|column-comment|key|foreign|check):[1-9]\d{0,4}|(?:table-comment|create):0)$/)).min(1).max(crossEngineStructureChangeLimit)
     .refine(ids => new Set(ids).size === ids.length, '所选字段变更不能重复') };

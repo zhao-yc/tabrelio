@@ -120,8 +120,12 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
   </details>;
 }
 
-export function CrossEngineStructureResults({ result, direction, targetDatabase, locked, onClose, onSave, onApply, onBatchApply }: {
+export function CrossEngineStructureResults({ result, direction, targetDatabase, locked, reverseScope, onReverse, onOriginal,
+  onClose, onSave, onApply, onBatchApply }: {
   result: CrossEngineStructureComparison; direction: string; targetDatabase: string; locked: boolean; onClose(): void;
+  reverseScope: { indexes: number[]; together: boolean };
+  onReverse(index?: number): void;
+  onOriginal?(): void;
   onSave(selections: CrossEngineStructureTableSelection[]): void;
   onApply(index: number, selected: string[], confirmation: string): void;
   onBatchApply(selections: CrossEngineStructureTableSelection[], confirmation: string): void;
@@ -135,6 +139,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   const [bulkCategory, setBulkCategory] = useState<CrossEngineDifferenceCategory>('all');
   const [bulkFeedback, setBulkFeedback] = useState<{ message: string; error?: boolean }>();
   const [bulkRevision, setBulkRevision] = useState(0);
+  const [reverseIndex, setReverseIndex] = useState(reverseScope.together ? '' : String(reverseScope.indexes[0] ?? ''));
   const filter = tableFilter.trim().toLowerCase();
   const filtered = result.tables.map((table, index) => ({ table, index }))
     .filter(({ table }) => !filter || [table.source, table.target].some(name => name.toLowerCase().includes(filter)));
@@ -178,6 +183,21 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     </div>
     <p>{direction}</p>
     <p>{text.scope}</p>
+    <div className="schema-compare-pair-actions">
+      {reverseScope.indexes.length > 1 && <label>{text.reverseCompareScope} <select aria-label={text.reverseCompareScope}
+        disabled={locked} value={reverseIndex} onChange={event => setReverseIndex(event.target.value)}>
+        {reverseScope.together && <option value="">{text.reverseExistingPairs}</option>}
+        {reverseScope.indexes.map(index => <option key={index} value={index}>
+          {result.tables[index].source} → {result.tables[index].target}
+        </option>)}
+      </select></label>}
+      <button type="button" disabled={locked || !reverseScope.indexes.length}
+        onClick={() => onReverse(reverseIndex ? Number(reverseIndex) : undefined)}>{text.reverseCompare}</button>
+      {onOriginal && <button type="button" disabled={locked} onClick={onOriginal}>{text.originalCompare}</button>}
+    </div>
+    {reverseScope.indexes.length < result.tables.length &&
+      <p>{text.reverseSkippedCreations(result.tables.length - reverseScope.indexes.length)}</p>}
+    {reverseScope.indexes.length > 1 && !reverseScope.together && <p>{text.reverseCompareSingle}</p>}
     {result.tables.length > 1 && <>
       <fieldset disabled={locked} className="cross-compare-record">
         <legend>{text.bulkSelection}</legend>

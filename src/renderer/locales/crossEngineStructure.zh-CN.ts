@@ -1,5 +1,11 @@
 export const crossEngineStructureZh = {
   compare: '比较两端表结构', title: '跨库结构比较结果', close: '收起结构比较',
+  reverseCompare: '反向比较表结构',
+  reverseCompareScope: '反向比较范围',
+  reverseExistingPairs: '全部已有表配对',
+  originalCompare: '按传输清单重新比较',
+  reverseSkippedCreations: (count: number) => `${count} 张待补建表需建成后才能反向比较。`,
+  reverseCompareSingle: '同一来源存在多个配对，请选择一对表换向。',
   scope: '字段类型按跨库建表规则转换。核对已配对表的字段、备注、键和 CHECK 约束。',
   table: '表配对', columnDifferences: '字段差异', keyDifferences: '键差异',
   constraintDifferences: '键和约束差异',

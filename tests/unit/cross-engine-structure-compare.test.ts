@@ -8,7 +8,8 @@ import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../s
 import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
 import { crossEngineMissingParents, crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
-import { crossEngineTransferSavedConfigurationSchema } from '../../src/shared/postgresMysqlTransfer';
+import { crossEngineStructureReverseScope, crossEngineTransferSavedConfigurationSchema,
+  reverseCrossEngineStructureRequest } from '../../src/shared/postgresMysqlTransfer';
 import { validateCommand } from '../../src/shared/validation';
 
 const facts = { position: 1, nullable: false, comment: '', generated: false, identity: false };
@@ -16,6 +17,35 @@ const scope = { source: { connectionId: 'pg', database: 'a' }, target: { connect
   taskId: '34cb9707-5af6-4f74-a888-c8ce5efe67cf' };
 
 describe('跨库结构比较', () => {
+  it('反向比较已有表时交换异名字段，保留待建表给原比较方向', () => {
+    const first = { source: '"public"."orders"', target: 'orders_copy', fields: [{ source: 'price', target: 'total' }] };
+    const creation = { source: '"public"."pending"', target: 'pending_copy', create: true as const,
+      fields: [{ source: 'id', target: 'id' }] };
+    const input = { ...scope, tables: [first, creation] };
+    expect(crossEngineStructureReverseScope(input)).toEqual({ indexes: [0], together: true });
+    const flipped = reverseCrossEngineStructureRequest(input, scope.taskId);
+    expect(flipped).toMatchObject({ success: true, data: {
+      direction: 'mysql-to-postgres', source: scope.target, target: scope.source,
+      tables: [{ source: 'orders_copy', target: '"public"."orders"', fields: [{ source: 'total', target: 'price' }] }],
+    } });
+    expect(() => reverseCrossEngineStructureRequest(input, scope.taskId, 1)).toThrow('待补建表');
+  });
+
+  it('反向目标重合时只允许逐对换向，MySQL 目标名按比较契约折叠大小写', () => {
+    const input = { ...scope, tables: [
+      { source: '"public"."items"', target: 'copy_a' }, { source: '"public"."items"', target: 'copy_b' },
+    ] };
+    expect(crossEngineStructureReverseScope(input)).toEqual({ indexes: [0, 1], together: false });
+    expect(() => reverseCrossEngineStructureRequest(input, scope.taskId)).toThrow('请选择一对');
+    expect(reverseCrossEngineStructureRequest(input, scope.taskId, 1)).toMatchObject({ success: true, data: {
+      tables: [{ source: 'copy_b', target: '"public"."items"' }],
+    } });
+    const mysql = { ...scope, direction: 'mysql-to-postgres' as const, source: scope.target, target: scope.source, tables: [
+      { source: 'Items', target: '"public"."a"' }, { source: 'items', target: '"public"."b"' },
+    ] };
+    expect(crossEngineStructureReverseScope(mysql)).toEqual({ indexes: [0, 1], together: false });
+  });
+
   it('保持时间默认值的时区和小数精度，区分语句与事务时钟', () => {
     const instant = readPostgresStructureDefault('now()', 'timestamp(3) with time zone');
     const projected = projectStructureDefault(instant, false);
