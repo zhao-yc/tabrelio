@@ -1,0 +1,164 @@
+import { createHash } from 'node:crypto';
+import { crossEngineStructureChangeLimit, type CrossEngineStructureForeignAction, type CrossEngineStructureForeignDifference,
+  type CrossEngineStructureForeignKey, type CrossEngineStructureKey, type CrossEngineStructureKeyDifference,
+  type CrossEngineStructureOperation, type CrossEngineStructureReferencePair, type CrossEngineStructureTableComparison } from '../shared/crossEngineStructureCompare';
+import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
+import { postgresNewIdentifier } from '../shared/postgresCreateTable';
+import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
+import { identifier, qualified } from './sql';
+
+export type CrossEngineForeignFact = CrossEngineStructureForeignKey & { database?: string };
+type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind'] };
+type Column = { name: string; type: string; nullable: boolean; charset?: string | null; collation?: string | null };
+type Side = { dialect: 'postgresql' | 'mysql' | 'mariadb'; editable?: boolean; columns: Column[]; keys: Key[];
+  foreignKeys?: CrossEngineForeignFact[]; mysqlChildKeys?: string[][]; keyNames?: string[]; stamp?: unknown };
+export type CrossEngineForeignPair = { pair: CrossEngineStructureReferencePair; source: Side; target: Side; table: CrossEngineStructureTableComparison };
+type Operation = Extract<CrossEngineStructureOperation, { kind: 'foreign' }>;
+
+export const postgresCrossForeignAction = {
+  a: 'NO ACTION', r: 'RESTRICT', c: 'CASCADE', n: 'SET NULL', d: 'SET DEFAULT',
+} as const;
+
+export function crossEngineForeignParent(table: string, postgres: boolean) {
+  if (!postgres) return table;
+  const { schema, name } = postgresRelationName(table);
+  return postgresIdentifier(schema) + '.' + postgresIdentifier(name);
+}
+
+export function crossEngineForeignIdentity(key: CrossEngineStructureForeignKey, postgres: boolean): string {
+  const action = (value: CrossEngineStructureForeignAction) => !postgres && value === 'NO ACTION' ? 'RESTRICT' : value;
+  return JSON.stringify([key.parent, key.columns, key.parentColumns, action(key.onDelete), action(key.onUpdate)]);
+}
+
+const folded = (name: string, postgres: boolean) => postgres ? name : name.toLowerCase();
+const mysqlFamily = (type: string) => type.toLowerCase().replace(/^integer\b/, 'int')
+  .replace(/^(tinyint|smallint|mediumint|int|bigint|(?:var)?char|(?:var)?binary)\(\d+\)/, '$1').replace(/\s+/g, '');
+
+/** 同名冲突留在比较结果。已配置父表只有在唯一定位、且目标父键可验证时才进入计划。 */
+export function planCrossEngineForeignKeys(scope: { source: { database: string }; target: { database: string } }, child: CrossEngineForeignPair,
+  pairs: readonly CrossEngineForeignPair[], fields: readonly CrossEngineStructureOperation[]) {
+  const pg = child.target.dialect === 'postgresql';
+  const diffs: CrossEngineStructureForeignDifference[] = [];
+  const selected: Operation[] = [];
+  const references = new Set<CrossEngineForeignPair>();
+  const targetForeign = child.target.foreignKeys ?? [];
+  const names = new Set([...targetForeign.map(key => key.name), ...(pg ? child.target.keyNames ?? [] : [])].map(name => folded(name, pg)));
+  const indexNames = new Set([...(child.target.keyNames ?? []), ...fields.filter(field => field.kind === 'key').map(field => field.target)].map(name => name.toLowerCase()));
+  const matched = new Set<CrossEngineForeignFact>();
+  const supports = new Map<string, NonNullable<Operation['support']>>();
+  const newColumns = new Map(fields.filter(field => field.kind === 'add' || field.kind === 'widen').map(field => [field.target, field]));
+  const replaced = new Set(fields.filter(field => field.kind === 'key' && field.replace).map(field => field.target.toLowerCase()));
+  const sourceParent = (pair: CrossEngineForeignPair) => crossEngineForeignParent(pair.pair.source, !pg);
+  const bySource = (pair: CrossEngineForeignPair, name: string) => pair.table.columns.find(column =>
+    column.source && folded(column.source.name, !pg) === folded(name, !pg));
+  const covers = (index: Key, columns: string[]) => index.portable && columns.every((name, position) =>
+    folded(index.columns[position] ?? '', pg) === folded(name, pg) && index.order?.[position]?.direction !== 'desc');
+  const compatibleNames = (left: string[], right: string[]) => left.length === right.length && left.every((name, index) => name === right[index]);
+
+  for (const [index, source] of (child.source.foreignKeys ?? []).entries()) {
+    const diff: CrossEngineStructureForeignDifference = { source, status: 'manual' };
+    diffs.push(diff);
+    const named = targetForeign.find(key => folded(key.name, pg) === folded(source.name, pg));
+    if (named) { diff.target = named; matched.add(named); }
+    if (!source.portable || !source.columns.length || source.columns.length !== source.parentColumns.length ||
+        !pg && [source.onDelete, source.onUpdate].includes('SET DEFAULT')) { diff.reason = 'definition'; continue; }
+
+    const candidates = source.database !== undefined && source.database !== scope.source.database ? [] :
+      sourceParent(child) === source.parent ? [child] : pairs.filter(pair => sourceParent(pair) === source.parent);
+    const [parent] = candidates;
+    if (candidates.length !== 1 || !pg && !parent.target.editable) { diff.reason = 'parent'; continue; }
+    const self = parent === child;
+    const local = source.columns.map(name => bySource(child, name)?.expectedName);
+    const remote = source.parentColumns.map(name => {
+      const mapping = bySource(parent, name);
+      return mapping?.target?.name ?? (self ? mapping?.expectedName : undefined);
+    });
+    if (!local.every((name): name is string => !!name) || !remote.every((name): name is string => !!name)) {
+      diff.reason = 'fields'; continue;
+    }
+    const expected = { ...source, parent: crossEngineForeignParent(parent.pair.target, pg), columns: local, parentColumns: remote,
+      ...(pg ? { database: undefined } : { database: scope.target.database }) };
+    diff.expected = expected;
+    // 同名异定义可能额外限制目标数据。即使另有等价外键，也要保留同名冲突。
+    const same = (named ? [named] : targetForeign).find(key => key.portable && crossEngineForeignIdentity(key, pg) === crossEngineForeignIdentity(expected, pg) &&
+      (pg || key.database === expected.database));
+    if (same) { diff.target = same; diff.status = 'same'; matched.add(same); continue; }
+    if (named) { diff.status = named.portable ? 'different' : 'manual'; diff.reason = 'definition'; continue; }
+    diff.status = 'source-only';
+    if (!child.target.editable || !pg && child.target.mysqlChildKeys === undefined) { diff.reason = 'definition'; continue; }
+    if (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(source.name).success || names.has(folded(source.name, pg))) {
+      diff.reason = 'name'; continue;
+    }
+
+    const requires = new Set<string>();
+    const plannedColumn = (side: Side, name: string, sameTable: boolean) => {
+      const existing = side.columns.find(column => column.name === name);
+      const change = sameTable ? newColumns.get(name) : undefined;
+      if (existing) return { ...existing, change };
+      return change?.kind === 'add' && change.type ? { name, type: change.type, nullable: false, charset: change.charset,
+        collation: undefined, change } : undefined;
+    };
+    const columnsCompatible = local.every((name, position) => {
+      const left = plannedColumn(child.target, name, true), right = plannedColumn(parent.target, remote[position], self);
+      if (!left || !right) return false;
+      if (left.change?.kind === 'add' && [source.onDelete, source.onUpdate].includes('SET NULL')) {
+        const original = bySource(child, source.columns[position])?.source;
+        if (!original?.nullable) return false;
+      } else if (!left.nullable && [source.onDelete, source.onUpdate].includes('SET NULL')) {
+        const nullable = fields.find(field => field.kind === 'nullability' && field.target === name && field.nullable);
+        if (!nullable) return false;
+        requires.add(nullable.id);
+      }
+      for (const column of [left, right]) if (column.change?.kind === 'add') requires.add(column.change.id);
+      if (pg) return true;
+      if (left.charset && right.charset && (left.charset !== right.charset || left.collation && right.collation && left.collation !== right.collation)) return false;
+      if (mysqlFamily(left.type) === mysqlFamily(right.type)) return true;
+      const leftType = left.change?.type ?? left.type, rightType = right.change?.type ?? right.type;
+      if (mysqlFamily(leftType) !== mysqlFamily(rightType)) return false;
+      for (const column of [left, right]) if (column.change?.kind === 'widen') requires.add(column.change.id);
+      return true;
+    });
+    if (!columnsCompatible) { diff.reason = 'fields'; continue; }
+
+    const matchesParent = (columns: string[]) => pg ? columns.length === remote.length && remote.every(name => columns.includes(name)) : compatibleNames(columns, remote);
+    if (!parent.target.keys.some(key => key.portable && key.kind !== 'index' && matchesParent(key.columns))) {
+      const pending = self && fields.find(field => field.kind === 'key' && field.key !== 'index' && matchesParent(field.columns));
+      if (!pending || pending.kind !== 'key') { diff.reason = 'parent-key'; continue; }
+      requires.add(pending.id);
+      pending.requires.forEach(id => requires.add(id));
+    }
+    let support: Operation['support'];
+    if (!pg && !child.target.keys.some(key => covers(key, local) && !replaced.has(key.name.toLowerCase()))) {
+      const pending = fields.find(field => field.kind === 'key' && local.every((name, position) =>
+        field.columns[position] === name && field.order?.[position]?.direction !== 'desc'));
+      if (pending?.kind === 'key') {
+        requires.add(pending.id);
+        pending.requires.forEach(id => requires.add(id));
+      } else {
+        // 新支持索引可能替代另一个外键的隐式索引。保留其原定义，交由用户单独核对。
+        if (child.target.mysqlChildKeys?.some(key => key.every((name, position) => local[position] === name))) { diff.reason = 'definition'; continue; }
+        const key = JSON.stringify(local);
+        support = supports.get(key);
+        if (!support) {
+          const base = 'tabrelio_fk_' + createHash('sha256').update(JSON.stringify([child.pair.target, local])).digest('hex').slice(0, 24);
+          const name = [base, base + '_2'].find(candidate => !indexNames.has(candidate));
+          if (!name) { diff.reason = 'name'; continue; }
+          support = { name, columns: local, clause: 'ADD INDEX ' + identifier(name) + ' (' + local.map(identifier).join(', ') + ')' };
+          supports.set(key, support);
+          indexNames.add(name);
+        }
+      }
+    }
+    if (requires.size >= crossEngineStructureChangeLimit) { diff.reason = 'fields'; continue; }
+    const quote = pg ? postgresIdentifier : identifier;
+    const targetParent = pg ? expected.parent : qualified(scope.target.database, expected.parent);
+    const clause = `ADD CONSTRAINT ${quote(source.name)} FOREIGN KEY (${local.map(quote).join(', ')}) ` +
+      `REFERENCES ${targetParent} (${remote.map(quote).join(', ')}) ON DELETE ${source.onDelete} ON UPDATE ${source.onUpdate}`;
+    selected.push({ kind: 'foreign', id: 'foreign:' + (index + 1), name: source.name, target: source.name, definition: expected,
+      requires: [...requires], support, clause });
+    names.add(folded(source.name, pg));
+    if (!self) references.add(parent);
+  }
+  for (const target of targetForeign) if (!matched.has(target)) diffs.push({ target, status: target.portable ? 'target-only' : 'manual' });
+  return { diffs, selected, references: [...references].sort((a, b) => a.pair.target.localeCompare(b.pair.target)) };
+}

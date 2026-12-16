@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { crossEngineStructureChangeLimit, crossEngineStructureStatements, type CrossEngineStructurePlan,
+import { crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureStatements, type CrossEngineStructurePlan,
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureIndexOrder,
-  type CrossEngineStructureKey } from '../../shared/crossEngineStructureCompare';
+  type CrossEngineStructureKey, type CrossEngineStructureForeignKey } from '../../shared/crossEngineStructureCompare';
 import { crossEngineStructureZh as text } from '../locales/crossEngineStructure.zh-CN';
 
 function ColumnDefinition({ column }: { column?: CrossEngineStructureColumn }) {
@@ -24,6 +24,12 @@ function KeyColumns({ value }: { value?: CrossEngineStructureKey }) {
   return value ? <><div>{value.name}</div><code>{orderedColumns(value.columns, value.order) || text.expression}</code></> : text.none;
 }
 
+function ForeignColumns({ value, projected = false }: { value?: CrossEngineStructureForeignKey; projected?: boolean }) {
+  return value ? <>{!projected && <div>{value.name}</div>}
+    <code>{value.columns.join('、')} → {value.parent} ({value.parentColumns.join('、')})</code>
+    <div>{text.foreignActions(value.onDelete, value.onUpdate)}</div></> : text.none;
+}
+
 function SyncColumns({ plan, locked, onApply }: {
   plan: CrossEngineStructurePlan; locked: boolean; onApply(selected: string[], confirmation: string): void;
 }) {
@@ -37,11 +43,12 @@ function SyncColumns({ plan, locked, onApply }: {
   const hasComments = plan.fields.some(field => field.kind === 'column-comment' || field.kind === 'table-comment');
   const hasKeys = plan.fields.some(field => field.kind === 'key' && field.key !== 'index');
   const hasIndexes = plan.fields.some(field => field.kind === 'key' && field.key === 'index');
+  const hasForeign = plan.fields.some(field => field.kind === 'foreign');
   const headings = [hasAddition && text.addMissing, hasDefault && text.syncDefaults,
     hasNullability && text.syncNullability, hasWidening && text.syncCapacity, hasComments && text.syncComments,
-    hasKeys && text.syncKeys, hasIndexes && text.syncIndexes].filter(Boolean);
+    hasKeys && text.syncKeys, hasIndexes && text.syncIndexes, hasForeign && text.syncForeignKeys].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasDefault || hasNullability || hasWidening || hasComments || hasKeys || hasIndexes;
+  const sync = hasDefault || hasNullability || hasWidening || hasComments || hasKeys || hasIndexes || hasForeign;
   return <details>
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
@@ -51,16 +58,17 @@ function SyncColumns({ plan, locked, onApply }: {
     {hasComments && plan.mysql && <p>{text.mysqlCommentScope}</p>}
     {hasKeys && <p>{text.keyScope}</p>}
     {hasIndexes && <p>{text.indexScope}</p>}
+    {hasForeign && <p>{plan.mysql ? text.mysqlForeignScope : text.foreignScope}</p>}
     <fieldset className="cross-compare-record" disabled={locked}>
       <div className="cross-compare-key-fields">{plan.fields.map(field => {
-        const next = new Set([...selected, field.id, ...(field.kind === 'key' ? field.requires : [])]);
+        const next = new Set([...selected, field.id, ...crossEngineStructureDependencies(field)]);
         return <label key={field.id}>
           <input type="checkbox" checked={selected.includes(field.id)}
             disabled={!selected.includes(field.id) && next.size > crossEngineStructureChangeLimit}
             onChange={event => {
               if (event.target.checked) setSelected([...next]);
               else {
-                const deselect = new Set([field.id, ...plan.fields.filter(key => key.kind === 'key' && key.requires.includes(field.id)).map(key => key.id)]);
+                const deselect = new Set([field.id, ...plan.fields.filter(operation => crossEngineStructureDependencies(operation).includes(field.id)).map(operation => operation.id)]);
                 setSelected(selected.filter(id => !deselect.has(id)));
               }
               setReview(false); setConfirmation('');
@@ -73,6 +81,7 @@ function SyncColumns({ plan, locked, onApply }: {
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
             field.key === 'primary' ? text.addPrimary : text.addUnique} <code>{orderedColumns(field.columns, field.order)}</code></span>}
+          {field.kind === 'foreign' && <span>· {text.addForeignKey} <code>{field.definition.parent}</code></span>}
         </label>;
       })}</div>
       <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{sync ? text.previewSync : text.previewAddition}</button>
@@ -98,6 +107,7 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
   const table = result.tables[open];
   const columns = table.columns.filter(column => !differencesOnly || column.changes.length);
   const keys = table.keys.filter(key => !differencesOnly || key.status !== 'same');
+  const foreign = (table.foreignKeys ?? []).filter(key => !differencesOnly || key.status !== 'same');
   const showComment = !differencesOnly || table.sourceComment !== table.targetComment;
   return <section className="cross-compare-details" aria-label={text.title}>
     <div className="schema-compare-pair-actions">
@@ -112,7 +122,7 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
           <th scope="row"><button type="button" aria-label={`${text.selectTable} ${pair.target}`} aria-pressed={open === index} disabled={locked}
             onClick={() => setOpen(index)}>{pair.source} → {pair.target}</button></th>
           <td>{pair.columns.filter(column => column.changes.length).length}</td>
-          <td>{pair.keys.filter(key => key.status !== 'same').length}</td>
+          <td>{pair.keys.filter(key => key.status !== 'same').length + (pair.foreignKeys?.filter(key => key.status !== 'same').length ?? 0)}</td>
           <td>{pair.sourceComment === pair.targetComment ? text.same : text.different}</td>
         </tr>)}</tbody>
       </table>
@@ -124,7 +134,7 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
     {table.plan && <SyncColumns key={table.plan.stamp} plan={table.plan} locked={locked}
       onApply={(selected, confirmation) => onApply(open, selected, confirmation)}/>}
     {showComment && <div><strong>{text.tableComment}</strong> · {text.source} {table.sourceComment || text.none} · {text.target} {table.targetComment || text.none}</div>}
-    {(columns.length || keys.length) ? <div className="schema-compare-results cross-compare-grid">
+    {(columns.length || keys.length || foreign.length) ? <div className="schema-compare-results cross-compare-grid">
       {!!columns.length && <table aria-label={text.columnDifferences}>
         <thead><tr><th>{text.source}</th><th>{text.expected}</th><th>{text.target}</th><th>{text.differences}</th></tr></thead>
         <tbody>{columns.map(column => <tr key={column.source ? 'source/' + column.source.name : 'target/' + column.target?.name}>
@@ -141,6 +151,15 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
           <td><code>{key.expectedColumns ? orderedColumns(key.expectedColumns, key.expectedOrder) : text.none}</code>
             {key.nativeNullOrder && <div>{text.nativeNullOrder}</div>}</td>
           <td><KeyColumns value={key.target}/></td><td>{text.keyStatus[key.status]}{key.syncUnavailable && <div>{text.keyUnavailable[key.syncUnavailable]}</div>}</td>
+        </tr>)}</tbody>
+      </table>}
+      {!!foreign.length && <table aria-label={text.foreignDifferences}>
+        <thead><tr><th>{text.source}</th><th>{text.expected}</th><th>{text.target}</th><th>{text.differences}</th></tr></thead>
+        <tbody>{foreign.map(key => <tr key={key.source ? 'source/' + key.source.name : 'target/' + key.target?.name}>
+          <td><ForeignColumns value={key.source}/></td>
+          <td><ForeignColumns value={key.expected} projected/></td>
+          <td><ForeignColumns value={key.target}/></td>
+          <td>{text.foreignStatus[key.status]}{key.reason && <div>{text.foreignUnavailable[key.reason]}</div>}</td>
         </tr>)}</tbody>
       </table>}
     </div> : !showComment && <p>{text.noDifferences}</p>}

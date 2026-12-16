@@ -46,6 +46,29 @@ export interface CrossEngineStructureKeyDifference {
   syncUnavailable?: 'name' | 'fields' | 'foreign-key' | 'limit' | 'descending' | 'definition';
 }
 
+export type CrossEngineStructureForeignAction = 'NO ACTION' | 'RESTRICT' | 'CASCADE' | 'SET NULL' | 'SET DEFAULT';
+export interface CrossEngineStructureForeignKey {
+  name: string;
+  parent: string;
+  columns: string[];
+  parentColumns: string[];
+  onDelete: CrossEngineStructureForeignAction;
+  onUpdate: CrossEngineStructureForeignAction;
+  portable: boolean;
+}
+export interface CrossEngineStructureForeignDifference {
+  source?: CrossEngineStructureForeignKey;
+  expected?: CrossEngineStructureForeignKey;
+  target?: CrossEngineStructureForeignKey;
+  status: CrossEngineStructureKeyDifference['status'];
+  reason?: 'parent' | 'fields' | 'parent-key' | 'name' | 'definition';
+}
+export interface CrossEngineStructureReferencePair {
+  source: string;
+  target: string;
+  fields?: { source: string; target: string }[];
+}
+
 export interface CrossEngineStructureTableComparison {
   source: string;
   target: string;
@@ -53,6 +76,7 @@ export interface CrossEngineStructureTableComparison {
   targetComment: string;
   columns: CrossEngineStructureColumnDifference[];
   keys: CrossEngineStructureKeyDifference[];
+  foreignKeys?: CrossEngineStructureForeignDifference[];
   plan?: CrossEngineStructurePlan;
 }
 
@@ -74,6 +98,8 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | ({ kind: 'key'; key: CrossEngineStructureKeyDifference['kind']; columns: string[]; requires: string[]; checkNotNull: string[];
     order?: CrossEngineStructureIndexOrder[]; replace?: boolean; comment?: never } &
     ({ clause: string; createIndex?: never; dropIndex?: never } | { clause?: never; createIndex: string; dropIndex?: string }))
+  | { kind: 'foreign'; definition: CrossEngineStructureForeignKey; requires: string[]; clause: string; comment?: never;
+    support?: { name: string; columns: string[]; clause: string } }
 );
 export type CrossEngineStructureKeyOperation = Extract<CrossEngineStructureOperation, { kind: 'key' }>;
 
@@ -84,6 +110,7 @@ export interface CrossEngineStructurePlan {
   mysql: boolean;
   fields: CrossEngineStructureOperation[];
   combined?: Record<string, string>;
+  references?: CrossEngineStructureReferencePair[];
 }
 
 export interface CrossEngineStructureApplyResult {
@@ -96,10 +123,14 @@ export interface CrossEngineStructureApplyResult {
   addedKeys: number;
   addedIndexes: number;
   replacedIndexes: number;
+  addedForeignKeys: number;
 }
 
 export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineStructureOperation[]) =>
   fields.map(field => field.id).sort().join('+');
+
+export const crossEngineStructureDependencies = (field: CrossEngineStructureOperation): readonly string[] =>
+  field.kind === 'key' || field.kind === 'foreign' ? field.requires : [];
 
 /** 预览和执行共用目录生成的 SQL。PostgreSQL 在列变更完成后创建索引。 */
 export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, ids: readonly string[]) {
@@ -107,12 +138,13 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const changes = plan.fields.filter(field => selected.has(field.id));
   if (!changes.length || changes.length !== ids.length || changes.length > crossEngineStructureChangeLimit)
     throw Error('请选择仍可同步的字段');
-  if (changes.some(field => field.kind === 'key' && field.requires.some(id => !selected.has(id))))
-    throw Error('同步键前须一并选择依赖的补列或扩容');
+  if (changes.some(field => crossEngineStructureDependencies(field).some(id => !selected.has(id))))
+    throw Error('请一并选择依赖的字段或键变更');
   let clauses = changes.flatMap(field => field.clause ? [field.clause] : []);
   if (plan.mysql) {
     const groups = new Map<string, CrossEngineStructureOperation[]>();
     for (const field of changes) {
+      if (field.kind === 'foreign') continue;
       const key = field.kind === 'table-comment' || field.kind === 'key' ? field.id : 'column:' + field.target;
       const group = groups.get(key);
       if (group) group.push(field);
@@ -124,7 +156,11 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
       if (!clause) throw Error('无法合并当前选择的字段变更，请重新比较');
       return clause;
     });
-    const algorithm = changes.some(field => field.kind === 'widen') ? 'COPY' :
+    // 保持外键检查开启，复制表时验证存量数据。新建外键的支持索引随同一条 ALTER 提交。
+    const foreignKeys = changes.filter(field => field.kind === 'foreign');
+    const supports = new Set(foreignKeys.flatMap(field => field.support ? [field.support.clause] : []));
+    clauses.push(...supports, ...foreignKeys.map(field => field.clause));
+    const algorithm = changes.some(field => field.kind === 'widen' || field.kind === 'foreign') ? 'COPY' :
       changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key'].includes(field.kind)) ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
   }

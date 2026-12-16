@@ -3,6 +3,7 @@ import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStr
 import { crossEngineCapacityIncrease } from '../../src/engine/crossEngineStructureCapacity';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment } from '../../src/engine/crossEngineStructureComments';
 import { postgresCrossEngineKeyNames } from '../../src/engine/crossEngineStructureKeys';
+import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../src/engine/crossEngineStructureForeignKeys';
 import { readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
 import { crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
@@ -191,6 +192,43 @@ describe('跨库结构比较', () => {
       'DROP INDEX "public"."old" RESTRICT',
       'ALTER TABLE ONLY "public"."invoice"\n  ADD COLUMN "priority" int NULL',
       'CREATE INDEX "old" ON "public"."invoice" USING btree ("priority" DESC NULLS LAST)',
+    ]);
+  });
+
+  it('只从唯一配对的父表映射引用列，为 InnoDB 缺失的子索引生成一条原生定义', () => {
+    const origin = { ...facts, name: 'origin_id', type: 'integer', projection: { type: 'INT' } };
+    const destination = { ...facts, name: 'cloud_id', type: 'int' };
+    const child: CrossEngineForeignPair = {
+      pair: { source: '"public"."child"', target: 'dest_child' },
+      source: { dialect: 'postgresql', columns: [origin], keys: [], foreignKeys: [{ name: 'parent_fk', parent: '"refs"."parent"',
+        columns: ['origin_id'], parentColumns: ['origin_id'], onDelete: 'CASCADE', onUpdate: 'RESTRICT', portable: true }] },
+      target: { dialect: 'mysql', editable: true, columns: [destination], keys: [], mysqlChildKeys: [] },
+      table: { source: '"public"."child"', target: 'dest_child', sourceComment: '', targetComment: '', keys: [],
+        columns: [{ source: origin, target: destination, expectedName: 'cloud_id', changes: [] }] },
+    };
+    const parent: CrossEngineForeignPair = {
+      pair: { source: '"refs"."parent"', target: 'dest_parent' },
+      source: { dialect: 'postgresql', columns: [origin], keys: [] },
+      target: { dialect: 'mysql', editable: true, columns: [destination], keys: [{ kind: 'primary', name: 'PRIMARY', columns: ['cloud_id'], portable: true }] },
+      table: { source: '"refs"."parent"', target: 'dest_parent', sourceComment: '', targetComment: '', keys: [],
+        columns: [{ source: origin, target: destination, expectedName: 'cloud_id', changes: [] }] },
+    };
+    expect(planCrossEngineForeignKeys(scope, child, [], []).diffs).toMatchObject([{ reason: 'parent' }]);
+    expect(planCrossEngineForeignKeys(scope, child, [parent, { ...parent, pair: { ...parent.pair, target: 'another' } }], []).selected).toEqual([]);
+    const result = planCrossEngineForeignKeys(scope, child, [parent], []);
+    expect(result.references.map(reference => reference.pair)).toEqual([parent.pair]);
+    expect(result.selected).toMatchObject([{ definition: { parent: 'dest_parent', columns: ['cloud_id'], parentColumns: ['cloud_id'] },
+      support: { name: expect.stringMatching(/^tabrelio_fk_/), columns: ['cloud_id'] } }]);
+    expect(result.selected[0].clause).toContain('REFERENCES `b`.`dest_parent` (`cloud_id`) ON DELETE CASCADE ON UPDATE RESTRICT');
+    expect(planCrossEngineForeignKeys(scope, child, [{ ...parent, target: { ...parent.target, keys: [] } }], []).diffs)
+      .toMatchObject([{ reason: 'parent-key' }]);
+    const equivalent = { ...result.selected[0].definition, database: 'b', name: 'other_fk' };
+    const target = { ...child.target, foreignKeys: [equivalent, { ...equivalent, name: 'parent_fk', onDelete: 'RESTRICT' as const }] };
+    const conflict = planCrossEngineForeignKeys(scope, { ...child, target }, [parent], []);
+    expect(conflict.selected).toEqual([]);
+    expect(conflict.diffs).toMatchObject([
+      { status: 'different', target: { name: 'parent_fk' } },
+      { status: 'target-only', target: { name: 'other_fk' } },
     ]);
   });
 

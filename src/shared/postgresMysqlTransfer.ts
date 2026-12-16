@@ -131,11 +131,11 @@ export const crossEngineStructureCompareSchema = z.union([
 export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
 const structureApply = { ...task, stamp: z.string().regex(/^[a-f0-9]{64}$/),
   confirmation: z.string().min(1).max(2048),
-  selected: z.array(z.string().regex(/^(?:(?:add|default|nullability|widen|column-comment|key):[1-9]\d{0,4}|table-comment:0)$/)).min(1).max(crossEngineStructureChangeLimit)
+  selected: z.array(z.string().regex(/^(?:(?:add|default|nullability|widen|column-comment|key|foreign):[1-9]\d{0,4}|table-comment:0)$/)).min(1).max(crossEngineStructureChangeLimit)
     .refine(ids => new Set(ids).size === ids.length, '所选字段变更不能重复') };
 export const crossEngineStructureApplySchema = z.union([
-  endpoints.extend({ ...structureApply, tables: z.tuple([forwardStructurePair]) }),
-  reverseEndpoints.extend({ ...structureApply, tables: z.tuple([reverseStructurePair]) }),
+  endpoints.extend({ ...structureApply, tables: z.tuple([forwardStructurePair]), references: transferTables(forwardStructurePair, true).optional() }),
+  reverseEndpoints.extend({ ...structureApply, tables: z.tuple([reverseStructurePair]), references: transferTables(reverseStructurePair).optional() }),
 ]);
 export type CrossEngineStructureApplyInput = z.infer<typeof crossEngineStructureApplySchema>;
 

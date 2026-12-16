@@ -29,6 +29,8 @@ export async function assertCrossEngineCapacityIndexes(context: StructureTaskCon
   const types = new Map(changes.filter(field => field.kind === 'widen').map(field => [field.target, field.type]));
   const added = new Map(changes.filter(field => field.kind === 'add').map(field => [field.target, field]));
   const newKeys = changes.filter(field => field.kind === 'key').map(key => ({ name: key.target, parts: key.columns.map(columnName => ({ columnName })) }));
+  const supports = new Map(changes.flatMap(change => change.kind === 'foreign' && change.support ? [[change.support.name, change.support]] : []));
+  newKeys.push(...[...supports.values()].map(key => ({ name: key.name, parts: key.columns.map(columnName => ({ columnName })) })));
   const replaced = new Set(changes.filter(field => field.kind === 'key' && field.replace).map(key => key.target.toLowerCase()));
   const affected = readSchemaCompareIndexes(document).indexes.filter(index => index.method === 'BTREE' && !replaced.has(index.name.toLowerCase()) &&
     index.parts.some(part => part.columnName && types.has(part.columnName)));

@@ -429,7 +429,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     const pair = table && pairs.find(candidate => candidate.source === table.source && candidate.target === table.target);
     if (!pair || !plan || !table || confirmation !== plan.confirmation) return;
     const taskId = uid();
-    const apply = crossEngineStructureApplySchema.safeParse({ ...request, taskId, tables: [table], selected, stamp: plan.stamp, confirmation });
+    const apply = crossEngineStructureApplySchema.safeParse({ ...request, taskId, tables: [table], references: plan.references,
+      selected, stamp: plan.stamp, confirmation });
     if (!apply.success) { setError(apply.error.issues[0]?.message || text.invalid); return; }
     invalidate();
     startTransferTask(async () => {
@@ -446,6 +447,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         outcome.addedKeys ? structureText.addedKeys(outcome.addedKeys) : '',
         outcome.addedIndexes ? structureText.addedIndexes(outcome.addedIndexes) : '',
         outcome.replacedIndexes ? structureText.replacedIndexes(outcome.replacedIndexes) : '',
+        outcome.addedForeignKeys ? structureText.addedForeignKeys(outcome.addedForeignKeys) : '',
       ].filter(Boolean).join(' '));
       // 目标目录回读后将本次所补字段加入原传输映射，原键、筛选和其余配对沿用。
       const added = new Map(plan.fields.filter(field => field.kind === 'add' && selected.includes(field.id)).map(field => [field.name, field.target]));

@@ -840,6 +840,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 在「同步普通索引」或「同步字段差异」中，可补建普通 B-tree 索引，也可重建列顺序或升降序不同的同名索引。同步沿用字段配对，并自动选中依赖的补列或扩容。PostgreSQL 目标保留来源的 `NULL` 排序位置，InnoDB 目标采用自身的 `NULL` 排序规则，比较结果会提示差异。包含表达式、谓词、前缀或专有设置的变更需查看目录后手工处理。重建期间由应用持有目标表锁并回读索引定义。[PostgreSQL 索引排序](https://www.postgresql.org/docs/18/indexes-ordering.html) · [MySQL 降序索引](https://dev.mysql.com/doc/refman/8.4/en/descending-indexes.html) · [MariaDB CREATE INDEX](https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/create-index)
 
+补建跨库外键时，先把已有的子表与父表都加到同一传输清单，设好表名和键列映射，再点击「比较两端表结构」。自引用沿用当前表配对。在「同步缺失外键」或「同步字段差异」中可逐项确认目标父表、复合键列以及更新和删除动作。父表需要相应的主键或普通唯一键。应用会锁定相关目标表，并让数据库检查子表的存量引用。InnoDB 在开启外键检查的情况下复制子表，缺少支持索引时会在预览中列出待补的索引。同名异定义和不可移植的外键会留在比较结果供核对。[PostgreSQL 外键](https://www.postgresql.org/docs/18/ddl-constraints.html) · [MySQL InnoDB 外键](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html)
+
 展开「跨库传输方案」可将当前批次另存、更新或删除。方案保存方向、两端库、表配对、字段映射、写入方式、传输匹配键、核对匹配键和两端筛选。可另存为方案文件，在另一台电脑导入后绑定已保存的连接。应用方案时重新读取目录。连接路由变更或方案中的字段、匹配键失效时，窗口会保留当前配对和预览。成功载入后，可直接点击「核对目标数据」，或重新预览并确认传输。
 
 要在另一套库复用当前清单，点击「更换数据库并保留配对」，分别选择来源和目标，再点「核对并切换」。核对通过后保留表名、字段映射、传输与核对匹配键、写入方式及两端筛选。切换后按新连接重新核对或预览。新库缺少所需字段、匹配键或可用的建表位置时，可取消切换并继续使用原清单和预览。

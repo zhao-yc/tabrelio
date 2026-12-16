@@ -809,6 +809,145 @@ for (const reverse of [false, true]) {
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
   });
+
+  test(`跨库缺失外键 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 沿用父子表映射并拒绝孤儿记录`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), child = reverse ? 'foreign_reverse' : 'foreign_forward';
+    const pgSchema = reverse ? 'mapped_fk' : 'origin_fk', parent = child + '_parent', outside = child + '_outside';
+    const fk = child + '_owner_fk', self = child + '_manager_fk', unseen = child + '_outside_fk';
+    const pgChild = `"public"."${child}"`, pgParent = `"${pgSchema}"."${parent}_pg"`, pgOutside = `"${pgSchema}"."${outside}"`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE SCHEMA "${pgSchema}"`);
+      const sourceParent = 'origin_id bigint NOT NULL, origin_tenant int NOT NULL, PRIMARY KEY (origin_id,origin_tenant)';
+      const targetParent = 'parent_id bigint NOT NULL, zone_id int NOT NULL, PRIMARY KEY (parent_id,zone_id)';
+      await postgres.query(`CREATE TABLE ${pgParent} (${reverse ? targetParent : sourceParent})`);
+      await mysql.query(`CREATE TABLE ${parent} (${reverse ? sourceParent : targetParent}) ENGINE=InnoDB`);
+      const childFields = 'source_id int PRIMARY KEY, owner_ref bigint, owner_tenant int, manager_ref int, extra_ref int';
+      const targetFields = 'local_id int PRIMARY KEY, account_id bigint, account_zone int, extra_ref int';
+      const constraints = (parentName: string, childName: string, outsideName: string) =>
+        `CONSTRAINT ${fk} FOREIGN KEY (owner_ref,owner_tenant) REFERENCES ${parentName}(origin_id,origin_tenant) ON UPDATE CASCADE ON DELETE RESTRICT,
+         CONSTRAINT ${self} FOREIGN KEY (manager_ref) REFERENCES ${childName}(source_id) ON DELETE SET NULL,
+         CONSTRAINT ${unseen} FOREIGN KEY (extra_ref) REFERENCES ${outsideName}(id)`;
+      if (reverse) {
+        await mysql.query(`CREATE TABLE ${outside} (id int PRIMARY KEY) ENGINE=InnoDB`);
+        await mysql.query(`CREATE TABLE ${child} (${childFields}, ${constraints(parent, child, outside)}) ENGINE=InnoDB`);
+        await postgres.query(`CREATE TABLE ${pgChild} (${targetFields})`);
+        await postgres.query(`INSERT INTO ${pgParent} VALUES (1,11)`);
+        await postgres.query(`INSERT INTO ${pgChild}(local_id,account_id,account_zone) VALUES (1,99,11)`);
+      } else {
+        await postgres.query(`CREATE TABLE ${pgOutside} (id int PRIMARY KEY)`);
+        await postgres.query(`CREATE TABLE ${pgChild} (${childFields}, ${constraints(pgParent, pgChild, pgOutside)})`);
+        await mysql.query(`CREATE TABLE ${child} (${targetFields}) ENGINE=InnoDB`);
+        await mysql.query(`INSERT INTO ${parent} VALUES (1,11)`);
+        await mysql.query(`INSERT INTO ${child}(local_id,account_id,account_zone) VALUES (1,99,11)`);
+      }
+      const foreignNames = async () => reverse ? (await postgres.query(`SELECT conname AS name FROM pg_constraint
+        WHERE conrelid=$1::regclass AND contype='f' ORDER BY conname`, [pgChild])).rows :
+        (await mysql!.query(`SELECT CONSTRAINT_NAME AS name FROM information_schema.TABLE_CONSTRAINTS
+        WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND CONSTRAINT_TYPE='FOREIGN KEY' ORDER BY CONSTRAINT_NAME`, [mysqlDb, child]))[0];
+      const managerColumn = async () => reverse ? (await postgres.query(`SELECT column_name AS name FROM information_schema.columns
+        WHERE table_schema='public' AND table_name=$1 AND column_name='manager_ref'`, [child])).rows :
+        (await mysql!.query(`SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='manager_ref'`, [mysqlDb, child]))[0];
+      const dialog = await open(reverse);
+      const targetChild = reverse ? pgChild : child, targetParentName = reverse ? pgParent : parent;
+      const addPair = async (sourceTable: string, targetTable: string, mappings: [string, string][]) => {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(sourceTable);
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetTable);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+        for (const [origin, mapped] of mappings)
+          await dialog.getByLabel(`${targetTable} ${origin} ${text.targetField}`, { exact: true }).selectOption(mapped);
+      };
+      await addPair(reverse ? child : pgChild, targetChild, [['source_id','local_id'], ['owner_ref','account_id'], ['owner_tenant','account_zone']]);
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const foreign = result.getByRole('table', { name: structureText.foreignDifferences });
+      const compare = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
+        expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+      };
+      await compare();
+      await expect(foreign.getByRole('row').filter({ hasText: fk })).toContainText(structureText.foreignUnavailable.parent);
+      await addPair(reverse ? parent : pgParent, targetParentName, [['origin_id','parent_id'], ['origin_tenant','zone_id']]);
+
+      const confirm = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const preview = async () => {
+        await compare();
+        await expect(foreign.getByRole('row').filter({ hasText: unseen })).toContainText(structureText.foreignUnavailable.parent);
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await result.getByRole('checkbox', { name: new RegExp(`^${fk}.*新增外键`) }).check();
+        await result.getByRole('checkbox', { name: new RegExp(`^${self}.*新增外键`) }).check();
+        await expect(result.getByRole('checkbox', { name: 'manager_ref', exact: true })).toBeChecked();
+        // InnoDB 的子索引可以与外键同名。这里只检查缺少父表配对的外键操作。
+        await expect(result.getByRole('checkbox', { name: new RegExp(`^${unseen}.*${structureText.addForeignKey}`) })).toHaveCount(0);
+        await result.getByRole('button', { name: structureText.previewSync }).click();
+        const sql = result.locator('pre');
+        await expect(sql).toContainText(reverse ? `REFERENCES ${pgParent} ("parent_id", "zone_id")` :
+          `REFERENCES \`${mysqlDb}\`.\`${parent}\` (\`parent_id\`, \`zone_id\`)`);
+        await expect(sql).toContainText('ON DELETE SET NULL');
+        if (!reverse) {
+          await expect(sql).toContainText('ALGORITHM=COPY');
+          await expect(sql).toContainText(/ADD INDEX `tabrelio_fk_/);
+        }
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + child : mysqlDb + '.' + child);
+      };
+      await preview();
+      if (reverse) await postgres.query(`COMMENT ON TABLE ${pgParent} IS '预览后变更'`);
+      else await mysql.query(`ALTER TABLE ${parent} COMMENT='预览后变更'`);
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText('两端表结构已变化');
+      expect(await foreignNames()).toEqual([]);
+
+      await preview();
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText('找不到父记录');
+      expect(await foreignNames()).toEqual([]);
+      expect(await managerColumn()).toEqual([]);
+      if (reverse) await postgres.query(`UPDATE ${pgChild} SET account_id=1 WHERE local_id=1`);
+      else await mysql.query(`UPDATE ${child} SET account_id=1 WHERE local_id=1`);
+
+      await preview();
+      await confirm.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.addedForeignKeys(2) });
+      const alert = dialog.getByRole('alert');
+      await expect(status.or(alert).first()).toBeVisible();
+      if (await alert.count()) await info.attach('外键回读', { body: JSON.stringify(await foreignNames()), contentType: 'application/json' });
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(status).toContainText(structureText.added(1));
+      expect(await foreignNames()).toEqual([self,fk].sort().map(key => ({ name: key })));
+
+      if (reverse) {
+        await postgres.query(`UPDATE ${pgParent} SET parent_id=3 WHERE parent_id=1`);
+        await postgres.query(`INSERT INTO ${pgChild}(local_id) VALUES (2); UPDATE ${pgChild} SET manager_ref=2 WHERE local_id=1; DELETE FROM ${pgChild} WHERE local_id=2`);
+        await expect(postgres.query(`INSERT INTO ${pgChild}(local_id,account_id,account_zone) VALUES (4,99,11)`)).rejects.toMatchObject({ code: '23503' });
+        // PostgreSQL 18 为 RESTRICT 单独返回 23001，旧版仍使用通用的外键错误码。
+        const version = (await postgres.query("SELECT current_setting('server_version_num')::integer AS version")).rows[0].version;
+        await expect(postgres.query(`DELETE FROM ${pgParent} WHERE parent_id=3`)).rejects.toMatchObject({
+          code: version >= 180000 ? '23001' : '23503', constraint: fk,
+        });
+      } else {
+        await mysql.query(`UPDATE ${parent} SET parent_id=3 WHERE parent_id=1`);
+        await mysql.query(`INSERT INTO ${child}(local_id) VALUES (2)`);
+        await mysql.query(`UPDATE ${child} SET manager_ref=2 WHERE local_id=1`);
+        await mysql.query(`DELETE FROM ${child} WHERE local_id=2`);
+        await expect(mysql.query(`INSERT INTO ${child}(local_id,account_id,account_zone) VALUES (4,99,11)`)).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+        await expect(mysql.query(`DELETE FROM ${parent} WHERE parent_id=3`)).rejects.toMatchObject({ code: 'ER_ROW_IS_REFERENCED_2' });
+      }
+      const fields = 'local_id,CAST(account_id AS CHAR) AS account_id,account_zone,manager_ref';
+      const rows = reverse ? (await postgres.query(`SELECT local_id,account_id::text AS account_id,account_zone,manager_ref FROM ${pgChild}`)).rows :
+        (await mysql.query(`SELECT ${fields} FROM ${child}`))[0];
+      expect(rows).toEqual([{ local_id: 1, account_id: '3', account_zone: 11, manager_ref: null }]);
+      await compare();
+      await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+      await expect(foreign.getByRole('row').filter({ hasText: fk })).toContainText(structureText.foreignStatus.same);
+      await expect(foreign.getByRole('row').filter({ hasText: self })).toContainText(structureText.foreignStatus.same);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */
