@@ -9,7 +9,7 @@ import { modifiedColumnDefinitionSql } from './tableColumnPatchSql';
 
 /** 只替换所选目标属性。TEXT 编码和未选的默认值、备注等沿用原生列定义。 */
 export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocument, column: TableColumnDefinition,
-  changes: { nullable?: boolean; currentNullable?: boolean; defaultChange?: Extract<CrossEngineStructureOperation, { kind: 'default' }>;
+  changes: { nullable?: boolean; currentNullable?: boolean; defaultChange?: { value?: CrossEngineStructureDefault };
     retainedDefault?: CrossEngineStructureDefault; type?: ColumnTypePatch; comment?: string },
   encoding?: TableEncodingPair): string {
   const { nullable, defaultChange, retainedDefault, type, comment } = changes;

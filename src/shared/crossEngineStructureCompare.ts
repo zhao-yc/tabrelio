@@ -115,7 +115,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
   | { kind: 'widen'; clause: string; type: string; comment?: never }
-  | { kind: 'narrow'; clause: string; type: string; comment?: never }
+  | { kind: 'narrow'; clause: string; type: string; replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string }; comment?: never }
   | ({ kind: 'column-comment' } & StructureCommentOperation)
   | ({ kind: 'table-comment' } & StructureCommentOperation)
   | ({ kind: 'key'; key: CrossEngineStructureKeyDifference['kind']; columns: string[]; requires: string[]; checkNotNull: string[];
@@ -227,8 +227,15 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
         field.kind === 'default' && field.value?.kind === 'timestamp') ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
   }
-  return [...changes.flatMap(field => field.kind === 'key' && field.dropIndex ? [field.dropIndex] : []),
+  const defaults = plan.mysql ? [] : changes.flatMap(field => field.kind === 'narrow' && field.replacementDefault ?
+    [{ column: postgresIdentifier(field.target), ...field.replacementDefault }] : []);
+  const setDefaults = defaults.flatMap(({ column, literal }) => literal ? ['ALTER COLUMN ' + column + ' SET DEFAULT ' + literal] : []);
+  // PostgreSQL 会按内部阶段重排同一条 ALTER。旧默认值须在类型转换前移除，新默认值随后安装。
+  return [...(defaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' +
+    defaults.map(({ column }) => 'ALTER COLUMN ' + column + ' DROP DEFAULT').join(',\n  ')] : []),
+    ...changes.flatMap(field => field.kind === 'key' && field.dropIndex ? [field.dropIndex] : []),
     ...(clauses.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  ')] : []),
+    ...(setDefaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + setDefaults.join(',\n  ')] : []),
     ...changes.flatMap(field => field.comment ? [field.comment] : field.kind === 'key' && field.createIndex ? [field.createIndex] : []),
     ...(deferred.size ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + [...deferred].map(field => field.clause).join(',\n  ')] : [])];
 }

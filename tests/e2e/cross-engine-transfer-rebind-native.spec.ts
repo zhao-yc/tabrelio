@@ -645,11 +645,13 @@ for (const reverse of [false, true]) {
     let mysql: Awaited<ReturnType<typeof network>> | undefined;
     try {
       await postgres.connect(); mysql = await network(mysqlDb);
-      const source = 'source_code varchar(3), quantity smallint, amount decimal(7,2), guarded varchar(2)';
-      const target = "quantity bigint DEFAULT 11, amount decimal(10,4) DEFAULT -12.5000, guarded varchar(8) DEFAULT 'long'";
+      const source = "source_code varchar(3), quantity smallint, amount decimal(7,2), guarded varchar(2), replace_code varchar(2) DEFAULT '雪🍀'";
+      const target = "quantity bigint DEFAULT 11, amount decimal(10,4) DEFAULT -12.5000, guarded varchar(8) DEFAULT 'long', replace_code varchar(8) DEFAULT 'wide'";
       await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${reverse ? `local_code varchar(14) COLLATE "C" DEFAULT '雪🍀', ${target}` : source})`);
       await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${reverse ? source : `local_code varchar(14) COLLATE utf8mb4_bin DEFAULT '雪🍀', ${target}`})
         ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+      if (reverse) await mysql.query(`ALTER TABLE ${table} MODIFY COLUMN replace_code varchar(2) DEFAULT '雪🍀' COMMENT '来源备注'`);
+      else await postgres.query(`COMMENT ON COLUMN ${pgTable}.replace_code IS '来源备注'`);
       const targetSql = reverse ? pgTable : table;
       const change = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
       if (!reverse) {
@@ -684,8 +686,9 @@ for (const reverse of [false, true]) {
       };
       const preview = async () => {
         await compare();
-        await result.getByText(structureText.syncCapacity, { exact: true }).click();
-        await expect(result.getByRole('checkbox', { name: /^guarded/ })).toHaveCount(0);
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await expect(result.getByRole('checkbox', { name: /^guarded.*缩容至.*并清除默认值/ })).toBeVisible();
+        await expect(result.getByRole('checkbox', { name: /^replace_code.*缩容至.*并同步来源默认值/ })).toBeVisible();
         for (const field of [/^source_code → local_code.*缩容至/, /^quantity.*缩容至/, /^amount.*缩容至/]) {
           const option = result.getByRole('checkbox', { name: field });
           if (!await option.count()) {
@@ -745,6 +748,48 @@ for (const reverse of [false, true]) {
         expect.objectContaining({ column_name: 'local_code', length: 3, collation: reverse ? 'C' : 'utf8mb4_bin' }),
         expect.objectContaining({ column_name: 'amount', capacity_precision: 7, capacity_scale: 2 }),
         expect.objectContaining({ column_name: 'guarded', length: 8 }),
+      ]));
+      const pairedPreview = async () => {
+        await compare();
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await result.getByRole('checkbox', { name: /^guarded.*缩容至.*并清除默认值/ }).check();
+        await result.getByRole('checkbox', { name: /^replace_code.*缩容至.*并同步来源默认值/ }).check();
+        await result.getByRole('checkbox', { name: /^replace_code.*更新字段备注/ }).check();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      await pairedPreview();
+      const sql = await result.locator('pre').innerText();
+      if (reverse) {
+        expect(sql).toMatch(/ALTER COLUMN "replace_code" DROP DEFAULT[\s\S]*ALTER COLUMN "replace_code" TYPE[\s\S]*ALTER COLUMN "replace_code" SET DEFAULT/);
+      } else {
+        expect(sql).toMatch(/MODIFY COLUMN `guarded` VARCHAR\(2\)[^,\n]*DEFAULT NULL/i);
+        expect(sql).toMatch(/MODIFY COLUMN `replace_code` VARCHAR\(2\)[^,\n]*DEFAULT '雪🍀'[^,\n]*COMMENT '来源备注'/i);
+        expect(sql.match(/MODIFY COLUMN `replace_code`/g)).toHaveLength(1);
+      }
+      const beforePaired = await inspect();
+      await confirm.click();
+      await expect(alert).toContainText('目标字段「guarded」存在无法无损存入新类型的值');
+      expect(await inspect()).toEqual(beforePaired);
+      await change(`INSERT INTO ${targetSql}(id) VALUES (4)`);
+      const readDefaults = async (id: number) => {
+        const query = await change(`SELECT guarded,replace_code FROM ${targetSql} WHERE id=${id}`);
+        return Array.isArray(query) ? query[0] : query.rows;
+      };
+      expect(await readDefaults(4)).toEqual([{ guarded: 'long', replace_code: 'wide' }]);
+      await change(`UPDATE ${targetSql} SET guarded='短', replace_code='旧'`);
+      await pairedPreview();
+      await confirm.click();
+      const both = dialog.getByRole('status').filter({ hasText: structureText.narrowed(2) });
+      await expect(both.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(both).toContainText(structureText.defaultsChanged(2));
+      await change(`INSERT INTO ${targetSql}(id) VALUES (5)`);
+      expect(await readDefaults(5)).toEqual([{ guarded: null, replace_code: '雪🍀' }]);
+      expect(await readDefaults(4)).toEqual([{ guarded: '短', replace_code: '旧' }]);
+      expect(await inspect()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ column_name: 'guarded', length: 2 }),
+        expect.objectContaining({ column_name: 'replace_code', length: 2 }),
       ]));
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }

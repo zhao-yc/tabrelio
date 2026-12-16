@@ -101,6 +101,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
           {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}</span>}
           {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
           {(field.kind === 'widen' || field.kind === 'narrow') && <span>· {field.kind === 'widen' ? text.widenTo : text.narrowTo} <code>{field.type}</code></span>}
+          {field.kind === 'narrow' && field.replacementDefault && <span>{field.replacementDefault.value ? text.narrowSetSourceDefault : text.narrowDropDefault}</span>}
           {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :

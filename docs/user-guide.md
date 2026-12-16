@@ -846,6 +846,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 在「同步字段扩容」或「同步字段差异」中可按来源加宽已有 `VARCHAR`、有符号整数及精确小数。小数扩容须同时容纳原整数位和小数位。扩容保留目标字段的值、默认值、可空性、备注及排序规则，也可与其他字段的变更同批确认。同一字段还有默认值或可空性差异时，类型一致后重新比较即可选择。InnoDB 使用 `ALGORITHM=COPY`，在目标写锁内复核索引键长度。PostgreSQL 也会锁定目标表，类型变化可能重写数据和索引。[MySQL 字段在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html)
 
+在「同步字段容量」或「同步字段差异」中可选择受支持的无损缩容。若目标的旧默认值超出新类型容量，选项会标明「并同步来源默认值」或「并清除默认值」。两项变更一起预览和执行。应用仍在目标表锁内核对已有记录，发现超长、越界或需要舍入的值时会拒绝变更。另存的缩容 SQL 用于审阅。
+
 在「同步备注」或「同步字段差异」中，可以逐项同步表备注和已配对字段的备注。来源备注为空时可清除目标备注。字段备注沿用异名配对，也可与扩容、可空性和默认值的兼容变更合并预览。MySQL／MariaDB 按实际备注目录的字符编码和长度筛选可同步文本，表备注含存储引擎选项时保留给手工核对。[PostgreSQL COMMENT](https://www.postgresql.org/docs/18/sql-comment.html) · [MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html)
 
 在「同步缺失键」或「同步字段差异」里，可补建目标缺少的主键和普通唯一键。键列沿用表内字段配对。勾选键会同时勾选它依赖的补列或扩容，取消依赖项也会取消该键。应用在目标表锁内检查主键列的已有 `NULL`，并由数据库按目标字段的索引规则检查重复值。任何冲突都会拒绝本批变更。目标 PostgreSQL 模式内有同名对象时，预览会显示分配给新键的目标名称。已有异构键、表达式键、前缀键和可能影响外键支持索引的变更需要手工核对。[PostgreSQL 约束](https://www.postgresql.org/docs/18/ddl-constraints.html) · [MySQL InnoDB 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html)

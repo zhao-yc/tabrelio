@@ -86,6 +86,8 @@ export const crossEngineStructureZh = {
   clearTableComment: '清除表备注',
   widenTo: '扩容至',
   narrowTo: '缩容至',
+  narrowSetSourceDefault: '并同步来源默认值',
+  narrowDropDefault: '并清除默认值',
   setDefault: '设置默认值',
   dropDefault: '清除默认值',
   allowNull: '允许 NULL',

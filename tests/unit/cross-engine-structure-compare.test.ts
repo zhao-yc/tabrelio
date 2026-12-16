@@ -18,6 +18,23 @@ const scope = { source: { connectionId: 'pg', database: 'a' }, target: { connect
   taskId: '34cb9707-5af6-4f74-a888-c8ce5efe67cf' };
 
 describe('跨库结构比较', () => {
+  it('PostgreSQL 缩容前清除不兼容的默认值，改类型后再设置来源默认值', () => {
+    const plan: CrossEngineStructurePlan = { stamp: 'stamp', confirmation: 'base.public.x', tableSql: 'ONLY "public"."x"', mysql: false,
+      fields: [
+        { id: 'narrow:1', name: 'source', target: 'a"b', kind: 'narrow', type: 'varchar(2)',
+          clause: 'ALTER COLUMN "a""b" TYPE varchar(2)', replacementDefault: { value: { kind: 'text', value: '雪' }, literal: "'雪'" } },
+        { id: 'narrow:2', name: 'count', target: 'count', kind: 'narrow', type: 'smallint',
+          clause: 'ALTER COLUMN "count" TYPE smallint', replacementDefault: {} },
+        { id: 'narrow:3', name: 'amount', target: 'amount', kind: 'narrow', type: 'numeric(4,2)',
+          clause: 'ALTER COLUMN "amount" TYPE numeric(4,2)' },
+      ] };
+    expect(crossEngineStructureStatements(plan, ['narrow:1', 'narrow:2', 'narrow:3'])).toEqual([
+      'ALTER TABLE ONLY "public"."x"\n  ALTER COLUMN "a""b" DROP DEFAULT,\n  ALTER COLUMN "count" DROP DEFAULT',
+      'ALTER TABLE ONLY "public"."x"\n  ALTER COLUMN "a""b" TYPE varchar(2),\n  ALTER COLUMN "count" TYPE smallint,\n  ALTER COLUMN "amount" TYPE numeric(4,2)',
+      'ALTER TABLE ONLY "public"."x"\n  ALTER COLUMN "a""b" SET DEFAULT \'雪\'',
+    ]);
+  });
+
   it('反向比较已有表时交换异名字段，保留待建表给原比较方向', () => {
     const first = { source: '"public"."orders"', target: 'orders_copy', fields: [{ source: 'price', target: 'total' }] };
     const creation = { source: '"public"."pending"', target: 'pending_copy', create: true as const,

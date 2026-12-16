@@ -322,20 +322,26 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
       provenTextDefaults: new Set(verifiedDefaults.keys()) } };
 }
 
-/** 类型同步保留目标默认值和编码。缩容须先证明原默认值可精确存入新定义。 */
+/** 缩容保留兼容的目标默认值。原值无法保留时，将已校验的来源默认值和类型列为同一项。 */
 function structureCapacityChange(target: Catalogue, existing: Column, source: Column, quoted: string,
-  difference: CrossEngineStructureColumnDifference, canCopy: boolean): CrossEngineStructureOperation | undefined {
+  difference: CrossEngineStructureColumnDifference, canCopy: boolean,
+  value: CrossEngineStructureDefault | undefined): CrossEngineStructureOperation | undefined {
   const type = source.projection?.type;
   if (!type || source.projection?.note || !source.projection?.addType || !crossEngineCapacityType(source.type)) return;
   const plan = crossEngineCapacityPlan(existing.type, type);
   if (!plan) return;
   const pg = target.dialect === 'postgresql';
+  let replacementDefault: { value?: CrossEngineStructureDefault; literal?: string } | undefined;
   if (plan.kind === 'narrow' && existing.defaultValue &&
       !structureDefaultSql(existing.defaultValue, type, pg, target.noBackslashEscapes, target.emptyStringIsNull)) {
-    difference.note = '目标字段的原默认值无法无损保留，请先核对默认值';
-    return;
+    const literal = value && structureDefaultSql(value, type, pg, target.noBackslashEscapes, target.emptyStringIsNull);
+    if (value && !literal) {
+      difference.note = '目标默认值无法无损保留，来源默认值也无法自动同步';
+      return;
+    }
+    replacementDefault = { value, literal: pg ? literal : undefined };
   }
-  if (existing.defaultValue?.kind === 'manual') return;
+  if (existing.defaultValue?.kind === 'manual' && !replacementDefault) return;
   let clause: string;
   if (pg) {
     clause = 'ALTER COLUMN ' + quoted + ' TYPE ' + source.projection.addType + (existing.collation ? ' COLLATE ' + existing.collation : '');
@@ -345,9 +351,11 @@ function structureCapacityChange(target: Catalogue, existing: Column, source: Co
     if (!canCopy || !document || !column?.access.type.editable) return;
     const encoding = existing.charset && existing.collation ? { charset: existing.charset, collation: existing.collation } : undefined;
     if (plan.type.kind === 'string' && !encoding) return;
-    clause = mysqlStructureModifiedColumn(document, column, { type: plan.type, retainedDefault: existing.defaultValue }, encoding);
+    clause = mysqlStructureModifiedColumn(document, column, { type: plan.type, currentNullable: existing.nullable,
+      defaultChange: replacementDefault, retainedDefault: existing.defaultValue }, encoding);
   }
-  return { kind: plan.kind, id: plan.kind + ':' + source.position, name: source.name, target: existing.name, type, clause };
+  const field = { id: plan.kind + ':' + source.position, name: source.name, target: existing.name, type, clause };
+  return plan.kind === 'narrow' ? { ...field, kind: 'narrow', replacementDefault } : { ...field, kind: 'widen' };
 }
 
 /** 备注沿用异名配对，字段类型差异不影响单独更新备注。 */
@@ -378,7 +386,7 @@ function structureComment(target: Catalogue, value: string, tableName: string, c
   }
 }
 
-/** 目标列至多有默认值、可空性与备注三项。签名覆盖每个可同时选中的原生重述。 */
+/** 同一列的默认值、可空性、备注和类型变化组合为一次原生重述。 */
 function structureCombinations(document: TableColumnDefinitionDocument, existing: Column, fields: CrossEngineStructureOperation[]) {
   const column = document.columnsByName.get(existing.name);
   if (fields.length < 2 || !column) return [];
@@ -390,7 +398,7 @@ function structureCombinations(document: TableColumnDefinitionDocument, existing
     const clause = mysqlStructureModifiedColumn(document, column, {
       nullable: set.find(change => change.kind === 'nullability')?.nullable,
       currentNullable: existing.nullable,
-      defaultChange: set.find(change => change.kind === 'default'),
+      defaultChange: resizing?.kind === 'narrow' && resizing.replacementDefault || set.find(change => change.kind === 'default'),
       retainedDefault: existing.defaultValue,
       type: resizing && crossEngineCapacityType(resizing.type),
       comment: set.find(change => change.kind === 'column-comment')?.value,
@@ -543,7 +551,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
       }
       if (sourceColumn.plain && projection && existing.plain) {
         if (diff.changes.includes('type')) {
-          const resizing = structureCapacityChange(target, existing, sourceColumn, quoted, diff, canRebuild && canRestate);
+          const resizing = structureCapacityChange(target, existing, sourceColumn, quoted, diff, canRebuild && canRestate, value);
           if (resizing) selected.push(resizing);
         } else {
           if (diff.changes.includes('default')) {
@@ -849,11 +857,12 @@ function selectedStructurePlan(scope: Scope, selection: StructureSelection, boun
 async function verifyMysqlDefaultEncoding(context: TransferContext, target: Catalogue, changes: CrossEngineStructureOperation[]) {
   const charsetByColumn = new Map(target.columns.map(column => [column.name, column.charset]));
   const checks = changes.flatMap(change => {
-    if (change.kind !== 'default' || change.value?.kind !== 'text') return [];
+    const value = change.kind === 'default' ? change.value : change.kind === 'narrow' ? change.replacementDefault?.value : undefined;
+    if (value?.kind !== 'text') return [];
     const charset = charsetByColumn.get(change.target);
     if (!charset || !/^[a-z][a-z0-9_]*$/i.test(charset)) throw Error('无法核对目标字段「' + change.target + '」的字符集');
     return charset === 'utf8mb4' ? [] : [{ name: change.target, charset,
-      hex: Buffer.from(change.value.value, 'utf8').toString('hex').toUpperCase() }];
+      hex: Buffer.from(value.value, 'utf8').toString('hex').toUpperCase() }];
   });
   if (!checks.length) return;
   const expressions = checks.map(({ charset }, index) =>
@@ -867,7 +876,10 @@ async function verifyMysqlDefaultEncoding(context: TransferContext, target: Cata
 /** 每个所选属性回读核对，其余字段属性仍按原目录逐项核对。 */
 function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue, after: Catalogue, changes: CrossEngineStructureOperation[]) {
   const additions = changes.filter(change => change.kind === 'add');
-  const defaults = new Map(changes.filter(change => change.kind === 'default').map(change => [change.target, change.value]));
+  const defaults = new Map(changes.flatMap(change => {
+    const edit = change.kind === 'default' ? change : change.kind === 'narrow' ? change.replacementDefault : undefined;
+    return edit ? [[change.target, edit.value] as const] : [];
+  }));
   const nullability = new Map(changes.filter(change => change.kind === 'nullability').map(change => [change.target, change.nullable]));
   const resizing = new Map(changes.filter(change => change.kind === 'widen' || change.kind === 'narrow').map(change => [change.target, change.type]));
   const remarks = new Map(changes.filter(change => change.kind === 'column-comment').map(change => [change.target, change.value]));
