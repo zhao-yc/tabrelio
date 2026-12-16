@@ -77,13 +77,17 @@ export function crossTransferCreatesTable(value: MysqlPostgresTransferMode | und
 export function crossTransferReadsRows(value: MysqlPostgresTransferMode | undefined) {
   return value !== 'create-structure' && value !== 'reference';
 }
+export function crossTransferCanCompare(mode: MysqlPostgresTransferMode | undefined, referenceWhenUsed?: true) {
+  return !crossTransferCreatesTable(mode) && (mode !== 'reference' || !!referenceWhenUsed);
+}
 export function crossTransferUsesKey(value: MysqlPostgresTransferMode | undefined): value is MysqlPostgresKeyMode {
   return value === 'merge' || value === 'update-existing' || value === 'skip-existing';
 }
 const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof filter>; targetFilter?: z.infer<typeof filter>; compareTargetFilter?: z.infer<typeof filter>;
+  compareSourceFilter?: z.infer<typeof filter>;
   replacement?: z.infer<typeof postgresTableReplacementSchema> }[] }) =>
   new TextEncoder().encode(JSON.stringify([...input.tables.map(table => table.filter), ...input.tables.flatMap(table =>
-    [table.replacement?.scope === 'filtered' ? table.replacement.filter : undefined, table.targetFilter, table.compareTargetFilter]
+    [table.replacement?.scope === 'filtered' ? table.replacement.filter : undefined, table.targetFilter, table.compareTargetFilter, table.compareSourceFilter]
       .filter(value => value !== undefined))])).length <= limits.filterBytes;
 const transferTables = <Row extends z.ZodType<{ target: string }>>(row: Row, caseInsensitive = false) =>
   z.array(row).min(1).max(limits.tables).refine(tables =>
@@ -99,15 +103,19 @@ const mysqlPostgresTransferConfigurationSchema = reverseEndpoints.extend({ table
 export const crossEngineTransferConfigurationSchema = z.union([postgresMysqlTransferConfigurationSchema, mysqlPostgresTransferConfigurationSchema]);
 
 // 核对设置和当前未参与建表的父表配对可以随方案保留，传输预览继续使用严格的写入配置。
-const existingComparison = (pair: { mode?: MysqlPostgresTransferMode; compareKey?: string[]; compareTargetFilter?: unknown }) =>
-  !crossTransferCreatesTable(pair.mode) && pair.mode !== 'reference' || !pair.compareKey && !pair.compareTargetFilter;
+const existingComparison = (pair: { mode?: MysqlPostgresTransferMode; referenceWhenUsed?: true; compareKey?: string[]; compareTargetFilter?: unknown }) =>
+  crossTransferCanCompare(pair.mode, pair.referenceWhenUsed) || !pair.compareKey && !pair.compareTargetFilter;
+const compareSourceScope = (pair: { referenceWhenUsed?: true; compareSourceFilter?: unknown }) => !pair.compareSourceFilter || !!pair.referenceWhenUsed;
 const compareTargetScope = (pair: { mode?: MysqlPostgresTransferMode; compareTargetFilter?: unknown }) =>
   pair.mode !== 'replace' || !pair.compareTargetFilter;
 const comparisonTableError = '仅已有目标表可保存核对设置';
 const compareTargetScopeError = '替换模式的核对沿用替换目标筛选';
-const forwardProfileTable = table.safeExtend({ compareKey, compareTargetFilter: mysqlFilter.optional() })
+const compareSourceScopeError = '单独保存的来源核对筛选仅用于按需引用的表';
+const forwardProfileTable = table.safeExtend({ compareKey, compareTargetFilter: mysqlFilter.optional(), compareSourceFilter: filter.optional() })
+  .refine(compareSourceScope, compareSourceScopeError)
   .refine(mappedCompareKey, compareKeyError).refine(existingComparison, comparisonTableError).refine(compareTargetScope, compareTargetScopeError);
-const reverseProfileTable = reverseTable.safeExtend({ compareKey, compareTargetFilter: filter.optional() })
+const reverseProfileTable = reverseTable.safeExtend({ compareKey, compareTargetFilter: filter.optional(), compareSourceFilter: mysqlFilter.optional() })
+  .refine(compareSourceScope, compareSourceScopeError)
   .refine(mappedCompareKey, compareKeyError).refine(existingComparison, comparisonTableError).refine(compareTargetScope, compareTargetScopeError);
 export const crossEngineTransferSavedConfigurationSchema = z.union([
   endpoints.extend({ tables: transferTables(forwardProfileTable, true) }).refine(filtersInBudget, filterBudgetError),

@@ -63,6 +63,100 @@ function fixture(info: TestInfo) {
 }
 
 for (const reverse of [false, true]) {
+  test(`跨库建表传输后保留筛选并核对已建表 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), prefix = reverse ? 'inspect_pg' : 'inspect_net';
+    const source = prefix + '_source', shape = prefix + '_shape', copied = prefix + '_copy', empty = prefix + '_empty';
+    const pgName = (table: string) => '"public"."' + table + '"';
+    const sourceName = reverse ? (table: string) => table : pgName;
+    const targetName = reverse ? pgName : (table: string) => table;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const sourceQuery = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetRows = async (sql: string) => reverse ? (await postgres.query(sql)).rows : (await mysql!.query(sql))[0];
+      await sourceQuery(`CREATE TABLE ${sourceName(source)} (id INT PRIMARY KEY, incoming VARCHAR(32), allowed INT)`);
+      await sourceQuery(`INSERT INTO ${sourceName(source)} VALUES (1,'已写入',1),(3,'范围外',0)`);
+      await sourceQuery(`CREATE TABLE ${sourceName(shape)} (id INT PRIMARY KEY)`);
+      const dialog = await open(reverse);
+      const sourceSide = reverse ? text.mysqlSource : text.source;
+      const directionTitle = reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle;
+      const add = async (from: string, target: string, mode: 'create' | 'create-structure') => {
+        await dialog.getByLabel(text.targetMode, { exact: true }).selectOption(mode);
+        await dialog.getByLabel(sourceSide + endpoint.table, { exact: true }).selectOption(sourceName(from));
+        if (reverse) await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+        await dialog.getByLabel(text.targetTableName, { exact: true }).fill(target);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      };
+      await add(source, copied, 'create');
+      await dialog.getByLabel(`${targetName(copied)} incoming ${text.targetField}`, { exact: true }).fill('memo');
+      await dialog.getByLabel(`${targetName(copied)} allowed ${text.targetField}`, { exact: true }).clear();
+      const filter = dialog.getByText(text.filter, { exact: true });
+      await filter.click();
+      const form = filter.locator('..').locator('form.filter-rule-form');
+      await form.getByLabel(zh.table.text009).selectOption('allowed');
+      await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+      await form.getByLabel(zh.table.text011).fill('1');
+      await form.locator('button[type="submit"]').click();
+      await add(shape, empty, 'create-structure');
+      const runTransfer = async () => {
+        await dialog.getByRole('button', { name: text.previewTransfer, exact: true }).click();
+        const apply = dialog.getByRole('button', { name: text.applyTransfer, exact: true });
+        const alert = dialog.getByRole('alert');
+        await expect(apply.or(alert).first()).toBeVisible({ timeout: 15000 });
+        expect(await alert.allTextContents()).toEqual([]);
+        await apply.click();
+        await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toBeVisible({ timeout: 20000 });
+      };
+      await runTransfer();
+      const mode = (table: string) => dialog.getByLabel(`${targetName(table)} ${text.targetMode}`, { exact: true });
+      for (const table of [copied, empty]) {
+        await expect(mode(table)).toHaveValue('reference');
+        await expect(mode(table).locator('option:checked')).toHaveText(text.existingRead);
+      }
+      await expect(dialog.getByLabel(`${targetName(copied)} incoming ${text.targetField}`, { exact: true })).toHaveValue('memo');
+      await expect(dialog.getByRole('button', { name: text.preview, exact: true })).toBeDisabled();
+      const compare = async () => {
+        await dialog.getByRole('button', { name: text.compareTarget, exact: true }).click();
+        const result = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+        await expect(result.getByRole('row').filter({ hasText: targetName(copied) }).getByRole('cell')).toHaveText(['1', '0', '0']);
+        await expect(result.getByRole('row').filter({ hasText: targetName(empty) }).getByRole('cell')).toHaveText(['0', '0', '0']);
+      };
+      await compare();
+      const preset = '已建表核对 ' + prefix;
+      const panel = dialog.locator('details').filter({ has: page.getByText(profiles.title, { exact: true }) });
+      await panel.getByText(profiles.title, { exact: true }).click();
+      await panel.getByLabel(profiles.name, { exact: true }).fill(preset);
+      await panel.getByRole('button', { name: profiles.add, exact: true }).click();
+      await expect(panel.getByText(profiles.saved, { exact: true })).toBeVisible();
+      await page.reload();
+      await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: postgresMysqlTransferMenu, exact: true })).click();
+      const reopened = page.getByRole('dialog', { name: postgresMysqlTransferTitle, exact: true });
+      await reopened.getByText(profiles.title, { exact: true }).click();
+      await reopened.getByLabel(profiles.select, { exact: true }).selectOption(preset);
+      await reopened.getByRole('button', { name: profiles.apply, exact: true }).click();
+      await expect(page.getByRole('dialog', { name: directionTitle, exact: true })).toBeVisible();
+      await expect(mode(copied)).toHaveValue('reference');
+      await compare();
+
+      await sourceQuery(`INSERT INTO ${sourceName(source)} VALUES (2,'继续写入',1)`);
+      await dialog.getByLabel(text.batchWriteMode, { exact: true }).selectOption('skip-existing');
+      await dialog.getByRole('button', { name: text.applyBatchWriteMode(2), exact: true }).click();
+      await expect(mode(copied)).toHaveValue('skip-existing');
+      await expect(mode(empty)).toHaveValue('skip-existing');
+      await runTransfer();
+      expect(await targetRows(`SELECT id,memo FROM ${targetName(copied)} ORDER BY id`)).toEqual([
+        { id: 1, memo: '已写入' }, { id: 2, memo: '继续写入' },
+      ]);
+      expect(await targetRows(`SELECT id FROM ${targetName(empty)}`)).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
+for (const reverse of [false, true]) {
   test(`跨库传输方案确认后沿用已建表及原筛选 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
     test.setTimeout(150000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);

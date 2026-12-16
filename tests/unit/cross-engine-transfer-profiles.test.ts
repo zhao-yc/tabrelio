@@ -96,6 +96,16 @@ it('双向方案保留仅引用的父键映射，并拒绝单独传输或筛选�
     })).find(summary => summary.name === profile.name)!;
     expect(store.readCrossEngineTransferProfile({ selected: saved })).toEqual(afterCreation);
     expect(crossEngineTransferConfigurationSchema.safeParse(afterCreation).success).toBe(false);
+    const compareSourceFilter = { mode: 'all' as const, rules: [{ column: 'id', operator: '=', value: '3' }] };
+    const inspection = { ...configuration, tables: [{ ...configuration.tables[0], referenceWhenUsed: true as const, compareSourceFilter }, configuration.tables[1]] };
+    const updated = store.mutateCrossEngineTransferProfiles(validateCommand('crossEngineTransferProfiles.mutate', {
+      kind: 'update', selected: saved, profile: { ...profile, configuration: inspection },
+    })).find(summary => summary.name === profile.name)!;
+    expect(store.readCrossEngineTransferProfile({ selected: updated })).toEqual(inspection);
+    expect(crossEngineTransferConfigurationSchema.safeParse(inspection).success).toBe(false);
+    expect(() => validateCommand('crossEngineTransferProfiles.mutate', { kind: 'add', profile: { ...profile, configuration: {
+      ...inspection, tables: [{ ...inspection.tables[0], referenceWhenUsed: undefined }, inspection.tables[1]],
+    } } })).toThrow();
     const filter = { mode: 'all', rules: [{ column: 'id', operator: '=', value: '3' }] };
     expect(crossEngineTransferConfigurationSchema.safeParse({ ...configuration,
       tables: [{ ...configuration.tables[0], filter }, configuration.tables[1]] }).success).toBe(false);

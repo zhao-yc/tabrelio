@@ -840,7 +840,7 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 跨库表加入清单后，可在每个配对中修改「目标写入方式」，也可用「批量设置目标写入方式」统一设置已有表或待建表。修改会保留字段映射和筛选草稿，并清除旧预览。仅引用的父表保留引用用途，逐表改为写入时会重新核对目标字段。切换到替换方式后，需为每张表重新确认目标范围。
 
-从 PostgreSQL 传输到 MySQL／MariaDB 时，可在同一清单为缺表选择「新建表并复制数据」或「仅新建表结构」，同时为已有表选择追加、按键写入或替换。预览会同时显示新表定义、外键配对和已有表的记录预计变更。确认后核对来源和目标，先发布空的新表，再按外键顺序在一个 InnoDB 事务内写入和回读全部记录。若记录写入失败，已发布的表结构仍会保留，任务中心分别显示结构和数据事务的结果。对已经发布的新表，窗口会刷新为已有表配对，已完成的仅结构配对会移出本次写入清单。[MySQL 隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html) · [MariaDB 隐式提交](https://mariadb.com/docs/server/reference/sql-statements/transactions/sql-statements-that-cause-an-implicit-commit)
+从 PostgreSQL 传输到 MySQL／MariaDB 时，可在同一清单为缺表选择「新建表并复制数据」或「仅新建表结构」，同时为已有表选择追加、按键写入或替换。预览会同时显示新表定义、外键配对和已有表的记录预计变更。确认后核对来源和目标，先发布空的新表，再按外键顺序在一个 InnoDB 事务内写入和回读全部记录。若记录写入失败，已发布的表结构仍会保留，任务中心分别显示结构和数据事务的结果。新表已核验且写入明确未发送或已回滚时，原来带数据的新表会转为追加草稿，可沿用已选映射和筛选重新预览。[MySQL 隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html) · [MariaDB 隐式提交](https://mariadb.com/docs/server/reference/sql-statements/transactions/sql-statements-that-cause-an-implicit-commit)
 
 MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也可作为数据核对和同步的匹配键。按 PostgreSQL 的 UUID 输入规则校验后，大小写、连字符和成对花括号的写法会统一成标准格式。MariaDB 原生 `UUID` 可与 PostgreSQL `uuid` 双向传输，从 MariaDB 新建 PostgreSQL 表时保留原生类型。通过 `DEFAULT UUID()` 生成的已有值随数据迁移，新表的生成规则需在 PostgreSQL 配置。[PostgreSQL UUID 格式](https://www.postgresql.org/docs/18/datatype-uuid.html) · [MariaDB UUID 类型](https://mariadb.com/docs/server/reference/data-types/string-data-types/uuid-data-type)
 
@@ -937,6 +937,8 @@ PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` �
 展开「跨库传输方案」可将当前批次另存、更新或删除。方案保存方向、两端库、表配对、字段映射、写入方式、传输匹配键、核对匹配键和两端筛选。可另存为方案文件，在另一台电脑导入后绑定已保存的连接。应用方案时重新读取目录。连接路由变更或方案中的字段、匹配键失效时，窗口会保留当前配对和预览。成功载入后，可直接点击「核对目标数据」，或重新预览并确认传输。
 
 再次载入含待建表的方案时，应用会列出已建成的同名目标表。原先「新建表并复制数据」的配对须先选定已有表写入方式，例如「仅新增未匹配行」。原先仅建结构的同名表保留已有结构，按待建表的实际外键需要参与引用。确认后重新核对两侧字段，再载入映射和筛选。仍缺失的表继续待建，原方案可通过「更新方案」另行修改。
+
+双向传输完成后，回执确认已建成的表会刷新为「核对已有表（按需引用）」。可沿用异名字段和来源筛选，直接核对目标记录或另存为核对方案。再次写入前可为相应表重新选择写入方式。已核验的仅建结构表也留在清单，后续可补写记录或按实际外键需要引用。字段刷新失败时，可在回执下点击「重新核对已建表的字段」。
 
 要在另一套库复用当前清单，点击「更换数据库并保留配对」，分别选择来源和目标，再点「核对并切换」。核对通过后保留表名、字段映射、传输与核对匹配键、写入方式及两端筛选。切换后按新连接重新核对或预览。新库缺少所需字段、匹配键或可用的建表位置时，可取消切换并继续使用原清单和预览。
 

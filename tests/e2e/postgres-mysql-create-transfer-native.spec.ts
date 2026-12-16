@@ -270,7 +270,7 @@ test('跨引擎混合数据传输先发布新表，记录整批回滚后可按�
       [table.name, table.structure, table.rows])).toEqual([
       ['mixed_dst_existing', 'existing', null], ['mixed_dst_good', 'created', null], ['mixed_dst_bad', 'created', null], ['mixed_dst_empty', 'created', null],
     ]);
-    await expect(dialog.getByRole('button', { name: `${text.remove} mixed_dst_empty`, exact: true })).toHaveCount(0);
+    await expect(dialog.getByLabel('mixed_dst_empty ' + text.targetMode, { exact: true }).locator('option:checked')).toHaveText(text.existingRead);
     await db.query("INSERT INTO mixed_dst_existing VALUES (3,'目标父键')");
     await create('mixed_write_extra', 'mixed_dst_extra');
     await preview();
@@ -283,9 +283,9 @@ test('跨引擎混合数据传输先发布新表，记录整批回滚后可按�
     expect(await newRows('mixed_dst_empty')).toEqual([]);
     await expect.poll(async () => (await tasks()).find(task => task?.dataOutcome === 'committed')?.tables.map(table =>
       [table.name, table.structure, table.rows])).toEqual([
-      ['mixed_dst_good', 'existing', 1], ['mixed_dst_existing', 'existing', 2], ['mixed_dst_bad', 'existing', 1], ['mixed_dst_extra', 'created', 1],
+      ['mixed_dst_good', 'existing', 1], ['mixed_dst_existing', 'existing', 2], ['mixed_dst_bad', 'existing', 1], ['mixed_dst_empty', 'existing', 0], ['mixed_dst_extra', 'created', 1],
     ]);
-    for (const table of ['mixed_dst_good', 'mixed_dst_existing', 'mixed_dst_bad', 'mixed_dst_extra'])
+    for (const table of ['mixed_dst_good', 'mixed_dst_existing', 'mixed_dst_bad', 'mixed_dst_extra', 'mixed_dst_empty'])
       await dialog.getByRole('button', { name: `${text.remove} ${table}`, exact: true }).click();
     await source.query(`CREATE SCHEMA "迁移.区";
       CREATE TABLE "迁移.区".paired_existing(id int PRIMARY KEY);
@@ -330,6 +330,7 @@ test('跨引擎混合数据传输先发布新表，记录整批回滚后可按�
     expect(await newRows('paired_missing')).toEqual([]);
     await db.query('DROP TABLE paired_existing, paired_missing');
     await dialog.getByRole('button', { name: `${text.remove} paired_existing`, exact: true }).click();
+    await dialog.getByRole('button', { name: `${text.remove} paired_missing`, exact: true }).click();
     await chooseMode.selectOption('reference');
     await sourceTable.selectOption('"public"."source_reference_parent"');
     await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption('target_reference_parent');
