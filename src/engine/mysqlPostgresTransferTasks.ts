@@ -335,12 +335,13 @@ export class MysqlPostgresTransferTasks {
     } finally { this.running = false; }
   }
 
-  async apply(raw: unknown, profile: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferResult> {
+  async apply(raw: unknown, profile: PostgresConnectionProfile, revision: number, owner: string, syncReceiptBound = false): Promise<PostgresMysqlTransferResult> {
     const input = mysqlPostgresTransferApplySchema.parse(raw);
     const plan = this.previews.get(input.previewId);
     if (this.running) throw Error('跨引擎数据传输正在运行');
     if (!plan || plan.owner !== owner || plan.expires <= this.now() || plan.revision !== revision ||
       !sameEndpoint(input.source, plan.input.source) || !sameEndpoint(input.target, plan.input.target)) throw Error('数据传输预览已失效，请重新预览');
+    if (!!plan.sync !== syncReceiptBound) throw Error('跨库同步回执与预览未绑定，请重新预览');
     if (plan.input.tables.some(table => table.mode === 'replace') && input.confirmation !== plan.input.target.database)
       throw Error('请准确输入预览中的目标数据库名称以确认替换');
     if (crossSyncDeleteCount(plan.sync) && input.confirmation !== plan.input.target.database)

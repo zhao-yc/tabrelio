@@ -276,7 +276,7 @@ export class LocalStore {
     }
     // 首次打开旧配置时迁移多表回执；网络任务的在途状态交由原回执恢复规则处理。
     for (const task of storedTasks) if ((task.dataSyncReceipt !== undefined || task.batchSyncReceipt !== undefined) &&
-      /^(postgres|mysql)\.compareData\.(batchApply|syncApply)$/.test(task.kind)) {
+      (/^(postgres|mysql)\.compareData\.(batchApply|syncApply)$/.test(task.kind) || task.kind === 'mysql.dataTransfer.crossApply')) {
       const restored = recoverDataSyncTask(task);
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }

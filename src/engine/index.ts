@@ -743,7 +743,7 @@ export class Engine {
       }
       case 'mysql.dataTransfer.crossPreview':
       case 'mysql.dataTransfer.crossApply': {
-        const { sourceProfile, targetProfile, connectionRevision, owner, ...raw } = input;
+        const { sourceProfile, targetProfile, connectionRevision, owner, syncReceiptBound, ...raw } = input;
         const selected = command === 'mysql.dataTransfer.crossPreview' && raw.selection ?
           this.crossEngineCompareSnapshots.syncSelection(crossEngineSyncPreviewSchema.parse(raw), owner, connectionRevision) : undefined;
         const request = selected?.input ?? raw;
@@ -755,7 +755,7 @@ export class Engine {
           return this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId,
             async () => command === 'mysql.dataTransfer.crossPreview'
               ? this.mysqlPostgresTransfers.preview(request, targetProfile, connectionRevision, owner, selected?.selection)
-              : this.mysqlPostgresTransfers.apply(request, targetProfile, connectionRevision, owner)));
+              : this.mysqlPostgresTransfers.apply(request, targetProfile, connectionRevision, owner, syncReceiptBound === true)));
         }
         if (sourceProfile?.dialect !== 'postgresql' || sourceProfile.id !== request.source.connectionId ||
           (targetProfile?.dialect !== 'mysql' && targetProfile?.dialect !== 'mariadb') || targetProfile.id !== request.target.connectionId)
@@ -764,7 +764,7 @@ export class Engine {
         return this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId,
           async () => command === 'mysql.dataTransfer.crossPreview'
             ? this.postgresMysqlTransfers.preview(request, sourceProfile, connectionRevision, owner, selected?.selection)
-            : this.postgresMysqlTransfers.apply(request, sourceProfile, connectionRevision, owner)));
+            : this.postgresMysqlTransfers.apply(request, sourceProfile, connectionRevision, owner, syncReceiptBound === true)));
       }
       case 'mysql.dataTransfer.crossRelease':
         this.postgresMysqlTransfers.release(input.previewId, input.owner);

@@ -378,15 +378,16 @@ export class PostgresMysqlTransferTasks {
     } finally { this.running = false; }
   }
 
-  async apply(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferResult> {
+  async apply(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string, syncReceiptBound = false): Promise<PostgresMysqlTransferResult> {
     const input = postgresMysqlTransferApplySchema.parse(value);
     if (this.creations.has(input.previewId)) {
+      if (syncReceiptBound) throw Error('新建表预览不能作为差异同步执行');
       if (this.running) throw Error('跨引擎数据传输正在运行');
       this.running = true;
       try { return await this.creations.apply(input, source, revision, owner); }
       finally { this.running = false; }
     }
-    return this.applyExisting(input, source, revision, owner);
+    return this.applyExisting(input, source, revision, owner, syncReceiptBound);
   }
 
   applySqlite(value: unknown, snapshot: SqliteMysqlSnapshot, revision: number, owner: string) {
@@ -394,11 +395,12 @@ export class PostgresMysqlTransferTasks {
   }
 
   private async applyExisting(input: PostgresMysqlTransferApplyInput, source: TransferSource, revision: number,
-    owner: string): Promise<PostgresMysqlTransferResult> {
+    owner: string, syncReceiptBound = false): Promise<PostgresMysqlTransferResult> {
     const plan = this.previews.get(input.previewId);
     if (this.running) throw Error('跨引擎数据传输正在运行');
     if (!plan || plan.sqlite !== ('sqliteSnapshot' in source) || plan.owner !== owner || plan.revision !== revision || plan.expires <= this.now() ||
       !sameEndpoint(input.source, plan.input.source) || !sameEndpoint(input.target, plan.input.target)) throw Error('数据传输预览已失效，请重新预览');
+    if (!!plan.sync !== syncReceiptBound) throw Error('跨库同步回执与预览未绑定，请重新预览');
     if (plan.replacements.some(Boolean) && input.confirmation !== plan.input.target.database)
       throw Error('请准确输入预览中的目标数据库名称以确认替换');
     if (crossSyncDeleteCount(plan.sync) && input.confirmation !== plan.input.target.database)

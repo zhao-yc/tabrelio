@@ -14,7 +14,7 @@ import type { MysqlBatchSyncPreviewInput } from '../shared/mysqlBatchSync';
 import { requireBatchSyncSelection, type BatchSyncApplyInput } from '../shared/dataCompareBatchSync';
 import type { DataSyncSqlReviewInput } from '../shared/dataSyncSqlReview';
 import { dataSyncSqlReviewText } from '../shared/dataSyncSqlReviewText';
-import { createBatchSyncReceipt, createDataSyncReceipt, dataSyncReceiptMessage, dataSyncReceiptStatus, syncReceiptCount,
+import { createBatchSyncReceipt, createDataSyncReceipt, crossEngineSyncReceiptOutcome, dataSyncReceiptMessage, dataSyncReceiptStatus, syncReceiptCount,
   type DataSyncReceipt, type DataSyncReceiptOutcome } from '../shared/dataSyncReceipt';
 import { advanceMysqlTransferReceipt, dataTransferReceiptSchema, dataTransferReceiptZh, dataTransferTaskStatus, finishDataTransferReceipt,
   interruptedDataTransferReceipt, mysqlDataTransferCheckpointSchema, settleSqliteTransferReceipt,
@@ -38,7 +38,8 @@ import { sqlitePostgresCreateConfirmation, type SqlitePostgresCreateApply, type 
 import type { SqliteMysqlCreateApply, SqliteMysqlCreateInput, SqliteMysqlCreateOutcome } from '../shared/sqliteMysqlTableCreate';
 import type { PostgresCreateTableApply, PostgresCreateTableOutcome, PostgresCreateTablePreview } from '../shared/postgresCreateTable';
 import type { SqliteMysqlSnapshot } from '../engine/sqliteMysqlTransferRows';
-import type { CrossEngineStructureBatchApplyInput, CrossEngineStructureExportInput, SqliteMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
+import type { CrossEngineStructureBatchApplyInput, CrossEngineStructureExportInput, CrossEngineSyncPreviewInput,
+  SqliteMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import type { CrossEngineStructureBatchResult } from '../shared/crossEngineStructureCompare';
 import { inspectPostgresCopySource, preflightPostgresCopySource } from '../engine/postgres/copyImportFile';
 import { inspectPostgresRestoreSql, inspectPostgresSqlFile, type PostgresSqlFileSource } from '../engine/postgres/sqlFile';
@@ -73,6 +74,7 @@ import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReport
 import { crossEngineCompareReportZh } from '../shared/crossEngineCompareReport';
 import { crossEngineStructureReportZh } from '../shared/crossEngineStructureReport';
 import { CrossEngineStructureReports } from './crossEngineStructureReports';
+import { CrossEngineSyncPreviews } from './crossEngineSyncPreviews';
 import { structureCompareBatchReportFormat, structureCompareReportBytes, structureCompareReportZh } from '../shared/structureCompareReport';
 import { TableFilteredUpdateOwners } from './tableFilteredUpdateOwners';
 import { mergeTableFilteredUpdateProgress } from './tableFilteredUpdateProgress';
@@ -1287,6 +1289,7 @@ interface SqlitePostgresImportGrant {
 const postgresSqliteImports = new WeakMap<object, SqlitePostgresImportGrant>();
 const sqliteMysqlTransfers = new WeakMap<object, { previewId: string; request: SqliteMysqlTransferPreviewInput;
   revision: number; expires: number; schemaKey: string; sha256: string }>();
+const crossEngineSyncPreviews = new CrossEngineSyncPreviews();
 const postgresImportChecks = new Map<string, { owner: ColumnsInvocation; controller: AbortController }>();
 const mysqlViewRenamePlans = new Map<string, {
   owner: ColumnsInvocation; target: MysqlViewRenameTarget; revision: number; expires: number; stamp: string;
@@ -1755,6 +1758,15 @@ function assertNewSyncTask(taskId: string) {
 function finishDataSyncReceipt(taskId: string, outcome: DataSyncReceiptOutcome) {
   const task = tasks.get(taskId), receipt = task?.dataSyncReceipt;
   if (task && receipt?.outcome === 'pending') tasks.set(taskId, { ...task, dataSyncReceipt: { ...receipt, outcome } });
+}
+
+/** 跨库写入回包优先于摘要通知。普通进度无法把在途回执标成已提交。 */
+function publishCrossEngineSyncReceipt(taskId: string, receipt: DataSyncReceipt, outcome: DataSyncReceiptOutcome) {
+  if (receipt.outcome !== 'pending') return;
+  finishDataSyncReceipt(taskId, outcome);
+  const settled = { ...receipt, outcome };
+  try { taskEvent({ taskId, status: dataSyncReceiptStatus(settled), progress: 0, message: dataSyncReceiptMessage(settled) }); }
+  catch { /* 原数据库回包仍交还发起窗口。 */ }
 }
 
 async function runNetworkSyncWrite(command: string, taskId: string, apply: () => Promise<import('../shared/postgresTable').PostgresTableOutcome>,
@@ -3118,6 +3130,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   // 纯能力释放先同步撤销父及关联预览，退出/保存锁不得阻止精确回收。
   if (command === 'schema.columns.release') return columnsMain.release(columnRequest!, input);
   const sqliteMysqlPreview = command === 'mysql.dataTransfer.sqlitePreview', sqliteMysqlApply = command === 'mysql.dataTransfer.sqliteApply';
+  const crossSyncPreview = command === 'mysql.dataTransfer.crossPreview' && input.selection !== undefined;
   const sqliteMysqlTransfer = sqliteMysqlPreview || sqliteMysqlApply;
   const crossStructureBatchApply = command === 'mysql.dataTransfer.crossApplyStructureBatch';
   const crossStructureApply = command === 'mysql.dataTransfer.crossApplyStructure' || crossStructureBatchApply;
@@ -4412,6 +4425,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       const document = columns!.owner.document;
       if (command === 'mysql.dataTransfer.crossRelease' && sqliteMysqlTransfers.get(document)?.previewId === input.previewId)
         sqliteMysqlTransfers.delete(document);
+      if (command === 'mysql.dataTransfer.crossRelease') crossEngineSyncPreviews.release(document, input.previewId);
       if (dataTransfer) {
         connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId);
         const sourceProfile = store.resolveConnection(input.source.connectionId), targetProfile = store.resolveConnection(input.target.connectionId);
@@ -4432,11 +4446,16 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         if (transferApply && taskId) {
           if (!sqliteMysqlTransfer && (sourceProfile.dialect === 'sqlite' || targetProfile.dialect === 'sqlite'))
             throw Error('双端数据传输需要 MySQL、MariaDB 或 PostgreSQL 连接');
-          registerDataTransferReceipt(tasks.get(taskId)!, command === 'mysql.dataTransfer.apply' ? 'mysql-family' : 'cross-engine',
+          const syncReceipt = command === 'mysql.dataTransfer.crossApply' ? crossEngineSyncPreviews.claim(document, input, input.connectionRevision) : undefined;
+          if (syncReceipt) {
+            const task = { ...tasks.get(taskId)!, dataSyncReceipt: syncReceipt, message: dataSyncReceiptMessage(syncReceipt) };
+            store.saveTask(task); tasks.set(taskId, task);
+            input = { ...input, syncReceiptBound: true };
+          } else registerDataTransferReceipt(tasks.get(taskId)!, command === 'mysql.dataTransfer.apply' ? 'mysql-family' : 'cross-engine',
             { connection: sourceProfile.name, database: input.source.database, dialect: sourceProfile.dialect },
             { connection: targetProfile.name, database: input.target.database, dialect: targetProfile.dialect });
-          if (command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply' && sourceProfile.dialect === 'postgresql' &&
-              (targetProfile.dialect === 'mysql' || targetProfile.dialect === 'mariadb'))
+          if (!syncReceipt && (command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply' && sourceProfile.dialect === 'postgresql' &&
+              (targetProfile.dialect === 'mysql' || targetProfile.dialect === 'mariadb')))
             mysqlTransferScopes.set(taskId, { previewId: input.previewId, source: input.source, target: input.target });
         }
         if (sqliteMysqlTransfer) {
@@ -4549,6 +4568,12 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       try {
         columnsMain.assertCapturedOwner(columns);
         if (shuttingDown || store.connectionRevision() !== input.connectionRevision) throw Error('传输连接已变化，请重新预览');
+        if (crossSyncPreview) {
+          const sync = input as CrossEngineSyncPreviewInput;
+          crossEngineSyncPreviews.capture(columns!.owner.document, sync, input.connectionRevision, result,
+            { connection: input.sourceProfile.name, database: sync.source.database, dialect: input.sourceProfile.dialect },
+            { connection: input.targetProfile.name, database: sync.target.database, dialect: input.targetProfile.dialect });
+        }
         if (sqliteMysqlRequest) sqliteMysqlTransfers.set(columns!.owner.document, { previewId: result.previewId, request: sqliteMysqlRequest,
           revision: input.connectionRevision, expires: Date.parse(result.expiresAt), schemaKey: input.snapshot.schemaKey, sha256: input.snapshot.sha256 });
       } catch (reason) {
@@ -4557,8 +4582,13 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       }
     }
     if (transferApply && taskId) {
-      const receipt = tasks.get(taskId)?.dataTransferReceipt;
+      const task = tasks.get(taskId), receipt = task?.dataTransferReceipt, sync = task?.dataSyncReceipt;
       if (receipt) publishDataTransferReceipt(taskId, finishDataTransferReceipt(receipt, result));
+      if (sync?.source) {
+        const outcome = crossEngineSyncReceiptOutcome(sync, result);
+        publishCrossEngineSyncReceipt(taskId, sync, outcome);
+        if (result.status === 'committed' && outcome !== 'committed') result = { status: 'unknown', message: '同步回执与原预览不一致，请核对目标数据' };
+      }
     }
     if (batchWorkbookSource) {
       columnsMain.assertCapturedOwner(columns);
@@ -4697,8 +4727,9 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       (command === 'postgres.query.export' || command === 'postgres.table.export') ? (preparing.cancelled ? 'PostgreSQL 导出已取消' : 'PostgreSQL 导出未正常完成，请核对所选文件') :
       error instanceof Error ? error.message : '操作失败';
     if (transferApply && taskId) {
-      const receipt = tasks.get(taskId)?.dataTransferReceipt;
+      const task = tasks.get(taskId), receipt = task?.dataTransferReceipt, sync = task?.dataSyncReceipt;
       if (receipt) publishDataTransferReceipt(taskId, sentToEngine ? interruptedDataTransferReceipt(receipt) : { ...receipt, outcome: 'not-sent' }, preparing.cancelled);
+      if (sync?.source) publishCrossEngineSyncReceipt(taskId, sync, sentToEngine ? 'unknown' : 'not-sent');
     }
     if ((structureSyncApply || crossStructureBatchApply) && taskId) finishStructureSyncTask(taskId, sentToEngine ? 'lost' : 'not-sent', preparing.cancelled);
     if (taskId && tasks.get(taskId)?.status === 'running') taskEvent({ taskId, status: preparing.cancelled || error instanceof SavedQuerySearchCancelled ? 'cancelled' : 'failed', progress: 0, message, ...(structureCommand ? { [structurePurpose === 'tableCreate' ? 'tableCreate' : structurePurpose === 'tableCopyData' ? 'tableCopyData' : structurePurpose === 'tableCopyStructure' ? 'tableCopyStructure' : structurePurpose === 'databaseDrop' ? 'databaseDrop' : structurePurpose === 'databaseDefaultEncoding' ? 'databaseDefaultEncoding' : structurePurpose === 'databaseCreate' ? 'databaseCreate' : structurePurpose === 'tableRename' ? 'tableRename' : structurePurpose === 'tableAutoIncrement' ? 'tableAutoIncrement' : structurePurpose === 'tableDefaultEncoding' ? 'tableDefaultEncoding' : structurePurpose === 'tableDrop' ? 'tableDrop' : structurePurpose === 'tableTruncate' ? 'tableTruncate' : structurePurpose === 'tableChecks' ? 'tableChecks' : structurePurpose === 'tableComment' ? 'tableComment' : structurePurpose === 'indexes' ? 'indexPatch' : structurePurpose === 'foreignKeys' ? 'foreignKeyPatch' : 'columnPatch']: { phase: 'connecting' as const, ddlSubmitted: sentToEngine && command === structurePrefix + 'apply', ddlCompleted: false, definitionVerified: false, outcome: sentToEngine && command === structurePrefix + 'apply' ? 'unknown' as const : 'not-sent' as const, ...structureProgress.get(taskId), ...(structurePurpose === 'tableChecks' ? tableChecksFailureProgress(sentToEngine && command === structurePrefix + 'apply', structureProgress.get(taskId)) : {}) } } : {}), ...(command === 'query.exportStream' ? { queryExport: { phase: 'preparing' as const, statementsCompleted: 0, rowsWritten: 0, bytesWritten: 0, fileCommitted: false, ...exportProgress.get(taskId), sqlMayHaveExecuted: sentToEngine, transactionKnown: false } } : {}) });

@@ -2,6 +2,8 @@ import { z } from 'zod';
 import type { TaskRecord } from './contracts';
 import { batchSyncLimits, type BatchSyncCounts, type requireBatchSyncSelection } from './dataCompareBatchSync';
 import type { SqliteWriteFact } from './sqliteTableEdit';
+import type { FileImportConflictCounts } from './fileImportConflict';
+import type { CrossEngineSyncRow, PostgresMysqlTransferPreview, PostgresMysqlTransferResult } from './postgresMysqlTransfer';
 
 const count = z.number().int().min(0).max(batchSyncLimits.selected);
 const label = z.string().min(1).max(1024).refine(value => !value.includes('\0'));
@@ -16,11 +18,14 @@ export const dataSyncReceiptSchema = z.object({
   mode: z.enum(['single', 'batch']).default('batch'),
   engine: z.enum(['sqlite', 'postgresql', 'mysql', 'mariadb']),
   target: z.object({ connection: label, database: label }).strict(),
-  tables: z.array(z.object({ table: label, counts }).strict()).min(1).max(32),
+  source: z.object({ connection: label, database: label, dialect: z.enum(['postgresql', 'mysql', 'mariadb']) }).strict().optional(),
+  tables: z.array(z.object({ table: label, sourceTable: label.optional(), counts }).strict()).min(1).max(32),
   outcome,
 }).strict().refine(receipt => (receipt.mode === 'batch' || receipt.tables.length === 1) &&
   new Set(receipt.tables.map(item => item.table)).size === receipt.tables.length &&
-  receipt.tables.every(item => syncReceiptRows(item.counts) > 0) && syncReceiptCount(receipt) <= batchSyncLimits.selected,
+  receipt.tables.every(item => syncReceiptRows(item.counts) > 0 && !!item.sourceTable === !!receipt.source) &&
+  (!receipt.source || receipt.engine !== 'sqlite' && (receipt.source.dialect === 'postgresql') !== (receipt.engine === 'postgresql')) &&
+  syncReceiptCount(receipt) <= batchSyncLimits.selected,
 '数据同步回执的表范围或计数无效');
 
 export type DataSyncReceipt = z.infer<typeof dataSyncReceiptSchema>;
@@ -29,6 +34,7 @@ export type DataSyncReceiptOutcome = DataSyncReceipt['outcome'];
 export const dataSyncReceiptZh = {
   title: '多表数据同步', detail: '查看逐表回执',
   singleTitle: '单表数据同步', singleDetail: '查看同步回执',
+  crossEngineTitle: '跨库数据同步', source: '来源', target: '目标', sourceTable: '来源表', targetTable: '目标表',
   table: '右侧表', insert: '插入', update: '更新', delete: '删除',
   committedScope: '已提交差异', selectedScope: '本次所选差异',
   total: (count: number, scope: string) => `${scope} ${count} 条`,
@@ -40,9 +46,17 @@ const singleMessages: Record<DataSyncReceiptOutcome, string> = {
   pending: '正在提交单表同步', committed: '单表同步已确认提交', 'rolled-back': '单表同步事务已确认回滚',
   'not-sent': '单表同步写入尚未发送', unknown: '单表同步终态待核对，请先核对右侧数据',
 };
+const crossEngineMessages: Record<DataSyncReceiptOutcome, string> = {
+  pending: '正在提交跨库数据同步', committed: '跨库数据同步已确认提交', 'rolled-back': '跨库数据同步事务已确认回滚',
+  'not-sent': '跨库数据同步写入尚未发送', unknown: '跨库数据同步结果待核对，请先检查目标数据库',
+};
 
 export function dataSyncReceiptMessage(receipt: DataSyncReceipt): string {
-  return receipt.mode === 'single' ? singleMessages[receipt.outcome] : dataSyncReceiptZh[receipt.outcome];
+  return receipt.source ? crossEngineMessages[receipt.outcome] : receipt.mode === 'single' ? singleMessages[receipt.outcome] : dataSyncReceiptZh[receipt.outcome];
+}
+
+export function dataSyncReceiptTitle(receipt: DataSyncReceipt): string {
+  return receipt.source ? dataSyncReceiptZh.crossEngineTitle : receipt.mode === 'single' ? dataSyncReceiptZh.singleTitle : dataSyncReceiptZh.title;
 }
 
 export function createDataSyncReceipt(engine: DataSyncReceipt['engine'], target: DataSyncReceipt['target'],
@@ -55,11 +69,55 @@ export function createBatchSyncReceipt(engine: DataSyncReceipt['engine'], target
   return createDataSyncReceipt(engine, target, 'batch', selection.groups.map(({ tableIndex, counts }) => ({ table: tables[tableIndex].table, counts })));
 }
 
+function crossEngineSyncCounts(records: number, matching?: FileImportConflictCounts, deleted = 0): BatchSyncCounts | undefined {
+  const result = { insert: matching?.inserted ?? 0, update: matching?.matchedUpdates ?? 0, delete: deleted };
+  return records === result.insert + result.update && !matching?.skippedExisting && !matching?.skippedMissing &&
+    counts.safeParse(result).success ? result : undefined;
+}
+
+/** 预览的原生计数必须覆盖本次选择的每类操作。持久回执只保留表对、方向及计数。 */
+export function createCrossEngineSyncReceipt(source: NonNullable<DataSyncReceipt['source']>,
+  target: DataSyncReceipt['target'] & { dialect: Exclude<DataSyncReceipt['engine'], 'sqlite'> },
+  rows: readonly CrossEngineSyncRow[], preview: PostgresMysqlTransferPreview): DataSyncReceipt {
+  const { dialect: engine, ...destination } = target;
+  const expected = { insert: 0, update: 0, delete: 0 };
+  const sides = { source: 'insert', changed: 'update', target: 'delete' } as const;
+  for (const row of rows) expected[sides[row.side]]++;
+  const totals = { insert: 0, update: 0, delete: 0 };
+  const invalid = '跨库同步预览与所选差异不一致，请重新核对';
+  const tables = preview.tables.map(table => {
+    const actual = crossEngineSyncCounts(table.records, table.matching?.counts, table.deleted);
+    if (!actual || table.creation || table.replacement || table.referenceOnly) throw Error(invalid);
+    totals.insert += actual.insert; totals.update += actual.update; totals.delete += actual.delete;
+    return { table: table.target, sourceTable: table.source, counts: actual };
+  });
+  if (totals.insert !== expected.insert || totals.update !== expected.update || totals.delete !== expected.delete ||
+      preview.records !== totals.insert + totals.update || tables.length !== new Set(rows.map(row => row.tableIndex)).size ||
+      preview.confirmation !== (totals.delete ? destination.database : undefined)) throw Error(invalid);
+  return dataSyncReceiptSchema.parse({ engine, source, target: destination, mode: tables.length === 1 ? 'single' : 'batch', tables, outcome: 'pending' });
+}
+
+/** 只在事务回包与原预览的逐表提交计数一致时确认提交。 */
+export function crossEngineSyncReceiptOutcome(receipt: DataSyncReceipt, result: PostgresMysqlTransferResult): DataSyncReceiptOutcome {
+  if (!result || typeof result !== 'object') return 'unknown';
+  if (result.status === 'rolledBack') return 'rolled-back';
+  if (result.status === 'notSent') return 'not-sent';
+  if (result.status !== 'committed' || !Array.isArray(result.tables) || result.tables.length !== receipt.tables.length ||
+      result.tables.some(table => !table || typeof table.target !== 'string')) return 'unknown';
+  const tables = new Map(result.tables.map(table => [table.target, table]));
+  return receipt.tables.every(({ table, counts: expected }) => {
+    const applied = tables.get(table);
+    const actual = applied && !applied.created && crossEngineSyncCounts(applied.records, applied.counts, applied.deleted);
+    return actual && actual.insert === expected.insert && actual.update === expected.update && actual.delete === expected.delete;
+  }) ? 'committed' : 'unknown';
+}
+
 export function dataSyncReceiptStatus(receipt: DataSyncReceipt): TaskRecord['status'] {
   return receipt.outcome === 'pending' ? 'running' : receipt.outcome === 'committed' ? 'completed' : 'failed';
 }
 
 export function dataSyncReceiptTaskKind(receipt: DataSyncReceipt) {
+  if (receipt.source) return 'mysql.dataTransfer.crossApply';
   if (receipt.engine === 'sqlite') return 'sqlite.tableEdit.apply';
   return `${receipt.engine === 'postgresql' ? 'postgres' : 'mysql'}.compareData.${receipt.mode === 'single' ? 'syncApply' : 'batchApply'}` as const;
 }

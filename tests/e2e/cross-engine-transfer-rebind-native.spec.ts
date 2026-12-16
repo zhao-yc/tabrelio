@@ -9,6 +9,7 @@ import { crossEngineCompareReportFormat, crossEngineCompareReportZh as reportTex
 import { crossEngineStructureReportFormat, crossEngineStructureReportZh as structureReportText,
   type CrossEngineStructureReport } from '../../src/shared/crossEngineStructureReport';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
+import { dataSyncReceiptZh as syncReceiptText } from '../../src/shared/dataSyncReceipt';
 import { crossEngineDataCompareMenu, crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu,
   postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
@@ -4958,6 +4959,22 @@ for (const reverse of [false, true]) {
       await expect(preview).toHaveCount(0);
       await check.click();
       await expect(result.getByText(text.comparisonDirection(oldSource, oldTarget), { exact: true })).toBeVisible();
+      const stored = async () => page.evaluate(() => window.dbark.invoke('tasks.list', {}).then(tasks =>
+        tasks.filter(task => task.kind === 'mysql.dataTransfer.crossApply' && task.dataSyncReceipt?.source)));
+      await expect.poll(stored).toMatchObject([{ status: 'completed', dataSyncReceipt: {
+        mode: 'single', outcome: 'committed', source: { database: reverse ? name : mysqlDb }, target: { database: reverse ? mysqlDb : name },
+        tables: [{ sourceTable: reverse ? qualified : table, table: reverse ? table : qualified, counts: { insert: 0, update: 1, delete: 1 } }],
+      } }]);
+      expect((await stored())[0].dataTransferReceipt).toBeUndefined();
+      await dialog.locator('footer').getByRole('button', { name: text.close, exact: true }).click();
+      await page.reload();
+      await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
+      const card = page.getByRole('dialog', { name: zh.common.taskCenter, exact: true }).locator('article').filter({ hasText: syncReceiptText.crossEngineTitle });
+      await card.getByText(syncReceiptText.singleDetail, { exact: true }).click();
+      await expect(card.getByRole('table', { name: syncReceiptText.committedScope, exact: true }).getByRole('row').nth(1).getByRole('cell'))
+        .toHaveText([reverse ? qualified : table, '0', '1', '1']);
+      await expect(card).toContainText(oldTarget);
+      await expect(card).toContainText(oldSource);
       expect(pageErrors).toEqual([]);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
@@ -5235,6 +5252,10 @@ for (const reverse of [false, true]) {
       await apply.click();
       await expect(dialog.getByRole('alert')).toContainText(/写入.*本批记录均已回滚/);
       expect(await readTarget()).toEqual(concurrent);
+      await expect.poll(() => page.evaluate(() => window.dbark.invoke('tasks.list', {}).then(tasks =>
+        tasks.find(task => task.dataSyncReceipt?.source && task.dataSyncReceipt.outcome === 'rolled-back')))).toMatchObject({
+        status: 'failed', dataSyncReceipt: { outcome: 'rolled-back', tables: [{ table: target, counts: { insert: 1, update: 1, delete: 1 } }] },
+      });
 
       await targetSql(`UPDATE ${target} SET local_note = '目标保留' WHERE account = 'E'`);
       await select();
@@ -5287,7 +5308,7 @@ for (const reverse of [false, true]) {
 for (const reverse of [false, true]) {
   test(`跨页补选差异并同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，保留其它表与待删除勾选`, async ({}, info) => {
     test.setTimeout(120000);
-    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
     const postgres = pg(name);
     const stem = reverse ? 'bulk_compare_reverse' : 'bulk_compare_forward';
     const pairs = [stem, stem + '_other'].map(table => {
@@ -5433,6 +5454,15 @@ for (const reverse of [false, true]) {
       await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
       await apply.click();
       await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(inserted.length + 1, 2));
+      const stored = () => page.evaluate(() => window.dbark.invoke('tasks.list', {}).then(tasks =>
+        tasks.find(task => task.dataSyncReceipt?.source && task.dataSyncReceipt.outcome === 'committed')));
+      await expect.poll(stored).toMatchObject({
+        status: 'completed', dataSyncReceipt: { mode: 'batch', tables: expect.arrayContaining([
+          { sourceTable: primary.source, table: primary.target, counts: { insert: inserted.length, update: 0, delete: 2 } },
+          { sourceTable: secondary.source, table: secondary.target, counts: { insert: 1, update: 0, delete: 0 } },
+        ]) },
+      });
+      expect((await stored())?.dataSyncReceipt?.tables).toHaveLength(2);
       const sql = `SELECT id,note FROM ${primary.target} ORDER BY id`;
       const after = reverse ? (await postgres.query(sql)).rows : (await mysql.query<import('mysql2').RowDataPacket[]>(sql))[0];
       expect(after.map(row => ({ id: Number(row.id), note: row.note }))).toEqual([
