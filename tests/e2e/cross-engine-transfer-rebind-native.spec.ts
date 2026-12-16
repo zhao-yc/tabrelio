@@ -4542,6 +4542,74 @@ async function saveCrossEngineReportFile(dialog: Locator, action: Locator, info:
   return readFile(filePath, 'utf8');
 }
 
+test('按表选择跨库核对范围，保留传输清单并沿用范围换向和导出', async ({}, info) => {
+  test.setTimeout(120000);
+  const { page, name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name), tables = ['scope_alpha', 'scope_beta', 'scope_gamma'];
+  const source = (table: string) => `"public"."${table}"`;
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    for (const [index, table] of tables.entries()) {
+      await postgres.query(`CREATE TABLE ${source(table)} (id int PRIMARY KEY, note varchar(32), in_scope int)`);
+      await postgres.query(`INSERT INTO ${source(table)} VALUES (1, '${index + 1}', 1), (2, '范围外来源', 0)`);
+      await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, memo VARCHAR(32), in_scope INT) ENGINE=InnoDB`);
+      await mysql.query(`INSERT INTO ${table} VALUES (1, '目标原值', 1), (2, '范围外目标', 0)`);
+    }
+    const dialog = await open();
+    for (const table of tables) {
+      await dialog.getByLabel(text.targetMode, { exact: true }).selectOption(table === tables[2] ? 'replace' : 'append');
+      await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(source(table));
+      await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(table);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${table} note ${text.targetField}`, { exact: true }).selectOption('memo');
+    }
+    await dialog.getByLabel(replacement.targetScope, { exact: true }).selectOption('filtered');
+    const check = dialog.getByRole('button', { name: text.compareTarget, exact: true });
+    await check.click();
+    await expect(dialog.getByRole('alert')).toContainText(text.enableTargetFilter);
+    // 配对后移除未选表，验证本次请求连它的目录也不会读取。
+    await mysql.query(`DROP TABLE ${tables[2]}`);
+    const pairLabel = (table: string) => `${source(table)} → ${table}`;
+    const alpha = dialog.locator('details').filter({ has: page.getByLabel(`${tables[0]} note ${text.targetField}`, { exact: true }) }).first();
+    for (const label of [text.filter, text.compareTargetFilter]) {
+      const heading = alpha.getByText(label, { exact: true });
+      await heading.click();
+      const form = heading.locator('..').locator('form.filter-rule-form');
+      await form.getByLabel(zh.table.text009).selectOption('in_scope');
+      await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+      await form.getByLabel(zh.table.text011).fill('1');
+      await form.locator('button[type="submit"]').click();
+    }
+    await alpha.getByText(text.compareKey, { exact: true }).click();
+    await alpha.getByRole('checkbox', { name: 'id → id', exact: true }).check();
+    await dialog.getByText(text.compareTableScope(3, 3), { exact: true }).click();
+    const scope = dialog.getByRole('group', { name: text.compareTableScopeLabel, exact: true });
+    await scope.getByRole('button', { name: text.compareTableClear, exact: true }).click();
+    await expect(check).toBeDisabled();
+    const result = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+    await dialog.getByRole('button', { name: text.compareSingleTable + ' ' + tables[1], exact: true }).click();
+    await expect(result.getByRole('rowheader')).toHaveText([pairLabel(tables[1])]);
+    await expect(check).toBeDisabled();
+    await scope.getByRole('button', { name: text.compareTableSelectAll, exact: true }).click();
+    await scope.getByRole('checkbox', { name: pairLabel(tables[2]), exact: true }).uncheck();
+    await check.click();
+    await expect(result.getByRole('rowheader')).toHaveCount(2);
+    const first = result.getByRole('row').filter({ hasText: pairLabel(tables[0]) });
+    await expect(first.getByRole('cell')).toHaveText(['0', '0', '0', '1', text.openDifferences]);
+    await result.getByRole('button', { name: text.reverseCompare, exact: true }).click();
+    await expect(result.getByRole('rowheader').first()).toContainText(`${tables[0]} → ${source(tables[0])}`);
+    const report: CrossEngineCompareReport = JSON.parse(await saveCrossEngineReportFile(dialog,
+      result.getByRole('button', { name: reportText.save, exact: true }), info, '所选表反向核对', reportText, 2));
+    expect(report.tables.map(table => [table.source, table.target])).toEqual(tables.slice(0, 2).map(table => [table, source(table)]));
+    expect(report.tables[0]).toMatchObject({ changed: 1, sourceOnly: 0, targetOnly: 0, keyColumns: [expect.objectContaining({ source: 'id' })] });
+    expect((await mysql.query(`SELECT memo FROM ${tables[0]} ORDER BY id`))[0]).toEqual([{ memo: '目标原值' }, { memo: '范围外目标' }]);
+    await expect(dialog.getByRole('button', { name: text.remove + ' ' + tables[2], exact: true })).toBeVisible();
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
 for (const reverse of [false, true]) {
   test(`反向核对后只同步到${reverse ? ' InnoDB' : ' PostgreSQL'}，保留双端筛选和异名复合键`, async ({}, info) => {
     test.setTimeout(120000);

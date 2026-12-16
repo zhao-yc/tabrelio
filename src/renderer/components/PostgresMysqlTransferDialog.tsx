@@ -54,6 +54,10 @@ type Pair = { source: string; target: string; fields: { source: string; target: 
   filters: FilterRule[]; mode: FilterMode; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string; replacement: Replacement;
   compareKey?: string[]; compareTargetFilter?: { rules: FilterRule[]; mode: FilterMode }; referenceWhenUsed?: true };
 type PairSettings = Omit<Pair, 'targets' | 'targetColumns' | 'keys' | 'selectedKey'> & { key?: Key };
+function hasEmptyReplacementFilter(pair: Pair) {
+  return pair.destination === 'replace' && pair.replacement.scope === 'filtered' &&
+    !pair.replacement.filters.some(rule => rule.enabled !== false);
+}
 function structurePair(pair: Pair) {
   const fields = pair.fields.filter(field => field.target);
   return { source: pair.source, target: pair.target, fields: fields.length ? fields : undefined,
@@ -183,6 +187,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const [schemas, setSchemas] = useState<string[]>([]), [schema, setSchema] = useState('');
   const [newName, setNewName] = useState<string>();
   const [pairs, setPairs] = useState<Pair[]>([]);
+  const [excludedCompareTargets, setExcludedCompareTargets] = useState<ReadonlySet<string>>(new Set());
   const [batchWriteMode, setBatchWriteMode] = useState<MysqlPostgresTransferMode>();
   const [routeDraft, setRouteDraft] = useState<Route>();
   const [profileReuse, setProfileReuse] = useState<ProfileReuse>();
@@ -280,7 +285,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   function changeEndpoint(previous: Endpoint, next: Endpoint, change: (value: Endpoint) => void) {
     if (active.current) return;
     if (previous.connectionId !== next.connectionId || previous.database !== next.database) {
-      invalidate(); setPairs([]); resetSuggestions();
+      invalidate(); setPairs([]); resetSuggestions(); setExcludedCompareTargets(new Set());
     }
     change(next);
   }
@@ -554,7 +559,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         return false;
       }
       invalidate(); resetSuggestions(); setReverse(reversed); setDestination('append'); setNewName(undefined);
-      setSource(route.source); setTarget(route.target); setPairs(next); setProfileReuse(undefined);
+      setSource(route.source); setTarget(route.target); setPairs(next); setProfileReuse(undefined); setExcludedCompareTargets(new Set());
       if (existing.length) setPairNotice(profileText.reuseReady(existing.length));
     });
   }
@@ -598,13 +603,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     }, taskId);
   }
 
-  function compare() {
-    if (active.current || routeDraft) return;
-    if (emptyReplacementFilter) { setError(text.enableTargetFilter); return; }
+  /** 仅以本次所选配对生成请求。筛选、换向及同步都绑定这一范围，传输清单继续保留。 */
+  function compare(entries: readonly Pair[]) {
+    if (active.current || routeDraft || !entries.length) return;
+    if (entries.some(hasEmptyReplacementFilter)) { setError(text.enableTargetFilter); return; }
     const taskId = uid();
     const request = crossEngineTransferCompareSchema.safeParse({ source: scope(source), target: scope(target), taskId,
       ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
-      tables: comparablePairs.map(pair => {
+      tables: entries.map(pair => {
         const targetFilter = pair.destination === 'replace'
           ? (pair.replacement.scope === 'filtered' ? { mode: pair.replacement.mode, rules: pair.replacement.filters } : undefined)
           : pair.compareTargetFilter?.rules.some(rule => rule.enabled !== false) ? pair.compareTargetFilter : undefined;
@@ -982,6 +988,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const hasCreations = creationPairs.length > 0;
   const existingPairs = pairs.filter(pair => !crossTransferCreatesTable(pair.destination) && pair.destination !== 'reference');
   const comparablePairs = pairs.filter(pair => crossTransferCanCompare(pair.destination, pair.referenceWhenUsed));
+  const compareEntries = comparablePairs.filter(pair => !excludedCompareTargets.has(pair.target));
   const created = verifiedCreatedTables(result);
   const canRefreshCreated = creationPairs.some(pair => created.has(pair.target));
   const batchPairs = batchWriteMode ? (crossTransferCreatesTable(batchWriteMode) ? creationPairs : comparablePairs) : [];
@@ -989,8 +996,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const batchChangeCount = currentBatchMode ? batchPairs.filter(pair => pair.destination !== currentBatchMode).length : 0;
   const hasKeyed = pairs.some(pair => crossTransferUsesKey(pair.destination));
   const hasReplacement = pairs.some(pair => pair.destination === 'replace');
-  const emptyReplacementFilter = pairs.some(pair => pair.destination === 'replace' && pair.replacement.scope === 'filtered' &&
-    !pair.replacement.filters.some(rule => rule.enabled !== false));
+  const emptyReplacementFilter = pairs.some(hasEmptyReplacementFilter);
   const comparison = comparisonRun?.result, syncPreview = !!syncRoute;
   const canReverseBatch = comparisonRun && canReverseCrossEngineCompareBatch(comparisonRun.request);
   function describeEndpoint({ connectionId, database }: TransferRoute['source']) {
@@ -1049,7 +1055,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     </fieldset>}
     <Field label={directionLabel}><select aria-label={directionLabel} value={reverse ? 'reverse' : 'forward'} disabled={locked} onChange={event => {
       if (active.current) return;
-      invalidate(); resetSuggestions(); setPairs([]); setSource(blank); setTarget(blank); setDestination('append'); setNewName(undefined); setReverse(event.target.value === 'reverse');
+      invalidate(); resetSuggestions(); setPairs([]); setExcludedCompareTargets(new Set());
+      setSource(blank); setTarget(blank); setDestination('append'); setNewName(undefined); setReverse(event.target.value === 'reverse');
     }}>
       <option value="forward">{structureOnly ? structureText.postgresToMysql : postgresMysqlTransferTitle}</option>
       <option value="reverse">{structureOnly ? structureText.mysqlToPostgres : mysqlPostgresTransferTitle}</option>
@@ -1143,6 +1150,25 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       </div>
     </fieldset>}
     {!!pairs.length && <fieldset className="schema-compare-results" disabled={locked}><legend>{text.slots}</legend>
+      {!structureOnly && (comparablePairs.length > 1 || comparablePairs.length > compareEntries.length) && <details>
+        <summary>{text.compareTableScope(compareEntries.length, comparablePairs.length)}</summary>
+        <fieldset><legend>{text.compareTableScopeLabel}</legend>
+          <div className="cross-compare-key-fields">{comparablePairs.map(pair => <label key={pair.target}>
+            <input type="checkbox" checked={!excludedCompareTargets.has(pair.target)} onChange={event => {
+              const next = new Set(excludedCompareTargets);
+              if (event.currentTarget.checked) next.delete(pair.target);
+              else next.add(pair.target);
+              setExcludedCompareTargets(next);
+            }}/>{pair.source} → {pair.target}
+          </label>)}</div>
+          <div className="inline-field">
+            <button type="button" disabled={compareEntries.length === comparablePairs.length}
+              onClick={() => setExcludedCompareTargets(new Set())}>{text.compareTableSelectAll}</button>
+            <button type="button" disabled={!compareEntries.length}
+              onClick={() => setExcludedCompareTargets(new Set(comparablePairs.map(pair => pair.target)))}>{text.compareTableClear}</button>
+          </div>
+        </fieldset>
+      </details>}
       {!structureOnly && (comparablePairs.length > 1 || creationPairs.length > 1) && <div className="schema-compare-pair-actions">
         <Field label={text.batchWriteMode}><select aria-label={text.batchWriteMode} value={currentBatchMode ?? ''}
           onChange={event => setBatchWriteMode(event.target.value ? event.target.value as MysqlPostgresTransferMode : undefined)}>
@@ -1203,7 +1229,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
             onFiltersChange={rules => updatePair(pair.target, { compareTargetFilter: { mode: pair.compareTargetFilter?.mode ?? 'all', rules } })}
             onModeChange={mode => updatePair(pair.target, { compareTargetFilter: { mode, rules: pair.compareTargetFilter?.rules ?? [] } })}/>
         </details>}
-        <button type="button" aria-label={text.remove + ' ' + pair.target} onClick={() => { invalidate(); setPairs(current => current.filter(item => item.target !== pair.target)); }}>{text.remove}</button>
+        {!structureOnly && comparablePairs.length > 1 && comparablePairs.includes(pair) && <button type="button"
+          aria-label={text.compareSingleTable + ' ' + pair.target} onClick={() => compare([pair])}>{text.compareSingleTable}</button>}
+        <button type="button" aria-label={text.remove + ' ' + pair.target} onClick={() => {
+          invalidate(); setPairs(current => current.filter(item => item.target !== pair.target));
+          if (excludedCompareTargets.has(pair.target)) {
+            const next = new Set(excludedCompareTargets); next.delete(pair.target); setExcludedCompareTargets(next);
+          }
+        }}>{text.remove}</button>
       </details>)}
     </fieldset>}
     {structureRun && <CrossEngineStructureResults key={structureRun.request.taskId} result={structureRun.result} locked={locked}
@@ -1323,7 +1356,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
     {(structureOnly || !!pairs.length) && <button type="button" disabled={locked || !pairs.length} onClick={compareStructure}>{structureText.compare}</button>}
     {structureOnly && <button type="button" disabled={locked || !pairs.length} onClick={continueToTransfer}>{structureText.continueToTransfer}</button>}
-    {!structureOnly && !!comparablePairs.length && <button type="button" disabled={locked} onClick={compare}>{text.compareTarget}</button>}
+    {!structureOnly && !!comparablePairs.length && <button type="button" disabled={locked || !compareEntries.length}
+      onClick={() => compare(compareEntries)}>{text.compareTarget}</button>}
     {!structureOnly && <button type="button" disabled={locked || !hasCreations && !existingPairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>}
     {preview && <button type="button" className="primary" disabled={locked || !!preview.confirmation && confirmation !== preview.confirmation ||
       !preview.records && !hasCreations && !preview.tables.some(table => table.replacement?.deleted || table.deleted)}
