@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey, crossEngineStructureDependencies,
-  crossEngineStructureRenameStatements, crossEngineStructureStatements,
+  crossEngineStructureRenameStatements, crossEngineStructureReviewOnly, crossEngineStructureStatements,
   type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureApplyResult, CrossEngineStructureBatchResult, CrossEngineStructureBatchRow, CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
   CrossEngineStructureComparison, CrossEngineStructureDefault, CrossEngineStructureIndexOrder, CrossEngineStructureKey, CrossEngineStructureKeyDifference,
@@ -22,6 +22,7 @@ import { assertCrossEngineCapacityIndexes, assertCrossEngineCapacityValues, cros
 import { applyCrossEnginePostgresRenames } from './crossEnginePostgresColumnRename';
 import { applyCrossEngineMysqlColumns, isMysqlNativeColumnChange, mysqlInstantDropColumnReasons, preflightCrossEngineMysqlColumns,
   readMysqlNativeColumnLegacyViews } from './crossEngineMysqlNativeColumns';
+import { planCrossEngineMysqlColumnOrder } from './crossEngineMysqlColumnOrder';
 import { crossEngineJsonProof } from './crossEngineJson';
 import { mysqlJsonDefaultSql, nativeMysqlJsonDefaults, readMysqlHexJsonDefault, readMysqlJsonDefault, readPostgresJsonDefault } from './crossEngineJsonDefaults';
 import { mysqlCheckText, nativeCrossEngineCheck, planCrossEngineChecks, readPostgresCheckText,
@@ -82,6 +83,7 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   mysqlIndexDrops?: { names: ReadonlySet<string>; digest: string };
   mysqlNativeColumnTableId?: string;
   mysqlDropColumns?: ReadonlySet<string>;
+  mysqlColumnOrder?: ReturnType<typeof planCrossEngineMysqlColumnOrder>;
   enumAdditions?: ReadonlyMap<string, TransferEnumPlan<PostgresEnumDefinition>>;
   mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; snapshot: Awaited<ReturnType<typeof readSchemaComparisonTarget>>;
     commentBudgets?: CrossEngineCommentBudgets; expressionDefaults: boolean;
@@ -704,6 +706,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
   const canRebuild = !target.columns.some(column => column.generated);
   const canRestate = !!target.mysql && !tableColumnDefaultRisks(target.mysql.document).length;
   const fields: CrossEngineStructureOperation[] = [];
+  if (target.mysqlNativeColumnTableId && target.mysqlColumnOrder) fields.push(target.mysqlColumnOrder);
   const my = target.mysql;
   const combinations: (readonly [string, string])[] = [];
   if (source.comment !== target.comment) {
@@ -891,7 +894,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
     const createStatements: string[] = [], foreignStatements: string[] = [], renameStatements: string[] = [];
     const pgCreations: MysqlPostgresCreation[] = [];
     const enumAdditions: TransferEnumPlan<PostgresEnumDefinition>[] = [];
-    let strict = false, narrows = false, drops = false, dropsIndexes = false, dropsConstraints = false, bytes = 0;
+    let strict = false, narrows = false, reorders = false, drops = false, dropsIndexes = false, dropsConstraints = false, bytes = 0;
     for (const selection of selections) {
       context.checkCancelled();
       const compared = pairs[selection.tableIndex], plan = structurePlan(compare, compared, owner, pairs);
@@ -915,6 +918,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
         statements.push(...sql.filter(statement => !prerequisites.has(statement)));
       }
       narrows ||= changes.some(change => change.kind === 'narrow');
+      reorders ||= changes.some(change => change.kind === 'reorder-columns');
       drops ||= changes.some(change => change.kind === 'drop-column');
       dropsIndexes ||= changes.some(change => change.kind === 'drop-index');
       dropsConstraints ||= changes.some(change => change.kind === 'drop-constraint');
@@ -926,13 +930,14 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
     }
     const { database } = compare.target;
     const enumSql = structureEnumSql(pgCreations, enumAdditions);
-    if (narrows || drops || dropsIndexes || dropsConstraints || renameStatements.length) {
-      // 审阅稿保留字段改名、值域和依赖复核所需的原执行顺序。逐行注释后再写盘。
+    if (selections.some(selection => crossEngineStructureReviewOnly(selection.selected))) {
+      // 审阅稿保留变更顺序，逐行注释以免跳过应用内的持锁复核。
       const ordered = 'direction' in compare ? [...enumSql, ...createStatements, ...statements, ...foreignStatements, ...renameStatements] :
         [...createStatements, ...foreignStatements, ...statements, ...renameStatements];
       const comment = (value: string) => value.split(/\r\n|[\r\n\u0085\u2028\u2029]/u).map(line => '-- ' + line).join('\n');
       return ['-- Tabrelio 跨库结构同步 SQL 审阅稿', comment('目标数据库 ' + database),
         ...(narrows ? ['-- 缩容须在应用内锁定目标表并实时核对原值。'] : []),
+        ...(reorders ? ['-- 调整字段顺序须在应用内锁定目标表并重新核对字段定义和依赖。'] : []),
         ...(drops ? ['-- 删除字段须在应用内锁定目标表并重新核对字段依赖。'] : []),
         ...(dropsIndexes ? ['-- 删除索引须在应用内锁定目标表并重新核对索引依赖。'] : []),
         ...(dropsConstraints ? ['-- 删除约束须在应用内锁定目标表并重新核对约束定义。'] : []),
@@ -1089,6 +1094,13 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
       const unmatched = table.columns.filter(diff => !diff.source && diff.target);
       const candidates = unmatched.flatMap(diff => plain.has(diff.target!.name) ? [diff.target!.name] : []);
       const snapshot = network.mysql.snapshot;
+      try {
+        network.mysqlColumnOrder = planCrossEngineMysqlColumnOrder(snapshot,
+          table.columns.flatMap(diff => diff.source && diff.target ? [diff.target.name] : []));
+      } catch (reason) {
+        context.checkCancelled();
+        table.columnOrderIssue = reason instanceof Error ? reason.message : '无法生成目标字段顺序变更';
+      }
       let blocked: Map<string, string>;
       try { blocked = mysqlInstantDropColumnReasons(snapshot, candidates); }
       catch {
@@ -1096,10 +1108,11 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
         blocked = new Map(candidates.map(name => [name, '无法完整核对即时删列所需的目录']));
       }
       const allowed = candidates.filter(name => !blocked.has(name));
-      if (allowed.length || table.columns.some(field => field.changes.includes('name')) && schemaCanRenameColumns(snapshot)) {
+      if (allowed.length || network.mysqlColumnOrder || table.columns.some(field => field.changes.includes('name')) && schemaCanRenameColumns(snapshot)) {
         try { network.mysqlNativeColumnTableId = await readTransferTableId(context, mysql, pair.target); }
         catch { context.checkCancelled(); }
       }
+      if (network.mysqlColumnOrder && !network.mysqlNativeColumnTableId) table.columnOrderIssue = '无法确认目标表的原生身份';
       network.mysqlDropColumns = new Set(network.mysqlNativeColumnTableId ? allowed : []);
       for (const diff of unmatched) {
         const name = diff.target!.name;
@@ -1631,7 +1644,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
     await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
     const existing = needed.filter(pair => !pair.create);
     const legacyColumns = context.managed.status.dialect === 'mariadb' ?
-      selections.find(selection => selection.selected.some(id => /^(?:rename-column|drop-column):/.test(id))) : undefined;
+      selections.find(selection => selection.selected.some(id => /^(?:rename-column|drop-column|reorder-columns):/.test(id))) : undefined;
     const legacyViews = legacyColumns ? await readMysqlNativeColumnLegacyViews(context, { ...scope.target, table: legacyColumns.pair.target }) : undefined;
     await lockMysql(existing);
     await withPostgresMysqlSource(context, scope.source, profile, async connection => {
@@ -1651,6 +1664,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
                 await readTransferTableId(context, scope.target, pair.target) !== target.mysqlNativeColumnTableId)
               throw Error('目标表的原生身份已变化，请重新比较');
             await preflightCrossEngineMysqlColumns(context, target.mysql.snapshot, plan.mysqlColumns, legacyViews);
+            if (plan.mysqlColumns.some(change => change.kind === 'reorder-columns')) rebuilds.add(index);
             continue;
           }
           await verifyMysqlDefaultEncoding(context, target, changes);
@@ -1749,13 +1763,15 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
         });
         if (plan.mysqlColumns.length) {
           const tableId = plan.target.mysqlNativeColumnTableId;
-          if (!tableId || plan.sql.length !== 1) throw Error('无法确认目标表的即时删列计划');
+          const reorder = plan.mysqlColumns.some(change => change.kind === 'reorder-columns');
+          if (!tableId || plan.sql.length !== 1) throw Error('无法确认目标表的原生字段变更计划');
           await applyCrossEngineMysqlColumns(context, { ...scope.target, table: plan.pair.target }, tableId, plan.mysqlColumns, async () => {
             const { rows: reply } = await execute();
             rows[index].warnings = reply.warningStatus;
-            if (reply.warningStatus !== 0) throw new CrossEngineStructureReadbackError('目标字段删除返回未核对的警告');
+            if (reply.warningStatus !== 0) throw new CrossEngineStructureReadbackError('目标字段变更返回未核对的警告');
           });
-          rows[index] = { tableIndex, changes: { ...emptyResult, droppedColumns: plan.mysqlColumns.length }, stage: 'verified', warnings: 0 };
+          const changes = reorder ? { ...emptyResult, reorderedColumns: true as const } : { ...emptyResult, droppedColumns: plan.mysqlColumns.length };
+          rows[index] = { tableIndex, changes, stage: 'verified', warnings: 0 };
           progress?.(rows, false);
           continue;
         }

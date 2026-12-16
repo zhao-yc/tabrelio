@@ -99,6 +99,7 @@ export interface CrossEngineStructureTableComparison {
   foreignKeys?: CrossEngineStructureForeignDifference[];
   checks?: CrossEngineStructureCheckDifference[];
   creation?: { notes: string[] };
+  columnOrderIssue?: string;
   plan?: CrossEngineStructurePlan;
 }
 
@@ -117,6 +118,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[] }
   | { kind: 'rename-column'; from: string; renameSql: string; clause?: never; comment?: never }
+  | { kind: 'reorder-columns'; order: string[]; moved: string[]; clauses: string[]; algorithm: 'INPLACE' | 'INSTANT'; clause?: never; comment?: never }
   | { kind: 'drop-column'; clause: string; comment?: never }
   | ({ kind: 'drop-index'; columns: string[]; comment?: never } &
     ({ clause: string; dropIndex?: never } | { clause?: never; dropIndex: string }))
@@ -136,9 +138,9 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'check'; action: 'add' | 'replace' | 'enable' | 'validate'; expression: string;
     requires: string[]; clause: string; comment?: string }
 );
-/** 改名、删除和缩容依赖应用内持锁复核，写盘时生成注释版审阅稿。 */
+/** 改名、重排、删除和缩容依赖应用内持锁复核，写盘时生成注释版审阅稿。 */
 export function crossEngineStructureReviewOnly(selected: readonly string[]) {
-  return selected.some(id => /^(?:narrow|rename-column|drop-column|drop-index|drop-foreign|drop-check):/.test(id));
+  return selected.some(id => /^(?:narrow|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check):/.test(id));
 }
 
 export interface CrossEngineStructurePlan {
@@ -156,6 +158,7 @@ export interface CrossEngineStructureApplyResult {
   created?: true;
   added: number;
   renamedColumns?: number;
+  reorderedColumns?: true;
   droppedColumns?: number;
   droppedIndexes?: number;
   droppedForeignKeys?: number;
@@ -217,6 +220,8 @@ export function crossEngineStructureChangeConflict(plan: CrossEngineStructurePla
     return '同一张 InnoDB 表的字段改名需与其它结构变更分次确认';
   if (changes.some(field => field.kind === 'drop-column') && changes.some(field => field.kind !== 'drop-column'))
     return '同一张 InnoDB 表的即时删列需与其它结构变更分次确认';
+  if (changes.some(field => field.kind === 'reorder-columns') && changes.length > 1)
+    return '同一张 InnoDB 表的字段顺序需与其它结构变更分次确认';
   if (changes.some(field => field.kind === 'drop-constraint' && field.constraint === 'foreign') &&
       changes.some(field => field.kind === 'foreign'))
     return '同一张 InnoDB 表的删除外键与新增外键请分次确认';
@@ -248,6 +253,10 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const conflict = crossEngineStructureChangeConflict(plan, ids);
   if (conflict) throw Error(conflict);
   if (changes[0].kind === 'create') return [...changes[0].statements, ...changes[0].foreign];
+  if (changes[0].kind === 'reorder-columns') {
+    const { clauses, algorithm } = changes[0];
+    return ['ALTER TABLE ' + plan.tableSql + '\n  ' + [...clauses, 'ALGORITHM=' + algorithm].join(',\n  ')];
+  }
   const renames = crossEngineStructureRenameStatements(plan, ids);
   if (plan.mysql && renames.length) return deferColumnRenames ? [] : renames;
   const lateKeys = new Set(changes.flatMap(field => field.kind === 'key' && field.key === 'unique' && field.createIndex ? [field.id] : []));

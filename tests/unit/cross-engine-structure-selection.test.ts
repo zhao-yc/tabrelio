@@ -1,10 +1,13 @@
 import { expect, it } from 'vitest';
+import { planCrossEngineMysqlColumnOrder } from '../../src/engine/crossEngineMysqlColumnOrder';
+import { verifySchemaColumnOrder } from '../../src/engine/schemaCompareColumnRenames';
 import { chooseCrossEngineStructureDifferences, matchesCrossEngineDifference } from '../../src/renderer/crossEngineStructureSelection';
 import {
   crossEngineStructureChangeLimit, crossEngineStructureReviewOnly, crossEngineStructureStatements,
   type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
   type CrossEngineStructureTableComparison,
 } from '../../src/shared/crossEngineStructureCompare';
+import { comparisonSnapshot } from './schema-compare-fixtures';
 
 function pair(target: string, fields: CrossEngineStructureOperation[],
   references: CrossEngineStructureReferencePair[] = []): CrossEngineStructureTableComparison {
@@ -117,6 +120,32 @@ it('InnoDB 合并同表即时删列并阻止回退到其他算法', () => {
   expect(crossEngineStructureStatements(plan, [first.id, second.id]))
     .toEqual(['ALTER TABLE target\n  DROP COLUMN `old_ref`,\n  DROP COLUMN `old_note`,\n  ALGORITHM=INSTANT']);
   expect(() => crossEngineStructureStatements(plan, [first.id, add.id])).toThrow('即时删列需与其它结构变更分次确认');
+});
+
+it('按配对重排字段并保留未配对字段的位置，重排须显式勾选', () => {
+  const snapshot = comparisonSnapshot('`memo` varchar(20) DEFAULT NULL, `local` int DEFAULT 7, `id` int NOT NULL, PRIMARY KEY (`id`)');
+  const order = planCrossEngineMysqlColumnOrder(snapshot, ['id', 'memo'])!;
+  expect(order.order).toEqual(['id', 'local', 'memo']);
+  expect(order.moved).toEqual(['id', 'memo']);
+  const table = pair('target', [order, add]), plan = table.plan!;
+  expect(crossEngineStructureStatements(plan, [order.id])).toEqual([
+    'ALTER TABLE target\n  MODIFY COLUMN `id` int NOT NULL FIRST,\n  MODIFY COLUMN `memo` varchar(20) DEFAULT NULL AFTER `local`,\n  ALGORITHM=INPLACE',
+  ]);
+  expect(crossEngineStructureReviewOnly([order.id])).toBe(true);
+  expect(matchesCrossEngineDifference(order, 'all')).toBe(false);
+  expect(matchesCrossEngineDifference(order, 'reorder-columns', 'memo')).toBe(true);
+  expect(() => crossEngineStructureStatements(plan, [order.id, add.id])).toThrow('字段顺序需与其它结构变更分次确认');
+});
+
+it('重排回读允许服务器补写等价字符集，仍核对实际编码、默认值和顺序', () => {
+  const before = comparisonSnapshot("`memo` varchar(20) COLLATE utf8mb4_bin DEFAULT '原值', `id` int NOT NULL");
+  const body = "`id` int NOT NULL, `memo` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT '原值'";
+  const after = comparisonSnapshot(body), order = ['id', 'memo'];
+  expect(verifySchemaColumnOrder(before, after, order)).toBe(true);
+  expect(verifySchemaColumnOrder(before, after, ['memo', 'id'])).toBe(false);
+  expect(verifySchemaColumnOrder(before, comparisonSnapshot(body.replace('原值', '变更值')), order)).toBe(false);
+  expect(verifySchemaColumnOrder(before, { ...after, encodings: after.encodings.map(encoding =>
+    encoding.name === 'memo' ? { ...encoding, collation: 'utf8mb4_general_ci' } : encoding) }, order)).toBe(false);
 });
 
 it('删除约束只在专用类别勾选，InnoDB 同表分开删除和新增外键', () => {

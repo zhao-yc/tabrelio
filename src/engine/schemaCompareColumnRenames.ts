@@ -176,16 +176,22 @@ export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, tar
 
 /** 仅将已核实的字段位置映射到新名称，比较目标原有属性、索引和外键。 */
 function renameSignature(snapshot: SchemaComparisonSnapshot, mapping: ReadonlyMap<string, string>, restated: ReadonlyMap<string, TableColumnDefinition>,
-  retyped: ReadonlySet<string>, dropped: ReadonlySet<string> = new Set()) {
+  retyped: ReadonlySet<string>, dropped: ReadonlySet<string> = new Set(), columnOrder?: readonly string[]) {
   const document = structureDocumentOf(snapshot);
   const rename = (name: string) => mapping.get(name.toLowerCase()) ?? name;
   const tokens = (raw: string) => tableDefinitionTokens(raw, document.context).map(token => [token.kind, token.value]);
   const indexes = readSchemaCompareIndexes(document).indexes;
   const keys = readSchemaCompareForeignKeys(snapshot, document);
   const tracked = new Set([...indexes, ...keys.foreignKeys].map(item => item.range.start));
+  const ranks = new Map(columnOrder?.map((name, index) => [name, index]));
+  const ordered = <T>(items: readonly T[], name: (item: T) => string) => columnOrder ?
+    [...items].sort((a, b) => (ranks.get(name(a)) ?? -1) - (ranks.get(name(b)) ?? -1)) : items;
   return JSON.stringify({
-    columns: document.columns.filter(column => !dropped.has(column.name)).map(column => {
+    columns: ordered(document.columns, column => column.name).filter(column => !dropped.has(column.name)).map(column => {
       const name = rename(column.name), revised = restated.get(name);
+      // MySQL 原生重排可能补写等价的 CHARACTER SET。编码由目录核对，其它列属性仍按原定义比较。
+      if (columnOrder) return [name, tokens(column.type.raw), column.attributes
+        .filter(attribute => attribute.kind !== 'charset' && attribute.kind !== 'collation').map(attribute => tokens(attribute.raw))];
       if (!revised) return [name, tokens(column.raw.slice(column.nameRange.end - column.range.start))];
       // MySQL 重述列时可补写等价的 CHARACTER SET。编码由实际目录核对，其余属性仍逐词核对。
       const other = column.attributes.filter(attribute => !['default', 'nullable', 'comment', 'charset', 'collation'].includes(attribute.kind));
@@ -193,9 +199,11 @@ function renameSignature(snapshot: SchemaComparisonSnapshot, mapping: ReadonlyMa
       return [name, retyped.has(name) ? editableColumnType(revised, document.context) : tokens(column.type.raw), other.map(attribute => tokens(attribute.raw)),
         portableTransferDefault(revised, typeName), revised.comment ?? ''];
     }),
-    nullability: snapshot.nullability.filter(([name]) => !dropped.has(name))
+    nullability: ordered(snapshot.nullability, ([name]) => name).filter(([name]) => !dropped.has(name))
       .map(([name, nullable]) => [rename(name), restated.get(rename(name))?.nullable ?? nullable]),
-    encodings: snapshot.encodings.filter(({ name }) => !dropped.has(name)).map(({ name, charset, collation }) => [rename(name), charset, collation]),
+    encodings: ordered(snapshot.encodings, column => column.name).filter(({ name }) => !dropped.has(name))
+      .map(({ name, charset, collation }) => [rename(name), charset, collation]),
+    extras: columnOrder && snapshot.columnExtras && ordered(snapshot.columnExtras, ([name]) => name),
     tableEncoding: snapshot.tableEncoding,
     indexes: indexes.map(index => {
       const parts = new Map(index.parts.flatMap(part => part.columnName ? [[part.range.start, rename(part.columnName)]] : []));
@@ -236,4 +244,12 @@ export function verifySchemaColumnRenames(before: SchemaComparisonSnapshot, afte
 export function verifySchemaColumnDrops(before: SchemaComparisonSnapshot, after: SchemaComparisonSnapshot, dropped: ReadonlySet<string>) {
   return readSchemaCompareForeignKeys(after).complete &&
     renameSignature(before, new Map(), new Map(), new Set(), dropped) === renameSignature(after, new Map(), new Map(), new Set());
+}
+
+/** 复用原生定义签名，只允许字段位次按预览的顺序变化。 */
+export function verifySchemaColumnOrder(before: SchemaComparisonSnapshot, after: SchemaComparisonSnapshot, order: readonly string[]) {
+  const names = structureDocumentOf(after).columns.map(column => column.name);
+  return names.length === order.length && names.every((name, index) => name === order[index]) && readSchemaCompareForeignKeys(after).complete &&
+    renameSignature(before, new Map(), new Map(), new Set(), new Set(), order) ===
+    renameSignature(after, new Map(), new Map(), new Set(), new Set(), order);
 }

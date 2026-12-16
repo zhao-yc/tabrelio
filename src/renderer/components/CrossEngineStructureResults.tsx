@@ -73,6 +73,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   const hasCreation = plan.fields[0]?.kind === 'create';
   const hasAddition = plan.fields.some(field => field.kind === 'add');
   const hasRename = plan.fields.some(field => field.kind === 'rename-column');
+  const reorder = plan.fields.find(field => field.kind === 'reorder-columns');
   const hasDrop = plan.fields.some(field => field.kind === 'drop-column');
   const hasDropIndexes = plan.fields.some(field => field.kind === 'drop-index');
   const hasDropConstraints = plan.fields.some(field => field.kind === 'drop-constraint');
@@ -89,11 +90,12 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   const hasForeign = plan.fields.some(field => field.kind === 'foreign');
   const hasChecks = plan.fields.some(field => field.kind === 'check');
   const headings = [hasCreation && text.createMissing, hasAddition && text.addMissing, hasRename && text.renameColumns, hasDrop && text.dropExtra,
+    reorder && text.reorderColumns,
     hasDropIndexes && text.dropExtraIndexes, hasDropConstraints && text.dropExtraConstraints, hasDefault && text.syncDefaults,
     hasNullability && text.syncNullability, hasCapacity && text.syncCapacity, hasComments && text.syncComments,
     hasKeys && text.syncKeys, hasIndexes && text.syncIndexes, hasForeign && text.syncForeignKeys, hasChecks && text.syncChecks].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasRename || hasDrop || hasDropIndexes || hasDropConstraints || hasDefault || hasNullability || hasCapacity || hasComments ||
+  const sync = hasRename || reorder || hasDrop || hasDropIndexes || hasDropConstraints || hasDefault || hasNullability || hasCapacity || hasComments ||
     hasKeys || hasIndexes || hasForeign || hasChecks;
   const missingParents = crossEngineMissingParents(plan, selected, new Set());
   const conflict = crossEngineStructureChangeConflict(plan, selected);
@@ -101,6 +103,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
     {hasRename && plan.mysql && <p>{text.mysqlRenameScope}</p>}
+    {reorder && <p>{text.reorderColumnScope}{reorder.algorithm === 'INPLACE' && ' ' + text.mysqlReorderRebuild}</p>}
     {hasDrop && plan.mysql && <p>{text.mysqlDropColumnScope}</p>}
     {hasDefault && <p>{text.defaultScope}</p>}
     {hasTimeDefault && <p>{text.timestampDefaultScope}</p>}
@@ -128,7 +131,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
             }}/>
           {field.kind === 'drop-column' ? text.dropColumn(field.target) : field.kind === 'drop-index' ? text.dropIndex(field.target) :
             field.kind === 'drop-constraint' ? (field.constraint === 'foreign' ? text.dropForeignKey(field.target) : text.dropCheck(field.target)) :
-            field.kind === 'rename-column' ? text.renameColumn(field.from, field.target) :
+            field.kind === 'rename-column' ? text.renameColumn(field.from, field.target) : field.kind === 'reorder-columns' ? text.reorderColumns :
             field.kind === 'create' ? text.createTable(field.target) :
             field.name === field.target ? field.target : field.name + ' → ' + field.target}
           {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}{field.requires?.length ?
@@ -226,6 +229,9 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   });
   const availableDrops = dropConfirmations.filter(([kind]) => result.tables.some(({ plan }) => plan?.fields.some(field => field.kind === kind)));
   const availableRename = result.tables.some(({ plan }) => plan?.fields.some(field => field.kind === 'rename-column'));
+  const availableReorder = result.tables.some(({ plan }) => plan?.fields.some(field => field.kind === 'reorder-columns'));
+  const rebuildingForOrder = reviewed.some(({ plan, selection }) => plan.fields.some(field =>
+    field.kind === 'reorder-columns' && field.algorithm === 'INPLACE' && selection.selected.includes(field.id)));
   const batchRenames = reviewed.flatMap(({ plan, selection }) =>
     crossEngineStructureRenameStatements(plan, selection.selected));
   const batchRequiredDrops = dropConfirmations.filter(([kind]) => reviewed.some(({ plan, selection }) =>
@@ -279,8 +285,9 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
           <label>{text.differenceCategory} <select value={bulkCategory} aria-label={text.differenceCategory}
             onChange={event => { setBulkCategory(event.target.value as CrossEngineDifferenceCategory); setBulkFeedback(undefined); }}>
             {Object.entries(text.bulkCategories).filter(([key]) => (availableRename || key !== 'rename-column') &&
+              (availableReorder || key !== 'reorder-columns') &&
               (!key.startsWith('drop-') || availableDrops.some(([kind]) => kind === key)))
-              .map(([key, label]) => <option key={key} value={key}>{(availableDrops.length || availableRename) && key === 'all' ?
+              .map(([key, label]) => <option key={key} value={key}>{(availableDrops.length || availableRename || availableReorder) && key === 'all' ?
                 text.bulkRegularChanges : label}</option>)}
           </select></label>
           <button type="button" disabled={!matching.length} onClick={() => selectMatching(true)}>{text.selectMatchedChanges}</button>
@@ -310,6 +317,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
         setBatchReview(value => !value); setBatchConfirmation(''); setBatchConfirmedDrops({});
       }}>{text.previewBatchSql}</button>
       {batchReview && <section aria-label={text.batchSqlTitle}>
+        {rebuildingForOrder && <p>{text.mysqlReorderRebuild}</p>}
         {reviewed.some(({ plan, selection }) => plan.fields.some(field => field.copyTable &&
           selection.selected.includes(field.id))) && <p>{text.jsonDefaultCopyScope}</p>}
         <p>{text.batchSqlScope(reviewed.length, reviewed[0].plan.mysql)}</p>
@@ -344,6 +352,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
       {result.tables.length > 1 && <button type="button" disabled={locked || !result.reportId}
         onClick={() => onSaveReport(tableIndex)}>{reportText.saveTable}</button>}
     </div>
+    {table.columnOrderIssue && <p>{table.columnOrderIssue}</p>}
     {table.creation && <>
       <p>{text.targetMissing}</p>
       {!!table.creation.notes.length && <ul>{table.creation.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}

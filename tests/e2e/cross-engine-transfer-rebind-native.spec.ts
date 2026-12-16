@@ -944,6 +944,104 @@ test('反向单表结构改名刷新共用 PostgreSQL 来源的多个配对', as
   await confirmOwnedDesktopExit(info);
 });
 
+test('跨库同步 InnoDB 字段顺序并保留异名映射和外键', async ({}, info) => {
+  test.skip(process.env.DBARK_CROSS_TRANSFER_RENAME_NATIVE !== '1', '需要独占目标实例及完整视图目录权限');
+  test.setTimeout(150000);
+  const { name, mysqlDb, mysqlAlt, pg, network, open } = fixture(info);
+  const postgres = pg(name), parent = 'network_order_parent', child = 'network_order_child';
+  const maria = process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb';
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    await postgres.query(`CREATE TABLE public.${parent} (id INT PRIMARY KEY, item_code INT NOT NULL UNIQUE, memo VARCHAR(20));
+      CREATE TABLE public.${child} (id INT PRIMARY KEY, parent_code INT NOT NULL REFERENCES public.${parent}(item_code), payload VARCHAR(20))`);
+    await mysql.query(`CREATE TABLE ${parent} (
+      legacy_memo VARCHAR(20) DEFAULT '本地默认' COMMENT '保留备注', local_value INT DEFAULT 5, id INT PRIMARY KEY,
+      legacy_code INT NOT NULL, UNIQUE KEY order_parent_key(legacy_code)
+    ) ENGINE=InnoDB`);
+    await mysql.query(`CREATE TABLE ${child} (
+      payload VARCHAR(20), id INT PRIMARY KEY, legacy_ref INT NOT NULL,
+      CONSTRAINT order_child_fk FOREIGN KEY (legacy_ref) REFERENCES ${parent}(legacy_code)
+    ) ENGINE=InnoDB`);
+    await mysql.query(`INSERT INTO ${parent}(id,legacy_code,legacy_memo) VALUES (1,7,'保留数据')`);
+    await mysql.query(`INSERT INTO ${child}(id,legacy_ref,payload) VALUES (2,7,'保留子表')`);
+    const order = async (table: string) => ((await mysql!.query(`SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION`, [mysqlDb, table]))[0] as { name: string }[]).map(row => row.name);
+    const initialOrder = await Promise.all([order(parent), order(child)]);
+    const identity = () => mysql!.query(`SELECT NAME, CAST(TABLE_ID AS CHAR) AS id
+      FROM information_schema.${maria ? 'INNODB_SYS_TABLES' : 'INNODB_TABLES'} WHERE NAME IN (?,?) ORDER BY NAME`,
+    [mysqlDb + '/' + parent, mysqlDb + '/' + child]).then(([rows]) => rows);
+    const originalIdentity = await identity();
+    const dialog = await open();
+    for (const [table, fields] of [[parent, [['memo', 'legacy_memo'], ['item_code', 'legacy_code']]], [child, [['parent_code', 'legacy_ref']]]] as const) {
+      await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(`"public"."${table}"`);
+      await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(table);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      for (const [from, to] of fields) await dialog.getByLabel(`${table} ${from} ${text.targetField}`, { exact: true }).selectOption(to);
+    }
+    const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+    const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+    const category = result.getByLabel(structureText.differenceCategory, { exact: true });
+    const algorithm = 'ALGORITHM=' + (maria ? 'INSTANT' : 'INPLACE');
+    const preview = async () => {
+      await compare.click();
+      await category.selectOption('reorder-columns');
+      await result.getByRole('button', { name: structureText.selectMatchedChanges, exact: true }).click();
+      await result.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+      const review = result.getByRole('region', { name: structureText.batchSqlTitle, exact: true });
+      await expect(review.locator('pre')).toHaveCount(2);
+      for (const sql of await review.locator('pre').allTextContents()) expect(sql).toContain(algorithm);
+      await review.getByLabel(structureText.confirmBatchDatabase).fill(mysqlDb);
+      return review;
+    };
+    const initial = await preview();
+    const path = info.outputPath('字段顺序审阅.sql');
+    await stubCrossEngineSqlSave(info, path);
+    await initial.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+    await expect(dialog.getByText(structureText.exportedReview('字段顺序审阅.sql'), { exact: true })).toBeVisible();
+    const script = await readFile(path, 'utf8');
+    expect(script).toContain(algorithm);
+    expect(script.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+
+    await mysql.query(`CREATE VIEW \`${mysqlAlt}\`.network_order_guard AS SELECT * FROM \`${mysqlDb}\`.${child}`);
+    await initial.getByRole('button', { name: structureText.applyBatch, exact: true }).click();
+    const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+    await expect(receipt.getByRole('alert')).toContainText('目标表被视图引用');
+    expect(await Promise.all([order(parent), order(child)])).toEqual(initialOrder);
+    await mysql.query(`DROP VIEW \`${mysqlAlt}\`.network_order_guard`);
+
+    await (await preview()).getByRole('button', { name: structureText.applyBatch, exact: true }).click();
+    const status = receipt.getByRole('status');
+    await expect(status.or(receipt.getByRole('alert')).first()).toBeVisible();
+    expect(await receipt.getByRole('alert').allTextContents()).toEqual([]);
+    await expect(status).toContainText(structureText.batchVerified(2));
+    await expect(receipt.getByText(structureText.reorderedColumns, { exact: true })).toHaveCount(2);
+    expect(await order(parent)).toEqual(['id', 'local_value', 'legacy_code', 'legacy_memo']);
+    expect(await order(child)).toEqual(['id', 'legacy_ref', 'payload']);
+    if (maria) expect(await identity()).toEqual(originalIdentity);
+    expect((await mysql.query(`SELECT * FROM ${parent}`))[0]).toEqual([{ id: 1, local_value: 5, legacy_code: 7, legacy_memo: '保留数据' }]);
+    await mysql.query(`INSERT INTO ${parent}(id,legacy_code) VALUES (3,10)`);
+    expect((await mysql.query(`SELECT legacy_memo FROM ${parent} WHERE id=3`))[0]).toEqual([{ legacy_memo: '本地默认' }]);
+    await expect(mysql.query(`INSERT INTO ${child}(id,legacy_ref) VALUES (3,99)`)).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+    await expect(mysql.query(`DELETE FROM ${parent} WHERE legacy_code=7`)).rejects.toMatchObject({ code: 'ER_ROW_IS_REFERENCED_2' });
+
+    await mysql.query(`ALTER TABLE ${child} MODIFY COLUMN payload VARCHAR(20) FIRST`);
+    await compare.click();
+    await result.getByRole('button', { name: structureText.selectTable + ' ' + child, exact: true }).click();
+    await result.locator('summary').filter({ hasText: new RegExp(`^(?:${structureText.syncFields}|${structureText.reorderColumns})$`) }).click();
+    await result.getByRole('checkbox', { name: structureText.reorderColumns, exact: true }).check();
+    await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+    const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+    await expect(apply).toBeDisabled();
+    await result.getByLabel(structureText.confirmTarget).fill(mysqlDb + '.' + child);
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: structureText.reorderedColumns })).toBeVisible();
+    expect(await order(child)).toEqual(['id', 'legacy_ref', 'payload']);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
 test('跨库改名 InnoDB 配对列时保留入向外键并在视图出现后拦截', async ({}, info) => {
   test.skip(process.env.DBARK_CROSS_TRANSFER_RENAME_NATIVE !== '1', '需要独占目标实例及完整视图目录权限');
   test.setTimeout(150000);

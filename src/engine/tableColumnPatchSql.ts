@@ -102,6 +102,13 @@ function assertDependencies(document: TableColumnDefinitionDocument, column: Tab
   }
 }
 
+/** 单独调整位次沿用原字段编辑器的定义保真及依赖门槛。 */
+export function canRestateColumnPosition(document: TableColumnDefinitionDocument, column: TableColumnDefinition): boolean {
+  if (!column.access.position.editable || !columnRestateAccess(column, document.context.dialect).editable) return false;
+  try { assertDependencies(document, column, new Set(['position']), tailUnknown(document)); return true; }
+  catch { return false; }
+}
+
 /** 同一位置插入先合并，现有属性按精确源范围逆序替换，保留其他原始文本。 */
 export function modifiedColumnDefinitionSql(column: TableColumnDefinition, changes: Alter['changes'], document: TableColumnDefinitionDocument,
   largeDefaultUnsupported: boolean, retainedEncoding?: TableEncodingPair,

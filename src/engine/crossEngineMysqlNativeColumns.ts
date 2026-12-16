@@ -4,7 +4,7 @@ import { triggerRows } from './mysqlTriggerCatalogue';
 import { readTransferTableId } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, type SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaColumnDropBlocks } from './schemaCompareColumnDrops';
-import { schemaCanRenameColumns, schemaColumnRenameDependencyReason, verifySchemaColumnDrops, verifySchemaColumnRenames } from './schemaCompareColumnRenames';
+import { schemaCanRenameColumns, schemaColumnRenameDependencyReason, verifySchemaColumnDrops, verifySchemaColumnOrder, verifySchemaColumnRenames } from './schemaCompareColumnRenames';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { readTableCheckDefinition } from './tableCheckDefinition';
@@ -13,9 +13,9 @@ import { readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import { hasTableRenameCatalogueVisibility } from './tableRenameRead';
 import { readVerifiedRenameViewCatalogue, tableRenameViewsDependOn } from './tableRenameViewDependencies';
 
-export type MysqlNativeColumnChange = Extract<CrossEngineStructureOperation, { kind: 'rename-column' | 'drop-column' }>;
+export type MysqlNativeColumnChange = Extract<CrossEngineStructureOperation, { kind: 'rename-column' | 'drop-column' | 'reorder-columns' }>;
 export const isMysqlNativeColumnChange = (change: CrossEngineStructureOperation): change is MysqlNativeColumnChange =>
-  change.kind === 'rename-column' || change.kind === 'drop-column';
+  change.kind === 'rename-column' || change.kind === 'drop-column' || change.kind === 'reorder-columns';
 type LegacyViews = Awaited<ReturnType<typeof readVerifiedRenameViewCatalogue>>;
 
 async function readRelatedForeignKeys(context: StructureTaskContext, target: SchemaCompareTarget, names = new Map<string, string>()) {
@@ -95,7 +95,7 @@ function assertDropForeignKeys(drops: readonly string[], entries: Awaited<Return
     throw Error('目标字段仍被入向或出向外键使用');
 }
 
-/** 每张表只执行一条原生 ALTER，随后核对表编号、列定义、索引和双向外键绑定。 */
+/** 每张表执行一条 ALTER。即时变更保留原生表编号，重建式排序按预览回读新编号及原定义。 */
 export async function applyCrossEngineMysqlColumns(context: StructureTaskContext, target: SchemaCompareTarget, tableId: string,
   changes: readonly MysqlNativeColumnChange[], execute: () => Promise<void>) {
   await structureTaskQuery(context, 'SET SESSION foreign_key_checks = 1');
@@ -104,6 +104,7 @@ export async function applyCrossEngineMysqlColumns(context: StructureTaskContext
   const before = await readSchemaComparisonTarget(context, target, { requireForeignKeyCatalog: true });
   const renames = changes.filter(field => field.kind === 'rename-column');
   const drops = changes.filter(field => field.kind === 'drop-column').map(field => field.target);
+  const reorder = changes.find(field => field.kind === 'reorder-columns');
   const renaming = new Map(renames.map(field => [field.from.toLowerCase(), field.target]));
   if (await readTransferTableId(context, target, target.table) !== tableId)
     throw Error('目标表的物理身份已变化，请重新比较');
@@ -111,11 +112,12 @@ export async function applyCrossEngineMysqlColumns(context: StructureTaskContext
   assertDropForeignKeys(drops, expected.entries);
   await execute();
   const after = await readSchemaComparisonTarget(context, target, { requireForeignKeyCatalog: true });
-  const verified = drops.length ? verifySchemaColumnDrops(before, after, new Set(drops)) :
+  const verified = reorder ? verifySchemaColumnOrder(before, after, reorder.order) : drops.length ? verifySchemaColumnDrops(before, after, new Set(drops)) :
     verifySchemaColumnRenames(before, after, renames.map(field => ({
       category: 'columns', name: field.target, renameColumnFrom: field.from, destructive: false, sql: '',
     })));
-  if (await readTransferTableId(context, target, target.table) !== tableId || before.identity !== after.identity ||
+  const currentId = await readTransferTableId(context, target, target.table);
+  if (reorder?.algorithm !== 'INPLACE' && currentId !== tableId || before.identity !== after.identity ||
       !verified || JSON.stringify(await readRelatedForeignKeys(context, target)) !== JSON.stringify(expected))
-    throw Error('原位变更后的表身份、定义或外键绑定与预览不一致');
+    throw Error('字段变更后的表身份、定义或外键绑定与预览不一致');
 }

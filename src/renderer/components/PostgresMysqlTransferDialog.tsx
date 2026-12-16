@@ -717,6 +717,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         outcome.created ? structureText.created : '',
         outcome.added ? structureText.added(outcome.added) : '',
         outcome.renamedColumns ? structureText.renamedColumns(outcome.renamedColumns) : '',
+        outcome.reorderedColumns ? structureText.reorderedColumns : '',
         outcome.droppedColumns ? structureText.droppedColumns(outcome.droppedColumns) : '',
         outcome.droppedIndexes ? structureText.droppedIndexes(outcome.droppedIndexes) : '',
         outcome.droppedForeignKeys ? structureText.droppedForeignKeys(outcome.droppedForeignKeys) : '',
@@ -1224,6 +1225,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         <tbody>{structureBatch.result.tables.map(row => <tr key={row.tableIndex}>
           <th scope="row">{structureBatch.targets[row.tableIndex]}</th><td>{receiptText.stages[row.stage]}
             {row.changes?.renamedColumns && <div>{structureText.renamedColumns(row.changes.renamedColumns)}</div>}
+            {row.changes?.reorderedColumns && <div>{structureText.reorderedColumns}</div>}
             {row.changes?.droppedColumns && <div>{structureText.droppedColumns(row.changes.droppedColumns)}</div>}
             {row.changes?.droppedIndexes && <div>{structureText.droppedIndexes(row.changes.droppedIndexes)}</div>}
             {row.changes?.droppedForeignKeys && <div>{structureText.droppedForeignKeys(row.changes.droppedForeignKeys)}</div>}
