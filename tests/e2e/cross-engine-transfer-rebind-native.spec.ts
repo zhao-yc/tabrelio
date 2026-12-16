@@ -1375,6 +1375,29 @@ async function stubCrossEngineSqlSave(info: TestInfo, filePath: string, canceled
   }, { filePath, canceled });
 }
 
+async function bulkChooseMissingStructureParent(comparison: Locator, child: string, parent: string, existing: string) {
+  const filter = comparison.getByRole('searchbox', { name: structureText.filterTables, exact: true });
+  const category = comparison.getByRole('combobox', { name: structureText.differenceCategory, exact: true });
+  const select = comparison.getByRole('button', { name: structureText.selectMatchedChanges, exact: true });
+  const clear = comparison.getByRole('button', { name: structureText.clearMatchedChanges, exact: true });
+  const feedback = comparison.getByRole('status');
+  await filter.fill(child);
+  await category.selectOption('create');
+  await select.click();
+  await expect(feedback).toHaveText(structureText.bulkSelected(1, 1));
+  await expect(comparison.getByRole('region', { name: structureText.batchSqlTitle })).toHaveCount(0);
+  await filter.fill(parent);
+  await clear.click();
+  await expect(feedback).toHaveText(structureText.bulkCleared(0, 1));
+  await filter.fill(existing);
+  await category.selectOption('columns');
+  await clear.click();
+  await expect(feedback).toHaveText(structureText.bulkCleared(1, 0));
+  await select.click();
+  await expect(feedback).toHaveText(structureText.bulkSelected(1, 0));
+  await filter.fill('');
+}
+
 test('跨库同批补建 PostgreSQL 表及同步已有表，回滚后按异名父表重试', async ({}, info) => {
   test.setTimeout(140000);
   const { page, name, mysqlDb, pg, network, open } = fixture(info);
@@ -1437,8 +1460,8 @@ test('跨库同批补建 PostgreSQL 表及同步已有表，回滚后按异名�
         await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase, exact: true }).fill(name);
         await expect(confirm).toBeDisabled();
         await expect(batch).toContainText(structureText.missingParents([pgParent]));
-      }
-      await chooseCreate(pgParent, parent);
+        await bulkChooseMissingStructureParent(comparison, pgChild, pgParent, pgExisting);
+      } else await chooseCreate(pgParent, parent);
       await openBatch();
       await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase, exact: true }).fill(name);
       await expect(confirm).toBeEnabled();
@@ -1571,8 +1594,8 @@ test('跨库同批补建 InnoDB 表及同步已有表，保留已发布表和逐
         await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase, exact: true }).fill(mysqlDb);
         await expect(confirm).toBeDisabled();
         await expect(batch).toContainText(structureText.missingParents([parent]));
-      }
-      await chooseCreate(parent);
+        await bulkChooseMissingStructureParent(comparison, child, parent, existing);
+      } else await chooseCreate(parent);
       await previewBatch();
       await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase, exact: true }).fill(mysqlDb);
       await expect(confirm).toBeEnabled();

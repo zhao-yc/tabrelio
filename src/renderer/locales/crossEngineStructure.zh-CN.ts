@@ -89,6 +89,23 @@ export const crossEngineStructureZh = {
   previewAddition: '预览补列 SQL',
   previewSync: '预览结构同步 SQL',
   selectedChanges: '已选变更',
+  bulkSelection: '批量勾选变更',
+  filterTables: '筛选表配对',
+  differenceCategory: '变更类别',
+  bulkCategories: { all: '全部可同步变更', create: '补建表', columns: '字段', keys: '键和索引', foreign: '外键',
+    check: 'CHECK 约束', comments: '备注' },
+  selectMatchedChanges: '勾选匹配变更',
+  clearMatchedChanges: '取消匹配变更',
+  noMatchingTables: '没有匹配的表配对。',
+  bulkSelected: (count: number, dependencies: number) => dependencies ?
+    `新增勾选 ${count} 项，其中自动补选 ${dependencies} 项依赖。` : `新增勾选 ${count} 项。`,
+  bulkCleared: (count: number, dependencies: number) => dependencies ?
+    `已取消 ${count} 项勾选，保留其它变更仍需要的 ${dependencies} 项依赖。` : `已取消 ${count} 项勾选。`,
+  bulkError: (reason: 'limit' | 'plan' | 'parent', table: string, limit: number) => ({
+    limit: `「${table}」最多可选择 ${limit} 项变更，请缩小批选范围。`,
+    plan: `「${table}」的变更无法合并，请逐项核对。`,
+    parent: `「${table}」缺少可用的补建计划，请重新比较父表。`,
+  })[reason],
   previewBatchSql: '预览所选表的同步 SQL',
   batchSqlTitle: '所选表的同步 SQL',
   batchSqlScope: (tables: number, mysql: boolean) => `已选 ${tables} 张表。` +

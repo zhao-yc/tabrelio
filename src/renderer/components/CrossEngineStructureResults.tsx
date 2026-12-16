@@ -4,6 +4,8 @@ import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngine
   type CrossEngineStructureKey, type CrossEngineStructureForeignKey, type CrossEngineStructureCheck } from '../../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureTableSelection } from '../../shared/postgresMysqlTransfer';
 import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
+import { chooseCrossEngineStructureDifferences, matchesCrossEngineDifference,
+  type CrossEngineDifferenceCategory } from '../crossEngineStructureSelection';
 import { crossEngineStructureZh as text } from '../locales/crossEngineStructure.zh-CN';
 
 function ColumnDefinition({ column }: { column?: CrossEngineStructureColumn }) {
@@ -129,6 +131,32 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   const [chosen, setChosen] = useState<ReadonlyMap<string, string[]>>(new Map());
   const [batchReview, setBatchReview] = useState(false);
   const [batchConfirmation, setBatchConfirmation] = useState('');
+  const [tableFilter, setTableFilter] = useState('');
+  const [bulkCategory, setBulkCategory] = useState<CrossEngineDifferenceCategory>('all');
+  const [bulkFeedback, setBulkFeedback] = useState<{ message: string; error?: boolean }>();
+  const [bulkRevision, setBulkRevision] = useState(0);
+  const filter = tableFilter.trim().toLowerCase();
+  const filtered = result.tables.map((table, index) => ({ table, index }))
+    .filter(({ table }) => !filter || [table.source, table.target].some(name => name.toLowerCase().includes(filter)));
+  const matching = filtered.flatMap(({ table: { plan } }) => plan ? plan.fields
+    .filter(field => matchesCrossEngineDifference(field, bulkCategory))
+    .map(field => !!chosen.get(plan.stamp)?.includes(field.id)) : []);
+  const clearReview = () => { setBatchReview(false); setBatchConfirmation(''); };
+  const selectMatching = (selecting: boolean) => {
+    const scope = new Set(filtered.map(({ index }) => index));
+    const change = chooseCrossEngineStructureDifferences(result.tables, chosen, scope, bulkCategory, selecting);
+    if ('error' in change) {
+      setBulkFeedback({ message: text.bulkError(change.error, change.table, crossEngineStructureChangeLimit), error: true });
+      return;
+    }
+    setBulkFeedback({ message: selecting ? text.bulkSelected(change.changed, change.dependencies) :
+      text.bulkCleared(change.changed, change.dependencies) });
+    if (change.changed) {
+      setChosen(change.selection);
+      setBulkRevision(value => value + 1);
+      clearReview();
+    }
+  };
   const reviewed = result.tables.flatMap(({ plan }, tableIndex) => {
     const selected = plan && chosen.get(plan.stamp);
     return plan && selected?.length ? [{ plan, selection: { tableIndex, stamp: plan.stamp, selected } }] : [];
@@ -150,18 +178,34 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     </div>
     <p>{direction}</p>
     <p>{text.scope}</p>
-    {result.tables.length > 1 && <div className="schema-compare-results">
-      <table><thead><tr><th>{text.table}</th><th>{text.columnDifferences}</th><th>{text.constraintDifferences}</th><th>{text.tableComment}</th><th>{text.selectedChanges}</th></tr></thead>
-        <tbody>{result.tables.map((pair, index) => <tr key={pair.target}>
-          <th scope="row"><button type="button" aria-label={`${text.selectTable} ${pair.target}`} aria-pressed={open === index} disabled={locked}
-            onClick={() => setOpen(index)}>{pair.source} → {pair.target}</button></th>
-          <td>{pair.creation ? text.targetMissing : pair.columns.filter(column => column.changes.length).length}</td>
-          <td>{[...pair.keys, ...(pair.foreignKeys ?? []), ...(pair.checks ?? [])].filter(item => item.status !== 'same').length}</td>
-          <td>{pair.sourceComment === pair.targetComment ? text.same : text.different}</td>
-          <td>{pair.plan && chosen.get(pair.plan.stamp)?.length || text.none}</td>
-        </tr>)}</tbody>
-      </table>
-    </div>}
+    {result.tables.length > 1 && <>
+      <fieldset disabled={locked} className="cross-compare-record">
+        <legend>{text.bulkSelection}</legend>
+        <div className="schema-compare-pair-actions">
+          <label>{text.filterTables} <input type="search" value={tableFilter} aria-label={text.filterTables}
+            onChange={event => { setTableFilter(event.target.value); setBulkFeedback(undefined); }}/></label>
+          <label>{text.differenceCategory} <select value={bulkCategory} aria-label={text.differenceCategory}
+            onChange={event => { setBulkCategory(event.target.value as CrossEngineDifferenceCategory); setBulkFeedback(undefined); }}>
+            {Object.entries(text.bulkCategories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select></label>
+          <button type="button" disabled={!matching.length} onClick={() => selectMatching(true)}>{text.selectMatchedChanges}</button>
+          <button type="button" disabled={!matching.some(Boolean)} onClick={() => selectMatching(false)}>{text.clearMatchedChanges}</button>
+        </div>
+        {bulkFeedback && <p role={bulkFeedback.error ? 'alert' : 'status'}>{bulkFeedback.message}</p>}
+      </fieldset>
+      {!!filtered.length ? <div className="schema-compare-results">
+        <table><thead><tr><th>{text.table}</th><th>{text.columnDifferences}</th><th>{text.constraintDifferences}</th><th>{text.tableComment}</th><th>{text.selectedChanges}</th></tr></thead>
+          <tbody>{filtered.map(({ table: pair, index }) => <tr key={pair.target}>
+            <th scope="row"><button type="button" aria-label={`${text.selectTable} ${pair.target}`} aria-pressed={open === index} disabled={locked}
+              onClick={() => setOpen(index)}>{pair.source} → {pair.target}</button></th>
+            <td>{pair.creation ? text.targetMissing : pair.columns.filter(column => column.changes.length).length}</td>
+            <td>{[...pair.keys, ...(pair.foreignKeys ?? []), ...(pair.checks ?? [])].filter(item => item.status !== 'same').length}</td>
+            <td>{pair.sourceComment === pair.targetComment ? text.same : text.different}</td>
+            <td>{pair.plan && chosen.get(pair.plan.stamp)?.length || text.none}</td>
+          </tr>)}</tbody>
+        </table>
+      </div> : <p>{text.noMatchingTables}</p>}
+    </>}
     {reviewed.length > 1 && <>
       <button type="button" disabled={locked} aria-expanded={batchReview} onClick={() => {
         setBatchReview(value => !value); setBatchConfirmation('');
@@ -195,10 +239,11 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
       <p>{text.targetMissing}</p>
       {!!table.creation.notes.length && <ul>{table.creation.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
     </>}
-    {plan && <SyncColumns key={plan.stamp} plan={plan} locked={locked} selected={selected}
+    {plan && <SyncColumns key={plan.stamp + ':' + bulkRevision} plan={plan} locked={locked} selected={selected}
       onSelect={ids => {
         setChosen(current => new Map(current).set(plan.stamp, ids));
-        setBatchReview(false); setBatchConfirmation('');
+        setBulkFeedback(undefined);
+        clearReview();
       }} onSave={() => onSave([{ tableIndex: open, stamp: plan.stamp, selected }])}
       onApply={(selected, confirmation) => onApply(open, selected, confirmation)}/>}
     {showComment && <div><strong>{text.tableComment}</strong> · {text.source} {table.sourceComment || text.none} · {text.target} {table.targetComment || text.none}</div>}

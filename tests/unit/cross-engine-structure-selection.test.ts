@@ -1,0 +1,64 @@
+import { expect, it } from 'vitest';
+import { chooseCrossEngineStructureDifferences } from '../../src/renderer/crossEngineStructureSelection';
+import {
+  crossEngineStructureChangeLimit, type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
+  type CrossEngineStructureTableComparison,
+} from '../../src/shared/crossEngineStructureCompare';
+
+function pair(target: string, fields: CrossEngineStructureOperation[],
+  references: CrossEngineStructureReferencePair[] = []): CrossEngineStructureTableComparison {
+  return { source: target, target, sourceComment: '', targetComment: '', columns: [], keys: [],
+    plan: { stamp: target, confirmation: 'target.' + target, tableSql: target, mysql: true, fields, references } };
+}
+
+const add: CrossEngineStructureOperation = { kind: 'add', id: 'add:1', name: 'ref', target: 'ref', clause: 'ADD COLUMN ref int' };
+const check: CrossEngineStructureOperation = { kind: 'check', action: 'add', id: 'check:1', name: 'positive_ref', target: 'positive_ref',
+  expression: 'ref > 0', requires: [add.id], clause: 'ADD CHECK (ref > 0)' };
+const foreign: CrossEngineStructureOperation = { kind: 'foreign', id: 'foreign:1', name: 'parent_fk', target: 'parent_fk',
+  definition: { name: 'parent_fk', parent: 'PARENT', columns: ['ref'], parentColumns: ['id'],
+    onUpdate: 'NO ACTION', onDelete: 'NO ACTION', portable: true },
+  requires: [add.id], clause: 'ADD FOREIGN KEY (ref) REFERENCES parent (id)' };
+const create = (target: string, parent: string): CrossEngineStructureOperation => ({
+  kind: 'create', id: 'create:0', name: target, target, statements: [`CREATE TABLE ${target} (id int)`], foreign: [], parents: [parent],
+});
+const reference = (target: string): CrossEngineStructureReferencePair => ({ source: target, target, create: true });
+const comment: CrossEngineStructureOperation = { kind: 'table-comment', id: 'table-comment:0', name: '', target: '', value: '备注', clause: "COMMENT='备注'" };
+const tables = [
+  pair('child', [add, check, foreign, comment], [reference('parent')]),
+  pair('parent', [create('parent', 'root')], [reference('root')]),
+  pair('root', [create('root', 'parent')], [reference('parent')]),
+  pair('other', [comment]),
+];
+
+it('只勾选指定类别及其传递依赖，父表互相引用时不会重复补选', () => {
+  const original = new Map([['other', [comment.id]]]);
+  const result = chooseCrossEngineStructureDifferences(tables, original, new Set([0]), 'foreign', true);
+  expect(result).toEqual({ changed: 4, dependencies: 3, selection: new Map([
+    ['other', [comment.id]], ['child', [add.id, foreign.id]], ['parent', ['create:0']], ['root', ['create:0']],
+  ]) });
+  expect(original).toEqual(new Map([['other', [comment.id]]]));
+});
+
+it('取消勾选时保留其它类别仍需要的列与范围外仍需要的父表', () => {
+  const selection = new Map([['child', [add.id, check.id, foreign.id, comment.id]], ['parent', ['create:0']], ['root', ['create:0']]]);
+  expect(chooseCrossEngineStructureDifferences(tables, selection, new Set([0]), 'columns', false))
+    .toEqual({ changed: 0, dependencies: 1, selection });
+  expect(chooseCrossEngineStructureDifferences(tables, selection, new Set([1, 2]), 'create', false))
+    .toEqual({ changed: 0, dependencies: 2, selection });
+  expect(chooseCrossEngineStructureDifferences(tables, selection, new Set([0]), 'check', false))
+    .toEqual({ changed: 1, dependencies: 0, selection: new Map([
+      ['child', [add.id, foreign.id, comment.id]], ['parent', ['create:0']], ['root', ['create:0']],
+    ]) });
+});
+
+it('整批检查每表上限和父表计划，任何失败都保留原来的勾选', () => {
+  const selection = new Map([['other', [comment.id]]]);
+  const many = Array.from({ length: crossEngineStructureChangeLimit + 1 }, (_, index): CrossEngineStructureOperation => ({
+    ...add, id: `add:${index + 1}`, name: `col_${index}`, target: `col_${index}`,
+  }));
+  expect(chooseCrossEngineStructureDifferences([...tables, pair('many', many)], selection, new Set([0, 4]), 'all', true))
+    .toEqual({ error: 'limit', table: 'many' });
+  expect(chooseCrossEngineStructureDifferences(tables.slice(0, 1), selection, new Set([0]), 'foreign', true))
+    .toEqual({ error: 'parent', table: 'parent' });
+  expect(selection).toEqual(new Map([['other', [comment.id]]]));
+});
