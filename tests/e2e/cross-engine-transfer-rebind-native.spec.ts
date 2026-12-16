@@ -13,7 +13,7 @@ import { crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTran
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
 import { structureScriptExportZh as scriptText } from '../../src/shared/structureScriptExport';
 import { structureSyncReceiptZh as receiptText } from '../../src/shared/structureSyncReceipt';
-import { postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
+import { crossEngineTransferProfilesZh as profiles, postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { crossEngineStructureZh as structureText } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -60,6 +60,88 @@ function fixture(info: TestInfo) {
     return dialog;
   };
   return { page, name, mysqlDb, pgAlt, mysqlAlt, pg, network, open };
+}
+
+for (const reverse of [false, true]) {
+  test(`跨库传输方案确认后沿用已建表及原筛选 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), prefix = reverse ? 'reuse_pg' : 'reuse_net';
+    const source = prefix + '_source', target = prefix + '_target', reference = prefix + '_structure', pending = prefix + '_pending';
+    const pgName = (table: string) => '"public"."' + table + '"';
+    const targetName = reverse ? pgName : (table: string) => table;
+    const sourceName = reverse ? source : pgName(source);
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const sourceQuery = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetQuery = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const targetRows = async (sql: string) => reverse ? (await postgres.query(sql)).rows : (await mysql!.query(sql))[0];
+      await sourceQuery(`CREATE TABLE ${sourceName} (id INT PRIMARY KEY, incoming VARCHAR(32))`);
+      await sourceQuery(`INSERT INTO ${sourceName} VALUES (1,'来源旧记录'),(2,'应同步'),(3,'应过滤')`);
+      await targetQuery(`CREATE VIEW ${targetName(target)} AS SELECT 99 AS id, CAST(NULL AS CHAR(32)) AS memo`);
+      await targetQuery(`CREATE TABLE ${targetName(reference)} (id INT PRIMARY KEY, memo VARCHAR(32))`);
+      const dialog = await open(reverse);
+      const sourceId = await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.connection, { exact: true }).inputValue();
+      const targetId = await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.connection, { exact: true }).inputValue();
+      const preset = '跨库阶段复用 ' + prefix;
+      await page.evaluate(async ({ preset, reverse, sourceName, targetDatabase, sourceDatabase, sourceId, targetId, names }) => {
+        const fields = [{ source: 'id', target: 'id' }, { source: 'incoming', target: 'memo' }];
+        await window.dbark.invoke('crossEngineTransferProfiles.mutate', { kind: 'add', profile: { name: preset, configuration: {
+          ...(reverse ? { direction: 'mysql-to-postgres' as const } : {}),
+          source: { connectionId: sourceId, database: sourceDatabase }, target: { connectionId: targetId, database: targetDatabase },
+          tables: [{ source: sourceName, target: names[0], fields, mode: 'create', filter: { mode: 'all', rules: [{ column: 'id', operator: '<=', value: '2' }] } },
+            ...names.slice(1).map(target => ({ source: sourceName, target, fields, mode: 'create-structure' as const }))],
+        } } });
+      }, { preset, reverse, sourceName, sourceDatabase: reverse ? mysqlDb : name, targetDatabase: reverse ? name : mysqlDb,
+        sourceId, targetId, names: [target, reference, pending].map(targetName) });
+      const panel = dialog.locator('details').filter({ has: page.getByText(profiles.title, { exact: true }) });
+      await panel.getByText(profiles.title, { exact: true }).click();
+      await panel.getByLabel(profiles.select, { exact: true }).selectOption(preset);
+      const load = panel.getByRole('button', { name: profiles.apply, exact: true });
+      const reuse = dialog.getByRole('group', { name: profiles.reuseTitle, exact: true });
+      await load.click();
+      await expect(panel.getByRole('alert')).toBeVisible();
+      await expect(reuse).toHaveCount(0);
+      await targetQuery(`DROP VIEW ${targetName(target)}`);
+      await targetQuery(`CREATE TABLE ${targetName(target)} (id INT PRIMARY KEY, memo VARCHAR(32))`);
+      await targetQuery(`INSERT INTO ${targetName(target)} VALUES (1,'保留原值')`);
+
+      await load.click();
+      await expect(reuse).toContainText(targetName(target));
+      await expect(reuse).toContainText(profiles.reuseReference);
+      await expect(reuse).not.toContainText(targetName(pending));
+      const accept = reuse.getByRole('button', { name: profiles.reuseApply, exact: true });
+      await expect(accept).toBeDisabled();
+      await reuse.getByLabel(profiles.reuseMode, { exact: true }).selectOption('skip-existing');
+      await targetQuery(`CREATE TABLE ${targetName(pending)} (id INT PRIMARY KEY, memo VARCHAR(32))`);
+      await accept.click();
+      await expect(reuse.getByRole('alert')).toContainText(profiles.reuseChanged);
+      await targetQuery(`DROP TABLE ${targetName(pending)}`);
+      await accept.click();
+      await expect(dialog.getByText(profiles.reuseReady(2), { exact: true })).toBeVisible();
+      const mode = (table: string) => dialog.getByLabel(`${targetName(table)} ${text.targetMode}`, { exact: true });
+      await expect(mode(target)).toHaveValue('skip-existing');
+      await expect(mode(reference)).toHaveValue('reference');
+      await expect(mode(pending)).toHaveValue('create-structure');
+      await expect(dialog.getByLabel(`${targetName(target)} incoming ${text.targetField}`, { exact: true })).toHaveValue('memo');
+      expect(await targetRows(`SELECT id,memo FROM ${targetName(target)}`)).toEqual([{ id: 1, memo: '保留原值' }]);
+      await dialog.getByRole('button', { name: text.previewTransfer, exact: true }).click();
+      const apply = dialog.getByRole('button', { name: text.applyTransfer, exact: true });
+      const alert = dialog.getByRole('alert');
+      await expect(apply.or(alert).first()).toBeVisible({ timeout: 12000 });
+      expect(await alert.allTextContents()).toEqual([]);
+      await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toBeVisible();
+      expect(await targetRows(`SELECT id,memo FROM ${targetName(target)} ORDER BY id`)).toEqual([
+        { id: 1, memo: '保留原值' }, { id: 2, memo: '应同步' },
+      ]);
+      expect(await targetRows(`SELECT id FROM ${targetName(reference)}`)).toEqual([]);
+      expect(await targetRows(`SELECT id FROM ${targetName(pending)}`)).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 for (const reverse of [false, true]) {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { schemaCompareLimits, schemaCompareScopeSchema, schemaCompareTargetSchema, type SchemaCompareCatalogueObject, type SchemaCompareTablePair, type SchemaCompareTarget } from '../shared/schemaCompare';
+import { schemaCompareCatalogueSchema, schemaCompareLimits, schemaCompareTargetSchema, type SchemaCompareCatalogueObject, type SchemaCompareTablePair, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { readStructureDefinition, assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureDefinitionRead, type StructureTaskContext } from './structureDefinition';
 import { compareForeignKeyNames, readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import { needsForeignKeyActionCatalog, readTableForeignKeyDefinition, type TableForeignKeyDefinitionRead } from './tableForeignKeyDefinition';
@@ -42,14 +42,16 @@ export function readSchemaCompareForeignKeys(snapshot: SchemaComparisonSnapshot,
 
 /** 包含视图及其它引擎对象占用的名称。空库与账号不可见的库分别处理。 */
 export async function readSchemaCompareCatalogue(context: StructureTaskContext, input: unknown): Promise<SchemaCompareCatalogueObject[]> {
-  const { database } = schemaCompareScopeSchema.parse(input);
+  const { database, occupiedNames } = schemaCompareCatalogueSchema.parse(input);
   const encoded = Buffer.from(database, 'utf8').toString('hex');
+  // 名称限制放在连接条件，查不到候选时仍可区分库可见和库不可见。
+  const matchNames = occupiedNames ? ` AND BINARY LOWER(t.TABLE_NAME) IN (${occupiedNames.map(() => 'BINARY LOWER(?)').join(', ')})` : '';
   const { rows } = await structureTaskQuery<{ name: string | null; kind: string | null; engine: string | null }[]>(context,
     `SELECT t.TABLE_NAME AS name, t.TABLE_TYPE AS kind, t.ENGINE AS engine
       FROM information_schema.SCHEMATA s
-      LEFT JOIN information_schema.TABLES t ON BINARY t.TABLE_SCHEMA = BINARY s.SCHEMA_NAME
+      LEFT JOIN information_schema.TABLES t ON BINARY t.TABLE_SCHEMA = BINARY s.SCHEMA_NAME${matchNames}
       WHERE BINARY s.SCHEMA_NAME = BINARY CONVERT(X'${encoded}' USING utf8mb4)
-      ORDER BY BINARY t.TABLE_NAME LIMIT 10001`);
+      ORDER BY BINARY t.TABLE_NAME LIMIT 10001`, undefined, occupiedNames);
   if (!rows.length) throw Error('当前账号无法读取该数据库目录，或数据库名称不准确');
   if (rows.length > 10000) throw Error('结构比较目录超过 10000 个对象，请缩小比较范围');
   return rows.flatMap(row => row.name === null ? [] : [{ name: row.name, baseTable: row.kind === 'BASE TABLE',

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { batchPairLimit } from './dataCompareBatch';
+import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import type { TableEncodingPair } from './tableDefaultEncoding';
 import type { ColumnDefaultPatch, ColumnTypePatch } from './tableColumnPatches';
 
@@ -11,7 +12,9 @@ const name = z.string().min(1).max(64).refine(value => !value.includes('\0'), 'å
 export const schemaCompareTargetSchema = z.object({ connectionId: z.string().min(1).max(200), database: name, table: name }).strict();
 export const schemaCompareScopeSchema = schemaCompareTargetSchema.omit({ table: true });
 export type SchemaCompareScope = z.infer<typeof schemaCompareScopeSchema>;
-export const schemaCompareCatalogueSchema = schemaCompareScopeSchema.extend({ taskId: z.string().min(1).max(200).optional() });
+export const schemaCompareCatalogueSchema = schemaCompareScopeSchema.extend({ taskId: z.string().min(1).max(200).optional(),
+  occupiedNames: z.array(mysqlBackupTableName).min(1).max(batchPairLimit).optional() });
+export type SchemaCompareCatalogueInput = z.infer<typeof schemaCompareCatalogueSchema>;
 export interface SchemaCompareCatalogueObject { name: string; innoDB: boolean; baseTable: boolean; view?: true; }
 export const schemaCompareTablePairSchema = z.object({ source: name, target: name }).strict();
 export type SchemaCompareTablePair = z.infer<typeof schemaCompareTablePairSchema>;

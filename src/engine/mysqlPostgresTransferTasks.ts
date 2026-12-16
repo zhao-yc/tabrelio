@@ -117,7 +117,7 @@ async function prepareTargets(context: TransferContext, connection: PostgresConn
       members, mapped, keyed, replacement, defaults: referenceOnly ? [] : omitted.filter(column => column !== required).map(column => column.name) });
   }
   const referenced = new Set(targets.flatMap(target => target.creation?.parents ?? []));
-  const unused = input.tables.find(entry => entry.mode === 'reference' && !referenced.has(entry.target));
+  const unused = input.tables.find(entry => entry.mode === 'reference' && !entry.referenceWhenUsed && !referenced.has(entry.target));
   if (unused) throw Error('父表「' + unused.target + '」没有可迁移的外键引用，请核对新建子表和键列映射');
   const members = targets.flatMap(target => target.members);
   if (members.length !== new Set(members).size) throw Error('批内目标表或分区范围重叠');

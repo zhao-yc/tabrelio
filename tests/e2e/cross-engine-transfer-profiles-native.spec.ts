@@ -277,8 +277,21 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
     expect((await pg.query('SELECT count(*) FROM profile_archive.profile_structure_empty')).rows).toEqual([{ count: '0' }]);
 
     await load(structurePanel, '重新绑定的巡检');
-    await expect(structurePanel.getByRole('alert')).toContainText('已被占用');
+    const reuse = dialog.getByRole('group', { name: profiles.reuseTitle, exact: true });
+    await expect(reuse).toContainText('"profile_archive"."profile_structure_empty"');
+    await expect(reuse).toContainText(profiles.reuseCompare);
+    await expect(compareStructure).toBeDisabled();
+    await reuse.getByRole('button', { name: profiles.reuseCancel, exact: true }).click();
     await expect(field('old_note')).toHaveValue('memo');
+    await load(structurePanel, '重新绑定的巡检');
+    await reuse.getByRole('button', { name: profiles.reuseApply, exact: true }).click();
+    await expect(dialog.getByText(profiles.reuseReady(1), { exact: true })).toBeVisible();
+    await compareStructure.click();
+    const reusedTable = results.getByRole('row').filter({ has: page.getByRole('button', {
+      name: `${structure.selectTable} "profile_archive"."profile_structure_empty"`, exact: true,
+    }) });
+    await expect(reusedTable).toBeVisible();
+    await expect(reusedTable).not.toContainText(structure.targetMissing);
 
     await pg.query(`CREATE TABLE public.profile_mysql_forward (id int PRIMARY KEY, other varchar(16));
       CREATE TABLE profile_archive.profile_mysql_forward (id int PRIMARY KEY, stage varchar(16));

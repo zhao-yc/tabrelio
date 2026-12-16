@@ -252,7 +252,8 @@ async function streamSource(context: TransferContext, input: PostgresMysqlTransf
       const blueprints = await preparePostgresMysqlCreations(context, connection, { tables: input.tables.slice(tables.length) }, mixed.environment.facts,
         true, mixed.existing.map((entry, index) => postgresMysqlExistingParent(input.tables[index], entry.table)));
       const parents = new Set(blueprints.flatMap(plan => plan.foreign.map(key => key.parent)));
-      const unused = mixed.existing.find(entry => entry.referenceOnly && !parents.has(entry.table.name));
+      // 沿用已建结构的表只在被新表实际引用时参与对应的外键，显式指定的父表仍须匹配。
+      const unused = mixed.existing.find((entry, index) => entry.referenceOnly && !input.tables[index].referenceWhenUsed && !parents.has(entry.table.name));
       if (unused) throw Error('父表「' + unused.table.name + '」没有可迁移的外键引用，请核对新建子表和键列映射');
       if (!mixed.environment.identityStep && blueprints.some(plan => plan.fields.some(field => field.identity)))
         throw Error('目标会话的自增步长及偏移须为 1，才能按来源定位下一编号');

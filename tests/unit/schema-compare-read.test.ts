@@ -14,15 +14,18 @@ const createSql = 'CREATE TABLE `table.with``quote` (`id` int NOT NULL, PRIMARY 
 
 /** mysql2 回调协议的只读测试连接；真实 SQL 构造、回调终态和监听器清理由生产读取器承担。 */
 function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === 'mysql' ? '8.4.11' : '11.4.13-MariaDB') {
-  const sent: string[] = [], controller = new AbortController();
+  const sent: string[] = [], argumentsByQuery: unknown[][] = [], controller = new AbortController();
+  type QueryCallback = (error: Error | null, rows?: unknown, fields?: unknown[]) => void;
   const writes: { alter?: (sql: string) => Error | { warningStatus: number }; warnings?: unknown[] } = {};
   const state = { mode: 'NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES', quoted: 0, charset: 'latin1', collation: 'latin1_swedish_ci', showGipk: 1 as unknown, identifierCase: 0 as unknown, user: '测试用户', uuid: '只用于内部身份', definition: createSql, ddlEffective: true, incompleteNamespace: false, reads: 0, cancelled: false, commands: 0, mutation: false, deny: false, hold: false, pending: undefined as (() => void) | undefined };
   const connection = new EventEmitter();
   const catalogue: { rows: unknown[] } = { rows: [] };
   const nativeStorage: { rows: unknown[] } = { rows: [] };
   const outgoing: { rules: unknown[]; parts: unknown[] } = { rules: [], parts: [] };
-  Object.assign(connection, { threadId: 42, query(sql: string, callback: (error: Error | null, rows?: unknown, fields?: unknown[]) => void) {
+  const driver = Object.assign(connection, { threadId: 42, query(sql: string, args: QueryCallback | unknown[], done?: QueryCallback) {
+    const callback = typeof args === 'function' ? args : done!;
     sent.push(sql);
+    argumentsByQuery.push(Array.isArray(args) ? args : []);
     const respond = () => {
       if (state.deny && sql.startsWith('SHOW CREATE')) return callback(Object.assign(new Error('无权读取完整定义'), { code: 'ER_TABLEACCESS_DENIED_ERROR' }));
       let rows: unknown = [];
@@ -67,9 +70,10 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
     if (state.hold && sql.startsWith('SHOW CREATE')) state.pending = respond;
     else queueMicrotask(respond);
   } });
+  Object.assign(connection, { execute: driver.query });
   const context = { managed: { connection, broken: false, signal: controller.signal, status: { dialect, version } },
     checkCancelled() { if (state.cancelled) throw new Error('比较已取消'); }, report: vi.fn(), commandStarted() { state.commands++; return () => { state.commands--; }; } } as unknown as StructureTaskContext;
-  return { context, state, sent, connection, controller, catalogue, nativeStorage, outgoing, writes };
+  return { context, state, sent, argumentsByQuery, connection, controller, catalogue, nativeStorage, outgoing, writes };
 }
 
 describe('比较专用结构读取', () => {
@@ -114,6 +118,14 @@ describe('比较专用结构读取', () => {
     h.catalogue.rows = Array(10001).fill({ name: 'x', kind: 'BASE TABLE', engine: 'InnoDB' });
     await expect(readSchemaCompareCatalogue(h.context, scope)).rejects.toThrow('超过 10000');
     expect(h.state.commands).toBe(0);
+  });
+  it('按候选占名读取时绑定原名并保留库可见性检查', async () => {
+    const h = harness(), occupiedNames = ['备份 A', "引号'表"];
+    h.catalogue.rows = [{ name: '备份 a', kind: 'BASE TABLE', engine: 'InnoDB' }];
+    await expect(readSchemaCompareCatalogue(h.context, { connectionId: target.connectionId, database: target.database, occupiedNames }))
+      .resolves.toEqual([{ name: '备份 a', baseTable: true, innoDB: true }]);
+    expect(h.sent[0]).toMatch(/LEFT JOIN .* AND BINARY LOWER\(t.TABLE_NAME\) IN \(BINARY LOWER\(\?\), BINARY LOWER\(\?\)\)/);
+    expect(h.argumentsByQuery[0]).toEqual(occupiedNames);
   });
   it.each(['mysql', 'mariadb'] as const)('%s 服务器命名空间标识不含账号或保存连接编号，字段/索引规则不受表名模式替代', async dialect => {
     const a = harness(dialect), b = harness(dialect); b.state.user = '另一账号'; b.state.identifierCase = 2;

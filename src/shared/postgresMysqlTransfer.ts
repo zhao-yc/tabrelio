@@ -45,6 +45,10 @@ const compareKeyError = '核对键须由不同的已映射字段组成';
 const hasReplacementScope = (value: { mode?: MysqlPostgresTransferMode; replacement?: unknown }) =>
   (value.mode === 'replace') === !!value.replacement;
 const replacementError = '替换须明确选择整表或目标筛选范围';
+const referenceWhenUsed = z.literal(true).optional();
+const validReferencePurpose = (value: { mode?: MysqlPostgresTransferMode; referenceWhenUsed?: true }) =>
+  !value.referenceWhenUsed || value.mode === 'reference';
+const referencePurposeError = '只有引用配对才可以按需参与建表';
 const forwardReadTable = z.object({
   source: postgresTable,
   target: mysqlBackupTableName,
@@ -53,7 +57,8 @@ const forwardReadTable = z.object({
     new Set(fields.map(field => field.target.toLowerCase())).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: filter.optional(),
 }).strict();
-const table = forwardReadTable.extend({ mode, replacement: flatReplacement.optional(), key: matchKey })
+const table = forwardReadTable.extend({ mode, replacement: flatReplacement.optional(), key: matchKey, referenceWhenUsed })
+  .refine(validReferencePurpose, referencePurposeError)
   .refine(value => crossTransferReadsRows(value.mode) || !value.filter, '仅建结构或引用父表时无需设置记录筛选')
   .refine(hasReplacementScope, replacementError).refine(mappedMatchKey, keyError);
 const reverseReadTable = z.object({ source: mysqlBackupTableName, target: postgresTable,
@@ -61,7 +66,8 @@ const reverseReadTable = z.object({ source: mysqlBackupTableName, target: postgr
     new Set(fields.map(field => field.target)).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: mysqlFilter.optional(),
 }).strict();
-const reverseTable = reverseReadTable.extend({ mode, replacement: postgresTableReplacementSchema.optional(), key: matchKey })
+const reverseTable = reverseReadTable.extend({ mode, replacement: postgresTableReplacementSchema.optional(), key: matchKey, referenceWhenUsed })
+  .refine(validReferencePurpose, referencePurposeError)
   .refine(value => crossTransferReadsRows(value.mode) || !value.filter, '仅建结构或引用父表时无需设置记录筛选')
   .refine(hasReplacementScope, replacementError)
   .refine(mappedMatchKey, keyError);

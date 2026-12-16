@@ -86,6 +86,10 @@ it('双向方案保留仅引用的父键映射，并拒绝单独传输或筛选�
     const selected = summaries.find(summary => summary.name === profile.name)!;
     expect(store.readCrossEngineTransferProfile({ selected })).toEqual(configuration);
     expect(crossEngineTransferConfigurationSchema.safeParse({ ...configuration, tables: configuration.tables.slice(0, 1) }).success).toBe(false);
+    expect(crossEngineTransferConfigurationSchema.safeParse({ ...configuration,
+      tables: [{ ...configuration.tables[0], referenceWhenUsed: true }, configuration.tables[1]] }).success).toBe(true);
+    expect(crossEngineTransferConfigurationSchema.safeParse({ ...configuration,
+      tables: [configuration.tables[0], { ...configuration.tables[1], referenceWhenUsed: true }] }).success).toBe(false);
     const afterCreation = { ...configuration, tables: [configuration.tables[0], { ...configuration.tables[1], mode: 'append' as const }] };
     const saved = store.mutateCrossEngineTransferProfiles(validateCommand('crossEngineTransferProfiles.mutate', {
       kind: 'update', selected, profile: { ...profile, configuration: afterCreation },

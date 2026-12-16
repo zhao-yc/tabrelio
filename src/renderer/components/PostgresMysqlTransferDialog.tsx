@@ -52,7 +52,7 @@ type Replacement = { scope: PostgresReplacementScope; filters: FilterRule[]; mod
 const emptyReplacement: Replacement = { scope: '', filters: [], mode: 'all' };
 type Pair = { source: string; target: string; fields: { source: string; target: string }[]; targets: { name: string; type: string }[]; targetColumns: string[];
   filters: FilterRule[]; mode: FilterMode; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string; replacement: Replacement;
-  compareKey?: string[]; compareTargetFilter?: { rules: FilterRule[]; mode: FilterMode } };
+  compareKey?: string[]; compareTargetFilter?: { rules: FilterRule[]; mode: FilterMode }; referenceWhenUsed?: true };
 type PairSettings = Omit<Pair, 'targets' | 'targetColumns' | 'keys' | 'selectedKey'> & { key?: Key };
 function structurePair(pair: Pair) {
   const fields = pair.fields.filter(field => field.target);
@@ -65,6 +65,9 @@ type TransferRoute = { source: ReturnType<typeof scope>; target: ReturnType<type
 const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.append, create: text.create, 'create-structure': text.createStructure, reference: text.reference,
   merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing, replace: text.replace };
 const existingWriteModes = ['append', 'merge', 'update-existing', 'skip-existing', 'replace'] as const;
+const reuseWriteModes = ['append', 'merge', 'update-existing', 'skip-existing'] as const;
+type ProfileReuse = { selected: DataTransferProfileSummary; target: ReturnType<typeof scope>;
+  existing: { name: string; writesRows: boolean }[]; mode: typeof reuseWriteModes[number] | '' };
 const newTableWriteModes = ['create', 'create-structure'] as const;
 const existingPairModes = [...existingWriteModes, 'reference'] as const;
 function allowedPairModes(pair: Pair): readonly MysqlPostgresTransferMode[] {
@@ -178,6 +181,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const [pairs, setPairs] = useState<Pair[]>([]);
   const [batchWriteMode, setBatchWriteMode] = useState<MysqlPostgresTransferMode>();
   const [routeDraft, setRouteDraft] = useState<Route>();
+  const [profileReuse, setProfileReuse] = useState<ProfileReuse>();
   const [pairNotice, setPairNotice] = useState('');
   const [suggestions, setSuggestions] = useState<Suggestions>();
   const [suggestionFilter, setSuggestionFilter] = useState(''), [suggestionPage, setSuggestionPage] = useState(0);
@@ -302,7 +306,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       for (const pair of changed) {
         // 切换到替换时要求逐表重新确认范围，保留条件草稿供再次核对。
         const replacement = destination === 'replace' ? { ...pair.replacement, scope: '' as const } : pair.replacement;
-        const draft = { ...pair, destination, replacement };
+        const draft = { ...pair, destination, replacement, referenceWhenUsed: undefined };
         if (pair.destination === 'reference' || destination === 'reference') {
           const key = pair.keys.find(item => item.name === pair.selectedKey);
           const checked = await readConfiguredPair(reverse, { source, target }, { ...draft, key }, nextTaskId(), false);
@@ -414,6 +418,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
     tables: pairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
       ...(pair.destination !== 'append' ? { mode: pair.destination } : {}),
+      ...(pair.referenceWhenUsed ? { referenceWhenUsed: pair.referenceWhenUsed } : {}),
       ...(crossTransferUsesKey(pair.destination) && pair.selectedKey ? { key: pair.keys.find(key => key.name === pair.selectedKey) } : {}),
       ...(pair.destination === 'replace' && pair.replacement.scope === 'all' ? { replacement: { scope: 'all' } } : {}),
       ...(pair.destination === 'replace' && pair.replacement.scope === 'filtered' ? { replacement: { scope: 'filtered',
@@ -438,28 +443,37 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     })),
   }).data : undefined;
 
+  /** 仅为仍缺失的 PostgreSQL 目标检查建表权限。 */
+  async function checkCreateSchemas(route: Route, names: string[], nextTaskId: () => string, current: () => boolean) {
+    if (!names.length) return true;
+    const schemas = await invoke('postgres.structureCompare.schemas', { ...scope(route.target), taskId: nextTaskId() });
+    if (!current()) return false;
+    const allowed = new Set(schemas.filter(item => item.canCreate).map(item => item.name));
+    for (const name of names) {
+      const { schema } = postgresRelationName(name);
+      if (!allowed.has(schema)) throw Error(profileText.schemaMissing(schema));
+    }
+    return true;
+  }
+
+  /** 占名查询返回实际名称，MySQL／MariaDB 比较时保留原有保守的大小写冲突规则。 */
+  async function readTargetOccupants(reverse: boolean, route: Route, names: string[], nextTaskId: () => string) {
+    if (!names.length) return [];
+    if (reverse) {
+      const occupied = await invoke('postgres.structureCompare.catalogue', { ...scope(route.target), taskId: nextTaskId(), occupiedNames: names });
+      return occupied.map(({ name }) => name);
+    }
+    const catalogue = await invoke('mysql.schemaCompare.catalogue', { ...scope(route.target), taskId: nextTaskId(), occupiedNames: names });
+    return catalogue.map(({ name }) => name);
+  }
+
   /** 核对待补建表的位置，失败时保留原表单和比较结果。 */
   async function checkNewTargets(reverse: boolean, route: Route, names: string[], nextTaskId: () => string, current: () => boolean,
     nameConflict = text.routeTargetOccupied) {
-    if (!names.length) return true;
-    if (reverse) {
-      const schemas = await invoke('postgres.structureCompare.schemas', { ...scope(route.target), taskId: nextTaskId() });
-      if (!current()) return false;
-      const allowed = new Set(schemas.filter(item => item.canCreate).map(item => item.name));
-      for (const name of names) {
-        const { schema } = postgresRelationName(name);
-        if (!allowed.has(schema)) throw Error(profileText.schemaMissing(schema));
-      }
-      const occupied = await invoke('postgres.structureCompare.catalogue', { ...scope(route.target), taskId: nextTaskId(), occupiedNames: names });
-      if (!current()) return false;
-      if (occupied.length) throw Error(nameConflict(occupied[0].name));
-    } else {
-      const catalogue = await invoke('mysql.schemaCompare.catalogue', { ...scope(route.target), taskId: nextTaskId() });
-      if (!current()) return false;
-      const occupied = new Set(catalogue.map(item => item.name.toLowerCase()));
-      const conflict = names.find(name => occupied.has(name.toLowerCase()));
-      if (conflict) throw Error(nameConflict(conflict));
-    }
+    if (reverse && !await checkCreateSchemas(route, names, nextTaskId, current)) return false;
+    const occupied = await readTargetOccupants(reverse, route, names, nextTaskId);
+    if (!current()) return false;
+    if (occupied.length) throw Error(nameConflict(occupied[0]));
     return true;
   }
 
@@ -482,65 +496,60 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
-  /** 两端连接、目录、键及方案修订全部通过后才替换表单。取消或失败保留原配对和预览。 */
-  function applyProfile(selected: DataTransferProfileSummary) {
+  /** 载入方案先核对全部配对。已建目标须确认用途，确认后按原方案修订和实际目录重新核对。 */
+  function applyProfile(selected: DataTransferProfileSummary, reuse?: ProfileReuse) {
     return runPairRead(async (nextTaskId, current) => {
-      const saved = await invoke('crossEngineTransferProfiles.read', { selected });
+      const read = () => structureOnly ? invoke('dataCompareProfiles.read', { ...structureProfileScope, selected })
+        .then(result => crossEngineStructureProfileConfigurationSchema.parse(result)) : invoke('crossEngineTransferProfiles.read', { selected });
+      const saved = await read();
       if (!current()) return false;
       const reversed = 'direction' in saved, postgresScope = reversed ? saved.target : saved.source;
       const mysqlScope = reversed ? saved.source : saved.target;
-      const [postgresDatabases, mysqlDatabases, targetSchemas] = await Promise.all([
+      const [postgresDatabases, mysqlDatabases] = await Promise.all([
         invoke('postgres.compareData.catalogue', { connectionId: postgresScope.connectionId }),
         invoke('mysql.compareData.catalogue', { connectionId: mysqlScope.connectionId }),
-        reversed && saved.tables.some(pair => crossTransferCreatesTable(pair.mode)) ? invoke('postgres.createTable.schemas', saved.target) : Promise.resolve([]),
       ]);
       if (!current()) return false;
       if (!postgresDatabases.includes(postgresScope.database)) throw Error(profileText.databaseMissing(postgresScope.database));
       if (!mysqlDatabases.includes(mysqlScope.database)) throw Error(profileText.databaseMissing(mysqlScope.database));
       const route = { source: { ...saved.source, table: '' }, target: { ...saved.target, table: '' } };
-      const next: Pair[] = [];
-      for (const pair of saved.tables) {
-        const destination = pair.mode ?? 'append', creating = crossTransferCreatesTable(destination);
-        if (creating && reversed) {
-          const schema = postgresRelationName(pair.target).schema;
-          if (!targetSchemas.includes(schema)) throw Error(profileText.schemaMissing(schema));
-        }
-        const savedReplacement = pair.replacement;
-        const targetFilter = savedReplacement?.scope === 'filtered' ? savedReplacement.filter : undefined;
-        next.push(await readConfiguredPair(reversed, route, { source: pair.source, target: pair.target, fields: pair.fields, key: pair.key, destination,
-          replacement: savedReplacement ? { scope: savedReplacement.scope, filters: targetFilter?.rules ?? [], mode: targetFilter?.mode ?? 'all' } : emptyReplacement,
+      const settings: PairSettings[] = 'family' in saved ? saved.tables.map(pair => ({
+        source: pair.source, target: pair.target, fields: pair.fields ?? [],
+        destination: pair.create ? 'create-structure' : pair.referenceOnly ? 'reference' : 'append', replacement: emptyReplacement, mode: 'all', filters: [],
+      })) : saved.tables.map(pair => {
+        const replacement = pair.replacement, targetFilter = replacement?.scope === 'filtered' ? replacement.filter : undefined;
+        return { source: pair.source, target: pair.target, fields: pair.fields, key: pair.key, destination: pair.mode ?? 'append',
+          replacement: replacement ? { scope: replacement.scope, filters: targetFilter?.rules ?? [], mode: targetFilter?.mode ?? 'all' } : emptyReplacement,
           mode: pair.filter?.mode ?? 'all', filters: pair.filter?.rules ?? [], compareKey: pair.compareKey,
-          compareTargetFilter: pair.compareTargetFilter }, nextTaskId(), false));
-        if (!current()) return false;
-      }
-      await invoke('crossEngineTransferProfiles.read', { selected });
+          compareTargetFilter: pair.compareTargetFilter, referenceWhenUsed: pair.referenceWhenUsed };
+      });
+      const creations = settings.filter(pair => crossTransferCreatesTable(pair.destination));
+      const names = creations.map(pair => pair.target);
+      const occupied = new Set(await readTargetOccupants(reversed, route, names, nextTaskId));
       if (!current()) return false;
-      invalidate(); resetSuggestions(); setReverse(reversed); setDestination('append'); setNewName(undefined);
-      setSource(route.source); setTarget(route.target); setPairs(next);
-    });
-  }
-
-  /** 恢复方向和字段配对前先读取真实目录，更新表单前再次检查方案修订。 */
-  function applyStructureProfile(selected: DataTransferProfileSummary) {
-    return runPairRead(async (nextTaskId, current) => {
-      const input = { ...structureProfileScope, selected };
-      const saved = crossEngineStructureProfileConfigurationSchema.parse(await invoke('dataCompareProfiles.read', input));
-      if (!current()) return false;
-      const reversed = 'direction' in saved;
-      const route = { source: { ...saved.source, table: '' }, target: { ...saved.target, table: '' } };
-      const names = saved.tables.filter(pair => pair.create).map(pair => pair.target);
-      if (!await checkNewTargets(reversed, route, names, nextTaskId, current)) return false;
+      // 字面名称须与方案一致。仅大小写不同的名称可以阻止建表，但不能自动绑定为已有表。
+      for (const name of occupied) if (!names.includes(name)) throw Error(profileText.reuseNameConflict(name));
+      const existing = creations.flatMap(pair => occupied.has(pair.target) ? [{ name: pair.target, writesRows: pair.destination === 'create' }] : []);
+      if (reuse && (existing.length !== reuse.existing.length || existing.some(({ name }, index) => name !== reuse.existing[index].name)))
+        throw Error(profileText.reuseChanged);
+      if (reversed && !await checkCreateSchemas(route, names.filter(name => !occupied.has(name)), nextTaskId, current)) return false;
       const next: Pair[] = [];
-      for (const pair of saved.tables) {
-        const destination = pair.create ? 'create-structure' : pair.referenceOnly ? 'reference' : 'append';
-        next.push(await readConfiguredPair(reversed, route, { source: pair.source, target: pair.target, fields: pair.fields ?? [],
-          destination, replacement: emptyReplacement, mode: 'all', filters: [] }, nextTaskId(), true));
+      for (const pair of settings) {
+        const destination = !occupied.has(pair.target) ? pair.destination : structureOnly ? 'append' :
+          pair.destination === 'create-structure' ? 'reference' : reuse?.mode || 'append';
+        const referenceWhenUsed = pair.referenceWhenUsed || (destination === 'reference' && pair.destination === 'create-structure' ? true : undefined);
+        next.push(await readConfiguredPair(reversed, route, { ...pair, destination, referenceWhenUsed }, nextTaskId(), structureOnly));
         if (!current()) return false;
       }
-      await invoke('dataCompareProfiles.read', input);
+      await read();
       if (!current()) return false;
+      if (existing.length && !reuse) {
+        setProfileReuse({ selected, target: scope(route.target), existing, mode: '' });
+        return false;
+      }
       invalidate(); resetSuggestions(); setReverse(reversed); setDestination('append'); setNewName(undefined);
-      setSource(route.source); setTarget(route.target); setPairs(next);
+      setSource(route.source); setTarget(route.target); setPairs(next); setProfileReuse(undefined);
+      if (existing.length) setPairNotice(profileText.reuseReady(existing.length));
     });
   }
 
@@ -626,10 +635,12 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     setStructureStatus('');
     startTransferTask(async () => {
       const result = await invoke('mysql.dataTransfer.crossCompareStructure', request);
-      // 父表仍参与外键配对及结构核对，保留的配对不会生成可提交的父表改动。
+      // 显式指定的引用父表只参与外键配对及查看，已建结构沿用原来的比较用途。
       if (!alive.current) return;
-      setStructureRun({ request, derived, result: { ...result, tables: result.tables.map((table, index) =>
-        originalStructurePair(request, index)?.destination === 'reference' ? { ...table, plan: undefined } : table) } });
+      setStructureRun({ request, derived, result: { ...result, tables: result.tables.map((table, index) => {
+        const pair = originalStructurePair(request, index);
+        return pair?.destination === 'reference' && !pair.referenceWhenUsed ? { ...table, plan: undefined } : table;
+      }) } });
     }, request.taskId);
   }
 
@@ -950,7 +961,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     if (taskId) void invoke('query.cancel', { taskId }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
   const close = () => { if (!active.current) onClose(); };
-  const editingRoute = !!routeDraft, locked = busy || editingRoute;
+  const editingRoute = !!routeDraft, locked = busy || editingRoute || !!profileReuse;
   const canRebind = !!routeDraft?.source.database && !!routeDraft.target.database &&
     (!sameCompareScope(routeDraft.source, source) || !sameCompareScope(routeDraft.target, target));
   const freshName = newName ?? (reverse ? source.table : postgresRelationName(source.table).name);
@@ -1000,9 +1011,29 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   return <Modal title={structureOnly ? crossEngineStructureMenu : reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle}
     wide onClose={close}><div className="modal-content schema-compare-content">
     {structureOnly ? <CompareNamedProfiles scope={structureProfileScope} options={structureProfileOptions} disabled={locked} limits={dataCompareProfileLimits}
-      text={structureProfileText} list={listStructureProfiles} mutate={mutateStructureProfiles} onApply={applyStructureProfile}/> :
+      text={structureProfileText} list={listStructureProfiles} mutate={mutateStructureProfiles} onApply={applyProfile}/> :
       <TransferNamedProfiles kind="cross_engine" options={profileConfiguration.data} disabled={locked} limits={dataTransferProfileLimits}
         text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>}
+    {profileReuse && <fieldset className="schema-compare-results" disabled={busy}><legend>{profileText.reuseTitle}</legend>
+      <p>{profileText.reuseScope(profileReuse.selected.name, describeEndpoint(profileReuse.target))}</p>
+      <ul>{profileReuse.existing.map(({ name, writesRows }) => <li key={name}><code>{name}</code>
+        {' · '}{structureOnly ? profileText.reuseCompare : writesRows ?
+          profileReuse.mode ? modeText[profileReuse.mode] : profileText.reuseChooseMode : profileText.reuseReference}</li>)}</ul>
+      {profileReuse.existing.some(item => item.writesRows) && <Field label={profileText.reuseMode}>
+        <select aria-label={profileText.reuseMode} value={profileReuse.mode}
+          onChange={event => setProfileReuse({ ...profileReuse, mode: event.target.value as ProfileReuse['mode'] })}>
+          <option value="">{profileText.reuseChooseMode}</option>
+          {reuseWriteModes.map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
+        </select>
+      </Field>}
+      <div className="inline-field">
+        <button type="button" disabled={!profileReuse.mode && profileReuse.existing.some(item => item.writesRows)} onClick={() => {
+          void applyProfile(profileReuse.selected, profileReuse).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
+        }}>{profileText.reuseApply}</button>
+        <button type="button" onClick={() => { setProfileReuse(undefined); setError(''); }}>{profileText.reuseCancel}</button>
+      </div>
+      <ErrorBox message={error}/>
+    </fieldset>}
     <Field label={directionLabel}><select aria-label={directionLabel} value={reverse ? 'reverse' : 'forward'} disabled={locked} onChange={event => {
       if (active.current) return;
       invalidate(); resetSuggestions(); setPairs([]); setSource(blank); setTarget(blank); setDestination('append'); setNewName(undefined); setReverse(event.target.value === 'reverse');
@@ -1042,7 +1073,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       <button type="button" disabled={locked || !canSuggest} onClick={() => loadSuggestions(suggestions?.mode, suggestions?.schema)}>
         {suggestions ? text.refreshSuggestions : text.suggestPairs}</button>
       {hasCreations && <button type="button" disabled={locked} onClick={includeParents}>{text.includeParents}</button>}
-      {!!pairs.length && !routeDraft && <button type="button" disabled={busy} onClick={() => {
+      {!!pairs.length && !routeDraft && <button type="button" disabled={locked} onClick={() => {
         setError(''); setPairNotice('');
         setRouteDraft({ source: { ...scope(source), table: '' }, target: { ...scope(target), table: '' } });
       }}>{text.rebindRoute}</button>}
@@ -1267,7 +1298,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         <div key={table.target}>{table.target} · {text.replacementRows(table.deleted ?? 0, table.records)}</div>)}</div>}
     {result?.status === 'committed' && receipt?.comparison && <button type="button" disabled={locked} onClick={compareRemaining}>{text.compareRemaining}</button>}
     {result?.status === 'incomplete' && <p role="status">{text.mixedMysqlPublished(result.created)}</p>}
-    {!editingRoute && <ErrorBox message={error || result?.message || ''}/>}
+    {!editingRoute && !profileReuse && <ErrorBox message={error || result?.message || ''}/>}
   </div><footer className="modal-footer">
     <button type="button" disabled={busy} onClick={close}>{text.close}</button>
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
