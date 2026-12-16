@@ -33,8 +33,11 @@ function ForeignColumns({ value, projected = false }: { value?: CrossEngineStruc
 }
 
 function CheckDefinition({ value }: { value?: CrossEngineStructureCheck }) {
-  return value ? <><div>{value.name}{value.enforced !== true && ' · ' + text.checkEnforcement}</div>
-    <code>{value.expression}</code></> : text.none;
+  if (!value) return text.none;
+  const status = value.enforced === false ? text.checkDisabled : value.enforced === null ? text.checkEnforcement :
+    value.validated === false ? text.checkNotValidated : '';
+  return <><div>{value.name}{status && ' · ' + status}</div>
+    <code>{value.expression}</code></>;
 }
 
 function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
@@ -93,7 +96,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
             field.key === 'primary' ? text.addPrimary : text.addUnique} <code>{orderedColumns(field.columns, field.order)}</code></span>}
           {field.kind === 'foreign' && <span>· {text.addForeignKey} <code>{field.definition.parent}</code></span>}
-          {field.kind === 'check' && <span>· {text.addCheck} <code>{field.expression}</code></span>}
+          {field.kind === 'check' && <span>· {text.checkActions[field.action]} <code>{field.expression}</code></span>}
         </label>;
       })}</div>
       <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>

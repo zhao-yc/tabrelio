@@ -2,15 +2,16 @@ import type {
   CrossEngineStructureCheck, CrossEngineStructureCheckDifference, CrossEngineStructureColumn,
   CrossEngineStructureColumnDifference, CrossEngineStructureOperation,
 } from '../shared/crossEngineStructureCompare';
-import { postgresNewIdentifier } from '../shared/postgresCreateTable';
+import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, scanPostgresFormattingTokens } from '../shared/postgresSql';
 import type { TableDefinitionContext } from '../shared/tableColumnPatches';
 import { identifier } from './sql';
-import { tableCheckAddClause } from './tableCheckPlan';
+import { tableCheckAddClause, tableCheckDropClause, tableCheckEnforcementClause } from './tableCheckPlan';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 
 export type CheckDialect = 'postgresql' | TableDefinitionContext;
-export type CrossEngineCheckFact = CrossEngineStructureCheck & { portable: boolean; range?: number };
+export type CrossEngineCheckFact = CrossEngineStructureCheck & { portable: boolean; range?: number; comment?: string; oid?: string };
+type CheckOperation = Extract<CrossEngineStructureOperation, { kind: 'check' }>;
 type CheckCatalogue = {
   columns: CrossEngineStructureColumn[];
   checks?: CrossEngineCheckFact[];
@@ -97,12 +98,16 @@ export function projectCrossEngineCheck(expression: string, source: CheckDialect
     const compare = (left: Value, operator: string, right: Value) =>
       predicate(render(left, true) + ' ' + (operator === '!=' ? '<>' : operator) + ' ' + render(right, true));
     const primary = (): Value => {
+      const sign = take('symbol', '-') ? '-' : take('symbol', '+') ? '+' : '';
       if (take('symbol', '(')) {
         const result = expressionAt('or');
         requireToken('symbol', ')');
-        return result;
+        if (!sign) return result;
+        // MySQL 的 SHOW 会把小数负号反编译为 -(常量)，仍只接受精确数值。
+        if (result.kind !== 'number') throw Error(unsupported);
+        if (sign === '+') return result;
+        return { kind: 'number', sql: normalizedNumber(result.sql.startsWith('-') ? result.sql.slice(1) : '-' + result.sql) };
       }
-      const sign = take('symbol', '-') ? '-' : take('symbol', '+') ? '+' : '';
       const token = tokens[index++];
       if (!token) throw Error(unsupported);
       if (token.kind === 'number') return { kind: 'number', sql: normalizedNumber(sign + token.value) };
@@ -159,22 +164,47 @@ export function projectCrossEngineCheck(expression: string, source: CheckDialect
 const columnKey = (dialect: CheckDialect, name: string) => dialect === 'postgresql' ? name : name.toLowerCase();
 const usable = (column: CrossEngineStructureColumn) => !column.generated && !column.identity;
 
-export function nativeCrossEngineCheck(catalogue: CheckCatalogue, check: CrossEngineCheckFact) {
+function checkExpression(catalogue: CheckCatalogue, check: CrossEngineCheckFact) {
   const dialect = catalogue.checkDialect;
-  if (!dialect || !check.portable || !check.enforced) return;
+  if (!dialect || !check.portable || check.enforced === null) return;
   const columns = new Map(catalogue.columns.filter(usable).map(column => [columnKey(dialect, column.name), column]));
   return projectCrossEngineCheck(check.expression, dialect, dialect, name => columns.get(columnKey(dialect, name)));
 }
 
-/** 已有不同定义、无法验证的表达式和占名只显示差异。缺列随同一个计划中的补列执行。 */
+const activeCheck = (check: CrossEngineCheckFact) => check.enforced === true && check.validated !== false;
+
+export function nativeCrossEngineCheck(catalogue: CheckCatalogue, check: CrossEngineCheckFact) {
+  return activeCheck(check) ? checkExpression(catalogue, check) : undefined;
+}
+
+/** 替换约束与其它选中列变更共用一条 ALTER。PostgreSQL 的目标备注随事务恢复。 */
+function checkClauses(dialect: CheckDialect, action: CheckOperation['action'], name: string, expression: string,
+  existingComment?: string, tableSql?: string): Pick<CheckOperation, 'clause' | 'comment'> {
+  if (dialect === 'postgresql') {
+    const quoted = postgresIdentifier(name);
+    if (action === 'validate') return { clause: 'VALIDATE CONSTRAINT ' + quoted };
+    const add = 'ADD CONSTRAINT ' + quoted + ' CHECK (' + expression + ')';
+    if (action === 'add') return { clause: add };
+    return { clause: 'DROP CONSTRAINT ' + quoted + ' RESTRICT, ' + add,
+      ...(existingComment !== undefined && tableSql ? {
+        comment: 'COMMENT ON CONSTRAINT ' + quoted + ' ON ' + tableSql + ' IS ' + postgresDdlLiteral(existingComment),
+      } : {}) };
+  }
+  if (action === 'enable') return { clause: tableCheckEnforcementClause(name, true) };
+  const add = tableCheckAddClause(dialect.dialect, { name, expression, enforced: true });
+  return { clause: action === 'replace' ? tableCheckDropClause(dialect.dialect, name) + ', ' + add : add };
+}
+
+/** 只同步已启用的来源约束。替换要求现有约束的身份和表达式同样可以核对。 */
 export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatalogue, constraintName: (name: string) => string,
-  columns: readonly CrossEngineStructureColumnDifference[], fields: readonly CrossEngineStructureOperation[], canRebuild: boolean) {
+  columns: readonly CrossEngineStructureColumnDifference[], fields: readonly CrossEngineStructureOperation[],
+  { canRebuild = false, tableSql }: { canRebuild?: boolean; tableSql?: string }) {
   const diffs: CrossEngineStructureCheckDifference[] = [];
-  const operations: Extract<CrossEngineStructureOperation, { kind: 'check' }>[] = [];
+  const operations: CheckOperation[] = [];
   const sourceDialect = source.checkDialect, targetDialect = target.checkDialect;
   if (!sourceDialect || !targetDialect) return { diffs, operations };
   const key = (name: string) => columnKey(targetDialect, name);
-  const targetChecks = new Map(target.checks?.map(check => [key(check.name), { check, sql: nativeCrossEngineCheck(target, check) }]));
+  const targetChecks = new Map(target.checks?.map(check => [key(check.name), { check, sql: checkExpression(target, check) }]));
   const available = new Set(targetChecks.keys());
   const taken = new Set([...targetChecks.keys(), ...[...(target.keyNames ?? []), ...(target.constraintNames ?? []),
     ...fields.filter(field => field.kind === 'key' || field.kind === 'foreign').map(field => field.target)].map(key)]);
@@ -193,28 +223,47 @@ export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatal
       requires.add(change.id);
       return { name: change.target, type: change.type };
     });
-    const expected = expression ? { name, expression, enforced: true } : undefined;
-    const named = [key(name), key(left.name)].find(value => available.has(value));
+    const names = [...new Set([key(name), key(left.name)])].filter(value => available.has(value));
+    const named = names[0];
     const matched = named ?? (expression && !requires.size ? [...available].find(value =>
       !reserved.has(value) && targetChecks.get(value)?.sql === expression) : undefined);
     const right = matched === undefined ? undefined : targetChecks.get(matched);
     if (matched !== undefined) available.delete(matched);
+    const targetName = right?.check.name ?? name;
+    const expected = expression ? { name: targetName, expression, enforced: true } : undefined;
     const diff: CrossEngineStructureCheckDifference = { source: left, expected, target: right?.check, status: 'manual' };
     diffs.push(diff);
-    if (!original) diff.reason = 'definition';
-    else if (!expression) diff.reason = 'fields';
-    else if (right) diff.status = right.sql === expression && !requires.size ? 'same' : 'different';
-    else {
-      diff.status = 'source-only';
-      if (taken.has(key(name)) || targetDialect === 'postgresql' && !postgresNewIdentifier.safeParse(name).success) diff.reason = 'name';
-      else if (!target.canAddChecks || !canRebuild) diff.reason = 'target';
-      else {
-        const clause = targetDialect === 'postgresql' ? 'ADD CONSTRAINT ' + postgresIdentifier(name) + ' CHECK (' + expression + ')' :
-          tableCheckAddClause(targetDialect.dialect, { name, expression, enforced: true });
-        operations.push({ id: 'check:' + (index + 1), kind: 'check', name: left.name, target: name, expression, requires: [...requires], clause });
-        taken.add(key(name));
-      }
+    if (!original) { diff.reason = 'definition'; continue; }
+    if (!expression) { diff.reason = 'fields'; continue; }
+    if (names.length > 1) { diff.reason = 'name'; continue; }
+    const same = right?.sql === expression;
+    if (right && same && activeCheck(right.check)) { diff.status = 'same'; continue; }
+    diff.status = right ? 'different' : 'source-only';
+    if (!target.canAddChecks || !canRebuild) { diff.reason = 'target'; continue; }
+    if (!right && (taken.has(key(name)) || targetDialect === 'postgresql' && !postgresNewIdentifier.safeParse(name).success)) {
+      diff.reason = 'name';
+      continue;
     }
+    if (right && (!right.sql || targetDialect !== 'postgresql' && right.check.range === undefined)) {
+      diff.reason = 'definition';
+      continue;
+    }
+    const action: CheckOperation['action'] = !right ? 'add' :
+      same && targetDialect === 'postgresql' && right.check.enforced ? 'validate' :
+      same && targetDialect !== 'postgresql' && targetDialect.dialect === 'mysql' ? 'enable' : 'replace';
+    if (action === 'replace' && targetDialect !== 'postgresql' && targetDialect.dialect === 'mariadb' &&
+        (!target.constraintNames || [...target.constraintNames, ...(target.keyNames ?? [])].some(name => key(name) === key(targetName)))) {
+      diff.reason = 'name';
+      continue;
+    }
+    const comment = right?.check.comment;
+    if (action === 'replace' && comment !== undefined && (!tableSql || !postgresDdlText.safeParse(comment).success)) {
+      diff.reason = 'definition';
+      continue;
+    }
+    operations.push({ id: 'check:' + (index + 1), kind: 'check', action, name: left.name, target: targetName, expression,
+      requires: [...requires], ...checkClauses(targetDialect, action, targetName, expression, comment, tableSql) });
+    taken.add(key(targetName));
   }
   for (const name of available) {
     const { check, sql } = targetChecks.get(name)!;

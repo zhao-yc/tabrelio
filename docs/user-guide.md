@@ -852,7 +852,7 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 补建跨库外键时，先把已有的子表与父表都加到同一传输清单，设好表名和键列映射，再点击「比较两端表结构」。自引用沿用当前表配对。在「同步缺失外键」或「同步字段差异」中可逐项确认目标父表、复合键列以及更新和删除动作。父表需要相应的主键或普通唯一键。应用会锁定相关目标表，并让数据库检查子表的存量引用。InnoDB 在开启外键检查的情况下复制子表，缺少支持索引时会在预览中列出待补的索引。同名异定义和不可移植的外键会留在比较结果供核对。[PostgreSQL 外键](https://www.postgresql.org/docs/18/ddl-constraints.html) · [MySQL InnoDB 外键](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html)
 
-在已有表配对中，「CHECK 约束差异」显示两端定义和映射后的目标表达式。可通过「同步缺失 CHECK 约束」补建已启用、已验证的精确数值比较和 `IS [NOT] NULL` 条件，也支持 `BETWEEN`、`AND` 和 `OR`。勾选 CHECK 时会同时选中所依赖的补列或扩容。应用锁定目标表，由数据库校验存量记录，再回读约束。已有不同定义、未验证的 CHECK 和涉及函数等复杂表达式的约束需手工核对。
+在已有表配对中，「CHECK 约束差异」显示两端定义、生效状态和映射后的目标表达式。可通过「同步 CHECK 约束」补建已启用、已验证的精确数值比较和 `IS [NOT] NULL` 条件，也支持 `BETWEEN`、`AND` 和 `OR`。同名且两端表达式可核对时可勾选替换，保留目标约束名。定义一致时，可以原位验证 PostgreSQL 的 `NOT VALID` CHECK，或启用 MySQL 的 `NOT ENFORCED` CHECK。勾选 CHECK 时会同时选中所依赖的补列或扩容。应用锁定目标表，由数据库校验存量记录，再回读约束。名称有歧义、来源未验证以及涉及函数等复杂表达式的约束需手工核对。[PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html) · [MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html)
 
 在单表预览中点击「另存同步 SQL」，可将所选变更保存为 UTF-8 脚本。切换表会保留各表的勾选。选中两张或更多表的变更后，可用「预览所选表的同步 SQL」按清单顺序审阅，再一次另存。文件选定后，应用会重新核对两端表结构以及所选外键所依赖的父表，旧预览会被拒绝并保留原文件。PostgreSQL 脚本核对目标库名并在一个事务内执行。MySQL／MariaDB 脚本设置目标 SQL 模式并开启约束检查，执行时遇错应停止，已成功的 DDL 会保留。另存只生成脚本，执行仍需打开正确的目标连接。
 

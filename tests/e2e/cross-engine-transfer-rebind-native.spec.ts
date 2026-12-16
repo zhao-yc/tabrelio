@@ -888,6 +888,99 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库同步已有 CHECK ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 核对替换与原位生效`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const dialect = process.env.DBARK_TRANSFER_TARGET_DIALECT;
+    const postgres = pg(name), table = reverse ? 'check_drift_reverse' : 'check_drift_forward';
+    const pgTable = `"public"."${table}"`, target = reverse ? pgTable : table;
+    const limit = table + '_limit', present = table + '_present', manual = table + '_manual';
+    const activate = reverse || dialect === 'mysql';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const sourceDefinition = `id int, qty decimal(10,2), CONSTRAINT ${limit} CHECK(qty BETWEEN 0.25 AND 99.75),
+        CONSTRAINT ${present} CHECK(qty IS NOT NULL), CONSTRAINT ${manual} CHECK(qty < 1000)`;
+      const targetDefinition = `id int, stock decimal(10,2), CONSTRAINT ${limit} CHECK(stock >= -10.00),
+        CONSTRAINT ${manual} CHECK(stock + 1 < 1001)`;
+      await postgres.query(`CREATE TABLE ${pgTable} (${reverse ? targetDefinition : sourceDefinition})`);
+      await mysql.query(`CREATE TABLE ${table} (${reverse ? sourceDefinition : targetDefinition}) ENGINE=InnoDB`);
+      const execute = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await execute(`INSERT INTO ${target} VALUES (1, -1.00)`);
+      if (activate) await execute(`INSERT INTO ${target} VALUES (2, NULL)`);
+      await execute(`ALTER TABLE ${target} ADD CONSTRAINT ${present} CHECK (stock IS NOT NULL)` +
+        (reverse ? ' NOT VALID' : activate ? ' NOT ENFORCED' : ''));
+      if (reverse) await postgres.query(`COMMENT ON CONSTRAINT ${limit} ON ${pgTable} IS '保留目标备注'`);
+      const pgChecks = () => postgres.query(`SELECT oid::text AS oid, conname AS name, convalidated AS valid,
+        pg_get_constraintdef(oid) AS definition, obj_description(oid, 'pg_constraint') AS comment
+        FROM pg_constraint WHERE conrelid=$1::regclass AND contype='c' ORDER BY conname`, [pgTable]).then(result => result.rows);
+      const definition = async () => reverse ? await pgChecks() : (await mysql!.query<mysql.RowDataPacket[]>(`SHOW CREATE TABLE ${table}`))[0][0]['Create Table'];
+      const before = await definition();
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${target} qty ${text.targetField}`, { exact: true }).selectOption('stock');
+      const result = dialog.getByRole('region', { name: structureText.title });
+      const checks = result.getByRole('table', { name: structureText.checkDifferences });
+      const compare = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(checks).toBeVisible();
+        await expect(checks.getByRole('row').filter({ hasText: manual })).toContainText(structureText.checkUnavailable.definition);
+      };
+      const preview = async (replace: boolean, activateSelected: boolean) => {
+        await compare();
+        await result.getByText(structureText.syncChecks, { exact: true }).click();
+        if (replace) {
+          const operation = result.getByRole('checkbox', { name: new RegExp(`^${limit}.*替换现有 CHECK`) });
+          await expect(operation).toBeVisible();
+          await operation.check();
+        }
+        if (activateSelected) await result.getByRole('checkbox',
+          { name: new RegExp(`^${present}.*${structureText.checkActions[reverse ? 'validate' : 'enable']}`) }).check();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        const sql = result.locator('pre');
+        if (replace) await expect(sql).toContainText(dialect === 'mysql' && !reverse ? 'DROP CHECK' : 'DROP CONSTRAINT');
+        if (activateSelected) await expect(sql).toContainText(reverse ? `VALIDATE CONSTRAINT "${present}"` : `ALTER CHECK \`${present}\` ENFORCED`);
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const submit = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const alert = dialog.getByRole('alert');
+      await preview(true, false);
+      await submit.click();
+      await expect(alert).toContainText('违反 CHECK 约束');
+      expect(await definition()).toEqual(before);
+      if (activate) {
+        await preview(false, true);
+        await submit.click();
+        await expect(alert).toContainText('违反 CHECK 约束');
+        expect(await definition()).toEqual(before);
+      }
+      await execute(`UPDATE ${target} SET stock=0.25 WHERE id=1`);
+      if (activate) await execute(`UPDATE ${target} SET stock=50 WHERE id=2`);
+
+      await preview(true, activate);
+      await submit.click();
+      await expect(dialog.getByRole('status').filter({ hasText: structureText.changedChecks(activate ? 2 : 1) }).or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      const violation = reverse ? { code: '23514' } : { errno: dialect === 'mysql' ? 3819 : 4025 };
+      await expect(execute(`INSERT INTO ${target} VALUES (3,-0.01)`)).rejects.toMatchObject(violation);
+      await expect(execute(`INSERT INTO ${target} VALUES (3,NULL)`)).rejects.toMatchObject(violation);
+      if (reverse) {
+        const actual = await pgChecks();
+        const previous = Array.isArray(before) ? before.find(check => check.name === present) : undefined;
+        expect(actual.find(check => check.name === present)).toMatchObject({ valid: true, oid: previous?.oid });
+        expect(actual.find(check => check.name === limit)).toMatchObject({ comment: '保留目标备注' });
+      }
+      await compare();
+      await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+      for (const cause of [limit, present])
+        await expect(checks.getByRole('row').filter({ hasText: cause })).toContainText(structureText.checkStatus.same);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库缺失外键 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 沿用父子表映射并拒绝孤儿记录`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

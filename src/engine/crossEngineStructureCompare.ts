@@ -154,7 +154,7 @@ function portableTypeKey(type: string, dialect: Catalogue['dialect']) {
 async function readPostgresCatalogue(connection: PostgresConnection, name: string, mysql: MysqlDialect, keySource?: Catalogue): Promise<Catalogue> {
   await connection.query('SET LOCAL standard_conforming_strings = on', undefined, noRows);
   const relation = await readLockedPostgresTransferRelation(connection, name);
-  const { oid, output } = await readPostgresStructureFacts(connection, name);
+  const { oid, output, checkIds } = await readPostgresStructureFacts(connection, name);
   if (oid !== relation.oid) throw Error('PostgreSQL 表目录已变化，请重新比较');
   const types = new Map(relation.columns.map((column, index) => [column.name, relation.typeOids[index]]));
   const fields = output.columns.map((column, index) => {
@@ -194,7 +194,8 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
         !/ON\s+DELETE\s+SET\s+(?:NULL|DEFAULT)\s*\(/i.test(constraint.definition) }];
   });
   const checks = output.constraints.flatMap(({ name, validated, inherited, check }): CrossEngineCheckFact[] => check ?
-    [{ name, expression: check.expression, enforced: check.enforced, portable: validated && !inherited && !check.noInherit }] : []);
+    [{ name, expression: check.expression, enforced: check.enforced, validated, portable: !inherited && !check.noInherit,
+      comment: check.comment ?? undefined, oid: checkIds.get(name) }] : []);
   return { dialect: 'postgresql', columns: fields, keys, foreignKeys, checks, checkDialect: 'postgresql', canAddChecks: !!output.editStamp,
     comment: output.comment ?? '', namespace,
     keyNames: [...output.indexes.map(index => index.name), ...output.constraints.map(constraint => constraint.name)],
@@ -277,7 +278,8 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
   // 表选项中的自增计数会随数据写入改变。签名绑定字段和约束定义、实际库表及服务器身份。
   return { dialect: read.context.dialect, columns, keys, foreignKeys, comment: meta.comment, editable: meta.engine === 'InnoDB' && meta.partitioned === 'NO', descendingIndexes,
     checks, canAddChecks, checkDialect: document.context,
-    keyNames: indexes.map(index => index.name), constraintNames: foreignKeys.map(key => key.name),
+    keyNames: indexes.map(index => index.name),
+    constraintNames: outgoing.complete ? outgoing.foreignKeys.flatMap(key => key.name ? [key.name] : []) : undefined,
     mysqlChildKeys: outgoing.complete ? outgoing.foreignKeys.map(key => key.childColumnNames) : undefined,
     constantAddition: true, emptyStringIsNull: read.normalizedMode.split(',').includes('EMPTY_STRING_IS_NULL'),
     stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, commentBudgets, meta, checks, canAddChecks],
@@ -459,7 +461,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
   const checkName = (name: string) => target.dialect === 'postgresql' ? name : mysqlCreationObjectName(pair.target, 'check', name);
   if (!target.editable) {
     table.foreignKeys = planCrossEngineForeignKeys(scope, child, related, []).diffs;
-    table.checks = planCrossEngineChecks(source, target, checkName, table.columns, [], false).diffs;
+    table.checks = planCrossEngineChecks(source, target, checkName, table.columns, [], {}).diffs;
     return;
   }
   const pg = target.dialect === 'postgresql';
@@ -550,7 +552,8 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
   const foreign = planCrossEngineForeignKeys(scope, child, related, fields);
   table.foreignKeys = foreign.diffs;
   fields.push(...foreign.selected);
-  const checks = planCrossEngineChecks(source, target, checkName, table.columns, fields, pg || canRebuild && canRestate);
+  const checks = planCrossEngineChecks(source, target, checkName, table.columns, fields,
+    { canRebuild: pg || canRebuild && canRestate, tableSql: tableName });
   table.checks = checks.diffs;
   fields.push(...checks.operations);
   if (!fields.length) return;
@@ -801,8 +804,9 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
       const range = catalogue.mysql?.foreignRanges.get(name);
       if (range !== undefined) changed.add(range);
     }
-    if (!beforeAlter) for (const check of catalogue.checks ?? []) {
-      if (checks.has(check.name) && check.range !== undefined) changed.add(check.range);
+    for (const check of catalogue.checks ?? []) {
+      const change = checks.get(check.name);
+      if (change && (!beforeAlter || change.action !== 'add') && check.range !== undefined) changed.add(check.range);
     }
     // 新索引可占据原最后一项的位置；去掉分隔逗号前后的外层空白，保留定义内部原文。
     return document.items.filter(item => item.kind !== 'column' && !changed.has(item.range.start)).map(item => item.raw.trim());
@@ -843,20 +847,26 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
         key.database === (pg ? undefined : before.mysql?.database) &&
         crossEngineForeignIdentity(key, pg) === crossEngineForeignIdentity(change.definition, pg))))
     throw new CrossEngineStructureReadbackError('目标外键定义的回读与预览不一致');
-  // SHOW 中的偏移取决于新增列位置，原约束的定义和启用状态应保持一致。
+  // SHOW 偏移和字段扩容造成的 OID 变化不改写约束语义，原位验证则必须保留身份。
   const retainedChecks = (catalogue: Catalogue) => catalogue.checks?.filter(check => !checks.has(check.name))
-    .map(({ range: _range, ...check }) => check);
+    .map(({ range: _range, oid: _oid, ...check }) => check);
   if (checks.size && (!after.canAddChecks ||
       JSON.stringify(retainedChecks(before)) !== JSON.stringify(retainedChecks(after)) ||
-      [...checks.values()].some(change => !after.checks?.some(check => check.name === change.target &&
-        nativeCrossEngineCheck(after, check) === change.expression))))
+      [...checks.values()].some(change => {
+        const check = after.checks?.find(check => check.name === change.target);
+        const previous = before.checks?.find(check => check.name === change.target);
+        return !check || nativeCrossEngineCheck(after, check) !== change.expression || check.comment !== previous?.comment ||
+          change.action === 'validate' && check.oid !== previous?.oid;
+      })))
     throw new CrossEngineStructureReadbackError('目标 CHECK 定义的回读与预览不一致');
+  const addedChecks = [...checks.values()].filter(change => change.action === 'add').length;
+  const changedChecks = checks.size - addedChecks;
   return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: widening.size,
     changedColumnComments: remarks.size, changedTableComment: !!tableRemark,
     addedKeys: [...keys.values()].filter(key => key.key !== 'index').length,
     addedIndexes: [...keys.values()].filter(key => key.key === 'index' && !key.replace).length,
     replacedIndexes: [...keys.values()].filter(key => key.replace).length, addedForeignKeys: foreignKeys.size,
-    ...(checks.size ? { addedChecks: checks.size } : {}) };
+    ...(addedChecks ? { addedChecks } : {}), ...(changedChecks ? { changedChecks } : {}) };
 }
 
 function structureBatchError(reason: unknown, changes: CrossEngineStructureOperation[] | undefined,

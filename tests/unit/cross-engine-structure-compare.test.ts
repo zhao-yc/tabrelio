@@ -23,6 +23,9 @@ describe('跨库结构比较', () => {
     expect(expression).toBe('(((`库存``值` >= -9.5) AND (`库存``值` <= 10.1)) OR (`库存``值` IS NULL))');
     expect(projectCrossEngineCheck(`(((qty >= '-9.5000'::numeric) AND (qty <= 10.10)) OR (qty IS NULL))`,
       'postgresql', mysql, checkColumn)).toBe(expression);
+    expect(projectCrossEngineCheck('qty >= -(9.5000) AND qty <= -(-10.1)', mysql, mysql, checkColumn))
+      .toBe('((`库存``值` >= -9.5) AND (`库存``值` <= 10.1))');
+    expect(projectCrossEngineCheck('qty > -(qty)', mysql, mysql, checkColumn)).toBeUndefined();
   });
 
   it.each(['qty = 1e3', 'qty > abs(0)', 'qty::real > 0', 'qty OPERATOR(other.>) 0',
@@ -30,7 +33,7 @@ describe('跨库结构比较', () => {
     expect(projectCrossEngineCheck(sql, 'postgresql', mysql, checkColumn)).toBeUndefined();
   });
 
-  it('保留同名异定义，缺失和未验证的约束不会占用它的配对', () => {
+  it('按名称保留 CHECK 配对，分别生成补建和替换计划', () => {
     const column = { ...facts, name: 'qty', type: 'integer' };
     const check = (name: string, expression: string, enforced = true) => ({ name, expression, enforced, portable: true });
     const source = { columns: [column], checkDialect: mysql,
@@ -38,9 +41,29 @@ describe('跨库结构比较', () => {
     const target = { columns: [column], checkDialect: 'postgresql' as const, canAddChecks: true,
       checks: [check('local', 'qty > 0')] };
     const plan = planCrossEngineChecks(source, target, name => name,
-      [{ source: column, target: column, expectedName: 'qty', expectedType: 'integer', changes: [] }], [], true);
+      [{ source: column, target: column, expectedName: 'qty', expectedType: 'integer', changes: [] }], [], { canRebuild: true });
     expect(plan.diffs.map(diff => diff.status)).toEqual(['source-only', 'different', 'manual']);
-    expect(plan.operations.map(operation => operation.name)).toEqual(['minimum']);
+    expect(plan.operations.map(operation => [operation.target, operation.action])).toEqual([['minimum', 'add'], ['local', 'replace']]);
+  });
+
+  it('按目标方言原位验证或启用同定义 CHECK，并排除 MariaDB 的 DROP 名称歧义', () => {
+    const column = { ...facts, name: 'qty', type: 'integer' };
+    const check = { name: 'qty_check', expression: 'qty > 0', enforced: true, portable: true };
+    const source = { columns: [column], checkDialect: 'postgresql' as const, checks: [check] };
+    const columns = [{ source: column, target: column, expectedName: 'qty', expectedType: 'integer', changes: [] }];
+    const plan = (checkDialect: 'postgresql' | typeof mysql | { dialect: 'mariadb'; mode: typeof mysql.mode },
+      existing: typeof check & { validated?: boolean; range?: number }, names: string[] = []) =>
+      planCrossEngineChecks(source, { columns: [column], checkDialect, checks: [existing], constraintNames: names, canAddChecks: true },
+        () => 'allocated_name', columns, [], { canRebuild: true });
+    expect(plan('postgresql', { ...check, validated: false }).operations).toMatchObject([
+      { action: 'validate', target: 'qty_check', clause: 'VALIDATE CONSTRAINT "qty_check"' },
+    ]);
+    expect(plan(mysql, { ...check, enforced: false, range: 100 }).operations).toMatchObject([
+      { action: 'enable', target: 'qty_check', clause: 'ALTER CHECK `qty_check` ENFORCED' },
+    ]);
+    const ambiguous = plan({ ...mysql, dialect: 'mariadb' }, { ...check, expression: 'qty > 1', range: 100 }, ['qty_check']);
+    expect(ambiguous.operations).toHaveLength(0);
+    expect(ambiguous.diffs[0]).toMatchObject({ status: 'different', reason: 'name' });
   });
 
   it('按实际来源类型和新表目标类型共同判定数值比较', () => {

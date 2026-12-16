@@ -69,6 +69,7 @@ export interface CrossEngineStructureCheck {
   name: string;
   expression: string;
   enforced: boolean | null;
+  validated?: boolean;
 }
 export interface CrossEngineStructureCheckDifference {
   source?: CrossEngineStructureCheck;
@@ -118,7 +119,8 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
     ({ clause: string; createIndex?: never; dropIndex?: never } | { clause?: never; createIndex: string; dropIndex?: string }))
   | { kind: 'foreign'; definition: CrossEngineStructureForeignKey; requires: string[]; clause: string; comment?: never;
     support?: { name: string; columns: string[]; clause: string } }
-  | { kind: 'check'; expression: string; requires: string[]; clause: string; comment?: never }
+  | { kind: 'check'; action: 'add' | 'replace' | 'enable' | 'validate'; expression: string;
+    requires: string[]; clause: string; comment?: string }
 );
 export type CrossEngineStructureKeyOperation = Extract<CrossEngineStructureOperation, { kind: 'key' }>;
 
@@ -145,6 +147,7 @@ export interface CrossEngineStructureApplyResult {
   replacedIndexes: number;
   addedForeignKeys: number;
   addedChecks?: number;
+  changedChecks?: number;
 }
 
 export type CrossEngineStructureBatchRow = { tableIndex: number; warnings: number | null } & (
