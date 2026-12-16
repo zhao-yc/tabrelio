@@ -65,6 +65,18 @@ export interface CrossEngineStructureForeignDifference {
   status: CrossEngineStructureKeyDifference['status'];
   reason?: 'parent' | 'fields' | 'parent-key' | 'name' | 'definition';
 }
+export interface CrossEngineStructureCheck {
+  name: string;
+  expression: string;
+  enforced: boolean | null;
+}
+export interface CrossEngineStructureCheckDifference {
+  source?: CrossEngineStructureCheck;
+  expected?: CrossEngineStructureCheck;
+  target?: CrossEngineStructureCheck;
+  status: CrossEngineStructureKeyDifference['status'];
+  reason?: 'definition' | 'fields' | 'name' | 'target';
+}
 export interface CrossEngineStructureReferencePair {
   source: string;
   target: string;
@@ -80,6 +92,7 @@ export interface CrossEngineStructureTableComparison {
   columns: CrossEngineStructureColumnDifference[];
   keys: CrossEngineStructureKeyDifference[];
   foreignKeys?: CrossEngineStructureForeignDifference[];
+  checks?: CrossEngineStructureCheckDifference[];
   creation?: { notes: string[] };
   plan?: CrossEngineStructurePlan;
 }
@@ -105,6 +118,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
     ({ clause: string; createIndex?: never; dropIndex?: never } | { clause?: never; createIndex: string; dropIndex?: string }))
   | { kind: 'foreign'; definition: CrossEngineStructureForeignKey; requires: string[]; clause: string; comment?: never;
     support?: { name: string; columns: string[]; clause: string } }
+  | { kind: 'check'; expression: string; requires: string[]; clause: string; comment?: never }
 );
 export type CrossEngineStructureKeyOperation = Extract<CrossEngineStructureOperation, { kind: 'key' }>;
 
@@ -130,6 +144,7 @@ export interface CrossEngineStructureApplyResult {
   addedIndexes: number;
   replacedIndexes: number;
   addedForeignKeys: number;
+  addedChecks?: number;
 }
 
 export type CrossEngineStructureBatchRow = { tableIndex: number; warnings: number | null } & (
@@ -147,7 +162,7 @@ export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineS
   fields.map(field => field.id).sort().join('+');
 
 export const crossEngineStructureDependencies = (field: CrossEngineStructureOperation): readonly string[] =>
-  field.kind === 'key' || field.kind === 'foreign' ? field.requires : [];
+  field.kind === 'key' || field.kind === 'foreign' || field.kind === 'check' ? field.requires : [];
 
 /** 待补建的父表必须一同选中。已存在的父表沿用原引用配对即可。 */
 export function crossEngineMissingParents(plan: CrossEngineStructurePlan, ids: readonly string[], creating: ReadonlySet<string>): string[] {
@@ -177,7 +192,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     const groups = new Map<string, CrossEngineStructureOperation[]>();
     for (const field of changes) {
       if (field.kind === 'foreign') continue;
-      const key = field.kind === 'table-comment' || field.kind === 'key' ? field.id : 'column:' + field.target;
+      const key = field.kind === 'table-comment' || field.kind === 'key' || field.kind === 'check' ? field.id : 'column:' + field.target;
       const group = groups.get(key);
       if (group) group.push(field);
       else groups.set(key, [field]);
@@ -192,7 +207,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     const foreignKeys = changes.filter(field => field.kind === 'foreign');
     const supports = new Set(foreignKeys.flatMap(field => field.support ? [field.support.clause] : []));
     clauses.push(...supports, ...foreignKeys.map(field => field.clause));
-    const algorithm = changes.some(field => field.kind === 'widen' || field.kind === 'foreign') ? 'COPY' :
+    const algorithm = changes.some(field => field.kind === 'widen' || field.kind === 'foreign' || field.kind === 'check') ? 'COPY' :
       changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key'].includes(field.kind)) ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
   }

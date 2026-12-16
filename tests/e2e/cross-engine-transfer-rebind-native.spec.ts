@@ -812,6 +812,82 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库补建 CHECK ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 沿用映射并核验已有记录`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'check_reverse' : 'check_forward';
+    const pgTable = `"public"."${table}"`, target = reverse ? pgTable : table;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const sourceDefinition = 'id int, qty decimal(10,2), flag int, ' +
+        'CONSTRAINT range_ok CHECK (qty BETWEEN 0.25 AND 99.75 AND flag IS NULL),' +
+        'CONSTRAINT arithmetic_rule CHECK (qty + 1 > 0)';
+      const targetDefinition = 'id int, stock decimal(10,2), CONSTRAINT local_id_ok CHECK (id > 0)';
+      await postgres.query(`CREATE TABLE ${pgTable} (${reverse ? targetDefinition : sourceDefinition})`);
+      await mysql.query(`CREATE TABLE ${table} (${reverse ? sourceDefinition : targetDefinition}) ENGINE=InnoDB`);
+      const execute = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await execute(`INSERT INTO ${target} (id, stock) VALUES (1, -1.00)`);
+      const constraintNames = async () => reverse ? (await postgres.query(`SELECT conname AS name FROM pg_constraint
+        WHERE conrelid=$1::regclass AND contype='c' ORDER BY conname`, [pgTable])).rows.map(row => row.name) :
+        (await mysql!.query<mysql.RowDataPacket[]>(`SELECT CONSTRAINT_NAME AS name FROM information_schema.TABLE_CONSTRAINTS
+          WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND CONSTRAINT_TYPE='CHECK' ORDER BY CONSTRAINT_NAME`, [mysqlDb, table]))[0].map(row => row.name);
+      const flagColumn = async () => reverse ? (await postgres.query(`SELECT column_name FROM information_schema.columns
+        WHERE table_schema='public' AND table_name=$1 AND column_name='flag'`, [table])).rowCount :
+        (await mysql!.query<mysql.RowDataPacket[]>(`SELECT COLUMN_NAME FROM information_schema.COLUMNS
+          WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='flag'`, [mysqlDb, table]))[0].length;
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${target} qty ${text.targetField}`, { exact: true }).selectOption('stock');
+      const result = dialog.getByRole('region', { name: structureText.title });
+      const checks = result.getByRole('table', { name: structureText.checkDifferences });
+      const compare = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(checks).toBeVisible();
+        await expect(checks.getByRole('row').filter({ hasText: 'arithmetic_rule' })).toContainText(structureText.checkStatus.manual);
+      };
+      const preview = async () => {
+        await compare();
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await result.getByRole('checkbox', { name: /^range_ok.*新增 CHECK/ }).check();
+        await expect(result.getByRole('checkbox', { name: 'flag', exact: true })).toBeChecked();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        const sql = result.locator('pre'), stock = reverse ? '"stock"' : '`stock`';
+        await expect(sql).toContainText(stock + ' >= 0.25');
+        await expect(sql).toContainText(stock + ' <= 99.75');
+        if (!reverse) await expect(sql).toContainText('ALGORITHM=COPY');
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      await preview();
+      await apply.click();
+      await expect(dialog.getByRole('alert')).toContainText('违反 CHECK 约束');
+      expect(await constraintNames()).toEqual(['local_id_ok']);
+      expect(await flagColumn()).toBe(0);
+      await execute(`UPDATE ${target} SET stock=0.25 WHERE id=1`);
+
+      await preview();
+      await apply.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.addedChecks(1) });
+      await expect(status.or(dialog.getByRole('alert')).first()).toBeVisible();
+      expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+      await expect(status).toContainText(structureText.added(1));
+      expect(await constraintNames()).toEqual(['local_id_ok', reverse ? 'range_ok' : expect.stringMatching(/^tabrelio_[0-9a-f]{28}$/)]);
+      expect(await flagColumn()).toBe(1);
+      await execute(`INSERT INTO ${target} (id, stock) VALUES (2, 99.75), (3, NULL)`);
+      await expect(execute(`INSERT INTO ${target} (id, stock) VALUES (4, 99.76)`)).rejects.toThrow();
+      await expect(execute(`UPDATE ${target} SET flag=1 WHERE id=1`)).rejects.toThrow();
+      await expect(execute(`INSERT INTO ${target} (id, stock) VALUES (0, 50)`)).rejects.toThrow();
+      await compare();
+      await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+      await expect(checks.getByRole('row').filter({ hasText: 'range_ok' })).toContainText(structureText.checkStatus.same);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库缺失外键 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 沿用父子表映射并拒绝孤儿记录`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureStatements, type CrossEngineStructurePlan,
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureIndexOrder,
-  type CrossEngineStructureKey, type CrossEngineStructureForeignKey } from '../../shared/crossEngineStructureCompare';
+  type CrossEngineStructureKey, type CrossEngineStructureForeignKey, type CrossEngineStructureCheck } from '../../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureTableSelection } from '../../shared/postgresMysqlTransfer';
 import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
 import { crossEngineStructureZh as text } from '../locales/crossEngineStructure.zh-CN';
@@ -32,6 +32,11 @@ function ForeignColumns({ value, projected = false }: { value?: CrossEngineStruc
     <div>{text.foreignActions(value.onDelete, value.onUpdate)}</div></> : text.none;
 }
 
+function CheckDefinition({ value }: { value?: CrossEngineStructureCheck }) {
+  return value ? <><div>{value.name}{value.enforced !== true && ' · ' + text.checkEnforcement}</div>
+    <code>{value.expression}</code></> : text.none;
+}
+
 function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
   plan: CrossEngineStructurePlan; locked: boolean; selected: string[];
   onSelect(selected: string[]): void; onSave(): void; onApply(selected: string[], confirmation: string): void;
@@ -47,11 +52,12 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
   const hasKeys = plan.fields.some(field => field.kind === 'key' && field.key !== 'index');
   const hasIndexes = plan.fields.some(field => field.kind === 'key' && field.key === 'index');
   const hasForeign = plan.fields.some(field => field.kind === 'foreign');
+  const hasChecks = plan.fields.some(field => field.kind === 'check');
   const headings = [hasCreation && text.createMissing, hasAddition && text.addMissing, hasDefault && text.syncDefaults,
     hasNullability && text.syncNullability, hasWidening && text.syncCapacity, hasComments && text.syncComments,
-    hasKeys && text.syncKeys, hasIndexes && text.syncIndexes, hasForeign && text.syncForeignKeys].filter(Boolean);
+    hasKeys && text.syncKeys, hasIndexes && text.syncIndexes, hasForeign && text.syncForeignKeys, hasChecks && text.syncChecks].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasDefault || hasNullability || hasWidening || hasComments || hasKeys || hasIndexes || hasForeign;
+  const sync = hasDefault || hasNullability || hasWidening || hasComments || hasKeys || hasIndexes || hasForeign || hasChecks;
   const missingParents = crossEngineMissingParents(plan, selected, new Set());
   return <details>
     <summary>{heading}</summary>
@@ -63,6 +69,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
     {hasKeys && <p>{text.keyScope}</p>}
     {hasIndexes && <p>{text.indexScope}</p>}
     {hasForeign && <p>{plan.mysql ? text.mysqlForeignScope : text.foreignScope}</p>}
+    {hasChecks && <p>{plan.mysql ? text.mysqlCheckScope : text.checkScope}</p>}
     <fieldset className="cross-compare-record" disabled={locked}>
       <div className="cross-compare-key-fields">{plan.fields.map(field => {
         const next = new Set([...selected, field.id, ...crossEngineStructureDependencies(field)]);
@@ -86,6 +93,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
             field.key === 'primary' ? text.addPrimary : text.addUnique} <code>{orderedColumns(field.columns, field.order)}</code></span>}
           {field.kind === 'foreign' && <span>· {text.addForeignKey} <code>{field.definition.parent}</code></span>}
+          {field.kind === 'check' && <span>· {text.addCheck} <code>{field.expression}</code></span>}
         </label>;
       })}</div>
       <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>
@@ -127,6 +135,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   const columns = table.columns.filter(column => !differencesOnly || column.changes.length);
   const keys = table.keys.filter(key => !differencesOnly || key.status !== 'same');
   const foreign = (table.foreignKeys ?? []).filter(key => !differencesOnly || key.status !== 'same');
+  const checks = (table.checks ?? []).filter(check => !differencesOnly || check.status !== 'same');
   const showComment = !differencesOnly || table.sourceComment !== table.targetComment;
   return <section className="cross-compare-details" aria-label={text.title}>
     <div className="schema-compare-pair-actions">
@@ -136,12 +145,12 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     <p>{direction}</p>
     <p>{text.scope}</p>
     {result.tables.length > 1 && <div className="schema-compare-results">
-      <table><thead><tr><th>{text.table}</th><th>{text.columnDifferences}</th><th>{text.keyDifferences}</th><th>{text.tableComment}</th><th>{text.selectedChanges}</th></tr></thead>
+      <table><thead><tr><th>{text.table}</th><th>{text.columnDifferences}</th><th>{text.constraintDifferences}</th><th>{text.tableComment}</th><th>{text.selectedChanges}</th></tr></thead>
         <tbody>{result.tables.map((pair, index) => <tr key={pair.target}>
           <th scope="row"><button type="button" aria-label={`${text.selectTable} ${pair.target}`} aria-pressed={open === index} disabled={locked}
             onClick={() => setOpen(index)}>{pair.source} → {pair.target}</button></th>
           <td>{pair.creation ? text.targetMissing : pair.columns.filter(column => column.changes.length).length}</td>
-          <td>{pair.keys.filter(key => key.status !== 'same').length + (pair.foreignKeys?.filter(key => key.status !== 'same').length ?? 0)}</td>
+          <td>{[...pair.keys, ...(pair.foreignKeys ?? []), ...(pair.checks ?? [])].filter(item => item.status !== 'same').length}</td>
           <td>{pair.sourceComment === pair.targetComment ? text.same : text.different}</td>
           <td>{pair.plan && chosen.get(pair.plan.stamp)?.length || text.none}</td>
         </tr>)}</tbody>
@@ -187,7 +196,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
       }} onSave={() => onSave([{ tableIndex: open, stamp: plan.stamp, selected }])}
       onApply={(selected, confirmation) => onApply(open, selected, confirmation)}/>}
     {showComment && <div><strong>{text.tableComment}</strong> · {text.source} {table.sourceComment || text.none} · {text.target} {table.targetComment || text.none}</div>}
-    {(columns.length || keys.length || foreign.length) ? <div className="schema-compare-results cross-compare-grid">
+    {(columns.length || keys.length || foreign.length || checks.length) ? <div className="schema-compare-results cross-compare-grid">
       {!!columns.length && <table aria-label={text.columnDifferences}>
         <thead><tr><th>{text.source}</th><th>{text.expected}</th><th>{text.target}</th><th>{text.differences}</th></tr></thead>
         <tbody>{columns.map(column => <tr key={column.source ? 'source/' + column.source.name : 'target/' + column.target?.name}>
@@ -213,6 +222,15 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
           <td><ForeignColumns value={key.expected} projected/></td>
           <td><ForeignColumns value={key.target}/></td>
           <td>{text.foreignStatus[key.status]}{key.reason && <div>{text.foreignUnavailable[key.reason]}</div>}</td>
+        </tr>)}</tbody>
+      </table>}
+      {!!checks.length && <table aria-label={text.checkDifferences}>
+        <thead><tr><th>{text.source}</th><th>{text.expected}</th><th>{text.target}</th><th>{text.differences}</th></tr></thead>
+        <tbody>{checks.map((check, index) => <tr key={index}>
+          <td><CheckDefinition value={check.source}/></td>
+          <td><CheckDefinition value={check.expected}/></td>
+          <td><CheckDefinition value={check.target}/></td>
+          <td>{text.checkStatus[check.status]}{check.reason && <div>{text.checkUnavailable[check.reason]}</div>}</td>
         </tr>)}</tbody>
       </table>}
     </div> : !showComment && <p>{text.noDifferences}</p>}

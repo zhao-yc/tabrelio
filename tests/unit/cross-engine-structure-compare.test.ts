@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStructureCompare';
 import { crossEngineCapacityIncrease } from '../../src/engine/crossEngineStructureCapacity';
+import { planCrossEngineChecks, projectCrossEngineCheck } from '../../src/engine/crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment } from '../../src/engine/crossEngineStructureComments';
 import { postgresCrossEngineKeyNames } from '../../src/engine/crossEngineStructureKeys';
 import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../src/engine/crossEngineStructureForeignKeys';
@@ -14,6 +15,34 @@ const scope = { source: { connectionId: 'pg', database: 'a' }, target: { connect
   taskId: '34cb9707-5af6-4f74-a888-c8ce5efe67cf' };
 
 describe('跨库结构比较', () => {
+  const mysql = { dialect: 'mysql', mode: { ansiQuotes: false, noBackslashEscapes: false } } as const;
+  const checkColumn = (name: string) => name === 'qty' ? { name: '库存`值', type: 'decimal(20,4)' } : undefined;
+
+  it('按目标标识符重建精确边界、空值条件和布尔组合', () => {
+    const expression = projectCrossEngineCheck(`qty BETWEEN -9.5000 AND 10.10 OR qty IS NULL`, mysql, mysql, checkColumn);
+    expect(expression).toBe('(((`库存``值` >= -9.5) AND (`库存``值` <= 10.1)) OR (`库存``值` IS NULL))');
+    expect(projectCrossEngineCheck(`(((qty >= '-9.5000'::numeric) AND (qty <= 10.10)) OR (qty IS NULL))`,
+      'postgresql', mysql, checkColumn)).toBe(expression);
+  });
+
+  it.each(['qty = 1e3', 'qty > abs(0)', 'qty::real > 0', 'qty OPERATOR(other.>) 0',
+    'qty > 0; SELECT 1', 'qty > unpaired', 'qty BETWEEN 0 AND 2 COLLATE "C"'])('将陌生 CHECK 留给手工核对 (%s)', sql => {
+    expect(projectCrossEngineCheck(sql, 'postgresql', mysql, checkColumn)).toBeUndefined();
+  });
+
+  it('保留同名异定义，缺失和未验证的约束不会占用它的配对', () => {
+    const column = { ...facts, name: 'qty', type: 'integer' };
+    const check = (name: string, expression: string, enforced = true) => ({ name, expression, enforced, portable: true });
+    const source = { columns: [column], checkDialect: mysql,
+      checks: [check('minimum', 'qty > 0'), check('local', 'qty > 1'), check('disabled', 'qty < 100', false)] };
+    const target = { columns: [column], checkDialect: 'postgresql' as const, canAddChecks: true,
+      checks: [check('local', 'qty > 0')] };
+    const plan = planCrossEngineChecks(source, target, '"public"."stock"',
+      [{ source: column, target: column, expectedName: 'qty', expectedType: 'integer', changes: [] }], [], true);
+    expect(plan.diffs.map(diff => diff.status)).toEqual(['source-only', 'different', 'manual']);
+    expect(plan.operations.map(operation => operation.name)).toEqual(['minimum']);
+  });
+
   it('显式配对优先，保留来源名冲突、未配对列及键列映射', () => {
     const pair = { source: '"public"."orders"', target: 'invoice', fields: [{ source: 'record_id', target: 'id' }] };
     const result = compareCrossEngineStructurePair(pair, {
@@ -79,7 +108,7 @@ describe('跨库结构比较', () => {
 
   it('跨库另存 SQL 只接受当前清单内的表位置、签名和不同操作', () => {
     const compare = { ...scope, tables: [{ source: '"public"."orders"', target: 'invoice' }] };
-    const selection = { tableIndex: 0, stamp: 'a'.repeat(64), selected: ['add:1', 'foreign:1'] };
+    const selection = { tableIndex: 0, stamp: 'a'.repeat(64), selected: ['add:1', 'foreign:1', 'check:1'] };
     const request = { compare, selections: [selection] };
     const command = 'mysql.dataTransfer.crossExportStructureSql';
     expect(validateCommand(command, request)).toEqual(request);

@@ -513,6 +513,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         outcome.addedIndexes ? structureText.addedIndexes(outcome.addedIndexes) : '',
         outcome.replacedIndexes ? structureText.replacedIndexes(outcome.replacedIndexes) : '',
         outcome.addedForeignKeys ? structureText.addedForeignKeys(outcome.addedForeignKeys) : '',
+        outcome.addedChecks ? structureText.addedChecks(outcome.addedChecks) : '',
       ].filter(Boolean).join(' '));
       // 目标目录回读后将本次所补字段加入原传输映射，原键、筛选和其余配对沿用。
       const added = new Map(plan.fields.filter(field => field.kind === 'add' && selected.includes(field.id)).map(field => [field.name, field.target]));
