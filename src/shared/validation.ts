@@ -48,6 +48,7 @@ import { compareProfileFileExportSchema, compareProfileFileInspectSchema } from 
 import { profileFileApplySchema, profileFileReleaseSchema } from './profileFile';
 import { postgresBatchDataTransferProfileMutationSchema, postgresDataTransferProfileMutationSchema } from './postgresDataTransferProfiles';
 import { crossEngineTransferProfileMutationSchema } from './crossEngineTransferProfiles';
+import { sqliteNetworkImportProfileMutationSchema } from './sqliteNetworkImportProfiles';
 import { sqliteDataTransferProfileMutationSchema } from './sqliteDataTransferProfiles';
 import { postgresViewBatchApplySchema, postgresViewBatchPreviewSchema, postgresViewCompareSchema, postgresViewSyncPreviewSchema,
   postgresViewSyncApplySchema } from './postgresViewCompare';
@@ -661,6 +662,8 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'crossEngineTransferProfiles.mutate': crossEngineTransferProfileMutationSchema,
   'sqliteDataTransferProfiles.list': empty, 'sqliteDataTransferProfiles.read': dataTransferProfileReadSchema,
   'sqliteDataTransferProfiles.mutate': sqliteDataTransferProfileMutationSchema,
+  'sqliteNetworkImportProfiles.list': empty, 'sqliteNetworkImportProfiles.read': dataTransferProfileReadSchema,
+  'sqliteNetworkImportProfiles.mutate': sqliteNetworkImportProfileMutationSchema,
   'dataTransferProfileFiles.export': transferProfileFileExportSchema,
   'dataTransferProfileFiles.inspect': transferProfileFileInspectSchema,
   'dataTransferProfileFiles.apply': profileFileApplySchema,

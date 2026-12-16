@@ -4,9 +4,10 @@ import { dataTransferProfileReadSchema } from './dataTransferProfiles';
 import { mysqlDataTransferProfileSchema } from './mysqlDataTransferProfiles';
 import { postgresBatchDataTransferProfileSchema, postgresDataTransferProfileSchema } from './postgresDataTransferProfiles';
 import { sqliteDataTransferProfileSchema } from './sqliteDataTransferProfiles';
+import { sqliteNetworkImportProfileSchema } from './sqliteNetworkImportProfiles';
 import { profileFileConnectionNamesSchema, profileFileSlots, type ProfileFileEnd } from './profileFile';
 
-export const transferProfileKindSchema = z.enum(['mysql', 'postgres', 'postgres_batch', 'cross_engine', 'sqlite']);
+export const transferProfileKindSchema = z.enum(['mysql', 'postgres', 'postgres_batch', 'cross_engine', 'sqlite', 'sqlite_network']);
 export type TransferProfileKind = z.infer<typeof transferProfileKindSchema>;
 export const transferProfileFileIdentity = { format: 'tabrelio-data-transfer-profile', version: 1 } as const;
 const envelope = { format: z.literal(transferProfileFileIdentity.format), version: z.literal(transferProfileFileIdentity.version),
@@ -17,6 +18,7 @@ const documentSchema = z.discriminatedUnion('kind', [
   z.object({ ...envelope, kind: z.literal('postgres_batch'), profile: postgresBatchDataTransferProfileSchema }).strict(),
   z.object({ ...envelope, kind: z.literal('cross_engine'), profile: crossEngineTransferProfileSchema }).strict(),
   z.object({ ...envelope, kind: z.literal('sqlite'), profile: sqliteDataTransferProfileSchema }).strict(),
+  z.object({ ...envelope, kind: z.literal('sqlite_network'), profile: sqliteNetworkImportProfileSchema }).strict(),
 ]);
 export const transferProfileFileSchema = documentSchema.refine(document =>
   transferProfileConnectionIds(document.profile.configuration).every((id, index) => id === profileFileSlots[index]));
@@ -48,6 +50,12 @@ export const transferProfileFileZh = {
 };
 
 export function transferProfileFileEnds(document: TransferProfileFile): [ProfileFileEnd, ProfileFileEnd] {
+  if (document.kind === 'sqlite_network') {
+    const { source, target } = document.profile.configuration;
+    const [left, right] = document.connectionNames;
+    return [{ name: left, location: source.database + '.' + source.table, dialect: 'family' in source ? 'mysql' : 'postgresql' },
+      { name: right, location: target.database + '.' + target.table, dialect: 'sqlite' }];
+  }
   const { kind, profile: { configuration }, connectionNames: [left, right] } = document;
   if ('copy' in configuration) return [{ name: left, location: 'main', dialect: 'sqlite' }, { name: right, location: 'main', dialect: 'sqlite' }];
   const reverse = 'direction' in configuration;

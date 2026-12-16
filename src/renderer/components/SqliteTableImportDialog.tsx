@@ -13,7 +13,8 @@ import type { SqliteTablePage } from '../../shared/sqliteTableBrowse';
 import { sqliteTableCreateOutcomeSchema, type SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { buildSqliteTableImportPlan, sqliteTableImportInspectSchema, sqliteTableImportInspectionSchema, sqliteTableImportJsonbTarget, sqliteTableImportMappingSchema, sqliteTableImportPreviewOutputSchema, sqliteTableImportOutcomeSchema, sqliteTableImportLimits, sqliteImportOutcomeCounts, type SqliteImportConflictSelection, sqliteImportWriteFactSchema, assertSqliteImportWriteFactTransition, type SqliteImportWriteFact, type SqliteTableImportInspectInput, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewInput, type SqliteTableImportPreviewOutput, type SqliteTableImportApplyInput, type SqliteTableImportReleaseInput, type SqliteTableImportOutcome, type SqliteTableImportMapping } from '../../shared/sqliteTableImport';
 import { errorMessage, invoke, uid } from '../lib';
-import { mysqlSqliteImportZh, postgresSqliteImportZh, sqliteTableImportZh as text, sqliteImportCommittedMessage } from '../locales/sqliteTableImport.zh-CN';
+import { mysqlSqliteImportZh, postgresSqliteImportZh, sqliteTableImportZh as text, sqliteImportCommittedMessage,
+  sqliteNetworkImportProfilesZh as networkProfileText } from '../locales/sqliteTableImport.zh-CN';
 import { sqliteImportPostgresSchema, type PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
 import { SqliteDatabaseImportSource } from './SqliteDatabaseImportSource';
 import { sqliteImportMysqlSchema, type MysqlSqliteSource } from '../../shared/mysqlSqliteTransfer';
@@ -28,6 +29,19 @@ import { ImportMappingActions } from './ImportMappingActions';
 import { importPresetColumnsMatch, storedImportPresetConfigurationSchema, type SqliteImportPresetConfiguration, type StoredImportPresetConfiguration } from '../../shared/importPresets';
 import { ImportPresets } from './ImportPresets';
 import { importPresetsZh as presetsText } from '../locales/importPresets.zh-CN';
+import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
+import { sqliteNetworkImportConfigurationSchema, verifySqliteNetworkImportConfiguration,
+  type SqliteNetworkImportConfiguration } from '../../shared/sqliteNetworkImportProfiles';
+import type { NamedProfileChange } from './NamedProfiles';
+import { TransferNamedProfiles } from './TransferNamedProfiles';
+import { useWorkspace } from '../store';
+
+const listNetworkProfiles = () => invoke('sqliteNetworkImportProfiles.list', {});
+function mutateNetworkProfiles(input: NamedProfileChange<SqliteNetworkImportConfiguration>) {
+  if (input.kind === 'delete') return invoke('sqliteNetworkImportProfiles.mutate', input);
+  const { profile: { name, options: configuration }, ...change } = input;
+  return invoke('sqliteNetworkImportProfiles.mutate', { ...change, profile: { name, configuration } });
+}
 
 /** 检查精确源字段和当前可写目标，再复用 SQLite 预检的类型与必填列规则。 */
 function presetMapping(value: SqliteImportPresetConfiguration, inspection: SqliteTableImportInspectOutput): SqliteTableImportMapping[] {
@@ -84,7 +98,11 @@ export const sqliteTableImportServices: SqliteTableImportServices = {
 export interface SqliteTableImportInitialSource { file: FileChoice; sourceId: string; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; csvDelimiter?: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; csvHasHeader?: boolean; csvRowRange?: ImportRecordRange; xmlOptions?: SqliteXmlImportOptions; txtOptions?: TxtImportOptions; excelOptions?: ExcelImportOptions; }
 interface Props { source: SqliteTableImportSource; initialSource?: SqliteTableImportInitialSource; databaseFamily?: 'postgresql' | 'mysql'; services?: SqliteTableImportServices; onActivity(delta: 1 | -1): void; onDirtyChange?(dirty: boolean): void; onClose(): void; onCommitted?(output: SqliteTableImportOutcome, sourceChanged: boolean): void; onCleanupError(message: string): void; }
 type Mapping = { id: string; source: string | null; target: string; kind: SqliteTableImportMapping['kind'] };
-type Draft = { preset?: SqliteImportPresetConfiguration; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; delimiter: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; header: boolean; csvRowRange?: ImportRecordRange; xmlOptions: SqliteXmlImportOptions; txtOptions: TxtImportOptions; excelOptions: ExcelImportOptions; workbooks?: ImportBatchChoice; sheetIds?: Record<string, string>; file?: FileChoice; inspection?: SqliteTableImportInspectOutput; mapping: Mapping[]; matchMode?: SqliteImportConflictSelection['mode']; matchKeyId?: string; preview?: SqliteTableImportPreviewOutput; confirmation: string; outcome?: SqliteTableImportOutcome; locked: boolean; };
+type Draft = {
+  networkProfile?: { selected: DataTransferProfileSummary; configuration: SqliteNetworkImportConfiguration };
+  networkSourceVersion?: number;
+  preset?: SqliteImportPresetConfiguration; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; delimiter: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; header: boolean; csvRowRange?: ImportRecordRange; xmlOptions: SqliteXmlImportOptions; txtOptions: TxtImportOptions; excelOptions: ExcelImportOptions; workbooks?: ImportBatchChoice; sheetIds?: Record<string, string>; file?: FileChoice; inspection?: SqliteTableImportInspectOutput; mapping: Mapping[]; matchMode?: SqliteImportConflictSelection['mode']; matchKeyId?: string; preview?: SqliteTableImportPreviewOutput; confirmation: string; outcome?: SqliteTableImportOutcome; locked: boolean;
+};
 type Operation = { kind: 'choose' | 'inspect' | 'preview' | 'apply'; id?: string; draft: Draft; generation: number; readonly expectedRows?: number; cancelled: boolean; sent: boolean; resultReceived?: boolean; receivedOutcome?: SqliteTableImportOutcome; commitBoundary: boolean; fact?: SqliteImportWriteFact; cancel?: Promise<void>; promise?: Promise<void>; committed?: SqliteTableImportOutcome; committedNotified?: boolean; };
 
 /** 完整文件检查与显式映射分阶段进行；只有一次明确确认才能提交原表的独立事务。 */
@@ -92,6 +110,8 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
   const owner = useRef({ source, initialSource, databaseFamily, services, callbacks }).current;
   const databaseText = owner.databaseFamily === 'mysql' ? mysqlSqliteImportZh : postgresSqliteImportZh;
   const [databaseSource, setDatabaseSource] = useState<PostgresSqliteSource | MysqlSqliteSource>();
+  const [databaseSeed, setDatabaseSeed] = useState<{ id: string; source: NonNullable<typeof databaseSource> }>();
+  const databaseVersion = useWorkspace(state => state.connectionVersions[databaseSource?.connectionId ?? ''] ?? 0);
   // 只固定同一检查能力及原文件选项；仍需用户对真实新表重新检查、映射和预检。
   const seed = useRef(initialSource ? sqliteTableImportInspectSchema.safeParse({ ...source.target, sourceId: initialSource.sourceId, fileToken: initialSource.file.token, format: initialSource.format, encoding: initialSource.encoding, ...(initialSource.format === 'csv' ? { csvDelimiter: initialSource.csvDelimiter ?? ',', csvHasHeader: initialSource.csvHasHeader ?? true, ...csvRangeOption(initialSource.csvRowRange) } : {}), ...(initialSource.format === 'xml' ? { xmlOptions: initialSource.xmlOptions } : {}), ...(initialSource.format === 'txt' ? { txtOptions: initialSource.txtOptions } : {}), ...(initialSource.format === 'xlsx' ? { excelOptions: initialSource.excelOptions } : {}), taskId: 'initial-source-validation' }) : undefined).current;
   const [draft, setDraft] = useState<Draft>(() => ({ format: seed?.success ? seed.data.format : 'csv', encoding: seed?.success ? seed.data.encoding : 'utf8', delimiter: seed?.success ? seed.data.csvDelimiter ?? ',' : ',', header: seed?.success ? seed.data.csvHasHeader ?? true : true, csvRowRange: seed?.success ? seed.data.csvRowRange : undefined, xmlOptions: seed?.success && seed.data.xmlOptions ? seed.data.xmlOptions : sqliteXmlImportDefaults, txtOptions: seed?.success && seed.data.txtOptions ? seed.data.txtOptions : txtImportDefaults, excelOptions: seed?.success && seed.data.excelOptions ? seed.data.excelOptions : excelImportDefaults, ...(seed?.success ? { file: { ...initialSource!.file } } : {}), mapping: [], confirmation: '', locked: false })), live = useRef(draft); live.current = draft;
@@ -110,13 +130,14 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
   function editable(): boolean { return localCurrent() && current() && !operation.current && !presetOperation.current && !closing && !draft.locked; }
   function report(reason: unknown): void { const value = errorMessage(reason); if (mounted.current && !closed.current) setError(value); else try { owner.callbacks.onCleanupError(value); } catch { /* 收尾反馈不能替代原事务事实。 */ } }
   /** dirty先同步登记到原表页，退出守卫不能错过尚未提交的映射或预检。 */
-  function replace(next: Draft): Draft {
-    if (next.matchMode && (next.inspection !== live.current.inspection || next.mapping !== live.current.mapping))
+  function replace(next: Draft, match?: SqliteImportConflictSelection): Draft {
+    if (match) next = { ...next, matchMode: match.mode, matchKeyId: match.keyId };
+    else if (next.matchMode && (next.inspection !== live.current.inspection || next.mapping !== live.current.mapping))
       next = { ...next, matchMode: undefined, matchKeyId: undefined };
     const previous = live.current.file?.token;
     if (previous && previous !== next.file?.token && batches.current.has(previous))
       void releaseOne('batch', previous).catch(report);
-    live.current = next; owner.callbacks.onDirtyChange?.(!next.outcome?.fact.commitAcknowledged && (!!next.file || !!next.inspection || next.mapping.some(row => !!row.target) || next.locked)); setDraft(next);
+    live.current = next; owner.callbacks.onDirtyChange?.(!next.outcome?.fact.commitAcknowledged && (!!next.file || !!next.inspection || !!next.networkProfile || next.mapping.some(row => !!row.target) || next.locked)); setDraft(next);
     return next;
   }
   async function releaseOne(kind: 'inspectionId' | 'previewId' | 'batch', id: string): Promise<void> {
@@ -142,7 +163,7 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
   function changeMatching(matchMode?: Draft['matchMode'], matchKeyId?: string): void {
     if (!editable() || owner.initialSource || !draft.inspection || Date.parse(draft.inspection.expiresAt) <= Date.now()) return;
     revokePreview();
-    replace({ ...draft, matchMode, matchKeyId, preview: undefined, confirmation: '', outcome: undefined });
+    replace({ ...draft, networkProfile: undefined, matchMode, matchKeyId, preview: undefined, confirmation: '', outcome: undefined });
     setError(''); setMessage('');
   }
   /** 配置仓库的原调用结束前占住父表页，避免关闭或改映射后发布过期回执。 */
@@ -190,6 +211,26 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
     return true;
   }
 
+  /** 载入方案只更新表单。当前检查和提交能力随原草稿一起释放。 */
+  async function applyNetworkProfile(selected: DataTransferProfileSummary): Promise<boolean> {
+    if (!editable() || !owner.databaseFamily) return false;
+    presetActivity(1);
+    const epoch = propsEpoch.current;
+    try {
+      const configuration = sqliteNetworkImportConfigurationSchema.parse(await invoke('sqliteNetworkImportProfiles.read', { selected }));
+      if (!current() || live.current !== draft || propsEpoch.current !== epoch) return false;
+      if (!sameTarget(configuration.target)) throw Error(networkProfileText.wrongTarget);
+      if (('family' in configuration.source) !== (owner.databaseFamily === 'mysql')) throw Error(networkProfileText.wrongFamily);
+      void releaseAll().catch(report);
+      setDatabaseSource(configuration.source);
+      setDatabaseSeed({ id: uid(), source: configuration.source });
+      replace({ ...draft, networkProfile: { selected, configuration }, inspection: undefined, mapping: [], matchMode: undefined,
+        matchKeyId: undefined, preview: undefined, confirmation: '', outcome: undefined });
+      setError(''); setProgress(undefined); setMessage(networkProfileText.applyHint);
+      return true;
+    } finally { presetActivity(-1); }
+  }
+
   /** 配置变化撤销文件授权和原检查，不继承旧格式的令牌或旧SQL。 */
   function configure(patch: Partial<Pick<Draft, 'format' | 'encoding' | 'delimiter' | 'header' | 'csvRowRange' | 'xmlOptions' | 'txtOptions' | 'excelOptions' | 'sheetIds'>>): void {
     if (!editable() || owner.initialSource) return;
@@ -204,12 +245,12 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
     const column = inspection.columns.find(column => column.name === updated.target);
     if (updated.kind === 'jsonb' && (!column || !sqliteTableImportJsonbTarget(column, inspection.strict))) updated.kind = 'text';
     revokePreview();
-    replace({ ...draft, mapping: draft.mapping.map(value => value === row ? updated : value), preview: undefined, confirmation: '', outcome: undefined });
+    replace({ ...draft, networkProfile: undefined, mapping: draft.mapping.map(value => value === row ? updated : value), preview: undefined, confirmation: '', outcome: undefined });
     setError('');
     setMessage('');
   }
-  function addMapping(): void { if (!editable() || !draft.inspection || Date.parse(draft.inspection.expiresAt) <= Date.now() || draft.mapping.length >= sqliteTableImportLimits.mapping) return; revokePreview(); replace({ ...draft, mapping: [...draft.mapping, { id: uid(), source: null, target: '', kind: 'text' }], preview: undefined, confirmation: '', outcome: undefined }); }
-  function removeMapping(row: Mapping): void { if (!editable() || !draft.inspection || Date.parse(draft.inspection.expiresAt) <= Date.now() || !draft.mapping.includes(row)) return; revokePreview(); replace({ ...draft, mapping: draft.mapping.filter(value => value !== row), preview: undefined, confirmation: '', outcome: undefined }); }
+  function addMapping(): void { if (!editable() || !draft.inspection || Date.parse(draft.inspection.expiresAt) <= Date.now() || draft.mapping.length >= sqliteTableImportLimits.mapping) return; revokePreview(); replace({ ...draft, networkProfile: undefined, mapping: [...draft.mapping, { id: uid(), source: null, target: '', kind: 'text' }], preview: undefined, confirmation: '', outcome: undefined }); }
+  function removeMapping(row: Mapping): void { if (!editable() || !draft.inspection || Date.parse(draft.inspection.expiresAt) <= Date.now() || !draft.mapping.includes(row)) return; revokePreview(); replace({ ...draft, networkProfile: undefined, mapping: draft.mapping.filter(value => value !== row), preview: undefined, confirmation: '', outcome: undefined }); }
   /** 保留相同字段对的转换选择，新字段由目标声明给出初值，随后仍逐行预检。 */
   function remap(action: ImportMappingAction): void {
     const inspection = draft.inspection;
@@ -226,7 +267,7 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
     });
     if (mapping.length > sqliteTableImportLimits.mapping) { setError(importMappingZh.limit(sqliteTableImportLimits.mapping)); return; }
     revokePreview();
-    replace({ ...draft, mapping, preview: undefined, confirmation: '', outcome: undefined });
+    replace({ ...draft, networkProfile: undefined, mapping, preview: undefined, confirmation: '', outcome: undefined });
     setError('');
     setMessage('');
   }
@@ -237,7 +278,7 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
     if (encoded !== '' && (!Number.isSafeInteger(index) || index < 0 || index >= draft.inspection.sourceColumns.length)) return;
     const source = encoded === '' ? null : draft.inspection.sourceColumns[index]; revokePreview();
     const kind = draft.inspection.transferKinds?.[index] ?? row.kind;
-    replace({ ...draft, mapping: draft.mapping.map(value => value === row ? { ...row, source, kind } : value), preview: undefined, confirmation: '', outcome: undefined });
+    replace({ ...draft, networkProfile: undefined, mapping: draft.mapping.map(value => value === row ? { ...row, source, kind } : value), preview: undefined, confirmation: '', outcome: undefined });
   }
   /** 同步原租约覆盖每个请求和原取消ACK；旧finally只释放自己的busy。 */
   function begin(kind: Operation['kind'], pendingDraft = draft, expectedRows?: number): Operation | undefined {
@@ -300,7 +341,15 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
     const op = begin('inspect', { ...draft, inspection: undefined, preview: undefined, confirmation: '', outcome: undefined }); if (!op) return; input.taskId = op.id!;
     op.promise = (async () => {
       try {
-        await releaseAll(); if (!accepts(op)) return; op.sent = true;
+        await releaseAll(); if (!accepts(op)) return;
+        const saved = op.draft.networkProfile;
+        const sourceId = 'source' in input ? input.source.connectionId : undefined;
+        if (saved) {
+          // 载入与检查之间可能编辑了连接或更新了方案，先由 Main 再核对原修订和两端绑定。
+          await invoke('sqliteNetworkImportProfiles.read', { selected: saved.selected });
+          if (!accepts(op)) return;
+        }
+        op.sent = true;
         const raw = 'source' in input
           ? 'family' in input.source ? await invoke('sqlite.tableImport.inspectMysql', { ...input, source: input.source })
             : await invoke('sqlite.tableImport.inspectPostgres', { ...input, source: input.source })
@@ -308,8 +357,17 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
         if (typeof raw.inspectionId === 'string') inspections.current.add(raw.inspectionId); const value = sqliteTableImportInspectionSchema.parse(raw);
         if (!accepts(op)) { await releaseOne('inspectionId', value.inspectionId); return; }
         if (!sameTarget(value.target) || value.readOnly !== owner.source.readOnly || Date.parse(value.expiresAt) <= Date.now()) { await releaseOne('inspectionId', value.inspectionId); throw Error(text.invalid); }
+        if (sourceId && (useWorkspace.getState().connectionVersions[sourceId] ?? 0) !== databaseVersion) {
+          await releaseOne('inspectionId', value.inspectionId); throw Error(networkProfileText.sourceChanged);
+        }
         let restored: SqliteTableImportMapping[] | undefined;
-        if (value.transferKinds) {
+        let verifiedMatch: SqliteImportConflictSelection | undefined;
+        if (saved) {
+          try {
+            verifiedMatch = verifySqliteNetworkImportConfiguration(saved.configuration, value);
+            restored = saved.configuration.mapping;
+          } catch (reason) { await releaseOne('inspectionId', value.inspectionId); throw reason; }
+        } else if (value.transferKinds) {
           const kinds = value.transferKinds;
           restored = matchImportColumns('name', value.sourceColumns, value.columns.filter(column => !column.generated))
             .flatMap((column, index) => column ? [{ source: value.sourceColumns[index], target: column.name, kind: kinds[index] }] : []);
@@ -321,8 +379,10 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
         }
         const mapping = (restored ?? op.draft.mapping.filter(row => row.source !== null && value.sourceColumns.includes(row.source) &&
           value.columns.some(column => column.name === row.target && !column.generated))).map(row => ({ ...row, id: uid() }));
-        replace({ ...op.draft, inspection: value, mapping, preview: undefined, confirmation: '', outcome: undefined });
-        if (restored && op.draft.preset) setMessage(presetsText.sqliteApplied);
+        replace({ ...op.draft, networkSourceVersion: sourceId ? databaseVersion : undefined,
+          inspection: value, mapping, preview: undefined, confirmation: '', outcome: undefined }, verifiedMatch);
+        if (saved) setMessage(networkProfileText.rechecked);
+        else if (restored && op.draft.preset) setMessage(presetsText.sqliteApplied);
       } catch (reason) { if (mounted.current && generation.current === op.generation && !op.cancelled) { replace({ ...op.draft, file: undefined, workbooks: undefined, sheetIds: undefined, inspection: undefined, preview: undefined, confirmation: '' }); report(reason); } }
       finally { await finish(op); }
     })();
@@ -332,7 +392,7 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
     if (!editable() || !owner.databaseFamily) return;
     setDatabaseSource(value);
     void releaseAll().catch(report);
-    replace({ ...draft, inspection: undefined, mapping: [], matchMode: undefined, matchKeyId: undefined,
+    replace({ ...draft, networkProfile: undefined, inspection: undefined, mapping: [], matchMode: undefined, matchKeyId: undefined,
       preview: undefined, confirmation: '', outcome: undefined });
     setError(''); setMessage('');
   }
@@ -408,7 +468,7 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
   /** 关闭只处理原owner，等待真实任务与取消ACK后再释放所有准确能力。 */
   function close(confirmed = false): void {
     if (!localCurrent() || closing || presetOperation.current) return;
-    if (!confirmed && !draft.outcome?.fact.commitAcknowledged && (!!draft.file || !!draft.inspection || draft.locked)) { setDiscard(true); return; }
+    if (!confirmed && !draft.outcome?.fact.commitAcknowledged && (!!draft.file || !!draft.inspection || !!draft.networkProfile || draft.locked)) { setDiscard(true); return; }
     const token = generation.current, epoch = propsEpoch.current; setClosing(true); closed.current = true; const active = operation.current; stop(active);
     void (async () => { if (active?.promise) await active.promise; if (active?.cancel) await active.cancel; await releaseAll(true); if (mounted.current && generation.current === token && propsEpoch.current === epoch && closedProps.current.source === owner.source && closedProps.current.services === owner.services && closedProps.current.initialSource === owner.initialSource) { owner.callbacks.onDirtyChange?.(false); owner.callbacks.onClose(); } })().catch(reason => { closed.current = false; if (mounted.current) setClosing(false); report(reason); });
   }
@@ -454,9 +514,20 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
   });
   const matchSelection = draft.matchMode && draft.matchKeyId && keyOptions.some(option => option.enabled && option.key.id === draft.matchKeyId)
     ? { mode: draft.matchMode, keyId: draft.matchKeyId } : undefined;
+  let networkOptions: SqliteNetworkImportConfiguration | undefined;
+  if (databaseSource && inspection?.transferKinds && !inspectionExpired && databaseVersion === draft.networkSourceVersion && (!draft.matchMode || matchSelection)) {
+    const matchedKey = matchSelection && matchingKeys.find(key => key.id === matchSelection.keyId);
+    const configuration = sqliteNetworkImportConfigurationSchema.safeParse({ source: databaseSource, target: inspection.target,
+      mapping: draft.mapping.flatMap(({ source, target, kind }) => source !== null && target ? [{ source, target, kind }] : []),
+      ...(matchSelection && matchedKey ? { conflict: { mode: matchSelection.mode, key: matchedKey } } : {}) });
+    if (configuration.success) try {
+      verifySqliteNetworkImportConfiguration(configuration.data, inspection);
+      networkOptions = configuration.data;
+    } catch { /* 保存前须先具备完整的映射；预检仍可显示原诊断。 */ }
+  }
   const renderedOperation = operation.current;
   let canSavePreset = false;
-  if (!owner.initialSource && inspection && !inspectionExpired && draft.mapping.length > 0) {
+  if (!owner.databaseFamily && !owner.initialSource && inspection && !inspectionExpired && draft.mapping.length > 0) {
     try { capturePreset(); canSavePreset = true; } catch { /* 仍可在原预检流程查看映射诊断。 */ }
   }
   const validWorkbook = draft.format !== 'xlsx' || (draft.workbooks ?
@@ -467,8 +538,15 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
   return <Modal title={owner.databaseFamily ? databaseText.title : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-import" aria-busy={busy || closing || presetBusy}>
     <p>{owner.source.target.connectionId} / {owner.source.target.database} / {owner.source.target.table}</p><UsageHelp><p>{owner.databaseFamily ? databaseText.note : text.inspectHint}</p>{owner.databaseFamily && <p>{databaseText.jsonb}</p>}<p>{text.mappingHint}</p><p>{draft.format === 'xml' ? draft.xmlOptions?.documentResult === undefined ? xmlImportZh.hint : xmlImportZh.documentHint : text.nullHint}</p><p>{text.triggerHint}</p></UsageHelp>{owner.source.readOnly && <p className="warning-text">{text.readonly}</p>}{(!valid || stale) && !draft.outcome?.fact.commitAcknowledged && <ErrorBox message={text.stale}/>}
     {owner.databaseFamily ? <>
-      <SqliteDatabaseImportSource family={owner.databaseFamily} disabled={configurationDisabled} onChange={configureDatabase}/>
+      <TransferNamedProfiles kind="sqlite_network" options={networkOptions} disabled={configurationDisabled || owner.source.readOnly}
+        limits={dataTransferProfileLimits} text={networkProfileText} list={listNetworkProfiles} mutate={mutateNetworkProfiles} onApply={applyNetworkProfile}/>
+      <SqliteDatabaseImportSource key={databaseSeed?.id} initial={databaseSeed?.source} family={owner.databaseFamily}
+        disabled={configurationDisabled} onChange={configureDatabase}/>
       <button type="button" disabled={disabled || !databaseSource} onClick={inspect}>{databaseText.inspect}</button>
+      {draft.networkProfile && !inspection && <button type="button" disabled={disabled} onClick={() => {
+        if (!editable()) return;
+        replace({ ...draft, networkProfile: undefined }); setError(''); setMessage('');
+      }}>{networkProfileText.discard}</button>}
     </> : <>
     <div className="form-grid"><Field label={text.format}><select aria-label={text.format} value={draft.format} disabled={configurationDisabled} onChange={event => configure({ format: event.target.value as Draft['format'] })}><option value="csv">CSV</option><option value="json">JSON</option><option value="txt">{txtImportZh.format}</option><option value="xlsx">{excelImportZh.format}</option><option value="xml">XML</option></select></Field><Field label={text.encoding}><select aria-label={text.encoding} value={draft.encoding} disabled={configurationDisabled || draft.format === 'xml' || draft.format === 'xlsx'} onChange={event => configure({ encoding: event.target.value as Draft['encoding'] })}><option value="utf8">UTF-8</option><option value="utf16le">UTF-16 LE</option><option value="gb18030">GB18030</option></select></Field>{draft.format === 'csv' && <><Field label={text.delimiter}><select aria-label={text.delimiter} value={draft.delimiter} disabled={configurationDisabled} onChange={event => configure({ delimiter: event.target.value as Draft['delimiter'] })}>{csvImportDelimiters.map(value => <option value={value} key={value}>{value === '\t' ? 'Tab' : value}</option>)}</select></Field><label><input type="checkbox" aria-label={text.header} checked={draft.header} disabled={configurationDisabled} onChange={event => configure({ header: event.target.checked, csvRowRange: importRangeAfterHeaderChange(event.target.checked, draft.csvRowRange) })}/>{text.header}</label>
       <ImportRecordRangeFields hasHeader={draft.header} range={draft.csvRowRange} disabled={configurationDisabled}

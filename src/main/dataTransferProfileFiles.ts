@@ -11,6 +11,7 @@ const stores = {
   postgres_batch: ['readPostgresBatchDataTransferProfile', 'mutatePostgresBatchDataTransferProfiles'],
   cross_engine: ['readCrossEngineTransferProfile', 'mutateCrossEngineTransferProfiles'],
   sqlite: ['readSqliteDataTransferProfile', 'mutateSqliteDataTransferProfiles'],
+  sqlite_network: ['readSqliteNetworkImportProfile', 'mutateSqliteNetworkImportProfiles'],
 } as const;
 type TransferStore = Pick<LocalStore, typeof stores[TransferProfileKind][number] | 'connections' | 'connectionRevision'>;
 

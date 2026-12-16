@@ -144,6 +144,8 @@ Linux MySQL 8.0.46 和 8.4.11 的 `lower_case_table_names=1` 模式支持按键�
 
 已有 SQLite 普通表可直接接收 MySQL／MariaDB InnoDB 整表或筛选数据，支持字段映射、追加、合并、仅更新和仅补入。保留二进制值、精确定点数及无符号大整数。确认后复核来源，SQLite 在同一事务内回读。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/mysql-sqlite-table-transfer-native.spec.ts)
 
+PostgreSQL、MySQL 和 MariaDB 直传已有 SQLite 表可复用命名方案，保留来源筛选、字段转换和匹配键。支持另存方案文件并重新绑定连接。载入后重新检查有效目录与类型，仍须预检和确认。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/postgres-sqlite-table-transfer-native.spec.ts)
+
 SQLite 新建表可直接选择 PostgreSQL 或 MySQL／MariaDB 来源。支持仅建结构或按整表、筛选范围复制记录，字段可选、可重命名并可指定主键。SQLite 在同一事务中建表、写入和核对整表值，失败时一并回滚。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/network-sqlite-create-native.spec.ts)
 
 MySQL／MariaDB 向已有 PostgreSQL 表批量传输时，每张表可选追加、按主键或非空唯一键合并、仅更新或仅补入。预览按表核对匹配范围，写入时复核源数据和目标行版本，并回读实际写入值。M01 继续为部分覆盖。[跨引擎按键传输](user-guide.md)

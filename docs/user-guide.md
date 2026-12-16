@@ -826,6 +826,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 从 PostgreSQL、MySQL 或 MariaDB 传入已有 SQLite 表时，可将原生 JSON 或包含 JSON 文档的文本映射到 BLOB、STRICT 表的 ANY 或声明为 JSONB 的目标字段，再选择「JSONB（SQLite 原生 BLOB）」。预检逐行校验标准 JSON，转换后每个文档最多 64 KiB。SQL `NULL` 保持空值，JSON `null` 保存为可用 SQLite JSON 函数读取的文档。普通二进制字段继续按原字节传输。[SQLite JSONB](https://sqlite.org/json1.html#jsonb)
 
+反复向同一张 SQLite 表传输时，可在配置好筛选、映射和写入方式后，展开「数据传输方案」并另存为新方案。方案保留来源库表、筛选值、目标表、JSONB 等字段转换和匹配键。下次从对应的目标表及来源类型入口载入，重新检查来源和目标库表后再预检。目标字段、来源类型、匹配键列序或排序规则发生变化时，需核对并重新配置。另存为方案文件时，连接可在另一台电脑重新绑定，筛选值会随方案文件保存。
+
 在 SQLite 连接的 main 数据库打开「新建表」，将「新表来源」选为 PostgreSQL 或 MySQL／MariaDB。选择源表后，可以仅建结构，也可以把整表或筛选出的记录复制到新表。可选择源字段、修改目标名称并指定主键。预览展示 SQLite 严格表定义和参数化写入模板。确认后复核来源，在一个事务内完成建表、写入和整表回读。定点数及来源允许超出 SQLite 有符号整数范围的无符号 BIGINT 按精确文本保留，二进制保留为 BLOB。来源默认值、索引、外键和触发器可在目标库单独设置。
 
 新建表时也可把来源的 JSON 或文本字段设为「JSONB（SQLite 原生 BLOB）」。SQLite 新表为该字段声明 BLOB。复制数据时，预检会校验完整的选中记录，包括标准 JSON 格式和每个转换后文档 64 KiB 的上限。仅建结构时直接生成 BLOB 字段。

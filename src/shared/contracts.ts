@@ -280,6 +280,9 @@ export interface CommandMap {
   'sqliteDataTransferProfiles.list': { input: Record<string, never>; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
   'sqliteDataTransferProfiles.read': { input: { selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: import('./sqliteTableCreate').SqliteTableTransferConfiguration };
   'sqliteDataTransferProfiles.mutate': { input: import('./sqliteDataTransferProfiles').SqliteDataTransferProfileMutation; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
+  'sqliteNetworkImportProfiles.list': { input: Record<string, never>; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
+  'sqliteNetworkImportProfiles.read': { input: { selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: import('./sqliteNetworkImportProfiles').SqliteNetworkImportConfiguration };
+  'sqliteNetworkImportProfiles.mutate': { input: import('./sqliteNetworkImportProfiles').SqliteNetworkImportProfileMutation; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
   'dataTransferProfileFiles.export': { input: { kind: import('./dataTransferProfileFile').TransferProfileKind; selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: { name: string } | null };
   'dataTransferProfileFiles.inspect': { input: { kind: import('./dataTransferProfileFile').TransferProfileKind }; output: import('./profileFile').ProfileFilePreview | null };
   'dataTransferProfileFiles.apply': { input: { token: string; name: string; sourceId: string; targetId: string }; output: import('./profileFile').ProfileFileImport };

@@ -6,6 +6,7 @@ import { mysqlSqliteImportZh as sourceText, sqliteTableImportZh as text } from '
 import { fileImportConflictZh as conflict } from '../../src/renderer/locales/fileImportConflict.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
+import { reopenSqliteNetworkImportProfile } from './sqlite-network-import-profile-fixture';
 
 type Runtime = typeof import('./desktop-fixture');
 const enabled = !process.argv.includes('--list') && process.env.DBARK_MYSQL_SQLITE_TRANSFER_NATIVE === '1';
@@ -77,8 +78,9 @@ test('MySQL／MariaDB 向 SQLite 直传筛选的整批记录并核对实际存�
     await page.reload();
     const table = page.locator('.sqlite-table-tab:visible'), dialog = page.getByRole('dialog', { name: sourceText.title, exact: true });
     await expect(table.getByRole('gridcell', { name: /原目标/ })).toBeVisible();
+    const openTransfer = async () => (await navigationMenuItem(table.locator('.toolbar'), { name: sourceText.title, exact: true })).click();
     async function configure(rows: number, sourceTable = 'payloads', mode?: string, match = '(id)') {
-      await (await navigationMenuItem(table.locator('.toolbar'), { name: sourceText.title, exact: true })).click();
+      await openTransfer();
       await dialog.getByLabel(sourceText.source, { exact: true }).selectOption(sourceId);
       await dialog.getByLabel(sourceText.database, { exact: true }).selectOption(database);
       await dialog.getByLabel(sourceText.table, { exact: true }).selectOption(sourceTable);
@@ -102,6 +104,10 @@ test('MySQL／MariaDB 向 SQLite 直传筛选的整批记录并核对实际存�
         const id = await key.locator('option').filter({ hasText: match }).first().getAttribute('value');
         if (!id) throw Error('本例目标主键不可用');
         await key.selectOption(id);
+      }
+      if (mode === 'update-existing') {
+        await reopenSqliteNetworkImportProfile(dialog, openTransfer, sourceText.inspect, mode);
+        await expect(dialog.getByLabel(sourceText.table, { exact: true })).toHaveValue(sourceTable);
       }
       await dialog.getByRole('button', { name: text.preview, exact: true }).click();
       const report = dialog.getByText(text.reportSummary(rows, rows, 0, 0), { exact: true });

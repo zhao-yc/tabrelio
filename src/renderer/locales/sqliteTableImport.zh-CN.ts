@@ -1,4 +1,18 @@
 import type { SqliteImportWriteFact } from '../../shared/sqliteTableImport';
+import { fullQueryExportProfilesZh } from './fullQueryExportProfiles.zh-CN';
+
+export const sqliteNetworkImportProfilesZh = {
+  ...fullQueryExportProfilesZh,
+  title: '数据传输方案',
+  hint: '检查来源并配置映射和写入方式后，可把设置保存为方案。筛选条件和值也会保存在方案中。',
+  applied: '已载入传输方案',
+  applyHint: '请重新检查方案中的来源和目标表。',
+  rechecked: '已核对方案的字段与写入方式，请重新预检。',
+  wrongTarget: '请从方案中保存的 SQLite 目标表打开传输窗口。',
+  wrongFamily: '请从与该方案来源类型对应的传输入口打开。',
+  sourceChanged: '来源连接已变化，请核对连接并重新检查。',
+  discard: '放弃已载入的方案',
+};
 
 /** 现有SQLite表的完整文件检查、映射、预检与原子写入文案。 */
 export const sqliteTableImportZh = {
@@ -58,6 +72,7 @@ export const postgresSqliteImportZh = {
   table: 'PostgreSQL 来源表',
   filter: '筛选 PostgreSQL 来源记录',
   loading: '正在读取 PostgreSQL 来源目录…',
+  databaseMissing: '方案中的 PostgreSQL 来源数据库已不可用',
   inspect: '检查 PostgreSQL 来源',
   note: '匹配字段后预检并确认。PostgreSQL 定点数保存为精确文字，数据库时间和其他文字类型沿用 PostgreSQL 的文字表示。',
   jsonb: '源字段包含 JSON 文档时，可映射到 BLOB、STRICT 表的 ANY 或声明为 JSONB 的字段，并显式选择 JSONB。SQL NULL 仍为 NULL，文档 null 保存为 JSONB。',
@@ -73,6 +88,7 @@ export const mysqlSqliteImportZh = {
   table: 'MySQL／MariaDB 来源表',
   filter: '筛选 MySQL／MariaDB 来源记录',
   loading: '正在读取 MySQL／MariaDB 来源目录…',
+  databaseMissing: '方案中的 MySQL／MariaDB 来源数据库已不可用',
   inspect: '检查 MySQL／MariaDB 来源',
   note: '支持普通 InnoDB 表。定点数和无符号 BIGINT 保存为精确文字，时间戳按 UTC 保存为文字。',
 } as const;

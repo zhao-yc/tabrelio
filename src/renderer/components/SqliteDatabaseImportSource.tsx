@@ -9,14 +9,18 @@ import { PostgresTransferFilter } from './PostgresTransferFilter';
 import { ErrorBox, Field } from './ui';
 
 /** 目录始终按已保存连接和库读取；上一端点的异步回复不会改写当前选择。 */
-export function SqliteDatabaseImportSource({ family, disabled, allowFilter = true, onChange }: {
-  family: 'postgresql' | 'mysql'; disabled: boolean; allowFilter?: boolean; onChange(value?: PostgresSqliteSource | MysqlSqliteSource): void;
+export function SqliteDatabaseImportSource({ family, disabled, allowFilter = true, initial, onChange }: {
+  family: 'postgresql' | 'mysql'; disabled: boolean; allowFilter?: boolean;
+  initial?: PostgresSqliteSource | MysqlSqliteSource; onChange(value?: PostgresSqliteSource | MysqlSqliteSource): void;
 }) {
   const text = family === 'mysql' ? mysqlSqliteImportZh : postgresSqliteImportZh;
   const connections = useWorkspace(state => state.connections);
-  const [connectionId, setConnectionId] = useState(''), [database, setDatabase] = useState(''), [table, setTable] = useState('');
+  const [connectionId, setConnectionId] = useState(initial?.connectionId ?? '');
+  const [database, setDatabase] = useState(initial?.database ?? ''), [table, setTable] = useState(initial?.table ?? '');
   const [databases, setDatabases] = useState<string[]>([]), [tables, setTables] = useState<string[]>([]);
-  const [filters, setFilters] = useState<FilterRule[]>([]), [mode, setMode] = useState<FilterMode>('all');
+  const filter = initial?.filter;
+  const [filters, setFilters] = useState<FilterRule[]>(filter ? ('filters' in filter ? filter.filters : filter.rules) : []);
+  const [mode, setMode] = useState<FilterMode>(filter ? ('filterMode' in filter ? filter.filterMode : filter.mode) : 'all');
   const [loading, setLoading] = useState(false), [error, setError] = useState('');
   const revision = useWorkspace(state => state.connectionVersions[connectionId] ?? 0);
   useEffect(() => {
@@ -25,17 +29,20 @@ export function SqliteDatabaseImportSource({ family, disabled, allowFilter = tru
     setLoading(true); setError('');
     void (async () => {
       try {
-        if (database) {
-          const values = await invoke('metadata.objects', { connectionId, database, tableDetails: true });
-          if (current) setTables(values.filter(item => item.kind === 'table' && (family === 'mysql'
-            ? item.details?.storage?.toLowerCase() === 'innodb'
-            : ['ordinary', 'partitioned', 'partition'].includes(item.details?.relation ?? ''))).map(item => item.name));
-        } else {
+        // 载入方案时已带库名，先填充选择器目录，再读取保存的库。
+        if (!database || !databases.includes(database)) {
           await invoke('connections.open', { id: connectionId });
           if (!current) return;
           const values = await invoke('metadata.databases', { connectionId });
-          if (current) setDatabases(values);
+          if (!current) return;
+          setDatabases(values);
+          if (!database) return;
+          if (!values.includes(database)) throw Error(text.databaseMissing);
         }
+        const values = await invoke('metadata.objects', { connectionId, database, tableDetails: true });
+        if (current) setTables(values.filter(item => item.kind === 'table' && (family === 'mysql'
+          ? item.details?.storage?.toLowerCase() === 'innodb'
+          : ['ordinary', 'partitioned', 'partition'].includes(item.details?.relation ?? ''))).map(item => item.name));
       } catch (reason) { if (current) setError(errorMessage(reason)); }
       finally { if (current) setLoading(false); }
     })();

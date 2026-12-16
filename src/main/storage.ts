@@ -67,6 +67,8 @@ import { postgresBatchDataTransferProfileMutationSchema, postgresDataTransferPro
 import { dataTransferProfileReadSchema, type DataTransferProfileMutation, type DataTransferProfileSummary,
   type StoredDataTransferProfile } from '../shared/dataTransferProfiles';
 import { readSqliteDataTransferProfiles, sqliteDataTransferProfileMutationSchema } from '../shared/sqliteDataTransferProfiles';
+import { readSqliteNetworkImportProfiles, sqliteNetworkImportProfileMutationSchema,
+  type SqliteNetworkImportConfiguration } from '../shared/sqliteNetworkImportProfiles';
 import type { SqliteTableTransferConfiguration } from '../shared/sqliteTableCreate';
 import type { PostgresTableTransferBatchConfiguration, PostgresTableTransferConfiguration } from '../shared/postgresTableTransfer';
 import type { CrossEngineTransferConfiguration } from '../shared/postgresMysqlTransfer';
@@ -109,6 +111,7 @@ const dataTransferProfileTables = {
   mysql: 'mysql_data_transfer_profiles', postgres: 'postgres_data_transfer_profiles',
   postgres_batch: 'postgres_batch_data_transfer_profiles', sqlite: 'data_transfer_profiles_sqlite',
   cross_engine: 'cross_engine_data_transfer_profiles',
+  sqlite_network: 'data_transfer_profiles_sqlite_network',
 } as const;
 type DataTransferProfileStore = keyof typeof dataTransferProfileTables;
 
@@ -1700,6 +1703,9 @@ export class LocalStore {
   listSqliteDataTransferProfiles(): DataTransferProfileSummary[] {
     return this.savedDataTransferProfiles('sqlite', readSqliteDataTransferProfiles).map(({ name, revision }) => ({ name, revision }));
   }
+  listSqliteNetworkImportProfiles(): DataTransferProfileSummary[] {
+    return this.savedDataTransferProfiles('sqlite_network', readSqliteNetworkImportProfiles).map(({ name, revision }) => ({ name, revision }));
+  }
   /** 只对公开的连接路由绑定。改名或轮换密码仍可使用，改到另一个数据库服务需重新保存。 */
   private mysqlDataTransferBindings(configuration: MysqlDataTransferConfiguration): [string, string] {
     const connections = this.connections();
@@ -1773,6 +1779,24 @@ export class LocalStore {
   }
   readSqliteDataTransferProfile(raw: unknown): SqliteTableTransferConfiguration {
     return this.readBoundDataTransferProfile(raw, 'sqlite', readSqliteDataTransferProfiles, value => this.sqliteDataTransferBindings(value));
+  }
+  /** 复用连接路由绑定，凭据轮换不会使方案失效。SQLite 文件变化或改为只读时需重新保存。 */
+  private sqliteNetworkImportBindings(configuration: SqliteNetworkImportConfiguration): [string, string] {
+    const connections = this.connections();
+    const source = connections.find(item => item.id === configuration.source.connectionId);
+    const target = connections.find(item => item.id === configuration.target.connectionId);
+    const allowed = 'family' in configuration.source ? ['mysql', 'mariadb'] : ['postgresql'];
+    if (!source || !allowed.includes(source.dialect) || source.pendingFiles?.length ||
+        target?.dialect !== 'sqlite' || !target.sqlite.filePath || target.sqlite.readOnly || target.pendingFiles?.length)
+      throw Error('传输方案的来源连接或可写 SQLite 目标已不可用');
+    return [queryConnectionDigest(source), queryConnectionDigest(target)];
+  }
+  readSqliteNetworkImportProfile(raw: unknown): SqliteNetworkImportConfiguration {
+    return this.readBoundDataTransferProfile(raw, 'sqlite_network', readSqliteNetworkImportProfiles, value => this.sqliteNetworkImportBindings(value));
+  }
+  mutateSqliteNetworkImportProfiles(raw: unknown): DataTransferProfileSummary[] {
+    return this.mutateDataTransferProfiles(sqliteNetworkImportProfileMutationSchema.parse(raw), 'sqlite_network', readSqliteNetworkImportProfiles,
+      value => this.sqliteNetworkImportBindings(value));
   }
   /** 与配置库一起原子写盘，过期修订不能覆盖另一个窗口刚保存的方案。 */
   private mutateDataTransferProfiles<Configuration>(input: DataTransferProfileMutation<Configuration>, family: DataTransferProfileStore,

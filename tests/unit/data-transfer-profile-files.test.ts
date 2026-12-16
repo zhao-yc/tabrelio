@@ -9,6 +9,8 @@ import { LocalStore } from '../../src/main/storage';
 import { bindTransferProfileFile, transferProfileConnectionIds, transferProfileFileSchema,
   type TransferProfileConfiguration, type TransferProfileKind } from '../../src/shared/dataTransferProfileFile';
 import { profileFileSlots } from '../../src/shared/profileFile';
+import { verifySqliteNetworkImportConfiguration } from '../../src/shared/sqliteNetworkImportProfiles';
+import type { SqliteTableImportInspectOutput } from '../../src/shared/sqliteTableImport';
 
 const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
 const protector = { available: () => false, encrypt() { throw Error('方案无需加密'); }, decrypt() { throw Error('方案无需密码'); } };
@@ -16,6 +18,13 @@ const postgres = { connectionId: 'pg-origin', database: '业务' }, pgTarget = {
 const mysql = { connectionId: 'mysql-origin', database: 'business' }, mysqlTarget = { connectionId: 'mysql-destination', database: 'archive' };
 const filter = { mode: 'all' as const, rules: [{ column: 'id', operator: '>=' as const, value: '33' }] };
 const name = '归档配置';
+const sqliteTarget = { connectionId: 'sqlite-destination', database: 'main' as const, table: 'ledger_local' };
+const networkMapping = [{ source: 'id', target: 'code', kind: 'integer' }, { source: 'doc', target: 'payload', kind: 'jsonb' }] as const;
+const networkKey = { id: 'unique:business_code', name: 'business_code', parts: [{ name: 'code', collation: 'BINARY' as const }] };
+const networkConfiguration = {
+  source: { ...postgres, table: '"public"."ledger"', filter }, target: sqliteTarget,
+  mapping: [...networkMapping], conflict: { mode: 'upsert' as const, key: networkKey },
+};
 const cases = [
   { kind: 'sqlite', read: 'readSqliteDataTransferProfile', save: 'mutateSqliteDataTransferProfiles', configuration: {
     targetConnectionId: 'sqlite-destination', copy: { sourceConnectionId: 'sqlite-origin', mode: 'merge', tables: [{
@@ -46,6 +55,11 @@ const cases = [
   { kind: 'cross_engine', read: 'readCrossEngineTransferProfile', save: 'mutateCrossEngineTransferProfiles', configuration: {
     direction: 'mysql-to-postgres', source: mysql, target: pgTarget, tables: [{ source: 'ledger', target: '"public"."原表"',
       mode: 'replace', fields: [{ source: 'id', target: 'id' }], compareKey: ['id'], replacement: { scope: 'filtered', filter } }],
+  } },
+  { kind: 'sqlite_network', read: 'readSqliteNetworkImportProfile', save: 'mutateSqliteNetworkImportProfiles', configuration: networkConfiguration },
+  { kind: 'sqlite_network', read: 'readSqliteNetworkImportProfile', save: 'mutateSqliteNetworkImportProfiles', configuration: {
+    ...networkConfiguration,
+    source: { ...mysql, family: 'mysql', table: 'ledger', filter: { table: 'ledger', filterMode: 'all', filters: filter.rules } },
   } },
 ] as const satisfies readonly { kind: TransferProfileKind; read: keyof LocalStore; save: keyof LocalStore; configuration: TransferProfileConfiguration }[];
 
@@ -107,4 +121,35 @@ it('拒绝夹带本机连接 ID、额外凭据及连接改路由后的旧预览'
   store.saveConnection({ ...target, sqlite: { ...target.sqlite, filePath: join(root, 'changed.sqlite') } });
   expect(() => service.apply(owner, { token: preview.token, name: '应当拒绝', sourceId: 'new-sqlite-origin', targetId: target.id })).toThrow('预览已失效');
   expect(store.listSqliteDataTransferProfiles()).toEqual([selected]);
+});
+
+it('跨库写入 SQLite 的方案拒绝凭据及变更后的来源路由', () => {
+  const [selected] = store.mutateSqliteNetworkImportProfiles({ kind: 'add', profile: { name, configuration: networkConfiguration } });
+  const source = store.connections().find(connection => connection.id === postgres.connectionId)!;
+  expect(() => store.mutateSqliteNetworkImportProfiles({ kind: 'add', profile: { name: '含凭据',
+    configuration: { ...networkConfiguration, source: { ...networkConfiguration.source, password: '仅用于合同测试' } },
+  } })).toThrow();
+  if (source.dialect === 'sqlite') throw Error('来源应是网络连接');
+  store.saveConnection({ ...source, name: '更名' });
+  expect(store.readSqliteNetworkImportProfile({ selected })).toEqual(networkConfiguration);
+  store.saveConnection({ ...source, host: 'changed.internal.test' });
+  expect(() => store.readSqliteNetworkImportProfile({ selected })).toThrow('连接配置已变化');
+});
+
+it('重新检查时拒绝同名异排序规则的键、转换类型变化及被重命名的目标字段', () => {
+  const snapshot: SqliteTableImportInspectOutput = { inspectionId: 'current', target: sqliteTarget,
+    source: { sha256: 'a'.repeat(64), bytes: 60 }, sourceColumns: ['id', 'doc'], transferKinds: ['integer', 'text'],
+    sample: [], sampleOmitted: true, records: 1, strict: true, readOnly: false, expiresAt: new Date().toISOString(),
+    columns: [
+      { name: 'code', declaredType: 'INTEGER', affinity: 'integer', nullable: false, hasDefault: false, generated: false },
+      { name: 'payload', declaredType: 'BLOB', affinity: 'blob', nullable: true, hasDefault: false, generated: false },
+    ], matchKeys: [networkKey] };
+  expect(verifySqliteNetworkImportConfiguration(networkConfiguration, snapshot)).toEqual({ mode: 'upsert', keyId: networkKey.id });
+  expect(() => verifySqliteNetworkImportConfiguration(networkConfiguration, { ...snapshot, matchKeys: [
+    { ...networkKey, parts: [{ name: 'code', collation: 'NOCASE' }] },
+  ] })).toThrow('匹配键已变化');
+  expect(() => verifySqliteNetworkImportConfiguration(networkConfiguration, { ...snapshot, transferKinds: ['integer', 'blob-hex'] })).toThrow('类型或目标字段已变化');
+  expect(() => verifySqliteNetworkImportConfiguration(networkConfiguration, { ...snapshot, columns: [snapshot.columns[0],
+    { ...snapshot.columns[1], name: 'PAYLOAD' },
+  ] })).toThrow('类型或目标字段已变化');
 });

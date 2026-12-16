@@ -255,6 +255,7 @@ export const publicCommands: Record<Command, true> = {
   'postgresBatchDataTransferProfiles.list': true, 'postgresBatchDataTransferProfiles.read': true, 'postgresBatchDataTransferProfiles.mutate': true,
   'crossEngineTransferProfiles.list': true, 'crossEngineTransferProfiles.read': true, 'crossEngineTransferProfiles.mutate': true,
   'sqliteDataTransferProfiles.list': true, 'sqliteDataTransferProfiles.read': true, 'sqliteDataTransferProfiles.mutate': true,
+  'sqliteNetworkImportProfiles.list': true, 'sqliteNetworkImportProfiles.read': true, 'sqliteNetworkImportProfiles.mutate': true,
   'dataTransferProfileFiles.export': true, 'dataTransferProfileFiles.inspect': true,
   'dataTransferProfileFiles.apply': true, 'dataTransferProfileFiles.release': true,
   'workbench.protocolReady': true, 'workbench.protocolTake': true, 'workbench.protocolResolve': true, 'workbench.protocolCommit': true, 'workbench.protocolFinish': true,
