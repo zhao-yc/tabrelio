@@ -12,6 +12,7 @@ export type NamedProfileChange<Options> =
 export interface NamedProfilesProps<Options, Entry extends Selection> {
   options?: Options;
   disabled: boolean;
+  allowApply?: boolean;
   limits: { count: number; name: number };
   text: Omit<typeof fullQueryExportProfilesZh, 'tableHint' | 'unavailableFields' | 'unavailableFormat' | 'fieldOrder'>;
   list(): Promise<Entry[]>;
@@ -20,7 +21,7 @@ export interface NamedProfilesProps<Options, Entry extends Selection> {
   tools?(context: { selected?: Entry; disabled: boolean; begin(): boolean; finish(): void; onImported(name: string, profiles: Entry[]): void }): ReactNode;
 }
 
-export function NamedProfiles<Options, Entry extends Selection>({ options, disabled, limits, text, list, mutate, onApply, tools }: NamedProfilesProps<Options, Entry>) {
+export function NamedProfiles<Options, Entry extends Selection>({ options, disabled, allowApply = true, limits, text, list, mutate, onApply, tools }: NamedProfilesProps<Options, Entry>) {
   const [profiles, setProfiles] = useState<Entry[]>();
   const [selection, setSelection] = useState('');
   const [name, setName] = useState('');
@@ -97,7 +98,7 @@ export function NamedProfiles<Options, Entry extends Selection>({ options, disab
       {profiles?.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
     </select></Field>
     <div className="inline-field">
-      <button disabled={blocked || !selected} onClick={() => void apply()}>{text.apply}</button>
+      {allowApply && <button disabled={blocked || !selected} onClick={() => void apply()}>{text.apply}</button>}
       <button disabled={blocked || !selected} onClick={() => void change('delete')}>{text.delete}</button>
     </div>
     <Field label={text.name}><input value={name} maxLength={limits.name} disabled={blocked}

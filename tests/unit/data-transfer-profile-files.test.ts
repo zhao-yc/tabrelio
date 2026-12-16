@@ -11,6 +11,7 @@ import { bindTransferProfileFile, transferProfileConnectionIds, transferProfileF
 import { profileFileSlots } from '../../src/shared/profileFile';
 import { verifySqliteNetworkImportConfiguration } from '../../src/shared/sqliteNetworkImportProfiles';
 import type { SqliteTableImportInspectOutput } from '../../src/shared/sqliteTableImport';
+import { sqliteOutboundKeyMatches, sqliteOutboundTransferConfigurationSchema } from '../../src/shared/sqliteOutboundTransferProfiles';
 
 const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
 const protector = { available: () => false, encrypt() { throw Error('方案无需加密'); }, decrypt() { throw Error('方案无需密码'); } };
@@ -24,6 +25,12 @@ const networkKey = { id: 'unique:business_code', name: 'business_code', parts: [
 const networkConfiguration = {
   source: { ...postgres, table: '"public"."ledger"', filter }, target: sqliteTarget,
   mapping: [...networkMapping], conflict: { mode: 'upsert' as const, key: networkKey },
+};
+const outbound = {
+  source: { connectionId: 'sqlite-origin', database: 'main' as const, table: 'ledger', mode: 'and' as const,
+    filters: [{ column: 'id', operator: 'gte' as const, value: { kind: 'integer' as const, value: '9007199254740993' } }] },
+  mapping: [{ source: 'id', target: 'account_id' }, { source: 'line', target: 'line_id' }, { source: 'doc', target: 'payload' }],
+  conflict: { mode: 'upsert' as const, key: { name: 'business', columns: ['account_id', 'line_id'] } },
 };
 const cases = [
   { kind: 'sqlite', read: 'readSqliteDataTransferProfile', save: 'mutateSqliteDataTransferProfiles', configuration: {
@@ -60,6 +67,12 @@ const cases = [
   { kind: 'sqlite_network', read: 'readSqliteNetworkImportProfile', save: 'mutateSqliteNetworkImportProfiles', configuration: {
     ...networkConfiguration,
     source: { ...mysql, family: 'mysql', table: 'ledger', filter: { table: 'ledger', filterMode: 'all', filters: filter.rules } },
+  } },
+  { kind: 'sqlite_outbound', read: 'readSqliteOutboundTransferProfile', save: 'mutateSqliteOutboundTransferProfiles', configuration: {
+    ...outbound, dialect: 'postgresql', target: { ...pgTarget, table: '"archive"."ledger"' },
+  } },
+  { kind: 'sqlite_outbound', read: 'readSqliteOutboundTransferProfile', save: 'mutateSqliteOutboundTransferProfiles', configuration: {
+    ...outbound, dialect: 'mysql', target: { ...mysqlTarget, table: 'ledger' },
   } },
 ] as const satisfies readonly { kind: TransferProfileKind; read: keyof LocalStore; save: keyof LocalStore; configuration: TransferProfileConfiguration }[];
 
@@ -152,4 +165,12 @@ it('重新检查时拒绝同名异排序规则的键、转换类型变化及被�
   expect(() => verifySqliteNetworkImportConfiguration(networkConfiguration, { ...snapshot, columns: [snapshot.columns[0],
     { ...snapshot.columns[1], name: 'PAYLOAD' },
   ] })).toThrow('类型或目标字段已变化');
+});
+
+it('从 SQLite 写出时匹配完整的有序目标键，也拒绝方案中的预览令牌', () => {
+  const configuration = { ...outbound, dialect: 'mysql', target: { ...mysqlTarget, table: 'ledger' } };
+  expect(sqliteOutboundTransferConfigurationSchema.safeParse(configuration).success).toBe(true);
+  expect(sqliteOutboundTransferConfigurationSchema.safeParse({ ...configuration, mapping: outbound.mapping.slice(1) }).success).toBe(false);
+  expect(sqliteOutboundTransferConfigurationSchema.safeParse({ ...configuration, previewId: '旧预览' }).success).toBe(false);
+  expect(sqliteOutboundKeyMatches({ name: 'business', columns: ['line_id', 'account_id'] }, outbound.conflict.key)).toBe(false);
 });

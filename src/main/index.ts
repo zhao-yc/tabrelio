@@ -3434,6 +3434,9 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'sqliteNetworkImportProfiles.list': return store.listSqliteNetworkImportProfiles();
     case 'sqliteNetworkImportProfiles.read': return store.readSqliteNetworkImportProfile(input);
     case 'sqliteNetworkImportProfiles.mutate': return store.mutateSqliteNetworkImportProfiles(input);
+    case 'sqliteOutboundTransferProfiles.list': return store.listSqliteOutboundTransferProfiles();
+    case 'sqliteOutboundTransferProfiles.read': return store.readSqliteOutboundTransferProfile(input);
+    case 'sqliteOutboundTransferProfiles.mutate': return store.mutateSqliteOutboundTransferProfiles(input);
     case 'workbench.protocolReady': return externalObjectUris.ready(columns!);
     case 'workbench.protocolTake': return shuttingDown ? null : externalObjectUris.take(columns!);
     case 'workbench.protocolResolve': return externalObjectUris.resolve(columns!, input.id);

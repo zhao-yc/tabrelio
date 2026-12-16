@@ -12,6 +12,7 @@ const stores = {
   cross_engine: ['readCrossEngineTransferProfile', 'mutateCrossEngineTransferProfiles'],
   sqlite: ['readSqliteDataTransferProfile', 'mutateSqliteDataTransferProfiles'],
   sqlite_network: ['readSqliteNetworkImportProfile', 'mutateSqliteNetworkImportProfiles'],
+  sqlite_outbound: ['readSqliteOutboundTransferProfile', 'mutateSqliteOutboundTransferProfiles'],
 } as const;
 type TransferStore = Pick<LocalStore, typeof stores[TransferProfileKind][number] | 'connections' | 'connectionRevision'>;
 

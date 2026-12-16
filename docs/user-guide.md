@@ -810,6 +810,8 @@ SQLite 整数、实数、文本和字节分别映射为 PostgreSQL 的 bigint、
 
 在已有 MySQL 或 MariaDB 的 InnoDB 表打开「从 SQLite 表传输数据」。选择已保存的 SQLite 连接和普通表，设置来源筛选并核对字段映射。可选择追加、按键合并、仅更新匹配记录或仅补入缺失记录。按键写入须映射完整主键或唯一键。确认时重新读取 SQLite 来源，按实际存储类型转换，并在目标事务内回读验证。目标表不能有触发器，连接须具备读取目标目录、回读及所选写入方式的权限。来源记录与目标回读共用 10 万行和 256 MiB 的校验预算，转换后的单行最多 1 MiB。
 
+向已有 PostgreSQL、MySQL 或 MariaDB 表重复传输时，可在配置字段映射与写入方式后，展开「数据传输方案」保存设置。方案记录 SQLite 来源表、按存储类型填写的筛选条件、字段映射、目标表和匹配键。下次从同一目标表载入方案，按当前目录核对字段后重新预览，再确认写入。PostgreSQL 在新来源预览中恢复映射和写入方式。连接可以通过方案文件在另一台电脑重新绑定，筛选值会随方案文件保存。
+
 SQLite 的 JSON 文本和原生 JSONB 可映射到目标 `JSON` 列。预览会在目标库检查文档。写入 MySQL 原生 `JSON` 时，重复成员丢失或数值精度变化会使预览失败。MariaDB 的 `JSON` 别名保留通过校验的文本原文。映射到原生 JSON 列时，普通 BLOB 和同时可解释为 JSONB 与文本 JSON 的 BLOB 会被拦截。映射到二进制列时保留 BLOB 原字节。[SQLite BLOB 兼容规则](https://sqlite.org/json1.html#the_json_blob_input_bug) · [MySQL JSON](https://dev.mysql.com/doc/refman/8.4/en/json.html) · [MariaDB JSON](https://mariadb.com/docs/server/reference/data-types/string-data-types/json)
 
 Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合并及数据替换按服务器的小写规则匹配 ASCII 库表名，核对入向外键。结构同步也使用同一规则核对外键名称占用、字段及索引依赖。若在预览后新增相关跨库外键，提交时会重新核对并阻止影响引用的操作。[MySQL 标识符大小写规则](https://dev.mysql.com/doc/refman/8.4/en/identifier-case-sensitivity.html)

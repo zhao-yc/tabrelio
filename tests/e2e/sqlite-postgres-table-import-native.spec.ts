@@ -1,4 +1,5 @@
 import { test as base, expect } from '@playwright/test';
+import { reloadSqliteOutboundProfile } from './sqlite-outbound-profile-fixture';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { Client } from 'pg';
@@ -75,8 +76,9 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
     }, { host, database, user, password, port });
     await page.reload();
     const table = page.locator('.postgres-table-tab:visible');
+    const openTransfer = () => table.getByRole('button', { name: text.title, exact: true }).click();
     async function preview(count = 133, sourceTable = 'payloads') {
-      await table.getByRole('button', { name: text.title, exact: true }).click();
+      await openTransfer();
       const dialog = page.getByRole('dialog', { name: text.title, exact: true });
       await dialog.getByLabel(text.source, { exact: true }).selectOption(ids.sourceId);
       await dialog.getByLabel(text.table, { exact: true }).selectOption(sourceTable);
@@ -133,7 +135,19 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
 
     sourceSql(`UPDATE payloads SET memo='按键更新', doc=jsonb('{"n":18446744073709551615}') WHERE id=9007199254740993;
       INSERT INTO payloads VALUES(9007199254741126,'后续补入',NULL,NULL,67.0,1,NULL,NULL)`);
-    await confirmKeyed(await preview(134), 'update-existing');
+    const update = await preview(134);
+    await update.getByLabel(importText.target(2), { exact: true }).selectOption('');
+    await update.getByLabel(conflictText.mode, { exact: true }).selectOption('update-existing');
+    await update.getByLabel(conflictText.key, { exact: true }).selectOption({ label: 'sqlite_import_rows_pkey (id)' });
+    await reloadSqliteOutboundProfile(update, () => update.getByRole('button', { name: importText.close, exact: true }).click(), openTransfer);
+    await expect(update.getByRole('button', { name: importText.confirmConflict, exact: true })).toHaveCount(0);
+    await update.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(update.locator('p').filter({ hasText: importText.records(134) })).toBeVisible();
+    await expect(update.getByLabel(importText.target(2), { exact: true })).toHaveValue('');
+    await expect(update.getByLabel(conflictText.mode, { exact: true })).toHaveValue('update-existing');
+    await expect(update.getByLabel(conflictText.key, { exact: true }).locator('option:checked')).toHaveText('sqlite_import_rows_pkey (id)');
+    await update.getByRole('button', { name: importText.confirmConflict, exact: true }).click();
+    await expect(update).toBeHidden({ timeout: 25000 });
     const updated = await readTarget();
     expect(updated).toHaveLength(134);
     expect(updated[1].memo).toBe('按键更新');

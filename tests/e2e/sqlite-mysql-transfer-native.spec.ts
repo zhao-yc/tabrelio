@@ -1,4 +1,5 @@
 import { test as base, expect } from '@playwright/test';
+import { reloadSqliteOutboundProfile } from './sqlite-outbound-profile-fixture';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { createConnection, type RowDataPacket } from 'mysql2/promise';
@@ -82,7 +83,7 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
       'SELECT id,memo,note,LOWER(HEX(payload)) AS payload,measure,marker FROM sqlite_import_rows ORDER BY id'))[0];
     const readJson = async () => (await reader.query<RowDataPacket[]>(`SELECT id,CAST(doc AS CHAR) AS doc FROM sqlite_import_rows
       WHERE id > 0 ORDER BY id LIMIT 6`))[0];
-    async function preview(mode: string, count: number, error?: string) {
+    async function openTransfer() {
       const direct = toolbar.getByRole('button', { name: text.entry, exact: true });
       const overflow = toolbar.getByRole('button', { name: '更多', exact: true });
       await expect(direct.or(overflow).first()).toBeVisible();
@@ -92,6 +93,9 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
         await page.getByRole('menuitem', { name: text.entry, exact: true }).click();
       }
       await expect(modal).toBeVisible();
+    }
+    async function preview(mode: string, count: number, error?: string) {
+      await openTransfer();
       await modal.getByLabel(text.sourceConnection, { exact: true }).selectOption(sourceId);
       await modal.getByLabel(text.sourceTable, { exact: true }).selectOption('payloads');
       await modal.getByLabel(text.field('memo'), { exact: true }).selectOption('source_label');
@@ -102,6 +106,13 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
       await filter.getByLabel(filterText.filterKind(1), { exact: true }).selectOption('integer');
       await filter.getByLabel(filterText.filterValue(1), { exact: true }).fill('1');
       await modal.getByLabel(text.mode, { exact: true }).selectOption(mode);
+      if (mode === 'update-existing') {
+        await reloadSqliteOutboundProfile(modal, () => modal.getByRole('button', { name: text.close, exact: true }).click(), openTransfer);
+        await expect(modal.getByLabel(text.field('memo'), { exact: true })).toHaveValue('source_label');
+        await expect(modal.getByLabel(text.mode, { exact: true })).toHaveValue(mode);
+        await expect(modal.getByLabel(text.key, { exact: true })).toHaveValue('PRIMARY');
+        await expect(modal.getByRole('button', { name: text.apply, exact: true })).toHaveCount(0);
+      }
       await modal.getByRole('button', { name: text.preview, exact: true }).click();
       if (error) {
         await expect(modal.getByRole('alert')).toContainText(error, { timeout: 25000 });

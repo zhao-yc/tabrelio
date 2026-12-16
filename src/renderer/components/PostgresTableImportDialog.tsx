@@ -16,7 +16,9 @@ import { fileImportConflictZh as conflictText } from '../locales/fileImportConfl
 import { csvImportHeaderZh } from '../locales/csvImportHeader.zh-CN';
 import { xmlImportOptionsSchema, xmlImportZh, type RecordImportFormat, type XmlImportOptions } from '../../shared/xmlImport';
 import { importNewTableZh as newTableText } from '../locales/importNewTable.zh-CN';
-import { acquireWorkspaceBusy } from '../store';
+import { acquireWorkspaceBusy, useWorkspace } from '../store';
+import { sqliteOutboundTransferConfigurationSchema, type SqliteOutboundTransferConfiguration } from '../../shared/sqliteOutboundTransferProfiles';
+import { SqliteOutboundTransferProfiles } from './SqliteOutboundTransferProfiles';
 import { CsvExportDelimiterField } from './CsvExportDelimiter';
 import { XmlDocumentImportFields } from './XmlDocumentImportFields';
 import { ErrorBox, Field, Modal, Spinner } from './ui';
@@ -34,7 +36,9 @@ function supportsPreset(configuration: StoredImportPresetConfiguration): configu
 /** 显示原文件的样本和列映射，只在用户确认后申请一次性导入。 */
 export function PostgresTableImportDialog({ target, page, initialSource, isCurrent, onClose, onOutcome }: {
   target: PostgresTableTarget; page: PostgresTablePage; isCurrent(): boolean; onClose(): void;
-  initialSource?: { file: PostgresTableImportChoice; mapping: Record<string, string>; format: RecordImportFormat; xmlOptions?: XmlImportOptions; sqliteSnapshot?: true };
+  initialSource?: { file: PostgresTableImportChoice; mapping: Record<string, string>; format: RecordImportFormat; xmlOptions?: XmlImportOptions;
+    sqliteSnapshot?: true; conflict?: PostgresImportConflict;
+    transferSource?: { source: SqliteOutboundTransferConfiguration['source']; version: number } };
   onOutcome(message: string, committed: boolean): void;
 }) {
   const [format, setFormat] = useState<RecordImportFormat>(initialSource?.format ?? 'csv');
@@ -59,11 +63,13 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
     return () => { void invoke('files.releaseImportBatch', { token: workbooks.token }).catch(() => undefined); };
   }, [workbooks?.token]);
   const [file, setFile] = useState<PostgresTableImportChoice | null>(initialSource?.file ?? null);
+  const transferSource = initialSource?.transferSource;
+  const sourceVersion = useWorkspace(state => state.connectionVersions[transferSource?.source.connectionId ?? ''] ?? 0);
   const candidates = page.columns.filter(isPostgresSqlExportColumn);
   const [mapping, setMapping] = useState<string[]>(() => initialSource?.file.header.map(name =>
     candidates.find(column => column.name === initialSource.mapping[name])?.key ?? '') ?? []);
-  const [mode, setMode] = useState<'insert' | PostgresImportConflict['mode']>('insert');
-  const [keyId, setKeyId] = useState('');
+  const [mode, setMode] = useState<'insert' | PostgresImportConflict['mode']>(initialSource?.conflict?.mode ?? 'insert');
+  const [keyId, setKeyId] = useState(initialSource?.conflict?.keyId ?? '');
   const [choosing, setChoosing] = useState(false), [taskId, setTaskId] = useState<string>();
   const [checkId, setCheckId] = useState<string>();
   const [checkStatus, setCheckStatus] = useState<'checked' | 'cancelled' | 'failed'>();
@@ -270,6 +276,18 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
 
   let canSavePreset = false;
   if (!initialSource && mapped) { try { capturePreset(); canSavePreset = true; } catch { /* 不完整或超限的映射仍可按当前流程单次导入。 */ } }
+  let transferOptions: SqliteOutboundTransferConfiguration | undefined;
+  if (transferSource && sourceVersion === transferSource.version && mapped && file && !conflictError) {
+    const columns = new Map(candidates.map(column => [column.key, column.name]));
+    const { connectionId, database, table } = target;
+    const configuration = sqliteOutboundTransferConfigurationSchema.safeParse({ dialect: 'postgresql', source: transferSource.source,
+      target: { connectionId, database, table }, mapping: file.header.flatMap((source, index) => {
+        const target = columns.get(mapping[index]);
+        return target ? [{ source, target }] : [];
+      }), ...(mode !== 'insert' && key ? { conflict: { mode, key: { name: key.name,
+        columns: key.columns.map(column => columns.get(column) ?? '') } } } : {}) });
+    if (configuration.success) transferOptions = configuration.data;
+  }
   const nativeCsv = format === 'csv' && !recordCsv;
   const encodingField = <Field label={text.encoding}><select aria-label={text.encoding} value={nativeCsv ? 'utf8' : encoding}
     disabled={locked || nativeCsv} onChange={event => { setEncoding(event.target.value as typeof encoding); editSource(); }}>
@@ -277,6 +295,7 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
   </select></Field>;
   return <Modal title={initialSource?.sqliteSnapshot ? sqliteText.title : text.title} onClose={() => { if (!occupied.current && !presetOperation.current) onClose(); }}>
     <div className="modal-content pg-table-export">
+      {transferSource && <SqliteOutboundTransferProfiles options={transferOptions} disabled={locked || !isCurrent()}/>}
       <p><strong>{target.table}</strong> · {target.database}</p>
       {!initialSource?.sqliteSnapshot && <p>{mode === 'insert' ? text.note : text.conflictNote}</p>}
       {(!['txt', 'xlsx'].includes(format) || initialSource) && <p>{initialSource?.sqliteSnapshot ? sqliteText.note : format === 'xml' ? xmlOptions.documentResult === undefined ? xmlImportZh.hint : xmlImportZh.documentHint : format === 'json' ? text.jsonNote : format === 'txt' ? txtImportZh.hint : format === 'xlsx' ? excelImportZh.hint : initialSource ? newTableText.postgresCsv : recordCsv ? text.tabrelioCsvNote : text.nullNote}</p>}
