@@ -13,13 +13,14 @@ import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataCom
 import { sqliteNewTableCopyDataSchema, sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
 import { sqliteColumnsLimits, sqliteColumnsTargetSchema, sqlitePairedColumnAttributeSchema } from './sqliteColumns';
 import { sqliteObjectsTargetSchema, sqliteViewBatchLimit } from './sqliteObjects';
-import { crossEngineStructureProfileConfigurationSchema } from './postgresMysqlTransfer';
+import { crossEngineDataCompareProfileConfigurationSchema, crossEngineStructureProfileConfigurationSchema } from './postgresMysqlTransfer';
 
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
 const family = z.enum(['mysql', 'postgresql', 'sqlite']);
 export const dataCompareProfileScope = z.object({ family: z.enum([...family.options, 'cross-engine']),
-  area: z.enum(['batch', 'structure', 'view-structure']).optional() }).strict()
-  .refine(scope => scope.family !== 'cross-engine' || scope.area === 'structure', '跨库结构方案须使用结构比较入口');
+  area: z.enum(['batch', 'data', 'structure', 'view-structure']).optional() }).strict()
+  .refine(({ family, area }) => family === 'cross-engine' ? area === 'data' || area === 'structure' : area !== 'data',
+    '跨库数据和结构方案须使用对应的比较入口');
 export type DataCompareProfileScope = z.infer<typeof dataCompareProfileScope>;
 export type DataCompareProfileFamily = z.infer<typeof family>;
 const network = tableDataCompareRequestSchema.omit({ taskId: true, summaryOnly: true });
@@ -155,7 +156,7 @@ export type SqliteViewBatchConfiguration = z.infer<typeof sqliteViewBatchConfigu
 
 const profileConfiguration = z.union([dataCompareConfigurationSchema, dataCompareBatchConfigurationSchema,
   schemaCompareBatchConfigurationSchema, postgresStructureBatchConfigurationSchema, sqliteStructureBatchConfigurationSchema,
-  sqliteViewBatchConfigurationSchema, crossEngineStructureProfileConfigurationSchema]);
+  sqliteViewBatchConfigurationSchema, crossEngineStructureProfileConfigurationSchema, crossEngineDataCompareProfileConfigurationSchema]);
 export type DataCompareProfileConfiguration = z.infer<typeof profileConfiguration>;
 export const dataCompareProfileSchema = z.object({ name, configuration: profileConfiguration }).strict();
 

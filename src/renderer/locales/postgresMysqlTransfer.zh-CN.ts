@@ -1,6 +1,13 @@
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { fullQueryExportProfilesZh as profiles } from './fullQueryExportProfiles.zh-CN';
 
+export const crossEngineDataCompareProfilesZh = {
+  ...profiles,
+  title: '跨库数据比较方案',
+  hint: '保存本次勾选的表、字段映射、核对键和两端筛选。载入后请重新比较。',
+  applied: '已载入跨库数据比较方案，请重新比较',
+};
+
 export const crossEngineTransferProfilesZh = {
   ...profiles,
   title: '跨库传输方案',
@@ -70,7 +77,7 @@ export const postgresMysqlTransferZh = {
   table: '表配对', sourceField: '来源字段', targetField: '目标字段', skip: '跳过', remove: '移除',
   filter: '筛选来源记录', preview: '预览追加', apply: '确认追加',
   compareTargetFilter: '筛选核对目标记录',
-  compareTarget: '核对目标数据', comparisonTitle: '目标数据核对结果',
+  compareTarget: '核对目标数据', compareData: '比较两端表数据', comparisonTitle: '目标数据核对结果',
   compareTableScope: (selected: number, total: number) => `核对表范围 ${selected} / ${total}`,
   compareTableScopeLabel: '选择本次核对的表', compareTableSelectAll: '全选核对表', compareTableClear: '清空核对表选择',
   compareSingleTable: '只核对此表',

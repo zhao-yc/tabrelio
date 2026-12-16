@@ -12,6 +12,7 @@ export const postgresMysqlTransferTitle = 'PostgreSQL → MySQL／MariaDB 数据
 export const mysqlPostgresTransferTitle = 'MySQL／MariaDB → PostgreSQL 数据传输';
 export const postgresMysqlTransferMenu = 'PostgreSQL 与 MySQL／MariaDB 数据传输';
 export const crossEngineStructureMenu = 'PostgreSQL 与 MySQL／MariaDB 结构比较';
+export const crossEngineDataCompareMenu = 'PostgreSQL 与 MySQL／MariaDB 数据比较';
 const postgresEndpoint = postgresTableTargetSchema.omit({ table: true, tabId: true });
 const endpoints = z.object({ source: postgresEndpoint, target: mysqlDataTransferEndpointSchema }).strict();
 const reverseEndpoints = z.object({ direction: z.literal('mysql-to-postgres'), source: mysqlDataTransferEndpointSchema,
@@ -131,16 +132,24 @@ export const mysqlPostgresTransferApplySchema = reverseEndpoints.extend({ ...tas
 export const crossEngineTransferApplySchema = z.union([postgresMysqlTransferApplySchema, mysqlPostgresTransferApplySchema]);
 export const postgresMysqlTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
 
+const forwardCompareTable = forwardReadTable.extend({ targetFilter: mysqlFilter.optional(), compareKey }).refine(mappedCompareKey, compareKeyError);
+const reverseCompareTable = reverseReadTable.extend({ targetFilter: filter.optional(), compareKey }).refine(mappedCompareKey, compareKeyError);
+
 // 核对请求由读取范围、字段映射和可选的核对键组成。
 export const crossEngineTransferCompareSchema = z.union([
-  endpoints.extend({ ...task, tables: transferTables(forwardReadTable.extend({ targetFilter: mysqlFilter.optional(), compareKey })
-    .refine(mappedCompareKey, compareKeyError), true),
-  }).refine(filtersInBudget, '来源与目标筛选超过字节上限'),
-  reverseEndpoints.extend({ ...task, tables: transferTables(reverseReadTable.extend({ targetFilter: filter.optional(), compareKey })
-    .refine(mappedCompareKey, compareKeyError)),
-  }).refine(filtersInBudget, '来源与目标筛选超过字节上限'),
+  endpoints.extend({ ...task, tables: transferTables(forwardCompareTable, true) }).refine(filtersInBudget, filterBudgetError),
+  reverseEndpoints.extend({ ...task, tables: transferTables(reverseCompareTable) }).refine(filtersInBudget, filterBudgetError),
 ]);
 export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransferCompareSchema>;
+
+const dataCompareArea = { family: z.literal('cross-engine'), area: z.literal('data') };
+const compareProfileFilter = filter.refine(value => !value.group, '跨库数据比较方案使用平铺筛选条件');
+/** 方案只保存可由核对表单重建的表配对和筛选，不携带任务编号、差异快照或写入方式。 */
+export const crossEngineDataCompareProfileConfigurationSchema = z.union([
+  endpoints.extend({ ...dataCompareArea, tables: transferTables(forwardCompareTable.safeExtend({ filter: compareProfileFilter.optional() }), true) }),
+  reverseEndpoints.extend({ ...dataCompareArea, tables: transferTables(reverseCompareTable.safeExtend({ targetFilter: compareProfileFilter.optional() })) }),
+]).refine(filtersInBudget, filterBudgetError);
+export type CrossEngineDataCompareProfileConfiguration = z.infer<typeof crossEngineDataCompareProfileConfigurationSchema>;
 
 const forwardStructurePair = forwardReadTable.omit({ filter: true }).partial({ fields: true }).extend({ create: z.literal(true).optional() })
   .refine(pair => !pair.create || !!pair.fields?.length, '补建目标表需要选择字段映射');

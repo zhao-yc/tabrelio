@@ -57,6 +57,16 @@ const forwardStructure = { ...crossScope, source: pgEnd, target: mysqlEnd, table
 cases.push({ scope: crossScope, configuration: forwardStructure },
   { scope: crossScope, configuration: { ...crossScope, direction: 'mysql-to-postgres', source: mysqlEnd, target: pgEnd,
     tables: [{ source: 'inventory', target: '"public"."stock"', fields: [{ source: 'old_code', target: 'code' }] }] } });
+const crossDataScope = { family: 'cross-engine', area: 'data' } as const;
+const pgFilter = { mode: 'any', rules: [{ column: 'region', operator: '=', value: '上海' }] };
+const mysqlFilter = { mode: 'all', rules: [{ column: 'site', operator: '=', value: 'SH' }] };
+const forwardData = { ...crossDataScope, source: pgEnd, target: mysqlEnd, tables: [
+  { ...forwardStructure.tables[0], compareKey: ['old_code'], filter: pgFilter, targetFilter: mysqlFilter },
+] };
+cases.push({ scope: crossDataScope, configuration: forwardData },
+  { scope: crossDataScope, configuration: { ...crossDataScope, direction: 'mysql-to-postgres', source: mysqlEnd, target: pgEnd,
+    tables: [{ source: 'inventory', target: '"public"."stock"', fields: [{ source: 'old_code', target: 'code' }],
+      compareKey: ['code'], filter: mysqlFilter, targetFilter: pgFilter }] } });
 
 let root: string, path: string, store: LocalStore, service: DataCompareProfileFiles;
 const owner = { document: {}, assertCurrent() {} }, anotherOwner = { document: {}, assertCurrent() {} };
@@ -108,6 +118,20 @@ it('跨库结构方案拒绝写入参数、旧计划和来源类型错误的连�
   expect(() => add({ ...forwardStructure, tables: [{ ...forwardStructure.tables[0], create: true, referenceOnly: true }] })).toThrow();
   expect(() => add({ ...forwardStructure, source: mysqlEnd, target: pgEnd })).toThrow('连接不可用');
   expect(store.listDataCompareProfiles(crossScope)).toEqual([]);
+});
+
+it('跨库数据方案与结构方案隔离，拒绝运行状态、未映射核对键和不可编辑的筛选', async () => {
+  const add = (configuration: unknown) => store.mutateDataCompareProfiles({ ...crossDataScope, kind: 'add', profile: { name: '库存核对', configuration } });
+  expect(() => add(forwardStructure)).toThrow('比较方案与当前入口或数据库类型不一致');
+  expect(() => add({ ...forwardData, taskId: '旧任务' })).toThrow();
+  expect(() => add({ ...forwardData, tables: [{ ...forwardData.tables[0], mode: 'replace' }] })).toThrow();
+  expect(() => add({ ...forwardData, tables: [{ ...forwardData.tables[0], compareKey: ['缺少映射'] }] })).toThrow();
+  const filter = { ...pgFilter, group: { mode: 'any', children: [0] } };
+  expect(() => add({ ...forwardData, tables: [{ ...forwardData.tables[0], filter }] })).toThrow();
+  const [selected] = add(forwardData);
+  expect(store.listDataCompareProfiles(crossScope)).toEqual([]);
+  await service.export(owner, { scope: crossDataScope, selected }, async () => path, writeQueryFileBytes);
+  await expect(service.inspect(owner, crossScope, async () => path)).rejects.toThrow('当前比较入口');
 });
 
 it('拒绝跨入口文件、运行状态、连接变更和已释放的预览', async () => {

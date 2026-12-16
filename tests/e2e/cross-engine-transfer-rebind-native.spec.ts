@@ -9,11 +9,13 @@ import { crossEngineCompareReportFormat, crossEngineCompareReportZh as reportTex
 import { crossEngineStructureReportFormat, crossEngineStructureReportZh as structureReportText,
   type CrossEngineStructureReport } from '../../src/shared/crossEngineStructureReport';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
-import { crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { crossEngineDataCompareMenu, crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu,
+  postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
 import { structureScriptExportZh as scriptText } from '../../src/shared/structureScriptExport';
 import { structureSyncReceiptZh as receiptText } from '../../src/shared/structureSyncReceipt';
-import { crossEngineTransferProfilesZh as profiles, postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
+import { crossEngineDataCompareProfilesZh as compareProfiles, crossEngineTransferProfilesZh as profiles,
+  postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { crossEngineStructureZh as structureText } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -36,7 +38,7 @@ function fixture(info: TestInfo) {
   const login = { host: '127.0.0.1', user: name, password };
   const pg = (database: string) => new Client({ ...login, port: pgPort, database });
   const network = (database: string, multipleStatements = false) => mysql.createConnection({ ...login, port: mysqlPort, database, charset: 'utf8mb4_bin', multipleStatements });
-  const open = async (reverse = false, structureOnly = false) => {
+  const open = async (reverse = false, purpose: 'transfer' | 'structure' | 'data' = 'transfer') => {
     const profiles: ConnectionProfile[] = [
       { ...login, database: name, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
       { ...login, database: mysqlDb, port: mysqlPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
@@ -47,10 +49,12 @@ function fixture(info: TestInfo) {
       return ids;
     }, profiles);
     await page.reload();
-    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structureOnly ? crossEngineStructureMenu : postgresMysqlTransferMenu, exact: true })).click();
-    if (reverse) await page.getByRole('dialog', { name: structureOnly ? crossEngineStructureMenu : postgresMysqlTransferTitle, exact: true })
-      .getByLabel(structureOnly ? structureText.direction : text.direction).selectOption('reverse');
-    const dialog = page.getByRole('dialog', { name: structureOnly ? crossEngineStructureMenu : reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle, exact: true });
+    const menu = purpose === 'data' ? crossEngineDataCompareMenu : purpose === 'structure' ? crossEngineStructureMenu : postgresMysqlTransferMenu;
+    const title = purpose === 'transfer' ? postgresMysqlTransferTitle : menu;
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: menu, exact: true })).click();
+    if (reverse) await page.getByRole('dialog', { name: title, exact: true })
+      .getByLabel(purpose === 'transfer' ? text.direction : structureText.direction).selectOption('reverse');
+    const dialog = page.getByRole('dialog', { name: purpose === 'transfer' && reverse ? mysqlPostgresTransferTitle : title, exact: true });
     for (const [side, id, database] of reverse
       ? [[text.mysqlSource, mysqlId, mysqlDb], [text.postgresTarget, pgId, name]]
       : [[text.source, pgId, name], [text.target, mysqlId, mysqlDb]]) {
@@ -267,7 +271,7 @@ for (const reverse of [false, true]) {
         generated_value INT GENERATED ALWAYS AS (id+1) STORED)`);
       await targetQuery(`INSERT INTO ${targetName(existing)} (id,memo) VALUES (7,'保留')`);
 
-      const dialog = await open(reverse, true);
+      const dialog = await open(reverse, 'structure');
       const sourceSide = reverse ? text.mysqlSource : text.source, targetSide = reverse ? text.postgresTarget : text.target;
       const sourceTable = dialog.getByLabel(sourceSide + endpoint.table, { exact: true });
       await sourceTable.selectOption(sourceName(source));
@@ -4540,6 +4544,92 @@ async function saveCrossEngineReportFile(dialog: Locator, action: Locator, info:
   await expect(action).toBeEnabled();
   await expect(dialog.getByText(labels.saved(tableCount), { exact: true })).toBeVisible();
   return readFile(filePath, 'utf8');
+}
+
+for (const reverse of [false, true]) {
+  test(`独立跨库数据比较保存所选表并同步 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'standalone_pg_target' : 'standalone_net_target', extra = table + '_extra';
+    const pgName = (name: string) => `"public"."${name}"`;
+    const sourceName = reverse ? (name: string) => name : pgName;
+    const targetName = reverse ? pgName : (name: string) => name;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      for (const pair of [table, extra]) {
+        await postgres.query(`CREATE TABLE ${pgName(pair)} (code int, line int, note varchar(32), pg_scope int, PRIMARY KEY (code,line))`);
+        await mysql.query(`CREATE TABLE ${pair} (reference_code INT, line INT, memo VARCHAR(32), net_scope INT,
+          PRIMARY KEY (reference_code,line)) ENGINE=InnoDB`);
+      }
+      await postgres.query(`INSERT INTO ${pgName(table)} VALUES (1,2,'PG值',1),(2,2,'PG范围外',0)`);
+      await mysql.query(`INSERT INTO ${table} VALUES (1,2,'网络库值',2),(2,2,'网络库范围外',0)`);
+      const dialog = await open(reverse, 'data'), target = targetName(table);
+      await expect(dialog.getByRole('button', { name: text.compareData, exact: true })).toBeDisabled();
+      await expect(dialog.getByLabel(text.targetMode, { exact: true })).toHaveCount(0);
+      for (const pair of [table, extra]) {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(sourceName(pair));
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName(pair));
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+        for (const [pgField, networkField] of [['code', 'reference_code'], ['note', 'memo']])
+          await dialog.getByLabel(`${targetName(pair)} ${reverse ? networkField : pgField} ${text.targetField}`, { exact: true })
+            .selectOption(reverse ? pgField : networkField);
+      }
+      const main = dialog.locator('details').filter({ has: page.getByLabel(`${target} line ${text.targetField}`, { exact: true }) }).first();
+      await main.getByText(text.compareKey, { exact: true }).click();
+      await main.getByRole('checkbox', { name: reverse ? 'reference_code → code' : 'code → reference_code', exact: true }).check();
+      await main.getByRole('checkbox', { name: 'line → line', exact: true }).check();
+      for (const [label, pgSide] of [[text.filter, !reverse], [text.compareTargetFilter, reverse]] as const) {
+        const heading = main.getByText(label, { exact: true });
+        await heading.click();
+        const form = heading.locator('..').locator('form.filter-rule-form');
+        await form.getByLabel(zh.table.text009).selectOption(pgSide ? 'pg_scope' : 'net_scope');
+        await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+        await form.getByLabel(zh.table.text011).fill(pgSide ? '1' : '2');
+        await form.locator('button[type="submit"]').click();
+      }
+      await dialog.getByText(text.compareTableScope(2, 2), { exact: true }).click();
+      await dialog.getByRole('checkbox', { name: `${sourceName(extra)} → ${targetName(extra)}`, exact: true }).uncheck();
+      const preset = '独立库存核对';
+      await dialog.getByText(compareProfiles.title, { exact: true }).click();
+      await dialog.getByLabel(compareProfiles.name, { exact: true }).fill(preset);
+      await dialog.getByRole('button', { name: compareProfiles.add, exact: true }).click();
+      await expect(dialog.getByText(compareProfiles.saved, { exact: true })).toBeVisible();
+      await dialog.locator('footer').getByRole('button', { name: text.close, exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+
+      // 排除的表在保存后已不存在，载入只复核方案实际选中的配对。
+      await mysql.query(`DROP TABLE ${extra}`);
+      await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: crossEngineDataCompareMenu, exact: true })).click();
+      await dialog.getByText(compareProfiles.title, { exact: true }).click();
+      await dialog.getByLabel(compareProfiles.select, { exact: true }).selectOption(preset);
+      await dialog.getByRole('button', { name: compareProfiles.apply, exact: true }).click();
+      await expect(dialog.getByText(compareProfiles.applied, { exact: true })).toBeVisible();
+      await expect(dialog.getByLabel(structureText.direction, { exact: true })).toHaveValue(reverse ? 'reverse' : 'forward');
+      await expect(dialog.getByLabel(`${target} ${reverse ? 'memo' : 'note'} ${text.targetField}`, { exact: true }))
+        .toHaveValue(reverse ? 'note' : 'memo');
+      await expect(dialog.getByRole('button', { name: text.remove + ' ' + targetName(extra), exact: true })).toHaveCount(0);
+      await expect(dialog.getByRole('button', { name: text.preview, exact: true })).toHaveCount(0);
+      const result = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      await dialog.getByRole('button', { name: text.compareData, exact: true }).click();
+      await expect(result.getByRole('row').nth(1).getByRole('cell')).toHaveText(['0', '0', '0', '1', text.openDifferences]);
+      await result.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      await details.getByLabel(text.differenceSide, { exact: true }).selectOption('changed');
+      await details.getByRole('table', { name: text.differenceRows, exact: true }).getByRole('checkbox').check();
+      await result.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+      await dialog.getByRole('button', { name: text.compareSyncApply, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.written(1));
+      const rows = reverse ? (await postgres.query(`SELECT note AS observed FROM ${pgName(table)} ORDER BY code`)).rows :
+        (await mysql.query(`SELECT memo AS observed FROM ${table} ORDER BY reference_code`))[0];
+      expect(rows).toEqual(reverse ? [{ observed: '网络库值' }, { observed: 'PG范围外' }] :
+        [{ observed: 'PG值' }, { observed: '网络库范围外' }]);
+      await dialog.getByRole('button', { name: text.compareRemaining, exact: true }).click();
+      await expect(result.getByRole('status')).toHaveText(text.comparisonEqual);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 test('按表选择跨库核对范围，保留传输清单并沿用范围换向和导出', async ({}, info) => {

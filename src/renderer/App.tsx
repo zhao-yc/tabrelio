@@ -314,7 +314,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [postgresStructureCompare, setPostgresStructureCompare] = useState(false);
   const [postgresStructureCompareBusy, setPostgresStructureCompareBusy] = useState(false);
   const [mysqlDataTransfer, setMysqlDataTransfer] = useState(false);
-  const [crossEngineWorkspace, setCrossEngineWorkspace] = useState<'transfer' | 'structure'>();
+  const [crossEngineWorkspace, setCrossEngineWorkspace] = useState<'transfer' | 'structure' | 'data'>();
   const [postgresMysqlTransferBusy, setPostgresMysqlTransferBusy] = useState(false);
   const stagedNetworkRef = useRef<StagedNetworkTransfer | undefined>(undefined);
   const [stagedNetwork, setStagedNetwork] = useState<StagedNetworkTransfer>();
@@ -1456,6 +1456,9 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     }, canUseCrossEngineTools),
     'cross-engine-structure-compare': handler(() => {
       if (!document.querySelector(appModalSelector)) setCrossEngineWorkspace('structure');
+    }, canUseCrossEngineTools),
+    'cross-engine-data-compare': handler(() => {
+      if (!document.querySelector(appModalSelector)) setCrossEngineWorkspace('data');
     }, canUseCrossEngineTools),
     'staged-draft-transfer': handler(() => {
       if (incomingQuery && incomingQuery === readIncomingQuery() && !document.querySelector(appModalSelector))
