@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey, crossEngineStructureDependencies,
-  crossEngineStructureStatements,
+  crossEngineStructureRenameStatements, crossEngineStructureStatements,
   type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureApplyResult, CrossEngineStructureBatchResult, CrossEngineStructureBatchRow, CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
   CrossEngineStructureComparison, CrossEngineStructureDefault, CrossEngineStructureIndexOrder, CrossEngineStructureKey, CrossEngineStructureKeyDifference,
@@ -20,6 +20,7 @@ import { columnRestateAccess, tableColumnDefaultRisks, type ColumnTypePatch, typ
 import { assertCrossEngineCapacityIndexes, assertCrossEngineCapacityValues, crossEngineCapacityIncrease,
   crossEngineCapacityPlan, crossEngineCapacityType, crossEngineMysqlCapacityType } from './crossEngineStructureCapacity';
 import { applyCrossEnginePostgresRenames } from './crossEnginePostgresColumnRename';
+import { applyCrossEngineMysqlRenames, preflightCrossEngineMysqlRenames, readMysqlRenameLegacyViews } from './crossEngineMysqlColumnRename';
 import { crossEngineJsonProof } from './crossEngineJson';
 import { mysqlJsonDefaultSql, nativeMysqlJsonDefaults, readMysqlHexJsonDefault, readMysqlJsonDefault, readPostgresJsonDefault } from './crossEngineJsonDefaults';
 import { mysqlCheckText, nativeCrossEngineCheck, planCrossEngineChecks, readPostgresCheckText,
@@ -48,6 +49,7 @@ import { postgresEnumMatchesPlan, postgresTransferEnumSql, preparePostgresEnumDe
 import { mysqlCreationObjectName, postgresMysqlCreateType, preparePostgresMysqlCreations } from './postgresMysqlTransferCreate';
 import { readLockedPostgresTransferRelation, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { readSchemaCompareForeignKeys, readSchemaComparisonTarget } from './schemaCompare';
+import { schemaCanRenameColumns } from './schemaCompareColumnRenames';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { mysqlStructureScript } from './schemaCompareScript';
 import { identifier, qualified, stringLiteral } from './sql';
@@ -58,6 +60,7 @@ import { editableColumnType, tableDefinitionTokens } from './tableColumnDefiniti
 import { readTableCommentTail } from './tableCommentSql';
 import { planIndexDependencies } from './tableIndexDependencies';
 import { readIndexStructure } from './tableIndexRead';
+import { readRenameViewCatalogueDigest } from './tableRenameViewDependencies';
 
 type Pair = CrossEngineStructureCompareInput['tables'][number];
 type MysqlDialect = 'mysql' | 'mariadb';
@@ -76,8 +79,10 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   blockedJsonDefaults?: ReadonlySet<string>;
   mysqlKeyRebuilds?: ReadonlySet<string>;
   mysqlIndexDrops?: { names: ReadonlySet<string>; digest: string };
+  mysqlRenameTableId?: string;
   enumAdditions?: ReadonlyMap<string, TransferEnumPlan<PostgresEnumDefinition>>;
-  mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; commentBudgets?: CrossEngineCommentBudgets; expressionDefaults: boolean;
+  mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; snapshot: Awaited<ReturnType<typeof readSchemaComparisonTarget>>;
+    commentBudgets?: CrossEngineCommentBudgets; expressionDefaults: boolean;
     foreignRanges: Map<string, number>; provenTextDefaults?: ReadonlySet<string> } };
 type MysqlCreation = { blueprint: MysqlTransferCreation; target: Awaited<ReturnType<typeof targetFacts>>; notes: string[] };
 type ComparedPair = { pair: Pair; source: Catalogue; target: Catalogue; table: CrossEngineStructureTableComparison;
@@ -89,8 +94,9 @@ const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const resultBytes = 16 * 1024 * 1024;
 const planKey = randomBytes(32);
 const noRows = { rows: 0, bytes: 0 };
-const createdResult: CrossEngineStructureApplyResult = { created: true, added: 0, changedDefaults: 0, changedNullability: 0, widened: 0,
+const emptyResult: CrossEngineStructureApplyResult = { added: 0, changedDefaults: 0, changedNullability: 0, widened: 0,
   changedColumnComments: 0, changedTableComment: false, addedKeys: 0, addedIndexes: 0, replacedIndexes: 0, addedForeignKeys: 0 };
+const createdResult: CrossEngineStructureApplyResult = { ...emptyResult, created: true };
 class CrossEngineStructureReadbackError extends Error {}
 
 function columnFacts({ projection: _projection, plain: _plain, charset: _charset, collation: _collation,
@@ -187,7 +193,7 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
     }
     if (!projection) changes.push('unsupported-type');
     if (existing) {
-      if (target.dialect === 'postgresql' && left.name !== existing.name) changes.push('name');
+      if (targetName(left.name) !== targetName(existing.name)) changes.push('name');
       if (projection && (column.enumLabels ? !sameEnumLabels(column.enumLabels, existing.enumLabels) :
         portableTypeKey(projection.type, target.dialect) !== portableTypeKey(existing.type, target.dialect))) changes.push('type');
       if (left.nullable !== existing.nullable) changes.push('nullable');
@@ -449,7 +455,7 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, [...verifiedDefaults], commentBudgets, meta, checks, canAddChecks,
       columns.flatMap(column => column.enumLabels ? [[column.name, column.enumLabels, column.defaultValue]] : [])],
     noBackslashEscapes: read.context.mode.noBackslashEscapes,
-    mysql: { mode: read.normalizedMode, database: endpoint.database, document, commentBudgets, foreignRanges, expressionDefaults,
+    mysql: { mode: read.normalizedMode, database: endpoint.database, document, snapshot: read, commentBudgets, foreignRanges, expressionDefaults,
       provenTextDefaults: new Set(verifiedDefaults.keys()) } };
 }
 
@@ -689,7 +695,9 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
   const confirmation = scope.target.database + '.' + (pgName ? pgName.schema + '.' + pgName.name : pair.target);
   const byName = new Map(source.columns.map(column => [column.name, column]));
   const targetColumns = new Map(target.columns.map(column => [column.name, column]));
-  const plannedNames = new Set(table.columns.map(column => column.expectedName));
+  const targetName = (name: string) => pg ? name : name.toLowerCase();
+  const occupiedNames = new Set(target.columns.map(column => targetName(column.name)));
+  const plannedNames = new Set(table.columns.flatMap(column => column.expectedName ? [targetName(column.expectedName)] : []));
   const primary = new Set(target.keys.filter(key => key.kind === 'primary').flatMap(key => key.columns));
   const canRebuild = !target.columns.some(column => column.generated);
   const canRestate = !!target.mysql && !tableColumnDefaultRisks(target.mysql.document).length;
@@ -713,14 +721,16 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
     if (diff.target) {
       const existing = targetColumns.get(diff.target.name);
       if (!existing) continue;
-      if (pg && diff.changes.includes('name')) {
+      if (diff.changes.includes('name')) {
         const name = sourceColumn.name;
-        const blocked = !target.postgresColumnRename ? '目标表有自定义触发器，改名前需核对触发器函数中的字段引用' :
-          targetColumns.has(name) || plannedNames.has(name) ? '来源字段名已被目标字段或其它配对使用' :
-            !postgresStagedColumnName.safeParse(name).success ? '来源字段名不适用于 PostgreSQL 目标' : undefined;
+        const blocked = occupiedNames.has(targetName(name)) || plannedNames.has(targetName(name)) ? '来源字段名已被目标字段或其它配对使用' :
+          pg && !target.postgresColumnRename ? '目标表有自定义触发器，改名前需核对触发器函数中的字段引用' :
+          !pg && (existing.generated || !target.mysqlRenameTableId) ? '当前目标字段或表身份尚未通过原位改名核验' :
+          !(pg ? postgresStagedColumnName : mysqlBackupTableName).safeParse(name).success ? '来源字段名不适用于目标数据库' : undefined;
         if (blocked) diff.note = diff.note ? diff.note + '。' + blocked : blocked;
         else fields.push({ kind: 'rename-column', id: 'rename-column:' + sourceColumn.position, name, target: name,
-          from: existing.name, statement: postgresRenameColumnSql(tableName, existing.name, name) });
+          from: existing.name, renameSql: pg ? postgresRenameColumnSql(tableName, existing.name, name) :
+            'RENAME COLUMN ' + identifier(existing.name) + ' TO ' + identifier(name) });
       }
       const projection = pairedColumnProjection(sourceColumn, existing, target);
       const quoted = pg ? postgresIdentifier(existing.name) : identifier(existing.name);
@@ -821,11 +831,14 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
   fields.push(...checks.operations, ...checks.drops);
   if (!fields.length) return;
   const plan = { confirmation, tableSql: (pg ? 'ONLY ' : '') + tableName, mysql: !pg, fields,
+    ...(!pg && fields.some(field => field.kind === 'rename-column') ? {
+      mysqlRenameAlgorithm: target.dialect === 'mysql' ? 'INPLACE' as const : 'NOCOPY' as const,
+    } : {}),
     ...(combinations.length ? { combined: Object.fromEntries(combinations) } : {}),
     ...(foreign.references.length ? { references: foreign.references.map(parent => parent.pair) } : {}) };
   const stamp = createHmac('sha256', planKey)
     .update(JSON.stringify([owner, scope.source, scope.target, pair, source.stamp, target.stamp, plan,
-      target.mysqlIndexDrops?.digest, foreign.references.map(parent => [parent.source.stamp, parent.target.stamp])])).digest('hex');
+      target.mysqlIndexDrops?.digest, target.mysqlRenameTableId, foreign.references.map(parent => [parent.source.stamp, parent.target.stamp])])).digest('hex');
   return { ...plan, stamp };
 }
 
@@ -885,7 +898,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       assertMissingParents(plan, selection.selected, creating);
       const selected = new Set(selection.selected);
       const changes = plan.fields.filter(operation => selected.has(operation.id));
-      const renames = changes.flatMap(change => change.kind === 'rename-column' ? [change.statement] : []);
+      const renames = crossEngineStructureRenameStatements(plan, selection.selected);
       renameStatements.push(...renames);
       bytes += Buffer.byteLength([...sql, ...renames].join('\n'));
       if (bytes > resultBytes) throw Error('结构同步 SQL 超过结果上限，请分批另存');
@@ -914,7 +927,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
     if (narrows || drops || dropsIndexes || dropsConstraints || renameStatements.length) {
       // 审阅稿保留字段改名、值域和依赖复核所需的原执行顺序。逐行注释后再写盘。
       const ordered = 'direction' in compare ? [...enumSql, ...createStatements, ...statements, ...foreignStatements, ...renameStatements] :
-        [...createStatements, ...foreignStatements, ...statements];
+        [...createStatements, ...foreignStatements, ...statements, ...renameStatements];
       const comment = (value: string) => value.split(/\r\n|[\r\n\u0085\u2028\u2029]/u).map(line => '-- ' + line).join('\n');
       return ['-- Tabrelio 跨库结构同步 SQL 审阅稿', comment('目标数据库 ' + database),
         ...(narrows ? ['-- 缩容须在应用内锁定目标表并实时核对原值。'] : []),
@@ -1067,7 +1080,13 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
       }
     }
   }
-  if (!reverse) await readMysqlCrossEngineIndexPlans(context, mysql, network, table);
+  if (!reverse) {
+    await readMysqlCrossEngineIndexPlans(context, mysql, network, table);
+    if (network.editable && network.mysql && table.columns.some(field => field.changes.includes('name')) && schemaCanRenameColumns(network.mysql.snapshot)) {
+      try { network.mysqlRenameTableId = await readTransferTableId(context, mysql, pair.target); }
+      catch { context.checkCancelled(); }
+    }
+  }
   return { pair, source, target, table };
 }
 
@@ -1180,7 +1199,8 @@ function selectedStructurePlan(scope: Scope, selection: StructureSelection, boun
     throw Error('两端表结构已变化或目标名称有误，请重新比较后确认');
   assertMissingParents(plan, selection.selected, creating);
   const changes = plan.fields.filter(field => selection.selected.includes(field.id));
-  return { ...child, sql: crossEngineStructureStatements(plan, selection.selected, { deferColumnRenames: true }), changes };
+  return { ...child, sql: crossEngineStructureStatements(plan, selection.selected, { deferColumnRenames: true }),
+    renames: crossEngineStructureRenameStatements(plan, selection.selected), changes };
 }
 
 /** 提交前按目标原生类型回读默认常量，核对字符编码及 MariaDB 实际接受的 UUID。 */
@@ -1590,6 +1610,9 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
     await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
     await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
     const existing = needed.filter(pair => !pair.create);
+    const legacyRename = context.managed.status.dialect === 'mariadb' ?
+      selections.find(selection => selection.selected.some(id => id.startsWith('rename-column:'))) : undefined;
+    const legacyViews = legacyRename ? await readMysqlRenameLegacyViews(context, { ...scope.target, table: legacyRename.pair.target }) : undefined;
     await lockMysql(existing);
     await withPostgresMysqlSource(context, scope.source, profile, async connection => {
       await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
@@ -1597,10 +1620,20 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
       const bound = await readBound(connection, budgets), plans = resolve(bound);
       const rebuilds = new Set<number>();
       const preflight = async () => {
+        if (legacyViews && await readRenameViewCatalogueDigest(context) !== legacyViews.digest)
+          throw Error('锁定目标表前后视图目录已变化，请重新比较');
         for (const [index, plan] of plans.entries()) {
           if (plan.mysqlCreation) continue;
           current = index;
           const { changes, target, pair } = plan;
+          const renames = changes.filter(change => change.kind === 'rename-column');
+          if (renames.length) {
+            if (!target.mysql || !target.mysqlRenameTableId ||
+                await readTransferTableId(context, scope.target, pair.target) !== target.mysqlRenameTableId)
+              throw Error('目标表的改名身份已变化，请重新比较');
+            await preflightCrossEngineMysqlRenames(context, target.mysql.snapshot, renames, legacyViews);
+            continue;
+          }
           await verifyMysqlDefaultEncoding(context, target, changes);
           await verifyMysqlForeignDrops(context, { ...scope.target, table: pair.target }, target, changes);
           const checkIndexes = changes.some(change => ['widen', 'narrow', 'key', 'drop-index', 'foreign'].includes(change.kind));
@@ -1686,7 +1719,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
       current = undefined;
       if (rebuild) await prepareMysqlStructureRebuild(context, rebuild.document, rebuild.mode);
       for (const [index, plan] of plans.entries()) {
-        if (plan.mysqlCreation) continue;
+        if (plan.mysqlCreation || plan.renames.length) continue;
         current = index;
         currentPlan = plan;
         const { tableIndex } = rows[index];
@@ -1705,6 +1738,27 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
         await verifyMysqlForeignDrops(context, { ...scope.target, table: plan.pair.target }, after, plan.changes);
         const changes = verifyStructureChanges(plan.pair, plan.source, plan.target, after, plan.changes);
         rows[index] = { tableIndex, changes, stage: 'verified', warnings: reply.warningStatus };
+        progress?.(rows, false);
+      }
+      // 其它表仍按预览中的旧列名建立外键。改名最后执行，每张表只发送一条原生 ALTER。
+      for (const [index, plan] of plans.entries()) {
+        if (!plan.renames.length) continue;
+        current = index;
+        currentPlan = plan;
+        const { tableIndex } = rows[index], tableId = plan.target.mysqlRenameTableId;
+        if (!tableId || plan.renames.length !== 1) throw Error('无法确认目标表的原生改名计划');
+        const renames = plan.changes.filter(change => change.kind === 'rename-column');
+        await applyCrossEngineMysqlRenames(context, { ...scope.target, table: plan.pair.target }, tableId, renames, async () => {
+          const { rows: reply } = await structureTaskQuery<ResultSetHeader>(context, plan.renames[0], () => {
+            submitting();
+            rows[index] = { tableIndex, stage: 'submitted', warnings: null };
+            progress?.(rows, false);
+          });
+          rows[index].warnings = reply.warningStatus;
+          if (reply.warningStatus !== 0) throw new CrossEngineStructureReadbackError('目标字段改名返回未核对的警告');
+        });
+        rows[index] = { tableIndex, changes: { ...emptyResult, renamedColumns: renames.length },
+          stage: 'verified', warnings: 0 };
         progress?.(rows, false);
       }
       current = undefined;

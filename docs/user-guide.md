@@ -898,6 +898,8 @@ PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` �
 
 从 MySQL／MariaDB 向 PostgreSQL 同步结构时，可先配对异名字段，再单独勾选「同步字段名」，将已有目标列原位改为来源名称。支持无自定义触发器且新列名可用的普通表。改名在同批其它结构变更之后执行，保留已有数据和原字段依赖绑定。应用回读成功后更新当前清单的字段、匹配键和筛选。另存的改名 SQL 是注释版审阅稿。
 
+从 PostgreSQL 向 MySQL／MariaDB 同步结构时，也可为已配对的 InnoDB 字段原位改名。同一张表可一次改名多个字段，其它结构变更须另行确认。应用确认目录可见性，在目标表锁内检查列定义、视图、触发器和外键依赖。回读会核对原生表编号、索引和双向外键绑定。改名后应用更新当前传输清单，例程和外部 SQL 中的字段引用由使用方更新。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
+
 已有时间字段的小数秒精度可在「同步字段容量」中升高或降低。支持 InnoDB 的 `DATETIME` 和 PostgreSQL 的带或不带时区时间戳，沿用当前的跨库类型映射。降低精度时会在目标表锁内查验需要舍入的存量值，发现冲突会指出字段并拒绝整批变更。若原默认值无法适应新精度，预览会列明一并同步或清除的默认值。[PostgreSQL 日期时间类型](https://www.postgresql.org/docs/18/datatype-datetime.html) · [MySQL 小数秒精度](https://dev.mysql.com/doc/refman/8.4/en/fractional-seconds.html)
 
 在「同步备注」或「同步字段差异」中，可以逐项同步表备注和已配对字段的备注。来源备注为空时可清除目标备注。字段备注沿用异名配对，也可与扩容、可空性和默认值的兼容变更合并预览。MySQL／MariaDB 按实际备注目录的字符编码和长度筛选可同步文本，表备注含存储引擎选项时保留给手工核对。[PostgreSQL COMMENT](https://www.postgresql.org/docs/18/sql-comment.html) · [MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html)

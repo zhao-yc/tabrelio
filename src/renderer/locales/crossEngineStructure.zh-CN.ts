@@ -38,6 +38,7 @@ export const crossEngineStructureZh = {
   renameColumn: (from: string, target: string) => `将目标字段「${from}」改名为「${target}」`,
   renamedColumns: (count: number) => `已改名并回读核对 ${count} 个目标字段。`,
   renameScope: '字段改名在本批其它结构变更之后执行。',
+  mysqlRenameScope: '同一张 InnoDB 表可一次改名多个字段。其余结构变更须分次确认。',
   dropExtra: '删除目标独有字段',
   dropColumn: (name: string) => '删除目标字段 ' + name,
   confirmDropColumns: '确认删除所选字段及其存量值',

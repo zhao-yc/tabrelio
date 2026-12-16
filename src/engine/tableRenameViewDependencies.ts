@@ -22,11 +22,14 @@ export function tableRenameViewReferences(definition: string, database: string, 
   return readViewReferences(tableDefinitionTokens(definition, canonical), database);
 }
 /** 视图图遍历直接与间接引用；CTE不是全局视图，精确库名与表名不按原型键或子串匹配。 */
-export function tableRenameViewsDependOn(views: readonly RenameViewDefinition[], target: RenameViewReference, context: TableDefinitionContext): boolean {
+export function tableRenameViewsDependOn(views: readonly RenameViewDefinition[], target: RenameViewReference, context: TableDefinitionContext,
+  foldNames = false): boolean {
+  const identity = (value: RenameViewReference) => foldNames ?
+    key({ database: value.database.toLowerCase(), table: value.table.toLowerCase() }) : key(value);
   const graph = new Map<string, RenameViewReference[]>(); let count = 0;
-  for (const view of views) { if (graph.has(key(view))) throw Error('视图目录名称重复'); const refs = tableRenameViewReferences(view.definition, view.database, context); count += refs.length; if (count > renameViewLimits.references) throw Error('全局视图引用超过证明预算'); graph.set(key(view), refs); }
-  const targetKey = key(target), memo = new Map<string, boolean>(), visiting = new Set<string>();
-  const visit = (id: string, depth: number): boolean => { if (id === targetKey) return true; const cached = memo.get(id); if (cached !== undefined) return cached; if (visiting.has(id)) throw Error('全局视图引用循环，不能完整证明'); if (depth > renameViewLimits.depth) throw Error('全局视图链超过证明预算'); visiting.add(id); const found = (graph.get(id) ?? []).some(ref => visit(key(ref), depth + 1)); visiting.delete(id); memo.set(id, found); return found; };
+  for (const view of views) { if (graph.has(identity(view))) throw Error('视图目录名称重复'); const refs = tableRenameViewReferences(view.definition, view.database, context); count += refs.length; if (count > renameViewLimits.references) throw Error('全局视图引用超过证明预算'); graph.set(identity(view), refs); }
+  const targetKey = identity(target), memo = new Map<string, boolean>(), visiting = new Set<string>();
+  const visit = (id: string, depth: number): boolean => { if (id === targetKey) return true; const cached = memo.get(id); if (cached !== undefined) return cached; if (visiting.has(id)) throw Error('全局视图引用循环，不能完整证明'); if (depth > renameViewLimits.depth) throw Error('全局视图链超过证明预算'); visiting.add(id); const found = (graph.get(id) ?? []).some(ref => visit(identity(ref), depth + 1)); visiting.delete(id); memo.set(id, found); return found; };
   return [...graph.keys()].some(id => visit(id, 0));
 }
 
@@ -73,17 +76,32 @@ export function tableRenameShowViewBody(source: string, target: RenameViewRefere
   for (const token of tokens.slice(i, end).filter(token => token.kind === 'identifier').reverse()) body = body.slice(0, token.start - start) + '`' + token.value.replaceAll('`', '``') + '`' + body.slice(token.end - start);
   return body.trim();
 }
-/** 旧版本缺少VIEW_TABLE_USAGE时，完整来源交叉+逐SHOW+全局图；全部查询只读且复用原短会话取消门。 */
-export async function readTableRenameViewDependencies(context: StructureTaskContext, target: RenameViewReference, mode: TableDefinitionContext): Promise<{ dependent: boolean; digest: string; bytes: number }> {
+async function readRenameViewCatalogue(context: StructureTaskContext) {
   const names = await catalog(context, false), views = await catalog(context, true);
   if (JSON.stringify(names.map(key)) !== JSON.stringify(views.map(key))) throw Error('TABLES与VIEWS的完整可见视图清单不一致');
+  return views;
+}
+
+/** MariaDB 持有表锁时仍可读两个信息架构目录，用摘要复核锁前逐项确认的定义。 */
+export async function readRenameViewCatalogueDigest(context: StructureTaskContext) {
+  return createHash('sha256').update(JSON.stringify(await readRenameViewCatalogue(context))).digest('hex');
+}
+
+export async function readVerifiedRenameViewCatalogue(context: StructureTaskContext, mode: TableDefinitionContext) {
+  const views = await readRenameViewCatalogue(context);
   for (const view of views) {
     const rows = arrayRows((await structureTaskQuery<unknown>(context, `SHOW CREATE VIEW ${qualified(view.database, view.table)}`)).rows); if (rows.length !== 1) throw Error('SHOW视图没有唯一完整定义');
     const row = scalarRow(rows[0], ['View', 'Create View', 'character_set_client', 'collation_connection']);
     if (row.View !== view.table || row.character_set_client !== view.charset || row.collation_connection !== view.collation || tableRenameShowViewBody(row['Create View'], view, mode) !== view.definition.trim()) throw Error('SHOW视图与VIEWS的名称、正文或编码不一致');
     context.checkCancelled();
   }
-  const dependent = tableRenameViewsDependOn(views, target, mode), afterNames = await catalog(context, false), afterViews = await catalog(context, true);
-  if (JSON.stringify(names) !== JSON.stringify(afterNames) || JSON.stringify(views) !== JSON.stringify(afterViews)) throw Error('全局视图来源在读取期间变化，请重新读取');
-  const json = JSON.stringify(views); return { dependent, digest: createHash('sha256').update(json).digest('hex'), bytes: Buffer.byteLength(json) + 4096 };
+  const json = JSON.stringify(views);
+  if (JSON.stringify(await readRenameViewCatalogue(context)) !== json) throw Error('全局视图来源在读取期间变化，请重新读取');
+  return { views, digest: createHash('sha256').update(json).digest('hex'), bytes: Buffer.byteLength(json) + 4096 };
+}
+
+/** 旧版本缺少 VIEW_TABLE_USAGE 时，完整来源交叉、逐 SHOW 并核对全局引用。 */
+export async function readTableRenameViewDependencies(context: StructureTaskContext, target: RenameViewReference, mode: TableDefinitionContext) {
+  const { views, digest, bytes } = await readVerifiedRenameViewCatalogue(context, mode);
+  return { dependent: tableRenameViewsDependOn(views, target, mode), digest, bytes };
 }

@@ -84,13 +84,9 @@ export function schemaRenameForeignKeyReason(columns: readonly string[] | undefi
     'MySQL 外键字段改名需独立执行，请取消本表附带属性，改名后重新比较';
 }
 
-/** 从两侧原目录确认独有列。只有显式勾选的属性才会写入目标列定义。 */
-export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
-  report: Pick<SchemaCompareResult, 'expiresAt' | 'renameFacts'>, pairs: SchemaCompareColumnPair[], attributes: SchemaCompareRenameSelection[] = []): SchemaComparePreview {
-  const preview: SchemaComparePreview = { direction: 'source-to-target', target: target.target, expiresAt: report.expiresAt,
-    statements: [], blocked: [], warnings: [], sql: '', executable: false };
-  const left = structureDocumentOf(source), right = structureDocumentOf(target);
-  const names = new Set(pairs.map(pair => pair.target.toLowerCase()));
+/** 原位改名可保留原生索引和外键，含旧列名的生成、默认、CHECK 等表达式需另行处理。 */
+export function schemaColumnRenameDependencyReason(target: SchemaComparisonSnapshot, names: ReadonlySet<string>) {
+  const right = structureDocumentOf(target);
   const matches = (raw: string) => tableDefinitionTokens(raw, right.context).some(token => token.kind === 'executable' ||
     (token.kind === 'identifier' || token.kind === 'word') && names.has(token.value.toLowerCase()));
   const indexes = readSchemaCompareIndexes(right).indexes;
@@ -100,9 +96,21 @@ export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, tar
     (attribute.kind === 'generated' || attribute.kind === 'check' || attribute.kind === 'default' && ['expression', 'opaque'].includes(column.default.kind)) && matches(attribute.raw))) ||
     right.items.some(item => item.kind === 'constraint' && !tracked.has(item.range.start) && matches(item.raw)) ||
     indexes.some(index => matches(index.rawSql) && (index.opaqueReasons.length || index.parts.some(part => !part.columnName || part.opaqueReasons.length)));
+  if (tableColumnDefaultRisks(right).length || right.columns.some(hasUnprovenBinaryDefault) || dependency) return unproven;
+}
+
+/** 从两侧原目录确认独有列。只有显式勾选的属性才会写入目标列定义。 */
+export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
+  report: Pick<SchemaCompareResult, 'expiresAt' | 'renameFacts'>, pairs: SchemaCompareColumnPair[], attributes: SchemaCompareRenameSelection[] = []): SchemaComparePreview {
+  const preview: SchemaComparePreview = { direction: 'source-to-target', target: target.target, expiresAt: report.expiresAt,
+    statements: [], blocked: [], warnings: [], sql: '', executable: false };
+  const left = structureDocumentOf(source), right = structureDocumentOf(target);
+  const names = new Set(pairs.map(pair => pair.target.toLowerCase()));
+  const indexes = readSchemaCompareIndexes(right).indexes;
   const reasons: string[] = [];
   if (!schemaCanRenameColumns(target)) reasons.push('当前目标表不支持原生字段改名。');
-  if (tableColumnDefaultRisks(right).length || right.columns.some(hasUnprovenBinaryDefault) || dependency) reasons.push(unproven);
+  const dependency = schemaColumnRenameDependencyReason(target, names);
+  if (dependency) reasons.push(dependency);
   if (unavailableSchemaCompareColumnPair(pairs, left.columnsByName.keys(), right.columnsByName.keys()))
     reasons.push('字段配对已变化，请重新比较来源独有字段与目标独有字段。');
   const changesType = attributes.some(item => item.attributes.includes('type'));

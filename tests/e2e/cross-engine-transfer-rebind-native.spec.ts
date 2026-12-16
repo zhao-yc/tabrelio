@@ -544,6 +544,7 @@ test('反向单表结构改名刷新共用 PostgreSQL 来源的多个配对', as
     const result = dialog.getByRole('region', { name: structureText.title, exact: true });
     await result.getByLabel(structureText.reverseCompareScope).selectOption('0');
     await result.getByRole('button', { name: structureText.reverseCompare, exact: true }).click();
+    await expect(result.getByRole('button', { name: structureText.originalCompare, exact: true })).toBeVisible();
     await result.locator('summary').filter({ hasText: structureText.renameColumns }).click();
     await result.getByRole('checkbox', { name: structureText.renameColumn('old_qty', 'quantity'), exact: true }).check();
     await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
@@ -555,6 +556,102 @@ test('反向单表结构改名刷新共用 PostgreSQL 来源的多个配对', as
       await expect(headings.nth(index).locator('..')).toContainText('quantity');
     }
     expect((await postgres.query(`SELECT quantity FROM ${source}`)).rows).toEqual([{ quantity: 7 }]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
+test('跨库改名 InnoDB 配对列时保留入向外键并在视图出现后拦截', async ({}, info) => {
+  test.skip(process.env.DBARK_CROSS_TRANSFER_RENAME_NATIVE !== '1', '需要独占目标实例及完整视图目录权限');
+  test.setTimeout(150000);
+  const { name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name), parent = 'network_rename_parent', child = 'network_rename_child';
+  const qualified = (table: string) => '"public"."' + table + '"';
+  const maria = process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb';
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    await postgres.query(`CREATE TABLE ${qualified(parent)} (
+      id INT PRIMARY KEY, item_code INT NOT NULL UNIQUE, item_note TEXT, quantity INT NOT NULL
+    )`);
+    await postgres.query(`CREATE TABLE ${qualified(child)} (
+      id INT PRIMARY KEY, item_ref INT NOT NULL REFERENCES ${qualified(parent)}(item_code)
+    )`);
+    await mysql.query(`CREATE TABLE ${parent} (
+      id INT PRIMARY KEY, legacy_code INT NOT NULL, legacy_note TEXT, manual_qty INT NOT NULL,
+      UNIQUE INDEX network_code_key (legacy_code)
+    ) ENGINE=InnoDB`);
+    await mysql.query(`CREATE TABLE ${child} (
+      id INT PRIMARY KEY, legacy_ref INT NOT NULL, INDEX network_ref_key (legacy_ref),
+      CONSTRAINT network_owner_fk FOREIGN KEY (legacy_ref) REFERENCES ${parent}(legacy_code)
+    ) ENGINE=InnoDB`);
+    await mysql.query(`INSERT INTO ${parent} VALUES (1, 7, '保留', 19)`);
+    await mysql.query(`INSERT INTO ${child} VALUES (10, 7)`);
+    const identity = async () => (await mysql!.query(`SELECT NAME, CAST(TABLE_ID AS CHAR) AS id
+      FROM information_schema.${maria ? 'INNODB_SYS_TABLES' : 'INNODB_TABLES'}
+      WHERE NAME IN (?,?) ORDER BY NAME`, [mysqlDb + '/' + parent, mysqlDb + '/' + child]))[0];
+    const before = await identity();
+    const dialog = await open();
+    for (const [table, fields] of [[parent, [['item_code', 'legacy_code'], ['item_note', 'legacy_note'], ['quantity', 'manual_qty']]],
+      [child, [['item_ref', 'legacy_ref']]]] as const) {
+      await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(qualified(table));
+      await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(table);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      for (const [current, previous] of fields)
+        await dialog.getByLabel(`${table} ${current} ${text.targetField}`, { exact: true }).selectOption(previous);
+    }
+    const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+    const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+    const preview = async () => {
+      await compare.click();
+      await expect(result).toBeVisible();
+      await result.getByLabel(structureText.differenceCategory).selectOption('rename-column');
+      await result.getByRole('searchbox', { name: structureText.searchOperations }).fill('legacy_');
+      await result.getByRole('button', { name: structureText.selectMatchedChanges, exact: true }).click();
+      await result.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+      const review = result.getByRole('region', { name: structureText.batchSqlTitle, exact: true });
+      await expect(review.locator('pre').last()).toContainText('RENAME COLUMN `legacy_code` TO `item_code`,');
+      await expect(review.locator('pre').last()).toContainText('RENAME COLUMN `legacy_note` TO `item_note`,');
+      await expect(review.locator('pre').last()).toContainText('RENAME COLUMN `legacy_ref` TO `item_ref`,');
+      await review.getByLabel(structureText.confirmBatchDatabase).fill(mysqlDb);
+      return review;
+    };
+
+    const initial = await preview();
+    const path = info.outputPath('InnoDB 改名审阅.sql');
+    await stubCrossEngineSqlSave(info, path);
+    await initial.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+    await expect(dialog.getByText(structureText.exportedReview('InnoDB 改名审阅.sql'), { exact: true })).toBeVisible();
+    const script = await readFile(path, 'utf8');
+    expect(script).toContain('RENAME COLUMN `legacy_ref` TO `item_ref`');
+    expect(script.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+    await mysql.query(`CREATE VIEW network_rename_guard AS SELECT legacy_code FROM ${parent}`);
+    await initial.getByRole('button', { name: structureText.applyBatch, exact: true }).click();
+    const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+    await expect(receipt.getByRole('alert')).toContainText('目标表被视图引用');
+    expect((await mysql.query('SELECT legacy_code FROM network_rename_guard'))[0]).toEqual([{ legacy_code: 7 }]);
+    expect((await mysql.query(`SELECT legacy_ref FROM ${child}`))[0]).toEqual([{ legacy_ref: 7 }]);
+    await mysql.query('DROP VIEW network_rename_guard');
+    await (await preview()).getByRole('button', { name: structureText.applyBatch, exact: true }).click();
+    await expect(receipt.getByRole('status')).toContainText(structureText.batchVerified(2));
+    await expect(receipt.getByText(structureText.renamedColumns(2), { exact: true })).toBeVisible();
+    await expect(receipt.getByText(structureText.renamedColumns(1), { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel(`${parent} item_code ${text.targetField}`, { exact: true })).toHaveValue('item_code');
+    await expect(dialog.getByLabel(`${child} item_ref ${text.targetField}`, { exact: true })).toHaveValue('item_ref');
+    expect(await identity()).toEqual(before);
+    expect((await mysql.query(`SELECT item_code,item_note,manual_qty FROM ${parent}`))[0]).toEqual([{ item_code: 7, item_note: '保留', manual_qty: 19 }]);
+    expect((await mysql.query(`SELECT item_ref FROM ${child}`))[0]).toEqual([{ item_ref: 7 }]);
+    await expect(mysql.query(`INSERT INTO ${child} VALUES (11,99)`)).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+
+    await compare.click();
+    await result.locator('summary').filter({ hasText: structureText.renameColumns }).click();
+    await result.getByRole('checkbox', { name: structureText.renameColumn('manual_qty', 'quantity'), exact: true }).check();
+    await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+    await result.getByLabel(structureText.confirmTarget).fill(mysqlDb + '.' + parent);
+    await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+    await expect(dialog.getByRole('status').filter({ hasText: structureText.renamedColumns(1) })).toBeVisible();
+    await expect(dialog.getByLabel(`${parent} quantity ${text.targetField}`, { exact: true })).toHaveValue('quantity');
+    expect((await mysql.query(`SELECT quantity FROM ${parent}`))[0]).toEqual([{ quantity: 19 }]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
   await confirmOwnedDesktopExit(info);

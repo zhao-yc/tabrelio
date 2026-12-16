@@ -55,6 +55,11 @@ async function privileges(context: StructureTaskContext, target: TableRenameTarg
   try { return proveRenamePrivileges(grants, target, mode, newName, phase); } catch { return false; }
 }
 
+/** 列名或表名变更都须用完整可见的目录判断触发器与跨库视图引用。 */
+export function hasTableRenameCatalogueVisibility(context: StructureTaskContext, target: TableRenameTarget, mode: TableDefinitionContext) {
+  return privileges(context, target, mode, undefined, 'verify');
+}
+
 /** 首批不改写依赖：完整可见的外键、触发器、视图引用必须均为空；未知目录只能查看。 */
 export async function readTableRename(context: StructureTaskContext, target: TableRenameTarget, newName?: string, phase: RenamePermissionPhase = newName === undefined ? 'get' : 'execute'): Promise<TableRenameRead> {
   const read = await readTableComment(context, target), reasons = [...read.reasons];

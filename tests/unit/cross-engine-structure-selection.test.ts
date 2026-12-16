@@ -84,7 +84,7 @@ it('只勾选指定类别及其传递依赖，父表互相引用时不会重复�
 
 it('字段改名只在专用类别批选，可按旧名称搜索，并排在其它结构语句之后', () => {
   const rename: CrossEngineStructureOperation = { kind: 'rename-column', id: 'rename-column:1', name: 'new_ref',
-    from: 'old_ref', target: 'new_ref', statement: 'ALTER TABLE ONLY "public"."target" RENAME COLUMN "old_ref" TO "new_ref"' };
+    from: 'old_ref', target: 'new_ref', renameSql: 'ALTER TABLE ONLY "public"."target" RENAME COLUMN "old_ref" TO "new_ref"' };
   const table = pair('target', [rename, add]);
   const plan = { ...table.plan!, mysql: false, tableSql: 'ONLY "public"."target"' };
   const plans = [{ ...table, plan }], scope = new Set([0]);
@@ -94,8 +94,20 @@ it('字段改名只在专用类别批选，可按旧名称搜索，并排在其�
     .toMatchObject({ selection: new Map([[plan.stamp, [rename.id]]]) });
   expect(crossEngineStructureReviewOnly([rename.id])).toBe(true);
   const adding = 'ALTER TABLE ONLY "public"."target"\n  ADD COLUMN ref int';
-  expect(crossEngineStructureStatements(plan, [rename.id, add.id])).toEqual([adding, rename.statement]);
+  expect(crossEngineStructureStatements(plan, [rename.id, add.id])).toEqual([adding, rename.renameSql]);
   expect(crossEngineStructureStatements(plan, [rename.id, add.id], { deferColumnRenames: true })).toEqual([adding]);
+});
+
+it('InnoDB 合并同表原位改名，拦截同表其它结构修改', () => {
+  const first: CrossEngineStructureOperation = { kind: 'rename-column', id: 'rename-column:1', name: 'new_ref', from: 'old_ref',
+    target: 'new_ref', renameSql: 'RENAME COLUMN `old_ref` TO `new_ref`' };
+  const second: CrossEngineStructureOperation = { ...first, id: 'rename-column:2', name: 'new_note', from: 'old_note',
+    target: 'new_note', renameSql: 'RENAME COLUMN `old_note` TO `new_note`' };
+  const table = pair('target', [first, second, add]);
+  const plan = { ...table.plan!, mysqlRenameAlgorithm: 'NOCOPY' as const };
+  expect(crossEngineStructureStatements(plan, [first.id, second.id]))
+    .toEqual(['ALTER TABLE target\n  RENAME COLUMN `old_ref` TO `new_ref`,\n  RENAME COLUMN `old_note` TO `new_note`,\n  ALGORITHM=NOCOPY']);
+  expect(() => crossEngineStructureStatements(plan, [first.id, add.id])).toThrow('字段改名需与其它结构变更分次确认');
 });
 
 it('删除约束只在专用类别勾选，InnoDB 同表分开删除和新增外键', () => {

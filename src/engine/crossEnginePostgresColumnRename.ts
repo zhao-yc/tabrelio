@@ -44,7 +44,7 @@ export async function applyCrossEnginePostgresRenames(connection: PostgresConnec
   const expected = before.names.map(name => names.get(name) ?? name);
   if (names.size !== renames.length || [...names.keys()].some(name => !before.names.includes(name)) ||
       new Set(expected).size !== expected.length) throw Error('目标字段改名发生名称冲突，请重新比较');
-  await execute(renames.map(rename => rename.statement));
+  await execute(renames.map(rename => rename.renameSql));
   const after = await readRenameState(connection, oid);
   if (before.file !== after.file || before.facts !== after.facts || JSON.stringify(after.names) !== JSON.stringify(expected))
     throw Error('PostgreSQL 字段改名后的属性、依赖或存储文件与预览不一致');

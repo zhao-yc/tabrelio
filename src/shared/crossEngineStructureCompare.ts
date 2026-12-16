@@ -116,7 +116,7 @@ type StructureResizeOperation = ({ kind: 'widen' } | { kind: 'narrow' }) & { cla
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[] }
-  | { kind: 'rename-column'; from: string; statement: string; clause?: never; comment?: never }
+  | { kind: 'rename-column'; from: string; renameSql: string; clause?: never; comment?: never }
   | { kind: 'drop-column'; clause: string; comment?: never }
   | ({ kind: 'drop-index'; columns: string[]; comment?: never } &
     ({ clause: string; dropIndex?: never } | { clause?: never; dropIndex: string }))
@@ -146,6 +146,7 @@ export interface CrossEngineStructurePlan {
   confirmation: string;
   tableSql: string;
   mysql: boolean;
+  mysqlRenameAlgorithm?: 'INPLACE' | 'NOCOPY';
   fields: CrossEngineStructureOperation[];
   combined?: Record<string, string>;
   references?: CrossEngineStructureReferencePair[];
@@ -212,6 +213,8 @@ export function crossEngineMissingParents(plan: CrossEngineStructurePlan, ids: r
 export function crossEngineStructureChangeConflict(plan: CrossEngineStructurePlan, ids: readonly string[]) {
   if (!plan.mysql) return;
   const changes = plan.fields.filter(field => ids.includes(field.id));
+  if (changes.some(field => field.kind === 'rename-column') && changes.some(field => field.kind !== 'rename-column'))
+    return '同一张 InnoDB 表的字段改名需与其它结构变更分次确认';
   if (changes.some(field => field.kind === 'drop-constraint' && field.constraint === 'foreign') &&
       changes.some(field => field.kind === 'foreign'))
     return '同一张 InnoDB 表的删除外键与新增外键请分次确认';
@@ -221,6 +224,14 @@ export function crossEngineStructureChangeConflict(plan: CrossEngineStructurePla
     !changes.some(other => other.kind === 'key' && field.definition.columns.every((name, position) =>
       name.toLowerCase() === other.columns[position]?.toLowerCase() && other.order?.[position]?.direction !== 'desc')));
   if (conflict) return '请为外键「' + conflict.target + '」保留或补建支持索引';
+}
+
+/** PostgreSQL 逐列原位改名；InnoDB 同表的改名合并为一次原生 ALTER。 */
+export function crossEngineStructureRenameStatements(plan: CrossEngineStructurePlan, ids: readonly string[]) {
+  const renames = plan.fields.flatMap(field => field.kind === 'rename-column' && ids.includes(field.id) ? [field.renameSql] : []);
+  if (!plan.mysql || !renames.length) return renames;
+  if (!plan.mysqlRenameAlgorithm) throw Error('无法确认 InnoDB 字段原位改名算法');
+  return ['ALTER TABLE ' + plan.tableSql + '\n  ' + [...renames, 'ALGORITHM=' + plan.mysqlRenameAlgorithm].join(',\n  ')];
 }
 
 /** 预览和执行共用目录生成的 SQL。PostgreSQL 在列变更完成后创建索引。 */
@@ -235,8 +246,8 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const conflict = crossEngineStructureChangeConflict(plan, ids);
   if (conflict) throw Error(conflict);
   if (changes[0].kind === 'create') return [...changes[0].statements, ...changes[0].foreign];
-  const renames = changes.flatMap(field => field.kind === 'rename-column' ? [field.statement] : []);
-  if (plan.mysql && renames.length) throw Error('当前目标不支持跨库字段改名');
+  const renames = crossEngineStructureRenameStatements(plan, ids);
+  if (plan.mysql && renames.length) return deferColumnRenames ? [] : renames;
   const lateKeys = new Set(changes.flatMap(field => field.kind === 'key' && field.key === 'unique' && field.createIndex ? [field.id] : []));
   // PostgreSQL 独立唯一索引在扩容和增列后创建，依赖它的本批新外键随后安装。
   const deferred = new Set(changes.filter(field => field.kind === 'foreign' && field.requires.some(id => lateKeys.has(id))));

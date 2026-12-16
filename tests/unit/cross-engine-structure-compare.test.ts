@@ -307,7 +307,7 @@ describe('跨库结构比较', () => {
       ],
     });
     expect(result.columns.map(column => [column.source?.name, column.target?.name, column.changes])).toEqual([
-      ['record_id', 'ID', []],
+      ['record_id', 'ID', ['name']],
       ['ID', undefined, ['name-conflict']],
       ['price', 'price', ['type', 'nullable']],
       ['pg_note', undefined, ['source-only', 'unsupported-type']],

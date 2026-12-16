@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { crossEngineMissingParents, crossEngineStructureChangeConflict, crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureReviewOnly,
-  crossEngineStructureStatements, type CrossEngineStructurePlan,
+  crossEngineStructureRenameStatements, crossEngineStructureStatements, type CrossEngineStructurePlan,
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureIndexOrder,
   type CrossEngineStructureKey, type CrossEngineStructureForeignKey, type CrossEngineStructureCheck } from '../../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureConfirmation, CrossEngineStructureTableSelection } from '../../shared/postgresMysqlTransfer';
@@ -100,6 +100,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   return <details>
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
+    {hasRename && plan.mysql && <p>{text.mysqlRenameScope}</p>}
     {hasDefault && <p>{text.defaultScope}</p>}
     {hasTimeDefault && <p>{text.timestampDefaultScope}</p>}
     {hasNullability && <p>{plan.mysql ? text.mysqlNullabilityScope + ' ' : ''}{text.nullabilityScope}</p>}
@@ -225,7 +226,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   const availableDrops = dropConfirmations.filter(([kind]) => result.tables.some(({ plan }) => plan?.fields.some(field => field.kind === kind)));
   const availableRename = result.tables.some(({ plan }) => plan?.fields.some(field => field.kind === 'rename-column'));
   const batchRenames = reviewed.flatMap(({ plan, selection }) =>
-    plan.fields.flatMap(field => field.kind === 'rename-column' && selection.selected.includes(field.id) ? [field.statement] : []));
+    crossEngineStructureRenameStatements(plan, selection.selected));
   const batchRequiredDrops = dropConfirmations.filter(([kind]) => reviewed.some(({ plan, selection }) =>
     plan.fields.some(field => field.kind === kind && selection.selected.includes(field.id))));
   const batchReviewOnly = reviewed.some(({ selection }) => crossEngineStructureReviewOnly(selection.selected));

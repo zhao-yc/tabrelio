@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { tableRenameViewReferences, tableRenameViewsDependOn, tableRenameShowViewBody, readTableRenameViewDependencies, renameViewLimits, type RenameViewDefinition } from '../../src/engine/tableRenameViewDependencies';
+import { tableRenameViewReferences, tableRenameViewsDependOn, tableRenameShowViewBody, readTableRenameViewDependencies,
+  readRenameViewCatalogueDigest, readVerifiedRenameViewCatalogue, renameViewLimits, type RenameViewDefinition } from '../../src/engine/tableRenameViewDependencies';
 import type { StructureTaskContext } from '../../src/engine/structureDefinition';
 
 const mode = { dialect: 'mariadb' as const, mode: { ansiQuotes: false, noBackslashEscapes: false } };
@@ -39,6 +40,7 @@ describe('旧库视图完整关系解析，非名称搜索或宽容补全', () =
     const values = [view('__proto__', 'select * from `foreign`.`v`'), view('v', 'select * from `db`.`t`', 'foreign'), view('constructor', 'select * from `db`.`not_t`')];
     expect(tableRenameViewsDependOn(values, { database: 'db', table: 't' }, mode)).toBe(true);
     expect(tableRenameViewsDependOn(values, { database: 'DB', table: 't' }, mode)).toBe(false);
+    expect(tableRenameViewsDependOn(values, { database: 'DB', table: 'T' }, mode, true)).toBe(true);
     expect(tableRenameViewReferences('select * from `中``文`.`列``表`', 'db', mode)).toEqual([{ database: '中`文', table: '列`表' }]);
   });
   it('非递归影子、真实循环、未知表函数/关系/副作用/可执行注释和预算均明确拒绝', () => {
@@ -86,6 +88,20 @@ function context(initial: RenameViewDefinition[], options: { missing?: boolean; 
   return { sent, get shows() { return shows; }, managed: { connection, broken: false } as any, checkCancelled() {}, report() {}, commandStarted: () => () => {} } satisfies StructureTaskContext & { sent: string[]; shows: number };
 }
 describe('旧库完整可见全局视图来源证明', () => {
+  it('锁内只读目录即可复核锁前经 SHOW 核对的视图，新增或改写视图令摘要变化', async () => {
+    const visible = [view('stable', 'select * from db.other')];
+    const before = context(visible);
+    const proved = await readVerifiedRenameViewCatalogue(before, mode);
+    expect(before.shows).toBe(1);
+    const locked = context(visible);
+    expect(await readRenameViewCatalogueDigest(locked)).toEqual(proved.digest);
+    expect(locked.shows).toBe(0);
+    expect(await readRenameViewCatalogueDigest(context([...visible, view('new_view', 'select * from db.t')])))
+      .not.toEqual(proved.digest);
+    expect(await readRenameViewCatalogueDigest(context([view('stable', 'select * from db.t')])))
+      .not.toEqual(proved.digest);
+  });
+
   it('系统100+视图及第二页后真正依赖均读取，不截前N；完整无关视图不封禁', async () => {
     const values = Array.from({ length: 150 }, (_, index) => view('v' + String(index).padStart(3, '0'), "select 't' as `t` from `performance_schema`.`threads`", 'sys'));
     const ctx = context(values), result = await readTableRenameViewDependencies(ctx, { database: 'db', table: 't' }, mode); expect(result.dependent).toBe(false); expect(ctx.shows).toBe(150); expect(result.digest).toMatch(/^[a-f0-9]{64}$/);
