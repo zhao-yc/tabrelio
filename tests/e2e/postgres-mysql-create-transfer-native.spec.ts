@@ -117,3 +117,137 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
   finally { await source.end(); await target?.end(); }
   await confirmOwnedDesktopExit(info);
 });
+
+test('跨引擎混合数据传输先发布新表，记录整批回滚后可按原映射重试', async ({}, info) => {
+  test.setTimeout(180000);
+  const name = process.env.DBARK_TRANSFER_DATABASE ?? '', mysqlDb = name + '_target';
+  const password = process.env.DBARK_TRANSFER_PASSWORD ?? '', dialect = process.env.DBARK_TRANSFER_TARGET_DIALECT;
+  const pgPort = Number(process.env.DBARK_TRANSFER_SOURCE_PORT), mysqlPort = Number(process.env.DBARK_TRANSFER_TARGET_PORT);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL || process.env.DBARK_USER_DATA ||
+      info.config.workers !== 1 || info.retry || !/^tabrelio_xfer_[a-f0-9]{12}$/.test(name) || !/^[a-f0-9]{64}$/.test(password) ||
+      (dialect !== 'mysql' && dialect !== 'mariadb') || pgPort === mysqlPort ||
+      [pgPort, mysqlPort].some(port => !Number.isInteger(port) || port < 1025 || port > 65535)) throw Error('需要本轮独占回环数据库');
+  const { page } = ownedDesktopResources(info);
+  const login = { host: '127.0.0.1', user: name, password };
+  const source = new Client({ ...login, port: pgPort, database: name });
+  let mysqlTarget: Awaited<ReturnType<typeof mysql.createConnection>> | undefined;
+  try {
+    await source.connect();
+    const db = mysqlTarget = await mysql.createConnection({ ...login, port: mysqlPort, database: mysqlDb, charset: 'utf8mb4_bin' });
+    await source.query(`CREATE TABLE mixed_write_source(id int PRIMARY KEY, value varchar(24));
+      INSERT INTO mixed_write_source VALUES (1,'新值'), (2,'新增'), (3,'待匹配');
+      CREATE TABLE mixed_write_good(id int PRIMARY KEY, ref int REFERENCES mixed_write_source(id));
+      CREATE TABLE mixed_write_bad(id int PRIMARY KEY, ref int REFERENCES mixed_write_source(id));
+      CREATE TABLE mixed_write_empty(id int PRIMARY KEY);
+      CREATE TABLE mixed_write_extra(id int PRIMARY KEY);
+      INSERT INTO mixed_write_good VALUES (10,2);
+      INSERT INTO mixed_write_bad VALUES (20,3);
+      INSERT INTO mixed_write_empty VALUES (40);
+      INSERT INTO mixed_write_extra VALUES (50);`);
+    await db.query('CREATE TABLE mixed_dst_existing(owner_id INT PRIMARY KEY, value VARCHAR(24)) ENGINE=InnoDB');
+    await db.query("INSERT INTO mixed_dst_existing VALUES (1,'旧值')");
+    const profiles: ConnectionProfile[] = [
+      { ...login, database: name, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
+      { ...login, database: mysqlDb, port: mysqlPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
+    ];
+    const ids = await page.evaluate(async profiles => {
+      const ids: string[] = [];
+      for (const profile of profiles) ids.push((await window.dbark.invoke('connections.save', profile)).id);
+      return ids;
+    }, profiles);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: postgresMysqlTransferMenu, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: postgresMysqlTransferTitle, exact: true });
+    await dialog.getByLabel(text.source + endpoint.connection, { exact: true }).selectOption(ids[0]);
+    await dialog.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption(ids[1]);
+    await dialog.getByLabel(text.source + endpoint.database, { exact: true }).selectOption(name);
+    await dialog.getByLabel(text.target + endpoint.database, { exact: true }).selectOption(mysqlDb);
+    const sourceTable = dialog.getByLabel(text.source + endpoint.table, { exact: true });
+    const add = dialog.getByRole('button', { name: text.add, exact: true });
+    const chooseMode = dialog.getByLabel(text.targetMode, { exact: true });
+    const create = async (from: string, to: string, mode: 'create' | 'create-structure' = 'create') => {
+      await chooseMode.selectOption(mode);
+      await sourceTable.selectOption(`"public"."${from}"`);
+      await dialog.getByLabel(text.targetTableName, { exact: true }).fill(to);
+      await add.click();
+      await expect(dialog.getByRole('button', { name: `${text.remove} ${to}`, exact: true })).toBeEnabled();
+    };
+    // 按新表、已有表、新表的顺序录入，实际数据应按 InnoDB 父键顺序写入。
+    await create('mixed_write_good', 'mixed_dst_good');
+    await dialog.getByLabel(`mixed_dst_good ref ${text.targetField}`, { exact: true }).fill('mapped_ref');
+    await chooseMode.selectOption('merge');
+    await sourceTable.selectOption('"public"."mixed_write_source"');
+    await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption('mixed_dst_existing');
+    await add.click();
+    await dialog.getByLabel(`mixed_dst_existing id ${text.targetField}`, { exact: true }).selectOption('owner_id');
+    const scope = dialog.locator('details').filter({ hasText: '→ mixed_dst_existing' }).getByText(text.filter, { exact: true });
+    await scope.click();
+    const form = scope.locator('..').locator('form.filter-rule-form');
+    await form.getByLabel(zh.table.text009).selectOption('id');
+    await form.getByLabel(zh.table.filterOperatorLabel).selectOption('<');
+    await form.getByLabel(zh.table.text011).fill('3');
+    await form.locator('button[type="submit"]').click();
+    await create('mixed_write_bad', 'mixed_dst_bad');
+    await create('mixed_write_empty', 'mixed_dst_empty', 'create-structure');
+    const review = dialog.getByRole('button', { name: text.previewTransfer, exact: true });
+    const submit = dialog.getByRole('button', { name: text.applyTransfer, exact: true });
+    const alert = dialog.locator('.error-box');
+    const preview = async () => {
+      await review.click();
+      await expect.poll(async () => await submit.isVisible() ? '就绪' : (await alert.allTextContents()).join('；'), { timeout: 20000 }).toBe('就绪');
+    };
+    const tasks = () => page.evaluate(() => window.dbark.invoke('tasks.list', {}).then(tasks => tasks
+      .filter(task => task.kind === 'mysql.dataTransfer.crossApply').map(task => task.dataTransferReceipt)));
+    const oldRows = () => db.query('SELECT * FROM mixed_dst_existing ORDER BY owner_id').then(([rows]) => rows);
+    const newRows = async (table: string) => (await db.query(`SELECT * FROM ${table} ORDER BY id`))[0];
+
+    await preview();
+    await dialog.getByText(`${text.creationPreview} · mixed_dst_good`, { exact: true }).click();
+    await expect(dialog.locator('pre').filter({ hasText: 'FOREIGN KEY (`mapped_ref`)' })).toContainText('`mixed_dst_existing` (`owner_id`)');
+    await db.query('CREATE TABLE mixed_dst_good(occupied INT PRIMARY KEY) ENGINE=InnoDB');
+    await db.query('INSERT INTO mixed_dst_good VALUES (17)');
+    await submit.click();
+    await expect(alert).toContainText('同名关系');
+    expect((await db.query('SELECT * FROM mixed_dst_good'))[0]).toEqual([{ occupied: 17 }]);
+    expect(await oldRows()).toEqual([{ owner_id: 1, value: '旧值' }]);
+    await db.query('DROP TABLE mixed_dst_good');
+
+    await preview();
+    await source.query("UPDATE mixed_write_source SET value='更新后' WHERE id=2");
+    await submit.click();
+    await expect(alert).toContainText('记录已变化');
+    await expect(db.query('SELECT 1 FROM mixed_dst_good')).rejects.toMatchObject({ code: 'ER_NO_SUCH_TABLE' });
+    expect(await oldRows()).toEqual([{ owner_id: 1, value: '旧值' }]);
+
+    await preview();
+    await submit.click();
+    await expect(alert).toContainText('本批记录均已回滚', { timeout: 30000 });
+    await expect(dialog.getByRole('status').filter({ hasText: '已发布新表' })).toContainText('mixed_dst_good、mixed_dst_bad、mixed_dst_empty');
+    expect(await oldRows()).toEqual([{ owner_id: 1, value: '旧值' }]);
+    for (const table of ['mixed_dst_good', 'mixed_dst_bad', 'mixed_dst_empty']) expect(await newRows(table)).toEqual([]);
+    await expect.poll(async () => (await tasks()).find(task => task?.dataOutcome === 'rolled-back')?.tables.map(table =>
+      [table.name, table.structure, table.rows])).toEqual([
+      ['mixed_dst_existing', 'existing', null], ['mixed_dst_good', 'created', null], ['mixed_dst_bad', 'created', null], ['mixed_dst_empty', 'created', null],
+    ]);
+    await expect(dialog.getByRole('button', { name: `${text.remove} mixed_dst_empty`, exact: true })).toHaveCount(0);
+    await db.query("INSERT INTO mixed_dst_existing VALUES (3,'目标父键')");
+    await create('mixed_write_extra', 'mixed_dst_extra');
+    await preview();
+    await submit.click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toBeVisible({ timeout: 30000 });
+    expect(await oldRows()).toEqual([{ owner_id: 1, value: '新值' }, { owner_id: 2, value: '更新后' }, { owner_id: 3, value: '目标父键' }]);
+    expect(await newRows('mixed_dst_good')).toEqual([{ id: 10, mapped_ref: 2 }]);
+    expect(await newRows('mixed_dst_bad')).toEqual([{ id: 20, ref: 3 }]);
+    expect(await newRows('mixed_dst_extra')).toEqual([{ id: 50 }]);
+    expect(await newRows('mixed_dst_empty')).toEqual([]);
+    await expect.poll(async () => (await tasks()).find(task => task?.dataOutcome === 'committed')?.tables.map(table =>
+      [table.name, table.structure, table.rows])).toEqual([
+      ['mixed_dst_good', 'existing', 1], ['mixed_dst_existing', 'existing', 2], ['mixed_dst_bad', 'existing', 1], ['mixed_dst_extra', 'created', 1],
+    ]);
+    expect(pageErrors).toEqual([]);
+    await db.query('DROP TABLE mixed_dst_good, mixed_dst_bad, mixed_dst_extra, mixed_dst_empty');
+    await db.query('DROP TABLE mixed_dst_existing');
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await source.end(); await mysqlTarget?.end(); }
+  await confirmOwnedDesktopExit(info);
+});

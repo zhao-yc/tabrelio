@@ -31,7 +31,7 @@ export function crossEngineForeignIdentity(key: CrossEngineStructureForeignKey, 
 }
 
 const folded = (name: string, postgres: boolean) => postgres ? name : name.toLowerCase();
-const mysqlFamily = (type: string) => type.toLowerCase().replace(/^integer\b/, 'int')
+export const mysqlForeignColumnFamily = (type: string) => type.toLowerCase().replace(/^integer\b/, 'int')
   .replace(/^(tinyint|smallint|mediumint|int|bigint|(?:var)?char|(?:var)?binary)\(\d+\)/, '$1').replace(/\s+/g, '');
 
 /** 同名冲突留在比较结果。已配置父表只有在唯一定位、且目标父键可验证时才进入计划。 */
@@ -113,9 +113,9 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       for (const column of [left, right]) if (column.change?.kind === 'add') requires.add(column.change.id);
       if (pg) return true;
       if (left.charset && right.charset && (left.charset !== right.charset || left.collation && right.collation && left.collation !== right.collation)) return false;
-      if (mysqlFamily(left.type) === mysqlFamily(right.type)) return true;
+      if (mysqlForeignColumnFamily(left.type) === mysqlForeignColumnFamily(right.type)) return true;
       const leftType = left.change?.type ?? left.type, rightType = right.change?.type ?? right.type;
-      if (mysqlFamily(leftType) !== mysqlFamily(rightType)) return false;
+      if (mysqlForeignColumnFamily(leftType) !== mysqlForeignColumnFamily(rightType)) return false;
       for (const column of [left, right]) if (column.change?.kind === 'widen') requires.add(column.change.id);
       return true;
     });

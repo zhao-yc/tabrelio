@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
+import { postgresRelationName } from '../shared/postgresSql';
 import type { PostgresMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../shared/postgresStructure';
-import { transferColumnExpression } from './mysqlDataTransfer';
+import { mysqlForeignColumnFamily } from './crossEngineStructureForeignKeys';
+import { transferColumnExpression, type TransferTable } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
 import { readPostgresTransferRelation } from './postgres/tableTransfer';
@@ -23,6 +25,18 @@ const defaults = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
 export interface PostgresMysqlCreateTarget extends MysqlTransferCreation {
   entry: Entry; notes: string[]; sourceStamp: string;
+}
+
+type Parent = { relation: ReturnType<typeof postgresRelationName>; target: string;
+  fields: Map<string, TransferTable['columns'][number]>; keys: readonly string[][] };
+
+/** 已有父表只使用传输清单中显式映射的字段及目录已核对的普通唯一键。 */
+export function postgresMysqlExistingParent(entry: Entry, table: TransferTable): Parent {
+  const columns = new Map(table.columns.map(column => [column.name, column]));
+  const keys = table.indexes.filter(index => (index.kind === 'primary' || index.kind === 'unique') && index.method === 'BTREE' &&
+    !index.opaqueReasons.length && index.parts.every(part => part.columnName && !part.prefixLength && part.direction !== 'desc' && !part.opaqueReasons.length));
+  return { relation: postgresRelationName(entry.source), target: table.name, fields: new Map(entry.fields.map(field => [field.source, columns.get(field.target)!])),
+    keys: keys.map(index => index.parts.map(part => part.columnName!)) };
 }
 
 /** 类型与长度参数来自限定的 PostgreSQL 内置类型和 typmod，不把源端类型定义直接送给目标。 */
@@ -82,7 +96,7 @@ function portableDefault(column: Column, type: ReturnType<typeof postgresMysqlCr
 
 /** 源端结构、主键顺序、索引和外键都从原生目录读取，DDL 只从验证后的模型生成。 */
 export async function preparePostgresMysqlCreations(connection: PostgresConnection, input: Pick<PostgresMysqlTransferPreviewInput, 'tables'>,
-  facts: CreateTargetFacts, planForeign = true) {
+  facts: CreateTargetFacts, planForeign = true, existingParents: readonly Parent[] = []) {
   const output: PostgresMysqlCreateTarget[] = [];
   const structures: PostgresStructureResult[] = [];
   for (const entry of input.tables) {
@@ -110,7 +124,8 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
       if (oid === '16') parts.push('CHECK (' + identifier(name) + ' IN (0,1))');
       return { source: field.source, nullable: column.nullable, width: type.width, sql: parts.join(' '),
         column: { name, type: type.sql, typeName: type.kind, binary: !!type.binary, allowsOmission: column.nullable || !!constant,
-          expression: transferColumnExpression(identifier(name), type.kind, !!type.binary), typeSignature: type.sql } };
+          expression: transferColumnExpression(identifier(name), type.kind, !!type.binary), typeSignature: type.sql,
+          ...(['VARCHAR', 'LONGTEXT'].includes(type.kind) ? { characterEncoding: { charset: 'utf8mb4', collation: 'utf8mb4_bin' } } : {}) } };
     });
     const mapped = new Map(fields.map(field => [field.column.name, field]));
     const constraints = new Map(structure.constraints.map(item => [item.name, item]));
@@ -167,27 +182,35 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
   }
   // 结构比较按完整配对清单另行解析父表，包含已经存在的目标。
   if (!planForeign) return output;
+  const newParents: Parent[] = output.map((creation, index) => ({ relation: structures[index], target: creation.target,
+    fields: new Map(creation.fields.map(field => [field.source, field.column])),
+    keys: creation.indexes.filter(key => key.kind !== 'ordinary' && !key.descending?.some(Boolean)).map(key => key.columns) }));
+  const allParents = [...newParents, ...existingParents];
   for (const [index, creation] of output.entries()) {
-    const names = new Map(creation.fields.map(field => [field.source, field.column.name]));
+    const own = newParents[index];
     for (const constraint of structures[index].constraints) {
       const foreign = constraint.foreign;
       if (!foreign || constraint.inherited) continue;
-      const parents = output.filter((_, index) => structures[index].schema === foreign.schema && structures[index].name === foreign.table);
-      const self = structures[index].schema === foreign.schema && structures[index].name === foreign.table;
-      const parent = self ? creation : parents.length === 1 ? parents[0] : undefined;
-      const parentFields = new Map(parent?.fields.map(field => [field.source, field.column.name]));
-      const local = foreign.pairs.map(pair => names.get(pair.local)), remote = foreign.pairs.map(pair => parentFields.get(pair.remote));
-      if (!parent || local.some(column => !column) || remote.some(column => !column) || !foreign.enforced || !constraint.validated ||
+      const parents = allParents.filter(parent => parent.relation.schema === foreign.schema && parent.relation.name === foreign.table);
+      const self = own.relation.schema === foreign.schema && own.relation.name === foreign.table;
+      const parent = self ? own : parents.length === 1 ? parents[0] : undefined;
+      const local = foreign.pairs.map(pair => own.fields.get(pair.local));
+      const remote = foreign.pairs.map(pair => parent?.fields.get(pair.remote));
+      if (!parent || !local.every(column => column !== undefined) || !remote.every(column => column !== undefined) || !foreign.enforced || !constraint.validated ||
         foreign.match !== 's' || !(foreign.onUpdate in kinds) || !(foreign.onDelete in kinds) ||
-        !parent.indexes.some(key => key.kind !== 'ordinary' && JSON.stringify(key.columns) === JSON.stringify(remote)) ||
-        local.some((column, index) => creation.fields.find(field => field.column.name === column)?.column.type !==
-          parent.fields.find(field => field.column.name === remote[index])?.column.type)) {
+        !parent.keys.some(key => key.length === remote.length && key.every((column, position) => column === remote[position].name)) ||
+        local.some((column, position) => {
+          const target = remote[position];
+          return mysqlForeignColumnFamily(column.type) !== mysqlForeignColumnFamily(target.type) ||
+            column.characterEncoding?.charset !== target.characterEncoding?.charset ||
+            column.characterEncoding?.collation !== target.characterEncoding?.collation;
+        })) {
         creation.notes.push('外键「' + constraint.name + '」需要在目标配对父表、唯一键及兼容字段');
         continue;
       }
       if (constraint.deferrable) creation.notes.push('外键「' + constraint.name + '」在目标使用立即校验');
       creation.foreign.push({ name: mysqlCreationObjectName(creation.target, 'fk', constraint.name), parent: parent.target,
-        columns: local as string[], remote: remote as string[], onUpdate: kinds[foreign.onUpdate as keyof typeof kinds],
+        columns: local.map(column => column.name), remote: remote.map(column => column.name), onUpdate: kinds[foreign.onUpdate as keyof typeof kinds],
         onDelete: kinds[foreign.onDelete as keyof typeof kinds] });
     }
   }

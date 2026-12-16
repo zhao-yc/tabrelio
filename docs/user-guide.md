@@ -824,6 +824,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 整表跨引擎迁移可使用「数据库工具 → PostgreSQL 与 MySQL／MariaDB 数据传输」。选择传输方向、两端连接和数据库后，可手动添加表配对，也可点击「按同名批量配对」，勾选要传输的表再加入清单。候选沿用当前写入方式，自动映射同名字段。短名有歧义、已配对或新建名称已被占用的对象会被跳过。PostgreSQL 分区表按父表提供候选，避免重复传输子分区记录。加入清单后可以调整字段映射并设置来源筛选。批次最多选 32 张目标表，最多核验 10 万行及 256 MiB 数据，单行最多 1 MiB。确认后复核来源记录和目标结构，按外键顺序写入并核对，再统一提交。来源记录或目标结构发生变化时需要重新预览，任何一张表的写入或核对失败都会回滚整个批次的记录。
 
+从 PostgreSQL 传输到 MySQL／MariaDB 时，可在同一清单为缺表选择「新建表并复制数据」或「仅新建表结构」，同时为已有表选择追加、按键写入或替换。预览会同时显示新表定义、外键配对和已有表的记录预计变更。确认后核对来源和目标，先发布空的新表，再按外键顺序在一个 InnoDB 事务内写入和回读全部记录。若记录写入失败，已发布的表结构仍会保留，任务中心分别显示结构和数据事务的结果。对已经发布的新表，窗口会刷新为已有表配对，已完成的仅结构配对会移出本次写入清单。[MySQL 隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html) · [MariaDB 隐式提交](https://mariadb.com/docs/server/reference/sql-statements/transactions/sql-statements-that-cause-an-implicit-commit)
+
 两端表都已存在时，点击「比较两端表结构」。应用优先采用已设置的异名字段映射，其余列按同名配对。可核对来源类型转换后的预期目标类型，以及两端可空性、常量默认值、顺序、备注、生成及自增标记、主键与唯一索引的列顺序。类型或默认值无法换算，或键含表达式、谓词、前缀时会提示手工核对。结构比较只读两端目录。
 
 在结果中展开「同步缺失字段」或「同步字段差异」，勾选可转换的普通字段，预览实际 SQL，输入显示的完整目标表名后确认。每次同步一张表的选中字段，保留可移植的字段备注及可精确转换的整数、定点数和文本常量默认值。非空字段需要可转换的常量默认值。已有记录的新增字段使用该默认值，可空且无默认值时为 NULL。补列后回读默认值、可空性等定义，并把字段加入原传输映射。目标支持可编辑的独立 PostgreSQL 表和可即时补列的未分区 InnoDB 表。PostgreSQL 11 及更新版本支持带常量默认值的补列，MySQL／MariaDB 需要目标的 ALTER 和 LOCK TABLES 权限。任一侧结构发生变化时，请重新比较。[PostgreSQL 补列说明](https://www.postgresql.org/docs/17/ddl-alter.html) · [MySQL 即时补列说明](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 即时补列说明](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/instant-add-column-for-innodb)

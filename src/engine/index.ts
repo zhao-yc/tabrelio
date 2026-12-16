@@ -324,7 +324,8 @@ export class Engine {
         taskId, status: 'running', progress: 0, message: '', mysqlDataTransferCheckpoint,
       }),
     });
-    this.postgresMysqlTransfers = new PostgresMysqlTransferTasks({ target: transferTarget });
+    this.postgresMysqlTransfers = new PostgresMysqlTransferTasks({ target: transferTarget }, Date.now, (taskId, mysqlDataTransferCheckpoint) =>
+      this.emit({ taskId, status: 'running', progress: 0, message: '', mysqlDataTransferCheckpoint }));
     this.sqliteMysqlCreates = new SqliteMysqlCreateTasks({ target: transferTarget });
     this.mysqlPostgresTransfers = new MysqlPostgresTransferTasks({
       source: (endpoint, taskId, action, protectedFromCancel) => this.withIndependentTask(endpoint.connectionId, taskId,

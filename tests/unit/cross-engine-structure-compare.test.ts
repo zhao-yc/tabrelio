@@ -129,7 +129,7 @@ describe('跨库结构比较', () => {
     const { create: _create, ...settings } = parent;
     const configuration = { source: scope.source, target: scope.target, tables: [{ ...settings, mode: 'create-structure' }, child] };
     expect(crossEngineTransferSavedConfigurationSchema.parse(configuration)).toEqual(configuration);
-    expect(() => validateCommand('mysql.dataTransfer.crossPreview', { ...configuration, taskId: scope.taskId })).toThrow();
+    expect(validateCommand('mysql.dataTransfer.crossPreview', { ...configuration, taskId: scope.taskId })).toEqual({ ...configuration, taskId: scope.taskId });
     const plan: CrossEngineStructurePlan = { stamp: 'a'.repeat(64), confirmation: 'b.invoice', tableSql: '`b`.`invoice`', mysql: true,
       fields: [{ kind: 'foreign', id: 'foreign:1', name: 'ref', target: 'ref', requires: [], clause: 'ADD CONSTRAINT ref FOREIGN KEY ...',
         definition: { name: 'ref', parent: 'customer', columns: ['owner_id'], parentColumns: ['account_id'], onDelete: 'RESTRICT',

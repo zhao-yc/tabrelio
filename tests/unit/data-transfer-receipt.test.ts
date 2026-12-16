@@ -69,6 +69,22 @@ describe('任务中心数据传输回执', () => {
     }
   });
 
+  it('混合跨库批次将已发布的结构与数据回滚分别持久化', () => {
+    const cross: DataTransferReceipt = { ...pending, kind: 'cross-engine', source: { ...pending.source, database: '来源 数据库', dialect: 'postgresql' } };
+    const facts = { dataOutcome: 'not-sent', tables: [
+      { name: 'old_table', sourceName: '"public"."first"', structure: 'existing', rows: null },
+      { name: 'new_table', sourceName: '"public"."second"', structure: 'created', rows: null },
+    ] } satisfies MysqlDataTransferCheckpoint['facts'];
+    const published = advanceMysqlTransferReceipt(cross, facts)!;
+    expect(interruptedDataTransferReceipt(published)).toMatchObject({ outcome: 'unknown', dataOutcome: 'unknown', tables: facts.tables });
+    const partial = { status: 'incomplete', dataOutcome: 'rolled-back', message: '原始错误', created: ['new_table'] } as const;
+    expect(finishDataTransferReceipt(published, { ...partial, created: [...partial.created] })).toEqual({ ...published, outcome: 'incomplete', dataOutcome: 'rolled-back' });
+    expect(finishDataTransferReceipt(published, { ...partial, created: ['old_table'] }).outcome).toBe('unknown');
+    expect(finishDataTransferReceipt(published, { status: 'committed', tables: [{ target: 'new_table', records: 3, created: true },
+      { target: 'old_table', records: 2 }] })).toMatchObject({ outcome: 'completed', dataOutcome: 'committed',
+      tables: [{ ...facts.tables[0], rows: 2 }, { ...facts.tables[1], rows: 3 }] });
+  });
+
   it('SQLite 到 MySQL 的回执按原任务恢复，并保留执行前拦截或已提交的结果', () => {
     const cross: DataTransferReceipt = { ...pending, kind: 'cross-engine',
       source: { connection: 'SQLite 来源', database: 'main', dialect: 'sqlite' } };

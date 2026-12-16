@@ -3,6 +3,7 @@ import type { TaskRecord } from './contracts';
 import { mysqlDataTransferEndpointSchema, mysqlDataTransferLimits, mysqlDataTransferTableModes, type MysqlDataTransferResult } from './mysqlDataTransfer';
 import type { PostgresMysqlTransferResult } from './postgresMysqlTransfer';
 import type { PostgresTableTransferOutcome, PostgresTransferObjectResult } from './postgresTableTransfer';
+import { postgresTableTargetSchema } from './postgresTable';
 
 const name = z.string().min(1).max(1024).refine(value => !value.includes('\0'));
 const count = z.number().int().nonnegative();
@@ -23,6 +24,9 @@ const objects = {
 const writeCounters = ['replacedRows', 'matchedRows', 'insertedRows', 'skippedSourceRows'] as const;
 const transferCounters = ['rows', ...writeCounters] as const;
 
+const isPostgresMysql = ({ kind, source, target }: { kind: string; source: z.infer<typeof endpoint>; target: z.infer<typeof endpoint> }) =>
+  kind === 'cross-engine' && source.dialect === 'postgresql' && (target.dialect === 'mysql' || target.dialect === 'mariadb');
+
 /** 只保存已登记的两端显示名称、引擎确认的对象状态与计数，排除 SQL、映射和驱动错误。 */
 export const dataTransferReceiptSchema = z.object({
   kind: z.enum(['mysql-family', 'cross-engine', 'postgresql-single', 'postgresql-batch', 'sqlite', 'sqlite-mysql-create']), source: endpoint, target: endpoint,
@@ -33,6 +37,7 @@ export const dataTransferReceiptSchema = z.object({
   const sourcePostgres = receipt.source.dialect === 'postgresql', targetPostgres = receipt.target.dialect === 'postgresql';
   const sourceSqlite = receipt.source.dialect === 'sqlite', targetSqlite = receipt.target.dialect === 'sqlite';
   const mysqlFamily = receipt.kind === 'mysql-family';
+  const staged = mysqlFamily || isPostgresMysql(receipt);
   const sqlite = receipt.kind === 'sqlite';
   const postgres = receipt.kind === 'postgresql-single' || receipt.kind === 'postgresql-batch';
   const sqliteToNetwork = receipt.kind === 'cross-engine' && sourceSqlite && receipt.source.database === 'main' && !targetSqlite;
@@ -40,8 +45,8 @@ export const dataTransferReceiptSchema = z.object({
   const dialectsMatch = receipt.kind === 'sqlite-mysql-create' ? sourceSqlite && !targetSqlite && !targetPostgres && receipt.source.database === 'main'
     : sqlite ? sourceSqlite && targetSqlite && receipt.source.database === 'main' && receipt.target.database === 'main'
     : sqliteToNetwork || networkToSqlite || !sourceSqlite && !targetSqlite && (postgres ? sourcePostgres && targetPostgres : mysqlFamily ? !sourcePostgres && !targetPostgres : sourcePostgres !== targetPostgres);
-  return dialectsMatch && (mysqlFamily || !receipt.dataOutcome) && (mysqlFamily || sqlite || !receipt.triggers) &&
-    (receipt.outcome !== 'pending' || (mysqlFamily && receipt.dataOutcome !== undefined && receipt.tables.length > 0 ||
+  return dialectsMatch && (staged || !receipt.dataOutcome) && (mysqlFamily || sqlite || !receipt.triggers) &&
+    (receipt.outcome !== 'pending' || (staged && receipt.dataOutcome !== undefined && receipt.tables.length > 0 ||
       !receipt.tables.length && !receipt.triggers && !receipt.dataOutcome)) &&
     (sqlite || receipt.outcome !== 'completed' || receipt.tables.length > 0) &&
     (receipt.outcome !== 'not-committed' || postgres) &&
@@ -51,7 +56,7 @@ export const dataTransferReceiptSchema = z.object({
     (sqlite || receipt.tables.every(({ rows, replacedRows, matchedRows, insertedRows, skippedSourceRows }) =>
       Math.max(rows ?? 0, replacedRows ?? 0, matchedRows ?? 0, insertedRows ?? 0, skippedSourceRows ?? 0) <= mysqlDataTransferLimits.rows)) &&
     (!receipt.triggers || receipt.triggers.every(item => receipt.tables.some(table => table.name === item.table && !table.kind))) &&
-    (!mysqlFamily || !receipt.dataOutcome || receipt.dataOutcome === 'committed' ||
+    (!staged || !receipt.dataOutcome || receipt.dataOutcome === 'committed' ||
       receipt.tables.every(table => table.rows === null && writeCounters.every(key => table[key] === undefined)));
 }, '数据传输回执的对象或提交状态无效');
 
@@ -60,7 +65,7 @@ export type DataTransferObjects = Pick<DataTransferReceipt, 'tables' | 'triggers
 export type MysqlTransferDataOutcome = z.infer<typeof mysqlTransferDataOutcomeSchema>;
 /** 阶段事件只经过引擎和主进程，来源、目标及预览身份须与原请求一致。 */
 export const mysqlDataTransferCheckpointSchema = z.object({
-  previewId: z.uuid(), source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
+  previewId: z.uuid(), source: z.union([mysqlDataTransferEndpointSchema, postgresTableTargetSchema.omit({ table: true, tabId: true })]), target: mysqlDataTransferEndpointSchema,
   facts: z.object({ ...objects, dataOutcome: mysqlTransferDataOutcomeSchema }).strict(),
 }).strict();
 export type MysqlDataTransferCheckpoint = z.infer<typeof mysqlDataTransferCheckpointSchema>;
@@ -109,7 +114,7 @@ function stageContinues(previous: string | undefined, next: string | undefined):
 
 /** 保留已确认的结构、事务和计数。后到的快照须与最初记录的对象清单和配对一致。 */
 export function advanceMysqlTransferReceipt(receipt: DataTransferReceipt, facts: MysqlDataTransferCheckpoint['facts']): DataTransferReceipt | undefined {
-  if (receipt.kind !== 'mysql-family' || receipt.outcome !== 'pending' || !facts.tables.length ||
+  if (receipt.kind !== 'mysql-family' && !isPostgresMysql(receipt) || receipt.outcome !== 'pending' || !facts.tables.length ||
       facts.tables.some(table => table.structure === 'unverified' || table.foreignKeys === 'unverified') ||
       facts.triggers?.some(trigger => trigger.status === 'unverified')) return;
   if (receipt.tables.length) {
@@ -137,7 +142,7 @@ export function advanceMysqlTransferReceipt(receipt: DataTransferReceipt, facts:
 /** 收不到原请求终态时，至多确认已落盘的事实。阶段之间的任何未确认状态都必须复查。 */
 export function interruptedDataTransferReceipt(receipt: DataTransferReceipt): DataTransferReceipt {
   if (receipt.outcome !== 'pending') return receipt;
-  if (receipt.kind !== 'mysql-family' || !receipt.tables.length) return { ...receipt, outcome: 'unknown' };
+  if (receipt.kind !== 'mysql-family' && !isPostgresMysql(receipt) || !receipt.tables.length) return { ...receipt, outcome: 'unknown' };
   return { ...receipt, outcome: 'unknown', dataOutcome: receipt.dataOutcome === 'not-sent' ? 'unknown' : receipt.dataOutcome,
     tables: receipt.tables.map(table => ({ ...table,
       structure: table.structure === 'pending' ? 'unverified' : table.structure,
@@ -185,11 +190,29 @@ export function finishDataTransferReceipt(receipt: DataTransferReceipt,
     if (receipt.tables.length && (!dataOutcome || !advanceMysqlTransferReceipt(receipt, { ...facts, dataOutcome }))) return unknown;
     candidate = { ...receipt, outcome, ...facts };
   } else if (receipt.kind === 'cross-engine' && result.status === 'committed' && Array.isArray(result.tables)) {
-    candidate = { ...receipt, outcome: 'completed', tables: result.tables.map(projectTransferredObject) };
+    const tables = result.tables.map(projectTransferredObject);
+    if (receipt.dataOutcome) {
+      const counts = new Map(tables.map(table => [table.name, table]));
+      if (counts.size !== tables.length || receipt.tables.length !== tables.length || receipt.tables.some(table => !counts.has(table.name))) return unknown;
+      const facts = { dataOutcome: 'committed' as const, tables: receipt.tables.map(table => ({ ...table, ...counts.get(table.name), sourceName: table.sourceName })) };
+      const settled = advanceMysqlTransferReceipt(receipt, facts);
+      if (settled) candidate = { ...settled, outcome: 'completed' };
+    } else candidate = { ...receipt, outcome: 'completed', tables };
+  } else if (result.status === 'incomplete' && 'created' in result) {
+    if (!isPostgresMysql(receipt) || !Array.isArray(result.created)) return unknown;
+    const created = new Set(result.created);
+    if (!created.size || created.size !== result.created.length || receipt.tables.length &&
+        (receipt.tables.filter(table => table.structure !== 'existing').length !== created.size ||
+          receipt.tables.some(table => created.has(table.name) !== (table.structure !== 'existing')))) return unknown;
+    const facts = { dataOutcome: result.dataOutcome, tables: receipt.tables.length ? receipt.tables.map(table => ({ ...table,
+      structure: created.has(table.name) ? 'created' as const : 'existing' as const, rows: null })) :
+      result.created.map(name => ({ name, structure: 'created' as const, rows: null })) };
+    const settled = advanceMysqlTransferReceipt(receipt, facts);
+    if (settled) candidate = { ...settled, outcome: 'incomplete' };
   } else if (receipt.kind === 'cross-engine' && !('tables' in result)) {
     const outcomes = { rolledBack: 'rolled-back', notSent: 'not-sent', notPublished: 'not-published',
       publishedUnverified: 'published-unverified', unknown: 'unknown' } as const;
-    candidate = { ...receipt, outcome: outcomes[result.status] };
+    candidate = { ...(receipt.dataOutcome ? unknown : receipt), outcome: outcomes[result.status] };
   }
   const parsed = dataTransferReceiptSchema.safeParse(candidate);
   return parsed.success ? parsed.data : unknown;

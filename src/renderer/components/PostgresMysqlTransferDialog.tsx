@@ -268,7 +268,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   }
 
   function addSuggestedPairs() {
-    if (!selectedSuggestions.length || selectedSuggestions.length + pairs.length > limits.tables || incompatible) return;
+    if (!selectedSuggestions.length || selectedSuggestions.length + pairs.length > limits.tables) return;
     void runPairRead(async (nextTaskId, current) => {
       const next: Pair[] = [];
       for (const pair of selectedSuggestions) {
@@ -635,7 +635,26 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         const outcome = await invoke('mysql.dataTransfer.crossApply', draft);
         if (alive.current) {
           setReceipt({ result: outcome, comparison });
-          if (outcome.status === 'committed' || outcome.status === 'publishedUnverified') onCommitted(route.target.connectionId);
+          if (outcome.status === 'committed' || outcome.status === 'incomplete' || outcome.status === 'publishedUnverified') onCommitted(route.target.connectionId);
+          if (mixedMysql && !syncRoute && (outcome.status === 'committed' || outcome.status === 'incomplete')) {
+            const created = new Set(outcome.status === 'incomplete' ? outcome.created : outcome.tables.filter(table => table.created).map(table => table.target));
+            const refreshed = new Map<string, Pair>();
+            let refreshFailed = false;
+            for (const pair of pairs) {
+              if (!created.has(pair.target) || pair.destination !== 'create') continue;
+              try {
+                refreshed.set(pair.target, await readConfiguredPair(false, {
+                  source: { ...route.source, table: pair.source }, target: { ...route.target, table: pair.target },
+                }, { ...pair, destination: 'append' }, uid()));
+              } catch { refreshFailed = true; }
+            }
+            if (alive.current) {
+              // 已完成的仅结构配对从写入清单移出，避免重试时误传记录。
+              setPairs(current => current.filter(pair => !(created.has(pair.target) && pair.destination === 'create-structure'))
+                .map(pair => refreshed.get(pair.target) ?? pair));
+              if (refreshFailed) setError([outcome.message, structureText.refreshFailed].filter(Boolean).join(' '));
+            }
+          }
         }
       } finally { release(); }
     }, taskId);
@@ -673,11 +692,10 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const showDeletionCount = syncDeletes || hasReplacement && !syncPreview;
   const resultDeleted = result?.status === 'committed' ? result.tables.reduce((sum, table) => sum + (table.deleted ?? 0), 0) : 0;
   const generalTransfer = hasCreations || hasKeyed || hasReplacement;
-  const mixedStructure = !reverse && hasCreations && !!existingPairs.length;
-  const incompatible = !reverse && (creating ? !!existingPairs.length && destination === 'create' : pairs.some(pair => pair.destination === 'create'));
-  const canAdd = !!source.table && !!target.database && !!selectedTarget && !incompatible && pairs.length < limits.tables &&
+  const mixedMysql = !reverse && hasCreations && !!existingPairs.length;
+  const canAdd = !!source.table && !!target.database && !!selectedTarget && pairs.length < limits.tables &&
     !pairs.some(pair => reverse ? pair.target === selectedTarget : pair.target.toLowerCase() === selectedTarget.toLowerCase());
-  const canSuggest = !!source.database && !!target.database && (!reverse || !creating || !!schema) && !incompatible && pairs.length < limits.tables;
+  const canSuggest = !!source.database && !!target.database && (!reverse || !creating || !!schema) && pairs.length < limits.tables;
   const listed = suggestions?.filter(pair => !pairs.some(item => item.source === pair.source ||
     (reverse ? item.target === pair.target : item.target.toLowerCase() === pair.target.toLowerCase()))) ?? [];
   const search = suggestionFilter.trim().toLowerCase();
@@ -702,7 +720,6 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       <option value="replace">{text.replace}</option>
       <option value="create">{text.create}</option><option value="create-structure">{text.createStructure}</option>
     </select></Field>
-    {(incompatible || mixedStructure) && <p>{text.separateMysqlBatch}</p>}
     {!creating && destination !== 'replace' && <p>{crossTransferUsesKey(destination) ? reverse ? text.postgresKeyed : text.mysqlKeyed : reverse ? text.postgresExisting : text.keepExisting}</p>}
     <div className="schema-compare-endpoints">
       <CompareEndpoint label={reverse ? text.mysqlSource : text.source} dialect={reverse ? 'mysql' : 'postgres'} connections={reverse ? mysql : postgres} disabled={locked} value={source}
@@ -872,6 +889,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     {preview && <section className="schema-compare-results" aria-label={syncPreview ? text.compareSyncPreview : generalTransfer ? text.previewTransfer : text.previewTitle}>
       <p>{syncRoute ? (syncDeletes ? text.compareSyncDeleteScope : text.compareSyncScope)(describeEndpoint(syncRoute.target)) :
         generalTransfer ? text.sourceRows(preview.records) : text.totalRows(preview.records)}</p>
+      {mixedMysql && !syncPreview && <p>{text.mixedMysqlTransfer}</p>}
       <table><thead><tr><th>{text.table}</th><th>{syncPreview || generalTransfer ? text.sourceCount : text.rows}</th><th>{text.defaults}</th>
         {showDeletionCount && <th>{text.replacementTitle}</th>}{(hasKeyed || syncPreview) && <th>{text.keyPreview}</th>}</tr></thead><tbody>
         {preview.tables.map(table => <tr key={table.target}><td>{table.source} → {table.target}</td><td>{table.records}</td><td>{table.defaultFields.join('、')}</td>
@@ -897,13 +915,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       {result.tables.filter(table => table.deleted !== undefined).map(table =>
         <div key={table.target}>{table.target} · {text.replacementRows(table.deleted ?? 0, table.records)}</div>)}</div>}
     {result?.status === 'committed' && receipt?.comparison && <button type="button" disabled={locked} onClick={compareRemaining}>{text.compareRemaining}</button>}
+    {result?.status === 'incomplete' && <p role="status">{text.mixedMysqlPublished(result.created)}</p>}
     {!editingRoute && <ErrorBox message={error || result?.message || ''}/>}
   </div><footer className="modal-footer">
     <button type="button" disabled={busy} onClick={close}>{text.close}</button>
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
     {!!structurePairs.length && <button type="button" disabled={locked} onClick={compareStructure}>{structureText.compare}</button>}
     {!!existingPairs.length && <button type="button" disabled={locked} onClick={compare}>{text.compareTarget}</button>}
-    <button type="button" disabled={locked || !pairs.length || mixedStructure} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>
+    <button type="button" disabled={locked || !pairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>
     {preview && <button type="button" className="primary" disabled={locked || !!preview.confirmation && confirmation !== preview.confirmation ||
       !preview.records && !hasCreations && !preview.tables.some(table => table.replacement?.deleted || table.deleted)}
       onClick={apply}>{syncPreview ? text.compareSyncApply : preview.confirmation ? text.applyReplace : generalTransfer ? text.applyTransfer : text.apply}</button>}

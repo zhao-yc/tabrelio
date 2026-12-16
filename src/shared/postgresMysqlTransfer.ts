@@ -79,8 +79,7 @@ const transferTables = <Row extends z.ZodType<{ target: string }>>(row: Row, cas
     new Set(tables.map(item => caseInsensitive ? item.target.toLowerCase() : item.target)).size === tables.length, '本批目标表不能重复');
 const postgresMysqlTransferConfigurationSchema = endpoints.extend({
   tables: transferTables(table, true),
-}).refine(({ tables }) => tables.every(entry => crossTransferCreatesTable(entry.mode) === crossTransferCreatesTable(tables[0].mode)),
-  '向 MySQL／MariaDB 新建表与写入已有表须分别提交').refine(filtersInBudget, '来源与目标筛选超过字节上限');
+}).refine(filtersInBudget, '来源与目标筛选超过字节上限');
 const mysqlPostgresTransferConfigurationSchema = reverseEndpoints.extend({
   tables: transferTables(reverseTable),
 }).refine(filtersInBudget, '来源与目标筛选超过字节上限');
@@ -98,10 +97,7 @@ const forwardProfileTable = table.safeExtend({ compareKey, compareTargetFilter: 
 const reverseProfileTable = reverseTable.safeExtend({ compareKey, compareTargetFilter: filter.optional() })
   .refine(mappedCompareKey, compareKeyError).refine(existingComparison, comparisonTableError).refine(compareTargetScope, compareTargetScopeError);
 export const crossEngineTransferSavedConfigurationSchema = z.union([
-  endpoints.extend({ tables: transferTables(forwardProfileTable, true) })
-    .refine(({ tables }) => tables.every(entry => crossTransferCreatesTable(entry.mode) === crossTransferCreatesTable(tables[0].mode)) ||
-      tables.every(entry => entry.mode !== 'create'), '含记录的新建表和已有表写入须分别保存')
-    .refine(filtersInBudget, '来源与目标筛选超过字节上限'),
+  postgresMysqlTransferConfigurationSchema.safeExtend({ tables: transferTables(forwardProfileTable, true) }),
   mysqlPostgresTransferConfigurationSchema.safeExtend({ tables: transferTables(reverseProfileTable) }),
 ]);
 const task = { taskId: z.uuid() };
@@ -289,4 +285,5 @@ export interface PostgresMysqlTransferPreview {
 }
 export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number; created?: true;
   counts?: FileImportConflictCounts; deleted?: number }[]; message?: string } |
+  { status: 'incomplete'; created: string[]; dataOutcome: 'not-sent' | 'rolled-back' | 'unknown'; message: string } |
   { status: 'rolledBack' | 'notSent' | 'notPublished' | 'publishedUnverified' | 'unknown'; message: string };

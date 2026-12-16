@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
+import type { MysqlDataTransferCheckpoint, MysqlTransferDataOutcome } from '../shared/dataTransferReceipt';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema,
   sqliteMysqlTransferApplySchema, sqliteMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
@@ -21,15 +22,20 @@ import type { MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { postgresMysqlMatchCounts, readPostgresMysqlMatches } from './postgresMysqlTransferKeyed';
 import { openPostgresMysqlRows, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { PostgresMysqlCreateTasks } from './postgresMysqlCreateTasks';
+import { postgresMysqlExistingParent, preparePostgresMysqlCreations, type PostgresMysqlCreateTarget } from './postgresMysqlTransferCreate';
+import { assertVacant, mysqlTransferCreationSql, publishMysqlTransferCreations, targetFacts } from './mysqlTransferNewTable';
 import { structureTaskQuery } from './structureDefinition';
 import { readSqliteMysqlRows, type SqliteMysqlSnapshot } from './sqliteMysqlTransferRows';
 
 interface Evidence { stamp: string; rows: TransferRows; }
 type TransferSource = PostgresConnectionProfile | SqliteMysqlSnapshot;
+type CreationTarget = Awaited<ReturnType<typeof targetFacts>>;
+type MixedCreation = { environment: CreationTarget; blueprints: PostgresMysqlCreateTarget[]; stamp: string };
 interface Plan {
   input: PostgresMysqlTransferPreviewInput; evidence: Evidence[]; targetStamps: string[];
   matches: (ReturnType<typeof transferMergeFacts> | undefined)[];
   replacements: (TransferRows | undefined)[];
+  creation?: MixedCreation;
   sync?: CrossSyncSelection;
   key: Buffer; expires: number; revision: number; owner: string; sqlite: boolean;
 }
@@ -42,6 +48,25 @@ interface TargetEntry {
 }
 const sameEndpoint = (a: MysqlDataTransferEndpoint, b: MysqlDataTransferEndpoint) => a.connectionId === b.connectionId && a.database === b.database;
 const sameRows = (a: TransferRows, b: TransferRows) => a.records === b.records && a.bytes === b.bytes && a.digest === b.digest;
+const emptyRows: TransferRows = { records: 0, bytes: 0, digest: '0' };
+
+/** 新表放在内部清单末尾，使已有表预检、加密暂存槽和回读顺序始终使用同一套编号。 */
+function existingInput(input: PostgresMysqlTransferPreviewInput) {
+  return { ...input, tables: input.tables.filter(entry => !crossTransferCreatesTable(entry.mode)) };
+}
+
+function mixedOrder(input: PostgresMysqlTransferPreviewInput, entries: TargetEntry[], creation: MixedCreation) {
+  const { database } = input.target;
+  const replacing = new Set(input.tables.flatMap(entry => entry.replacement ? [entry.target] : []));
+  const projected = creation.blueprints.map(plan => ({ name: plan.target, foreignKeys: plan.foreign.map(key => {
+    if (replacing.has(key.parent) && key.onDelete !== 'NO ACTION' && key.onDelete !== 'RESTRICT')
+      throw Error('新表「' + plan.target + '」可能随替换目标的删除动作发生级联变化');
+    return { name: key.name, parent: { database, table: key.parent } };
+  }) }));
+  const ordered = orderTransferTables([...entries.map(entry => entry.table), ...projected], database);
+  if (ordered.deferred.size) throw Error('本批目标表之间有循环外键，无法按父表先写入');
+  return ordered.definitions.map(table => input.tables.findIndex(entry => entry.target === table.name));
+}
 
 async function beginTarget(context: TransferContext, writable: boolean, keyed: boolean) {
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
@@ -186,7 +211,8 @@ async function observeReplacements(context: TransferContext, endpoint: MysqlData
 }
 
 async function streamSource(context: TransferContext, input: PostgresMysqlTransferPreviewInput, profile: TransferSource,
-  tables: TransferRowTable[], key: Buffer, staging?: MysqlDataTransferStaging, expected?: Evidence[], sync?: CrossSyncSelection): Promise<Evidence[]> {
+  tables: TransferRowTable[], key: Buffer, staging?: MysqlDataTransferStaging, expected?: Evidence[], sync?: CrossSyncSelection,
+  mixed?: { environment: CreationTarget; existing: TargetEntry[] }): Promise<{ evidence: Evidence[]; creation?: MixedCreation }> {
   if (sync) {
     if (crossSyncDeleteCount(sync) && !('sqliteSnapshot' in profile)) await withPostgresMysqlSource(context, input.source, profile, async connection => {
       const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
@@ -202,7 +228,7 @@ async function streamSource(context: TransferContext, input: PostgresMysqlTransf
     });
     const evidence: Evidence[] = [];
     for (const table of sync.tables) evidence.push({ stamp: '', rows: await stageCrossSyncRows(staging!, table, context.checkCancelled) });
-    return evidence;
+    return { evidence };
   }
   if ('sqliteSnapshot' in profile) {
     const stamp = JSON.stringify([profile.schemaKey, profile.sha256]);
@@ -212,13 +238,33 @@ async function streamSource(context: TransferContext, input: PostgresMysqlTransf
       accept => readSqliteMysqlRows(profile, names, tables[0], key, context.checkCancelled, accept)) :
       await readSqliteMysqlRows(profile, names, tables[0], key, context.checkCancelled);
     if (expected && !sameRows(rows, expected[0].rows)) throw Error('SQLite 来源记录已变化，请重新预览');
-    return [{ stamp, rows }];
+    return { evidence: [{ stamp, rows }] };
   }
   return withPostgresMysqlSource(context, input.source, profile, async connection => {
     const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
     const evidence: Evidence[] = [];
+    let creation: MixedCreation | undefined;
+    if (mixed) {
+      const blueprints = await preparePostgresMysqlCreations(connection, { tables: input.tables.slice(tables.length) }, mixed.environment.facts,
+        true, mixed.existing.map((entry, index) => postgresMysqlExistingParent(input.tables[index], entry.table)));
+      if (!mixed.environment.identityStep && blueprints.some(plan => plan.fields.some(field => field.identity)))
+        throw Error('目标会话的自增步长及偏移须为 1，才能按来源定位下一编号');
+      const stamp = JSON.stringify(blueprints.map(plan => [plan.sourceStamp, plan.foreign]));
+      const bytes = Buffer.byteLength(JSON.stringify(blueprints.map(plan => [plan.fields, plan.indexes, plan.foreign, plan.notes])));
+      if (bytes > limits.definitionBytes) throw Error('本批目标建表计划超过字节上限');
+      creation = { environment: mixed.environment, blueprints, stamp };
+      mixedOrder(input, mixed.existing, creation);
+    }
+    const projections = [...tables, ...creation?.blueprints.map(plan => plan.write) ?? []];
     for (const [index, entry] of input.tables.entries()) {
-      const source = await openPostgresMysqlRows(connection, entry, tables[index], context.checkCancelled);
+      if (entry.mode === 'create-structure') {
+        const stamp = creation!.blueprints[index - tables.length].sourceStamp;
+        if (expected && stamp !== expected[index].stamp) throw Error('来源表「' + entry.source + '」已变化，请重新预览');
+        if (staging) await staging.stageRows(context.checkCancelled, async () => emptyRows);
+        evidence.push({ stamp, rows: emptyRows });
+        continue;
+      }
+      const source = await openPostgresMysqlRows(connection, entry, projections[index], context.checkCancelled, index >= tables.length);
       if (expected && source.stamp !== expected[index].stamp) throw Error('来源表「' + entry.source + '」已变化，请重新预览');
       const rows = staging ? await staging.stageRows(context.checkCancelled, accept => source.read(budget, key, accept)) : await source.read(budget, key);
       if (expected && !sameRows(rows, expected[index].rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');
@@ -226,7 +272,7 @@ async function streamSource(context: TransferContext, input: PostgresMysqlTransf
       budget.bytes -= rows.bytes;
       evidence.push({ stamp: source.stamp, rows });
     }
-    return evidence;
+    return { evidence, creation };
   });
 }
 
@@ -236,7 +282,8 @@ export class PostgresMysqlTransferTasks {
   private readonly creations: PostgresMysqlCreateTasks;
   private running = false;
 
-  constructor(private readonly ports: MysqlTransferTargetPort, private readonly now = Date.now) {
+  constructor(private readonly ports: MysqlTransferTargetPort, private readonly now = Date.now,
+    private readonly checkpoint?: (taskId: string, checkpoint: MysqlDataTransferCheckpoint) => void) {
     this.creations = new PostgresMysqlCreateTasks(ports, now);
   }
 
@@ -250,8 +297,15 @@ export class PostgresMysqlTransferTasks {
 
   async preview(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string, sync?: CrossSyncSelection): Promise<PostgresMysqlTransferPreview> {
     const input = postgresMysqlTransferPreviewSchema.parse(value);
-    if (crossTransferCreatesTable(input.tables[0].mode)) return this.creations.preview(input, source, revision, owner);
-    return this.previewExisting(input, source, revision, owner, sync);
+    const creating = input.tables.filter(entry => crossTransferCreatesTable(entry.mode));
+    if (creating.length === input.tables.length) {
+      if (this.running) throw Error('跨引擎数据传输正在运行');
+      this.running = true;
+      try { return await this.creations.preview(input, source, revision, owner); }
+      finally { this.running = false; }
+    }
+    if (creating.length && sync) throw Error('核对快照只支持向已有表同步');
+    return this.previewExisting({ ...input, tables: [...existingInput(input).tables, ...creating] }, source, revision, owner, sync);
   }
 
   previewSqlite(value: unknown, snapshot: SqliteMysqlSnapshot, revision: number, owner: string) {
@@ -268,19 +322,35 @@ export class PostgresMysqlTransferTasks {
     const key = randomBytes(32);
     try {
       const result = await this.ports.target(input.target, input.taskId, async context => {
-        const keyed = input.tables.some(entry => crossTransferUsesKey(entry.mode));
+        const existing = existingInput(input), keyed = existing.tables.some(entry => crossTransferUsesKey(entry.mode));
+        const newNames = input.tables.slice(existing.tables.length).map(entry => entry.target);
+        const environment = newNames.length ? await targetFacts(context, input.target) : undefined;
+        if (environment) {
+          if (environment.storesLowercase && newNames.some(name => name !== name.toLowerCase())) throw Error('目标实例按小写保存新表，请使用小写目标名称');
+          await assertVacant(context, input.target, newNames, environment.fold);
+        }
         await beginTarget(context, false, keyed);
-        const targets = await readTargets(context, input, sync);
+        const targets = await readTargets(context, existing, sync);
         const replacements = await observeReplacements(context, input.target, targets.entries, key);
         const staging = keyed ? new MysqlDataTransferStaging(key) : undefined;
         try {
-          const evidence = await streamSource(context, input, source, targets.entries.map(entry => entry.write), key, staging, undefined, sync);
+          const { evidence, creation } = await streamSource(context, input, source, targets.entries.map(entry => entry.write), key, staging, undefined, sync,
+            environment && { environment, existing: targets.entries });
           const observed = staging ? await observeTargets(context, input.target, targets.entries, evidence, staging, undefined, sync) : [];
           await structureTaskQuery(context, 'ROLLBACK');
-          return { targets, evidence, observed, replacements };
+          return { targets, evidence, observed, replacements, creation };
         } finally { await staging?.dispose(); }
       });
-      const tables = result.targets.order.map(index => {
+      const prepared = result.creation;
+      const order = prepared ? mixedOrder(input, result.targets.entries, prepared) : result.targets.order;
+      const names = new Map(input.tables.map(entry => [entry.target, entry.target]));
+      const tables: PostgresMysqlTransferPreview['tables'] = order.map(index => {
+        const blueprint = prepared?.blueprints[index - result.targets.entries.length];
+        if (blueprint) {
+          const { create, foreign } = mysqlTransferCreationSql(blueprint, input.target.database, prepared!.environment.facts, names);
+          return { source: input.tables[index].source, target: blueprint.target, records: result.evidence[index].rows.records, defaultFields: [],
+            creation: { statements: [create, ...foreign], notes: blueprint.notes, structureOnly: blueprint.entry.mode === 'create-structure' } };
+        }
         const { keyed, defaults } = result.targets.entries[index], counts = result.observed[index]?.counts, replacement = result.replacements[index];
         const deleted = crossSyncDeleteCount(sync, index);
         return { source: input.tables[index].source, target: input.tables[index].target, records: result.evidence[index].rows.records,
@@ -289,7 +359,7 @@ export class PostgresMysqlTransferTasks {
       });
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
       this.previews.set(previewId, { input, evidence: result.evidence, targetStamps: result.targets.entries.map(entry => entry.stamp),
-        matches: result.observed.map(entry => entry.facts), replacements: result.replacements, sync, key, expires, revision, owner,
+        matches: result.observed.map(entry => entry.facts), replacements: result.replacements, creation: prepared, sync, key, expires, revision, owner,
         sqlite: 'sqliteSnapshot' in source });
       return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((count, table) => count + table.records, 0),
         ...(tables.some(table => table.replacement || table.deleted) ? { confirmation: input.target.database } : {}) };
@@ -301,7 +371,12 @@ export class PostgresMysqlTransferTasks {
 
   async apply(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferResult> {
     const input = postgresMysqlTransferApplySchema.parse(value);
-    if (this.creations.has(input.previewId)) return this.creations.apply(input, source, revision, owner);
+    if (this.creations.has(input.previewId)) {
+      if (this.running) throw Error('跨引擎数据传输正在运行');
+      this.running = true;
+      try { return await this.creations.apply(input, source, revision, owner); }
+      finally { this.running = false; }
+    }
     return this.applyExisting(input, source, revision, owner);
   }
 
@@ -323,18 +398,74 @@ export class PostgresMysqlTransferTasks {
     this.running = true;
     const staging = new MysqlDataTransferStaging(plan.key);
     plan.key.fill(0);
-    let commitSubmitted = false, writeStarted = false, disposed = false;
+    let commitSubmitted = false, renameSubmitted = false, writeStarted = false, disposed = false;
+    let published = new Set<string>();
     let committed: Extract<PostgresMysqlTransferResult, { status: 'committed' }> | undefined;
+    let settledPartial: Extract<PostgresMysqlTransferResult, { status: 'incomplete' }> | undefined;
+    const partial = (dataOutcome: 'not-sent' | 'rolled-back' | 'unknown', message: string) => {
+      settledPartial = { status: 'incomplete', dataOutcome, message, created: [...published] };
+      return settledPartial;
+    };
+    const recordPhase = (structure: 'pending' | 'submitted' | 'created', dataOutcome: MysqlTransferDataOutcome) => this.checkpoint?.(input.taskId,
+      { previewId: input.previewId, source: input.source, target: input.target, facts: { dataOutcome,
+        tables: plan.input.tables.map(entry => ({ name: entry.target, sourceName: entry.source,
+          structure: crossTransferCreatesTable(entry.mode) ? structure : 'existing', rows: null })) } });
     try {
       return await this.ports.target(input.target, input.taskId, async context => {
         let stage = '准备目标事务';
         try {
-          await beginTarget(context, true, plan.input.tables.some(entry => crossTransferUsesKey(entry.mode)));
-          const targets = await readTargets(context, plan.input, plan.sync);
-          if (targets.entries.some((entry, index) => entry.stamp !== plan.targetStamps[index])) throw Error('目标表定义已变化，请重新预览');
-          const current = await streamSource(context, plan.input, source, targets.entries.map(entry => entry.write), staging.digestKey, staging, plan.evidence, plan.sync);
-          const replacements = await observeReplacements(context, input.target, targets.entries, staging.digestKey, plan.replacements);
-          const observed = await observeTargets(context, input.target, targets.entries, current, staging, plan.matches, plan.sync);
+          const existing = existingInput(plan.input), keyed = existing.tables.some(entry => crossTransferUsesKey(entry.mode));
+          const environment = plan.creation && await targetFacts(context, input.target);
+          if (environment && environment.stamp !== plan.creation?.environment.stamp) throw Error('目标数据库或会话条件已变化，请重新预览');
+          if (environment) await assertVacant(context, input.target, plan.input.tables.slice(existing.tables.length).map(entry => entry.target), environment.fold);
+          await beginTarget(context, true, keyed);
+          const verifyExisting = async () => {
+            const current = await readTargets(context, existing, plan.sync);
+            if (current.entries.some((entry, index) => entry.stamp !== plan.targetStamps[index])) throw Error('目标表定义已变化，请重新预览');
+            return current;
+          };
+          let targets = await verifyExisting();
+          const { evidence: current, creation } = await streamSource(context, plan.input, source, targets.entries.map(entry => entry.write),
+            staging.digestKey, staging, plan.evidence, plan.sync, environment && { environment, existing: targets.entries });
+          let replacements = await observeReplacements(context, input.target, targets.entries, staging.digestKey, plan.replacements);
+          let observed = await observeTargets(context, input.target, targets.entries, current, staging, plan.matches, plan.sync);
+          if (creation) {
+            if (creation.stamp !== plan.creation?.stamp) throw Error('新表结构、外键或自增起点已变化，请重新预览');
+            for (const entry of observed) await entry.matched?.scope?.release();
+            // 名称发布会隐式提交。先确认整批来源与旧记录，再只发布空表，最后用一个事务写入所有记录。
+            recordPhase('pending', 'not-sent');
+            await structureTaskQuery(context, 'ROLLBACK');
+            await structureTaskQuery(context, 'SET SESSION sql_mode=?', undefined, [creation.environment.mode]);
+            const ports: MysqlTransferTargetPort = { target: (endpoint, taskId, action, write) => taskId === input.taskId ?
+              action(context) : this.ports.target(endpoint, taskId, action, write) };
+            const newProof = new Map<string, string>();
+            const result = await publishMysqlTransferCreations(ports, input.target, input.taskId, creation.environment.stamp,
+              creation.blueprints.map(plan => plan.target), undefined, async () => ({ plans: creation.blueprints,
+                evidence: creation.blueprints.map(() => ({ rows: emptyRows })) }), {
+                existing: existing.tables.map(entry => entry.target),
+                revalidate: async () => { await verifyExisting(); },
+                submitted: () => { renameSubmitted = true; recordPhase('submitted', 'not-sent'); },
+                published: async ids => {
+                  const entries = (await readTargets(context, plan.input)).entries.slice(existing.tables.length);
+                  for (const entry of entries) {
+                    if (ids.get(entry.write.name) !== entry.id) throw Error('已发布新表的物理身份发生变化');
+                    newProof.set(entry.write.name, entry.stamp);
+                  }
+                },
+              });
+            if (result.status !== 'committed') return result;
+            published = new Set(result.tables.map(table => table.target));
+            recordPhase('created', 'not-sent');
+            renameSubmitted = false;
+            await beginTarget(context, true, keyed);
+            targets = await readTargets(context, plan.input);
+            if (targets.entries.some((entry, index) => entry.stamp !== (index < existing.tables.length ? plan.targetStamps[index] : newProof.get(entry.write.name))))
+              throw Error('发布后目标表定义已变化，请重新预览');
+            replacements = await observeReplacements(context, input.target, targets.entries, staging.digestKey, plan.replacements);
+            observed = await observeTargets(context, input.target, targets.entries, current, staging, plan.matches, plan.sync);
+            if (observed.slice(existing.tables.length).some(entry => entry.baseline?.records !== 0))
+              throw Error('新表已被其它会话写入，请重新预览');
+          }
           // 保持数据库约束启用。先按子表优先删除，随后按父表优先写入。
           for (const index of [...targets.order].reverse()) {
             const { table, replacement, keyed } = targets.entries[index], before = replacements[index];
@@ -389,29 +520,39 @@ export class PostgresMysqlTransferTasks {
           stage = '清理加密暂存失败';
           await staging.dispose();
           disposed = true;
-          await structureTaskQuery(context, 'COMMIT', () => { commitSubmitted = true; });
+          await structureTaskQuery(context, 'COMMIT', () => {
+            commitSubmitted = true;
+            if (published.size) recordPhase('created', 'unknown');
+          });
           committed = { status: 'committed', tables: targets.order.map(index => {
             const { counts } = observed[index], replacement = replacements[index], deleted = replacement?.records ?? crossSyncDeleteCount(plan.sync, index);
             return { target: targets.entries[index].write.name, records: counts ? counts.inserted + counts.matchedUpdates : current[index].rows.records,
+              ...(published.has(targets.entries[index].write.name) ? { created: true as const } : {}),
               ...(counts ? { counts } : {}), ...(replacement || deleted ? { deleted } : {}) };
           }) };
           return committed;
         } catch (reason) {
-          if (commitSubmitted) return { status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' };
+          if (commitSubmitted) return published.size ? partial('unknown', '新表已发布，数据提交结果未知，请核对目标后再操作') :
+            { status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' };
           try { await structureTaskQuery(context, 'ROLLBACK'); }
-          catch { if (writeStarted) return { status: 'unknown', message: '目标事务回滚未获确认，请核对目标记录后再操作' }; }
+          catch { if (writeStarted) return published.size ? partial('unknown', '新表已发布，数据事务回滚未获确认，请核对目标后再操作') :
+            { status: 'unknown', message: '目标事务回滚未获确认，请核对目标记录后再操作' }; }
           if (!writeStarted) {
+            if (published.size) return partial('not-sent', '新表已发布，数据写入尚未发送。' + (reason instanceof Error ? reason.message : stage));
             if (plan.sqlite) return { status: 'notSent', message: reason instanceof Error ? reason.message : stage };
             throw reason;
           }
           const code = (reason as { code?: unknown })?.code;
           const serverCode = typeof code === 'string' && /^ER_[A-Z0-9_]{1,80}$/.test(code) ? '（' + code + '）' : '';
+          if (published.size) return partial('rolled-back', '新表已发布。' + stage + serverCode + '，本批记录均已回滚');
           return { status: 'rolledBack', message: stage + serverCode + '，本批记录均已回滚' };
         }
-      }, { tables: plan.input.tables.map(entry => entry.target), protected: () => commitSubmitted });
+      }, { tables: plan.input.tables.map(entry => entry.target), protected: () => renameSubmitted || commitSubmitted });
     } catch (error) {
       if (committed) return { ...committed, message: '服务器已确认提交；任务连接关闭未获确认' };
-      if (commitSubmitted) return { status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' };
+      if (settledPartial) return settledPartial;
+      if (published.size) return partial(commitSubmitted || writeStarted ? 'unknown' : 'not-sent', '新表已发布，连接关闭未获确认，请核对目标后再操作');
+      if (commitSubmitted || renameSubmitted) return { status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' };
       throw error;
     } finally {
       try { if (!disposed) await staging.dispose(); }

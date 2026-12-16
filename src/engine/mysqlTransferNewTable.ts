@@ -170,7 +170,7 @@ export async function publishMysqlTransferCreations(ports: MysqlTransferTargetPo
   taskId: string, stamp: string, finals: string[], key: Buffer | undefined,
   prepare: (context: TransferContext, facts: Awaited<ReturnType<typeof targetFacts>>, staging: MysqlDataTransferStaging) => Promise<PreparedCreation>,
   structure?: StructurePublication,
-): Promise<PostgresMysqlTransferResult> {
+): Promise<Exclude<PostgresMysqlTransferResult, { status: 'incomplete' }>> {
   const staging = new MysqlDataTransferStaging(key);
   const digestKey = Buffer.from(staging.digestKey);
   const stages: Staged[] = [];

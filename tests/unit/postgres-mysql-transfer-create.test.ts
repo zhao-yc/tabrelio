@@ -15,15 +15,15 @@ describe('PostgreSQL 批量新建 InnoDB 表', () => {
     expect(() => postgresMysqlCreateType('99999', 'unknown', mysql)).toThrow('无法映射');
   });
 
-  it('允许新建与仅结构同批，禁止把已有表追加混入正式名称发布', () => {
-    const make = (mode: 'append' | 'create-structure') => postgresMysqlTransferPreviewSchema.safeParse({
+  it('允许新建并复制、仅建结构与已有表追加进入同一批次', () => {
+    const result = postgresMysqlTransferPreviewSchema.safeParse({
       source: { connectionId: 'pg', database: 'source' }, target: { connectionId: 'mysql', database: 'target' },
       taskId: 'd3554f1f-0adc-4e2f-a22b-ef5cdb8f04e1', tables: [
         { source: '"public"."one"', target: 'one', mode: 'create', fields: [{ source: 'id', target: 'id' }] },
-        { source: '"public"."two"', target: 'two', mode, fields: [{ source: 'id', target: 'id' }] },
+        { source: '"public"."two"', target: 'two', mode: 'create-structure', fields: [{ source: 'id', target: 'id' }] },
+        { source: '"public"."three"', target: 'three', mode: 'append', fields: [{ source: 'id', target: 'id' }] },
       ],
     });
-    expect(make('create-structure').success).toBe(true);
-    expect(make('append').success).toBe(false);
+    expect(result.success).toBe(true);
   });
 });

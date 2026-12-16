@@ -46,7 +46,8 @@ interface TransferForeignKey {
 export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
   columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string;
-    crossFamilyType?: string; allowsOmission: boolean; generated?: true; onUpdate?: true; autoIncrement?: true }[];
+    crossFamilyType?: string; allowsOmission: boolean; generated?: true; onUpdate?: true; autoIncrement?: true;
+    characterEncoding?: TableEncodingPair }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
   storage?: SchemaRowStorage; indexColumns?: [string, InnoDbIndexColumn][]; usesDefaultRowFormat?: true;
   requiredEncodings?: TableEncodingPair[];
@@ -245,6 +246,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     const computed = generated.has(column.name);
     const onUpdate = column.attributes.some(attribute => attribute.kind === 'on-update');
     return { name: column.name, type: column.type.raw, typeName, binary, typeSignature,
+      ...(encoding.charset && encoding.collation ? { characterEncoding: { charset: encoding.charset, collation: encoding.collation } } : {}),
       crossFamilyType: portableTransferType(column.type.raw, typeName, tokens, encoding.charset), ...(computed ? { generated: true as const } : {}),
       ...(onUpdate ? { onUpdate: true as const } : {}),
       ...(column.attributes.some(attribute => attribute.kind === 'auto-increment') ? { autoIncrement: true as const } : {}),
@@ -413,7 +415,8 @@ export function matchesTransferDefinition(expected: TransferTable, actual: Trans
 }
 
 /** 循环中的边留到建表后，非循环边继续按父子顺序内联创建。 */
-export function orderTransferTables(tables: TransferTable[], database: string): { definitions: TransferTable[]; deferred: Map<string, Set<string>> } {
+export function orderTransferTables<T extends { name: string; foreignKeys: readonly Pick<TransferForeignKey, 'parent' | 'name'>[] }>(tables: T[], database: string):
+  { definitions: T[]; deferred: Map<string, Set<string>> } {
   // 本批只写一个目标库。其它库的同名父表属于已有外部表。
   const localKeys = new Map(tables.map(table => [table.name, table.foreignKeys.filter(key => key.parent.database === database)]));
   const reaches = (name: string, target: string, visited: Set<string>): boolean => {
@@ -430,7 +433,7 @@ export function orderTransferTables(tables: TransferTable[], database: string): 
       deferred.set(table.name, new Set(keys.map(key => key.name)));
     }
   }
-  const pending = [...tables], ordered: TransferTable[] = [], ready = new Set<string>();
+  const pending = [...tables], ordered: T[] = [], ready = new Set<string>();
   while (pending.length) {
     const next = pending.findIndex(table => localKeys.get(table.name)!.every(key => !localKeys.has(key.parent.table) || ready.has(key.parent.table) ||
       deferred.get(table.name)?.has(key.name) || key.parent.table === table.name));

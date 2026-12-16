@@ -708,7 +708,7 @@ function engineTaskEvent(event:TaskEvent):void {
   }
   if (event.mysqlDataTransferCheckpoint) {
     const scope = mysqlTransferScopes.get(event.taskId), task = tasks.get(event.taskId);
-    if (scope && task?.kind === 'mysql.dataTransfer.apply' && task.dataTransferReceipt?.outcome === 'pending') {
+    if (scope && (task?.kind === 'mysql.dataTransfer.apply' || task?.kind === 'mysql.dataTransfer.crossApply') && task.dataTransferReceipt?.outcome === 'pending') {
       const checkpoint = mysqlDataTransferCheckpointSchema.safeParse(event.mysqlDataTransferCheckpoint);
       if (checkpoint.success && checkpoint.data.previewId === scope.previewId && (['source', 'target'] as const).every(side =>
         checkpoint.data[side].connectionId === scope[side].connectionId && checkpoint.data[side].database === scope[side].database)) {
@@ -4408,7 +4408,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
           registerDataTransferReceipt(tasks.get(taskId)!, command === 'mysql.dataTransfer.apply' ? 'mysql-family' : 'cross-engine',
             { connection: sourceProfile.name, database: input.source.database, dialect: sourceProfile.dialect },
             { connection: targetProfile.name, database: input.target.database, dialect: targetProfile.dialect });
-          if (command === 'mysql.dataTransfer.apply')
+          if (command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply' && sourceProfile.dialect === 'postgresql' &&
+              (targetProfile.dialect === 'mysql' || targetProfile.dialect === 'mariadb'))
             mysqlTransferScopes.set(taskId, { previewId: input.previewId, source: input.source, target: input.target });
         }
         if (sqliteMysqlTransfer) {
