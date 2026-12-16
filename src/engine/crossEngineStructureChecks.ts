@@ -5,7 +5,6 @@ import type {
 import { postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, scanPostgresFormattingTokens } from '../shared/postgresSql';
 import type { TableDefinitionContext } from '../shared/tableColumnPatches';
-import { mysqlCreationObjectName } from './postgresMysqlTransferCreate';
 import { identifier } from './sql';
 import { tableCheckAddClause } from './tableCheckPlan';
 import { tableDefinitionTokens } from './tableColumnDefinition';
@@ -23,7 +22,7 @@ type CheckCatalogue = {
 type Token = { kind: 'word' | 'column' | 'number' | 'string' | 'symbol'; value: string };
 type Value = { kind: 'column' | 'number'; sql: string } |
   { kind: 'predicate'; sql: string; operator?: 'and' | 'or'; terms?: string[] };
-type CheckColumn = { name: string; type: string };
+type CheckColumn = { name: string; type: string; sourceType?: string };
 const unsupported = '无法等价转换 CHECK 表达式';
 const comparisons = new Set(['=', '!=', '<>', '<', '<=', '>', '>=']);
 const exactNumber = /^(?:(?:tinyint|smallint|mediumint|integer|int|bigint)(?:\(\d+\))?|(?:decimal|numeric)(?:\(\d+(?:,\d+)?\))?)(?:unsigned)?$/i;
@@ -85,7 +84,8 @@ export function projectCrossEngineCheck(expression: string, source: CheckDialect
       if (numeric && value.kind === 'number') return value.sql;
       if (value.kind !== 'column') throw Error(unsupported);
       const column = columnFor(value.sql);
-      if (!column || numeric && !exactNumber.test(column.type.replace(/\s+/g, ''))) throw Error(unsupported);
+      if (!column || numeric && [column.type, column.sourceType ?? column.type]
+        .some(type => !exactNumber.test(type.replace(/\s+/g, '')))) throw Error(unsupported);
       return target === 'postgresql' ? postgresIdentifier(column.name) : identifier(column.name);
     };
     const predicate = (sql: string): Extract<Value, { kind: 'predicate' }> => ({ kind: 'predicate', sql: '(' + sql + ')' });
@@ -167,7 +167,7 @@ export function nativeCrossEngineCheck(catalogue: CheckCatalogue, check: CrossEn
 }
 
 /** 已有不同定义、无法验证的表达式和占名只显示差异。缺列随同一个计划中的补列执行。 */
-export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatalogue, targetTable: string,
+export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatalogue, constraintName: (name: string) => string,
   columns: readonly CrossEngineStructureColumnDifference[], fields: readonly CrossEngineStructureOperation[], canRebuild: boolean) {
   const diffs: CrossEngineStructureCheckDifference[] = [];
   const operations: Extract<CrossEngineStructureOperation, { kind: 'check' }>[] = [];
@@ -179,8 +179,7 @@ export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatal
   const taken = new Set([...targetChecks.keys(), ...[...(target.keyNames ?? []), ...(target.constraintNames ?? []),
     ...fields.filter(field => field.kind === 'key' || field.kind === 'foreign').map(field => field.target)].map(key)]);
   const mapped = new Map(columns.flatMap(diff => diff.source ? [[columnKey(sourceDialect, diff.source.name), diff] as const] : []));
-  const sourceChecks = (source.checks ?? []).map(left => ({ left,
-    name: targetDialect === 'postgresql' ? left.name : mysqlCreationObjectName(targetTable, 'check', left.name) }));
+  const sourceChecks = (source.checks ?? []).map(left => ({ left, name: constraintName(left.name) }));
   const reserved = new Set(sourceChecks.flatMap(({ left, name }) => [key(left.name), key(name)]));
   for (const [index, { left, name }] of sourceChecks.entries()) {
     const original = nativeCrossEngineCheck(source, left);

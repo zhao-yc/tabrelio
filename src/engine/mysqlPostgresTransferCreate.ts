@@ -3,9 +3,11 @@ import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../s
 import { postgresIdentifier as quote, postgresRelationName } from '../shared/postgresSql';
 import type { ReadColumnDefault } from '../shared/tableColumnPatches';
 import type { MysqlPostgresTransferPreviewInput } from '../shared/postgresMysqlTransfer';
+import { projectCrossEngineCheck } from './crossEngineStructureChecks';
 import type { TransferTable } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
 import { preflightPostgresNewRelation } from './postgres/relationPreflight';
+import { readPostgresStructureFacts } from './postgres/relationStructure';
 import { readPostgresTransferRelation } from './postgres/tableTransfer';
 import { readRelation } from './postgres/tableWorkspace';
 
@@ -130,7 +132,18 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     return { name, type, nullable: definition.nullable, identity, hasDefault, definition: parts.join(' ') };
   });
   if (fields.some(field => field.type.character)) notes.push('字符字段使用目标数据库的排序规则，大小写及空格比较规则可能变化');
-  for (const check of table.checks) notes.push('来源 CHECK「' + check.name + '」需要在目标重新配置');
+  const checkFields = new Map(entry.fields.map(({ source }, index) =>
+    [source.toLowerCase(), { source: sources.get(source)!, target: fields[index] }]));
+  const checks = table.checks.flatMap(check => {
+    const expression = check.enforced && projectCrossEngineCheck(check.sql, table.context, 'postgresql', reference => {
+      const field = checkFields.get(reference.toLowerCase());
+      if (!field || field.source.generated || field.source.autoIncrement || field.target.identity) return;
+      return { name: field.target.name, type: field.target.type.sql, sourceType: field.source.type };
+    });
+    if (expression) return [{ name: objectName(sql, 'check:' + check.name), expression }];
+    notes.push('来源 CHECK「' + check.name + '」需要在目标重新配置');
+    return [];
+  });
   if (origin.comment && postgresDdlText.safeParse(origin.comment).success) comments.unshift('COMMENT ON TABLE ' + sql + ' IS ' + postgresDdlLiteral(origin.comment));
   const indexes: string[] = [], primary: string[] = [];
   const parentKeys: MysqlPostgresCreation['parentKeys'] = [];
@@ -154,6 +167,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
   const primaryName = objectName(sql, 'index:' + table.indexes.find(index => index.kind === 'primary')?.name);
   const definitions = fields.map(field => field.definition);
   if (primary.length) definitions.push('CONSTRAINT ' + quote(primaryName) + ' PRIMARY KEY (' + primary.map(quote).join(', ') + ')');
+  definitions.push(...checks.map(({ name, expression }) => 'CONSTRAINT ' + quote(name) + ' CHECK (' + expression + ')'));
   const foreign: string[] = [];
   const expectedKeys: { name: string; target: Entry; local: string[]; remote: string[]; update: string; remove: string }[] = [];
   for (const key of table.foreignKeys) {
@@ -174,7 +188,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     expectedKeys.push({ name, target, local: local as string[], remote: remote as string[], update: actionCode[key.onUpdate], remove: actionCode[key.onDelete] });
   }
   const schemaOid = await preflightPostgresNewRelation(connection, { database: input.target.database, schema }, name,
-    [...fields.map(field => field.name), ...expectedKeys.map(key => key.name)], '表', children);
+    [...fields.map(field => field.name), ...checks.map(check => check.name), ...expectedKeys.map(key => key.name)], '表', children);
   const types = await connection.query('SELECT 1 FROM pg_catalog.pg_type WHERE typnamespace=$1::oid AND typname::text=$2 LIMIT 1',
     [schemaOid, name], { rows: 1, bytes: 256 });
   if (types.rows.length) throw Error('目标 schema 已存在同名类型 ' + quote(name));
@@ -204,6 +218,16 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
       if (catalogue.truncated || actual?.c0 !== schemaOid || actual.c1 !== '{' + expectedIndexes.join(',') + '}' ||
         JSON.stringify(actual.c2 === null ? [] : JSON.parse(String(actual.c2))) !== JSON.stringify(expectedIdentities))
         throw Error('新表「' + entry.target + '」的索引、schema 或自增序列与预览不同');
+      if (checks.length) {
+        const { oid, output } = await readPostgresStructureFacts(connection, entry.target);
+        const byName = new Map(output.constraints.map(constraint => [constraint.name, constraint]));
+        const columns = new Map(relation.columns.map(column => [column.name, column]));
+        if (oid !== relation.oid || checks.some(expected => {
+          const item = byName.get(expected.name);
+          return !item?.validated || item.inherited || !item.check?.enforced || item.check.noInherit ||
+            projectCrossEngineCheck(item.check.expression, 'postgresql', 'postgresql', name => columns.get(name)) !== expected.expression;
+        })) throw Error('新表「' + entry.target + '」的 CHECK 与建表预览不一致');
+      }
       const keys = await connection.query(`SELECT f.conname, f.confrelid::text, f.confupdtype, f.confdeltype, f.convalidated,
         (SELECT pg_catalog.jsonb_agg(a.attname ORDER BY k.ordinality)::text FROM pg_catalog.unnest(f.conkey) WITH ORDINALITY k(attnum, ordinality)
          JOIN pg_catalog.pg_attribute a ON a.attrelid=f.conrelid AND a.attnum=k.attnum),

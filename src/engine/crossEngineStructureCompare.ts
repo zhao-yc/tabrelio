@@ -456,9 +456,10 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
       plan, notes, references.map(parent => [parent.source.stamp, parent.target.stamp])])).digest('hex');
     return { ...plan, stamp };
   }
+  const checkName = (name: string) => target.dialect === 'postgresql' ? name : mysqlCreationObjectName(pair.target, 'check', name);
   if (!target.editable) {
     table.foreignKeys = planCrossEngineForeignKeys(scope, child, related, []).diffs;
-    table.checks = planCrossEngineChecks(source, target, pair.target, table.columns, [], false).diffs;
+    table.checks = planCrossEngineChecks(source, target, checkName, table.columns, [], false).diffs;
     return;
   }
   const pg = target.dialect === 'postgresql';
@@ -549,7 +550,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
   const foreign = planCrossEngineForeignKeys(scope, child, related, fields);
   table.foreignKeys = foreign.diffs;
   fields.push(...foreign.selected);
-  const checks = planCrossEngineChecks(source, target, pair.target, table.columns, fields, pg || canRebuild && canRestate);
+  const checks = planCrossEngineChecks(source, target, checkName, table.columns, fields, pg || canRebuild && canRestate);
   table.checks = checks.diffs;
   fields.push(...checks.operations);
   if (!fields.length) return;

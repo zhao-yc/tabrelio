@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import type { PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
+import { projectCrossEngineCheck } from './crossEngineStructureChecks';
 import { mysqlDataTransferServerSeries, readTransferAutoIncrement, readTransferRows, writeTransferRows,
   type TransferContext, type TransferRows, type TransferRowTable } from './mysqlDataTransfer';
 import { readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
@@ -12,6 +13,7 @@ import type { MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { requireInnoDbStrictMode } from './schemaCompareRowFormat';
 import { identifier, qualified, stringLiteral } from './sql';
 import { structureTaskQuery as query } from './structureDefinition';
+import { tableCheckConstraintSql } from './tableCheckPlan';
 
 type WireColumn = TransferRowTable['columns'][number];
 type Field = { source: string; column: WireColumn; nullable: boolean; sql: string; identity?: string; width: number };
@@ -21,14 +23,17 @@ const charset = ' ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARACTER SET utf8mb4
 export interface CreateTargetFacts { dialect: 'mysql' | 'mariadb'; noBackslashEscapes: boolean; pageSize: number; }
 export interface MysqlTransferCreation {
   target: string; write: TransferRowTable; fields: Field[]; indexes: Index[];
-  comment?: string; foreign: { name: string; parent: string; columns: string[]; remote: string[]; onUpdate: string; onDelete: string }[];
+  comment?: string; checks?: { name: string; expression: string }[];
+  foreign: { name: string; parent: string; columns: string[]; remote: string[]; onUpdate: string; onDelete: string }[];
 }
 
 export function mysqlTransferCreationSql(plan: MysqlTransferCreation, database: string, facts: CreateTargetFacts,
   names: ReadonlyMap<string, string>, comment = plan.comment) {
   const table = qualified(database, names.get(plan.target)!);
   const identity = plan.fields.find(field => field.identity)?.identity;
-  const create = 'CREATE TABLE ' + table + ' (\n  ' + [...plan.fields.map(field => field.sql), ...plan.indexes.map(index => index.sql)].join(',\n  ') + '\n)' + charset +
+  const checks = (plan.checks ?? []).map(check => tableCheckConstraintSql(facts.dialect, { ...check, enforced: true }));
+  const definitions = [...plan.fields.map(field => field.sql), ...plan.indexes.map(index => index.sql), ...checks];
+  const create = 'CREATE TABLE ' + table + ' (\n  ' + definitions.join(',\n  ') + '\n)' + charset +
     (identity ? ' AUTO_INCREMENT=' + identity : '') + (comment ? ' COMMENT=' + stringLiteral(comment, facts.noBackslashEscapes) : '');
   const foreign = plan.foreign.map(key => 'ALTER TABLE ' + table + ' ADD CONSTRAINT ' + identifier(key.name) +
     ' FOREIGN KEY (' + key.columns.map(identifier).join(', ') + ') REFERENCES ' + qualified(database, names.get(key.parent)!) +
@@ -91,7 +96,7 @@ async function configureWrites(context: TransferContext, mode: string) {
   if (context.managed.status.dialect === 'mariadb') await query(context, 'SET SESSION check_constraint_checks=1');
 }
 
-/** 同一物理表号、列、索引和外键目录都须与本次建表计划吻合。 */
+/** 同一物理表号、列、索引和约束都须与本次建表计划吻合。 */
 async function verifyTable(context: TransferContext, endpoint: MysqlDataTransferEndpoint, staged: Staged,
   name: string, grants: string[], names: ReadonlyMap<string, string>, foreignInstalled: boolean, lock = false) {
   const { table, id } = await readTransferWriteTarget(context, endpoint, name, '迁移', grants, lock, true);
@@ -113,6 +118,17 @@ async function verifyTable(context: TransferContext, endpoint: MysqlDataTransfer
     const actual = indexes.get(index.name);
     return !actual || actual.kind !== index.kind || JSON.stringify(actual.parts.map(part => part.columnName)) !== JSON.stringify(index.columns);
   })) throw Error('目标表「' + name + '」的主键或索引不一致');
+  if (expected.checks?.length) {
+    const fields = new Map(table.columns.map(column => [column.name.toLowerCase(), column]));
+    const checks = new Map(table.checks.map(check => [check.name, check]));
+    // 原子改名前后都证明 CHECK 仍绑定到同一批目标字段并处于启用状态。
+    for (const check of expected.checks) {
+      const actual = checks.get(check.name);
+      if (!actual?.enforced || projectCrossEngineCheck(actual.sql, table.context, table.context,
+        field => fields.get(field.toLowerCase())) !== check.expression)
+        throw Error('目标表「' + name + '」的 CHECK 与建表预览不一致');
+    }
+  }
   const plannedKeys = foreignInstalled ? expected.foreign : [];
   const keys = new Map(table.foreignKeys.map(key => [key.name, key]));
   if (table.foreignKeys.length !== plannedKeys.length || plannedKeys.some(key => {

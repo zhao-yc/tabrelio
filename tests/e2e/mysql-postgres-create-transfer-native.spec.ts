@@ -33,10 +33,13 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await source.query('ALTER TABLE mk_supplier AUTO_INCREMENT=42');
     await source.query(`CREATE TABLE mk_shipment (id INT PRIMARY KEY, supplier_id INT UNSIGNED NOT NULL, flags BIT(5),
       amount DECIMAL(30,8) NOT NULL DEFAULT 0, raw VARBINARY(8), data JSON,
-      KEY shipment_amount (amount), CONSTRAINT mk_supplier_fk FOREIGN KEY (supplier_id) REFERENCES mk_supplier(id) ON DELETE CASCADE) ENGINE=InnoDB`);
+      KEY shipment_amount (amount), CONSTRAINT nonnegative_amount CHECK (amount >= 0.00),
+      CONSTRAINT mk_supplier_fk FOREIGN KEY (supplier_id) REFERENCES mk_supplier(id) ON DELETE CASCADE) ENGINE=InnoDB`);
     await source.query(`INSERT INTO mk_shipment VALUES (91,7,b'10001',9007199254740993.01234000,X'00FF','{"count":9007199254740993}'),
       (92,8,b'00101',0,X'',NULL)`);
-    await source.query('CREATE TABLE mk_template (id INT PRIMARY KEY, label VARCHAR(64)) ENGINE=InnoDB');
+    await source.query(dialect === 'mysql' ?
+      'CREATE TABLE mk_template (id INT PRIMARY KEY, label VARCHAR(64), CONSTRAINT present_label CHECK (label IS NOT NULL), CONSTRAINT inactive_id CHECK (id > 0) NOT ENFORCED) ENGINE=InnoDB' :
+      'CREATE TABLE mk_template (id INT PRIMARY KEY, label VARCHAR(64), CONSTRAINT present_label CHECK (label IS NOT NULL), CONSTRAINT manual_id CHECK (id + 1 > 0)) ENGINE=InnoDB');
     await source.query("INSERT INTO mk_template VALUES (17,'此行不会复制')");
     await source.query('CREATE TABLE mk_seed (id INT PRIMARY KEY) ENGINE=InnoDB');
     await source.query('INSERT INTO mk_seed VALUES (2)');
@@ -137,6 +140,7 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await add('mk_template', 'mk_template_in', 'create-structure');
     await add('mk_seed', 'mk_existing', 'append');
     await dialog.getByLabel('"public"."mk_supplier_in" id ' + text.targetField, { exact: true }).fill('supplier_key');
+    await dialog.getByLabel('"public"."mk_shipment_in" amount ' + text.targetField, { exact: true }).fill('net_amount');
     const filter = dialog.locator('details').filter({ hasText: '→ "public"."mk_supplier_in"' }).getByText(text.filter, { exact: true });
     await filter.click();
     const form = filter.locator('..').locator('form.filter-rule-form');
@@ -153,6 +157,9 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     };
     await preview();
     await expect(dialog.locator('pre').filter({ hasText: 'FOREIGN KEY ("supplier_id")' })).toContainText('"mk_supplier_in" ("supplier_key")');
+    await expect(dialog.locator('pre').filter({ hasText: 'CREATE TABLE "public"."mk_shipment_in"' })).toContainText('"net_amount" >= 0');
+    const manualCheck = dialect === 'mysql' ? 'inactive_id' : 'manual_id';
+    await expect(dialog.getByText('来源 CHECK「' + manualCheck + '」需要在目标重新配置', { exact: true })).toBeVisible();
     await target.query('CREATE TABLE public.mk_supplier_in (guard int)');
     await submit.click();
     await expect(outcome).toContainText('同名关系');
@@ -172,10 +179,13 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
       .toEqual([{ supplier_key: '7', label: '甲' }, { supplier_key: '8', label: '乙' }]);
     expect((await target.query(`INSERT INTO public.mk_supplier_in DEFAULT VALUES RETURNING supplier_key, label`)).rows)
       .toEqual([{ supplier_key: '42', label: '工厂' }]);
-    expect((await target.query(`SELECT id,flags::text,amount::text,encode(raw,'hex') AS raw,data::text FROM public.mk_shipment_in ORDER BY id`)).rows)
+    expect((await target.query(`SELECT id,flags::text,net_amount::text AS amount,encode(raw,'hex') AS raw,data::text FROM public.mk_shipment_in ORDER BY id`)).rows)
       .toEqual([{ id: 91, flags: '10001', amount: '9007199254740993.01234000', raw: '00ff', data: expect.stringContaining('9007199254740993') },
         { id: 92, flags: '00101', amount: '0.00000000', raw: '', data: null }]);
     expect((await target.query('SELECT id FROM public.mk_template_in')).rows).toEqual([]);
+    await expect(target.query('INSERT INTO public.mk_shipment_in(id,supplier_id,net_amount) VALUES (93,7,-0.00000001)')).rejects.toMatchObject({ code: '23514' });
+    await expect(target.query('INSERT INTO public.mk_template_in(id,label) VALUES (1,NULL)')).rejects.toMatchObject({ code: '23514' });
+    await target.query("INSERT INTO public.mk_template_in(id,label) VALUES (-2,'需手工配置的原约束')");
     expect((await target.query('SELECT id FROM public.mk_existing ORDER BY id')).rows).toEqual([{ id: 1 }, { id: 2 }]);
     expect((await target.query("SELECT obj_description('public.mk_supplier_in'::regclass) AS comment")).rows).toEqual([{ comment: '上游供应商' }]);
     for (const table of ['mk_shipment_in', 'mk_supplier_in', 'mk_template_in', 'mk_existing'])

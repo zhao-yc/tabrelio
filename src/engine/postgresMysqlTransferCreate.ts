@@ -3,6 +3,7 @@ import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { postgresRelationName } from '../shared/postgresSql';
 import type { PostgresMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../shared/postgresStructure';
+import { projectCrossEngineCheck } from './crossEngineStructureChecks';
 import { mysqlForeignColumnFamily } from './crossEngineStructureForeignKeys';
 import { transferColumnExpression, type TransferTable } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
@@ -170,12 +171,32 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
         notes.push('字段「' + column.name + '」保留已有数值，身份序列需要在目标重新配置');
       }
     }
-    if (structure.constraints.some(constraint => constraint.kind === 'c' || constraint.kind === 'x'))
-      notes.push('来源 CHECK 和排斥约束需要在目标重新配置');
+    const checkDialect = { dialect: facts.dialect, mode: { ansiQuotes: false, noBackslashEscapes: facts.noBackslashEscapes } };
+    // 保留可能级联改写或删除记录的外键。CHECK 与这类外键共用子键时不能保证来源行为。
+    const cascadingColumns = new Set(structure.constraints.flatMap(({ foreign }) => foreign &&
+      (!['a', 'r'].includes(foreign.onUpdate) || !['a', 'r'].includes(foreign.onDelete)) ?
+      foreign.pairs.map(pair => pair.local) : []));
+    // 来源快照以 pg_catalog 为搜索路径反编译。函数和自定义运算符不会混入目标的内置比较。
+    const checks = structure.constraints.flatMap(({ name, check, inherited, validated }) => {
+      if (!check) return [];
+      const expression = validated && check.enforced && !inherited && !check.noInherit &&
+        projectCrossEngineCheck(check.expression, 'postgresql', checkDialect, reference => {
+          const source = native.get(reference), field = mapped.get(names.get(reference) ?? '');
+          if (!source || !field || source.generation || source.identity || field.identity || cascadingColumns.has(reference)) return;
+          return { name: field.column.name, type: field.column.type, sourceType: source.type };
+        });
+      if (!expression) {
+        notes.push('来源 CHECK「' + name + '」需要在目标重新配置');
+        return [];
+      }
+      if (check.comment) notes.push('来源 CHECK「' + name + '」的备注需要在目标重新配置');
+      return [{ name: mysqlCreationObjectName(entry.target, 'check', name), expression }];
+    });
+    if (structure.constraints.some(constraint => constraint.kind === 'x')) notes.push('来源排斥约束需要在目标重新配置');
     if (structure.columns.some(column => ['text', 'character varying', 'character'].some(type => column.type.startsWith(type))))
       notes.push('字符字段使用目标 utf8mb4_bin 排序规则');
     structures.push(structure);
-    output.push({ target: entry.target, entry, fields, indexes, notes, foreign: [],
+    output.push({ target: entry.target, entry, fields, indexes, checks, notes, foreign: [],
       comment: structure.comment && !structure.comment.includes('\0') && [...structure.comment].length <= 2048 ? structure.comment : undefined,
       write: { name: entry.target, dialect: facts.dialect, columns: fields.map(field => field.column) },
       sourceStamp: hash([relation.stamp, structure.columns, structure.constraints, structure.indexes, structure.comment, fields.map(field => field.identity)]) });

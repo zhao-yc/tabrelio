@@ -826,6 +826,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 从 PostgreSQL 传输到 MySQL／MariaDB 时，可在同一清单为缺表选择「新建表并复制数据」或「仅新建表结构」，同时为已有表选择追加、按键写入或替换。预览会同时显示新表定义、外键配对和已有表的记录预计变更。确认后核对来源和目标，先发布空的新表，再按外键顺序在一个 InnoDB 事务内写入和回读全部记录。若记录写入失败，已发布的表结构仍会保留，任务中心分别显示结构和数据事务的结果。对已经发布的新表，窗口会刷新为已有表配对，已完成的仅结构配对会移出本次写入清单。[MySQL 隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html) · [MariaDB 隐式提交](https://mariadb.com/docs/server/reference/sql-statements/transactions/sql-statements-that-cause-an-implicit-commit)
 
+在 PostgreSQL 与 MySQL／MariaDB 双向新建表时，已启用且可等价转换的 CHECK 会随建表迁移，沿用字段配对和目标名称。建表 SQL 会展示迁移的约束，确认后回读目标定义。缺少引用字段、未验证或涉及复杂表达式的 CHECK 会在预览中提示手工配置。涉及级联外键子键的来源 CHECK 迁往 InnoDB 时也会提示手工配置。[MySQL CHECK 与外键限制](https://dev.mysql.com/doc/refman/8.4/en/create-table-check-constraints.html)
+
 在「按同名批量配对」的「配对范围」中，可以选择同时加入已有表和缺表，并为缺表选择仅建结构或同时复制数据。已有表沿用当前的写入方式，当前为新建方式时则追加到已有表。PostgreSQL 作为目标时，两类候选均在选定的目标 schema 内配对。候选逐表显示实际写入方式，勾选后可一次加入清单。如果待建名称已被占用，刷新候选后再添加。
 
 当新建子表要沿用目标库中的父表时，用「仅引用已有父表」添加该配对，并映射外键使用的源和目标键列。父表可使用不同的表名和字段名。预览列出新子表的外键及引用目标。传输会复核父表目录，现有父表记录保持原样，目标数据库仍会校验新子表引用的键值。父表配对可随传输方案保存。

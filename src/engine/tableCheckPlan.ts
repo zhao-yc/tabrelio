@@ -46,10 +46,14 @@ export function tableCheckDropClause(dialect: 'mysql' | 'mariadb', name: string)
   return (dialect === 'mysql' ? 'DROP CHECK ' : 'DROP CONSTRAINT ') + identifier(name);
 }
 
-/** 换行保护表达式末尾的行注释，保留方言各自的生效语法。 */
-export function tableCheckAddClause(dialect: 'mysql' | 'mariadb', check: { name: string; expression: string; enforced: boolean }): string {
-  return `ADD CONSTRAINT ${identifier(check.name)} CHECK (\n${check.expression}\n)` +
+/** 换行保护表达式末尾的行注释，建表与修改表共用方言的生效语法。 */
+export function tableCheckConstraintSql(dialect: 'mysql' | 'mariadb', check: { name: string; expression: string; enforced: boolean }): string {
+  return `CONSTRAINT ${identifier(check.name)} CHECK (\n${check.expression}\n)` +
     (dialect === 'mysql' ? check.enforced ? ' ENFORCED' : ' NOT ENFORCED' : '');
+}
+
+export function tableCheckAddClause(dialect: 'mysql' | 'mariadb', check: { name: string; expression: string; enforced: boolean }): string {
+  return 'ADD ' + tableCheckConstraintSql(dialect, check);
 }
 
 export function tableCheckEnforcementClause(name: string, enforced: boolean): string {

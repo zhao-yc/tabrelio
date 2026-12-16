@@ -37,10 +37,17 @@ describe('跨库结构比较', () => {
       checks: [check('minimum', 'qty > 0'), check('local', 'qty > 1'), check('disabled', 'qty < 100', false)] };
     const target = { columns: [column], checkDialect: 'postgresql' as const, canAddChecks: true,
       checks: [check('local', 'qty > 0')] };
-    const plan = planCrossEngineChecks(source, target, '"public"."stock"',
+    const plan = planCrossEngineChecks(source, target, name => name,
       [{ source: column, target: column, expectedName: 'qty', expectedType: 'integer', changes: [] }], [], true);
     expect(plan.diffs.map(diff => diff.status)).toEqual(['source-only', 'different', 'manual']);
     expect(plan.operations.map(operation => operation.name)).toEqual(['minimum']);
+  });
+
+  it('按实际来源类型和新表目标类型共同判定数值比较', () => {
+    expect(projectCrossEngineCheck('qty > 19', mysql, 'postgresql', () =>
+      ({ name: 'qty', sourceType: 'bigint unsigned', type: 'numeric(20,0)' }))).toBe('("qty" > 19)');
+    for (const [sourceType, type] of [['float', 'numeric(10,0)'], ['decimal(10,0)', 'longtext']])
+      expect(projectCrossEngineCheck('qty > 19', mysql, 'postgresql', () => ({ name: 'qty', sourceType, type }))).toBeUndefined();
   });
 
   it('显式配对优先，保留来源名冲突、未配对列及键列映射', () => {

@@ -32,13 +32,15 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
       COMMENT ON TABLE public.forward_mk_parent IS '源表备注';
       INSERT INTO public.forward_mk_parent(id,label) VALUES (7,'甲'),(8,'乙');
       CREATE TABLE public.forward_mk_child (id bigint PRIMARY KEY, parent_id bigint NOT NULL REFERENCES public.forward_mk_parent(id) ON DELETE CASCADE,
-        amount numeric(30,8), flags bit(5), raw bytea, data json, moment timestamp(6) with time zone);
+        amount numeric(30,8), flags bit(5), raw bytea, data json, moment timestamp(6) with time zone,
+        CONSTRAINT nonnegative_amount CHECK (amount >= 0.00), CONSTRAINT cascaded_parent CHECK (parent_id > 0));
       CREATE INDEX forward_mk_amount ON public.forward_mk_child(amount DESC);
       INSERT INTO public.forward_mk_child VALUES
         (91,7,9007199254740993.01234000,B'10001',decode('00ff','hex'),'{"count":9007199254740993}','2026-12-14 12:07:06.000123+03'),
         (92,8,0,B'00101',decode('','hex'),NULL,NULL);
-      CREATE TABLE public.forward_mk_template(id int PRIMARY KEY, label varchar(32));
+      CREATE TABLE public.forward_mk_template(id int PRIMARY KEY, label varchar(32), CONSTRAINT present_label CHECK (label IS NOT NULL));
       INSERT INTO public.forward_mk_template VALUES (1,'仅结构');`);
+    await source.query('ALTER TABLE public.forward_mk_template ADD CONSTRAINT positive_id CHECK (id > 0) NOT VALID');
     const profiles: ConnectionProfile[] = [
       { ...login, database: name, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
       { ...login, database: mysqlDb, port: mysqlPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
@@ -65,6 +67,7 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
       await expect(dialog.getByRole('button', { name: text.remove + ' ' + to, exact: true })).toBeVisible();
     }
     await dialog.getByLabel('mk_parent_in id ' + text.targetField, { exact: true }).fill('supplier_key');
+    await dialog.getByLabel('mk_child_in amount ' + text.targetField, { exact: true }).fill('net_amount');
     const filter = dialog.locator('details').filter({ hasText: '→ mk_parent_in' }).getByText(text.filter, { exact: true });
     await filter.click();
     const form = filter.locator('..').locator('form.filter-rule-form');
@@ -83,6 +86,9 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
       AND LEFT(TABLE_NAME,16)='_tabrelio_stage_'`))[0];
     await preview();
     await expect(dialog.locator('pre').filter({ hasText: 'FOREIGN KEY (`parent_id`)' })).toContainText('`mk_parent_in` (`supplier_key`)');
+    await expect(dialog.locator('pre').filter({ hasText: 'CREATE TABLE `' + mysqlDb + '`.`mk_child_in`' })).toContainText('`net_amount` >= 0');
+    await expect(dialog.getByText('来源 CHECK「positive_id」需要在目标重新配置', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('来源 CHECK「cascaded_parent」需要在目标重新配置', { exact: true })).toBeVisible();
     await target.query('CREATE TABLE mk_parent_in (canary int PRIMARY KEY) ENGINE=InnoDB');
     await target.query('INSERT INTO mk_parent_in VALUES (819)');
     await submit.click();
@@ -104,12 +110,16 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
     expect((await target.query("SELECT CAST(supplier_key AS CHAR) AS id, label, active FROM mk_parent_in ORDER BY supplier_key"))[0])
       .toEqual([{ id: '7', label: '甲', active: 1 }, { id: '8', label: '乙', active: 1 }]);
     expect((await target.query('INSERT INTO mk_parent_in () VALUES ()'))[0]).toMatchObject({ insertId: 41 });
-    expect((await target.query(`SELECT CAST(id AS CHAR) AS id, CAST(flags AS UNSIGNED) AS flags, CAST(amount AS CHAR) AS amount,
+    expect((await target.query(`SELECT CAST(id AS CHAR) AS id, CAST(flags AS UNSIGNED) AS flags, CAST(net_amount AS CHAR) AS amount,
       HEX(raw) AS raw, data, CAST(moment AS CHAR) AS moment FROM mk_child_in ORDER BY mk_child_in.id`))[0]).toEqual([
       { id: '91', flags: 17, amount: '9007199254740993.01234000', raw: '00FF', data: '{"count":9007199254740993}', moment: '2026-12-14 09:07:06.000123' },
       { id: '92', flags: 5, amount: '0.00000000', raw: '', data: null, moment: null },
     ]);
     expect((await target.query('SELECT COUNT(*) AS n FROM mk_template_mysql'))[0]).toEqual([{ n: 0 }]);
+    const violation = { errno: dialect === 'mysql' ? 3819 : 4025 };
+    await expect(target.query('INSERT INTO mk_child_in(id,parent_id,net_amount) VALUES (93,7,-0.00000001)')).rejects.toMatchObject(violation);
+    await expect(target.query('INSERT INTO mk_template_mysql(id,label) VALUES (1,NULL)')).rejects.toMatchObject(violation);
+    await target.query("INSERT INTO mk_template_mysql(id,label) VALUES (-1,'需手工配置的原约束')");
     expect((await target.query(`SELECT REFERENCED_TABLE_NAME AS parent, REFERENCED_COLUMN_NAME AS field FROM information_schema.KEY_COLUMN_USAGE
       WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='mk_child_in' AND REFERENCED_TABLE_NAME IS NOT NULL`))[0]).toEqual([{ parent: 'mk_parent_in', field: 'supplier_key' }]);
     expect(pageErrors).toEqual([]);
