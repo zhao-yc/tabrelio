@@ -1,7 +1,8 @@
 import { expect, it } from 'vitest';
 import { chooseCrossEngineStructureDifferences, matchesCrossEngineDifference } from '../../src/renderer/crossEngineStructureSelection';
 import {
-  crossEngineStructureChangeLimit, type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
+  crossEngineStructureChangeLimit, crossEngineStructureReviewOnly, crossEngineStructureStatements,
+  type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
   type CrossEngineStructureTableComparison,
 } from '../../src/shared/crossEngineStructureCompare';
 
@@ -29,6 +30,22 @@ const tables = [
   pair('root', [create('root', 'parent')], [reference('parent')]),
   pair('other', [comment]),
 ];
+
+it('常规字段批选排除删除，显式删除类别产生受限 SQL 和审阅稿', () => {
+  const drop = { kind: 'drop-column', id: 'drop-column:2', name: 'old ref', target: 'old ref', clause: 'DROP COLUMN "old ref" RESTRICT' } as const;
+  const table = pair('target', [add, drop]);
+  const plan = { ...table.plan!, mysql: false, tableSql: 'ONLY "public"."target"' };
+  const plans = [{ ...table, plan }], scope = new Set([0]);
+  for (const category of ['all', 'columns'] as const)
+    expect(chooseCrossEngineStructureDifferences(plans, new Map(), scope, category, true))
+      .toEqual({ selection: new Map([[plan.stamp, [add.id]]]), changed: 1, dependencies: 0 });
+  expect(chooseCrossEngineStructureDifferences(plans, new Map(), scope, 'drop-column', true, ' OLD REF '))
+    .toEqual({ selection: new Map([[plan.stamp, [drop.id]]]), changed: 1, dependencies: 0 });
+  expect(crossEngineStructureReviewOnly([drop.id, add.id])).toBe(true);
+  expect(crossEngineStructureReviewOnly([add.id])).toBe(false);
+  expect(crossEngineStructureStatements(plan, [drop.id]))
+    .toEqual(['ALTER TABLE ONLY "public"."target"\n  DROP COLUMN "old ref" RESTRICT']);
+});
 
 it('只勾选指定类别及其传递依赖，父表互相引用时不会重复补选', () => {
   const original = new Map([['other', [comment.id]]]);

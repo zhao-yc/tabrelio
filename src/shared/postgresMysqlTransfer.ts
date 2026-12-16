@@ -177,9 +177,10 @@ export function reverseCrossEngineStructureRequest(input: CrossEngineStructureCo
 }
 
 const structureSelection = { stamp: z.string().regex(/^[a-f0-9]{64}$/),
-  selected: z.array(z.string().regex(/^(?:(?:add|default|nullability|widen|narrow|column-comment|key|foreign|check):[1-9]\d{0,4}|(?:table-comment|create):0)$/)).min(1).max(crossEngineStructureChangeLimit)
+  selected: z.array(z.string().regex(/^(?:(?:add|drop-column|default|nullability|widen|narrow|column-comment|key|foreign|check):[1-9]\d{0,4}|(?:table-comment|create):0)$/)).min(1).max(crossEngineStructureChangeLimit)
     .refine(ids => new Set(ids).size === ids.length, '所选字段变更不能重复') };
-const structureApply = { ...task, ...structureSelection, confirmation: z.string().min(1).max(2048) };
+const structureConfirmation = { confirmation: z.string().min(1).max(2048), dropColumnsConfirmed: z.literal(true).optional() };
+const structureApply = { ...task, ...structureSelection, ...structureConfirmation };
 export const crossEngineStructureApplySchema = z.union([
   endpoints.extend({ ...structureApply, tables: z.tuple([forwardStructurePair]), references: transferTables(forwardStructurePair, true).optional() }),
   reverseEndpoints.extend({ ...structureApply, tables: z.tuple([reverseStructurePair]), references: transferTables(reverseStructurePair).optional() }),
@@ -201,7 +202,7 @@ const structureBatchSelection = structureTableSelection.extend({
 }).refine(({ tableIndex, references }) => !references.includes(tableIndex) && new Set(references).size === references.length,
   '外键父表配对不能重复或引用本表位置');
 
-const structureBatch = { selections: z.array(structureBatchSelection).min(2).max(limits.tables), confirmation: z.string().min(1).max(2048) };
+const structureBatch = { selections: z.array(structureBatchSelection).min(2).max(limits.tables), ...structureConfirmation };
 export const crossEngineStructureBatchApplySchema = z.union([forwardStructure.extend(structureBatch), reverseStructure.extend(structureBatch)])
   .refine(({ target, tables, selections, confirmation }) => confirmation === target.database &&
   selections.every(item => item.tableIndex < tables.length && item.references.every(index => index < tables.length)) &&

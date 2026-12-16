@@ -61,6 +61,103 @@ function fixture(info: TestInfo) {
   return { page, name, mysqlDb, pgAlt, mysqlAlt, pg, network, open };
 }
 
+test('跨库同步删除 PostgreSQL 独有字段前复核整批依赖', async ({}, info) => {
+  test.setTimeout(150000);
+  const { name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name), tables = ['drop_first', 'drop_second'];
+  const qualified = (table: string) => '"public"."' + table + '"';
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    for (const table of tables) {
+      await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, keep_value INT NOT NULL, incoming INT) ENGINE=InnoDB`);
+      await postgres.query(`CREATE TABLE ${qualified(table)} (
+        id INTEGER PRIMARY KEY, "old value" TEXT NOT NULL DEFAULT '旧值', keep_value INTEGER NOT NULL CHECK (keep_value > 0),
+        indexed_value TEXT, guarded INTEGER, generated_value INTEGER GENERATED ALWAYS AS (guarded + 1) STORED, sequence_value SERIAL
+      )`);
+      await postgres.query(`CREATE INDEX ON ${qualified(table)} (indexed_value)`);
+      await postgres.query(`INSERT INTO ${qualified(table)} (id, keep_value, indexed_value, guarded) VALUES (1, 7, '保留', 9)`);
+    }
+    const dialog = await open(true);
+    for (const table of tables) {
+      await dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption(table);
+      await dialog.getByLabel(text.postgresTarget + endpoint.table, { exact: true }).selectOption(qualified(table));
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    }
+    const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+    const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+    const preview = async () => {
+      await compare.click();
+      await expect(result).toBeVisible();
+      await result.getByText(structureText.syncFields, { exact: true }).click();
+      const drop = result.getByRole('checkbox', { name: structureText.dropColumn('old value'), exact: true });
+      await expect(drop).toBeVisible();
+      for (const protectedField of ['indexed_value', 'guarded', 'generated_value', 'sequence_value']) {
+        await expect(result.getByRole('checkbox', { name: structureText.dropColumn(protectedField), exact: true })).toHaveCount(0);
+      }
+      const select = result.getByRole('button', { name: structureText.selectMatchedChanges, exact: true });
+      await select.click();
+      await result.getByText(structureText.syncFields, { exact: true }).click();
+      await expect(drop).not.toBeChecked();
+      await result.getByLabel(structureText.differenceCategory).selectOption('drop-column');
+      await select.click();
+      await result.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+      const review = result.getByRole('region', { name: structureText.batchSqlTitle, exact: true });
+      await expect(review.locator('pre')).toHaveCount(2);
+      await expect(review.locator('pre').first()).toContainText('DROP COLUMN "old value" RESTRICT');
+      await review.getByLabel(structureText.confirmBatchDatabase).fill(name);
+      const apply = review.getByRole('button', { name: structureText.applyBatch, exact: true });
+      await expect(apply).toBeDisabled();
+      await review.getByRole('checkbox', { name: structureText.confirmDropColumns, exact: true }).check();
+      await expect(apply).toBeEnabled();
+      return { review, apply };
+    };
+    const before = await preview();
+    const script = info.outputPath('删除字段审阅.sql');
+    await stubCrossEngineSqlSave(info, script);
+    await before.review.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+    await expect(dialog.getByText(structureText.exportedReview('删除字段审阅.sql'), { exact: true })).toBeVisible();
+    const exported = await readFile(script, 'utf8');
+    expect(exported).toContain('DROP COLUMN "old value" RESTRICT');
+    expect(exported.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+
+    await postgres.query(`CREATE VIEW public.guard_drop AS SELECT "old value" FROM ${qualified(tables[1])}`);
+    await before.apply.click();
+    const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+    await expect(receipt.getByRole('alert')).toContainText('两端表结构已变化');
+    for (const table of tables)
+      expect((await postgres.query(`SELECT "old value" FROM ${qualified(table)}`)).rows).toEqual([{ 'old value': '旧值' }]);
+
+    await postgres.query('DROP VIEW public.guard_drop');
+    await (await preview()).apply.click();
+    await expect(receipt.getByRole('status')).toContainText(structureText.batchVerified(2));
+    await expect(receipt.getByText(structureText.droppedColumns(1), { exact: true })).toHaveCount(2);
+    for (const table of tables) {
+      expect((await postgres.query(`SELECT * FROM ${qualified(table)}`)).rows).toEqual([
+        { id: 1, keep_value: 7, indexed_value: '保留', guarded: 9, generated_value: 10, sequence_value: 1, incoming: null },
+      ]);
+      const indexes = await postgres.query('SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname=$1 AND tablename=$2 ORDER BY indexname', ['public', table]);
+      expect(indexes.rows.map(row => row.indexname)).toEqual([table + '_indexed_value_idx', table + '_pkey']);
+      await expect(postgres.query(`UPDATE ${qualified(table)} SET keep_value = 0`)).rejects.toMatchObject({ code: '23514' });
+    }
+
+    await postgres.query(`ALTER TABLE ${qualified(tables[0])} ADD COLUMN "old value" TEXT DEFAULT '待清理'`);
+    await compare.click();
+    await result.locator('summary').filter({ hasText: structureText.dropExtra }).click();
+    await result.getByRole('checkbox', { name: structureText.dropColumn('old value'), exact: true }).check();
+    await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+    const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+    await result.getByLabel(structureText.confirmTarget).fill(name + '.public.' + tables[0]);
+    await expect(apply).toBeDisabled();
+    await result.getByRole('checkbox', { name: structureText.confirmDropColumns, exact: true }).check();
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: structureText.droppedColumns(1) })).toBeVisible();
+    await expect(postgres.query(`SELECT "old value" FROM ${qualified(tables[0])}`)).rejects.toMatchObject({ code: '42703' });
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
 for (const direction of ['文本 → PostgreSQL', 'MariaDB → PostgreSQL', 'PostgreSQL → MariaDB'] as const) {
   test(`跨库 UUID 匹配键 ${direction} 可核对、写入并复查待删除项`, async ({}, info) => {
     const textSource = direction === '文本 → PostgreSQL', reverse = direction !== 'PostgreSQL → MariaDB';
@@ -1808,8 +1905,8 @@ for (const reverse of [false, true]) {
         await expect(result.locator('pre')).toContainText(/DEFAULT X'e99baaf09f8d80'/i);
       const script = info.outputPath('缩容审阅.sql');
       await stubCrossEngineSqlSave(info, script);
-      await result.getByRole('button', { name: structureText.exportNarrowReview, exact: true }).click();
-      await expect(dialog.getByText(structureText.exportedNarrowReview('缩容审阅.sql'), { exact: true })).toBeVisible();
+      await result.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+      await expect(dialog.getByText(structureText.exportedReview('缩容审阅.sql'), { exact: true })).toBeVisible();
       const review = await readFile(script, 'utf8');
       expect(review).toContain('缩容须在应用内锁定目标表并实时核对原值');
       expect(review).toContain('ALTER TABLE');

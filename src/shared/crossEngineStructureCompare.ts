@@ -116,6 +116,7 @@ type StructureResizeOperation = ({ kind: 'widen' } | { kind: 'narrow' }) & { cla
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[] }
+  | { kind: 'drop-column'; clause: string; comment?: never }
   | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; requires?: string[]; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
   | StructureResizeOperation
@@ -131,6 +132,11 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
 );
 export type CrossEngineStructureKeyOperation = Extract<CrossEngineStructureOperation, { kind: 'key' }>;
 
+/** 删除和缩容依赖应用内持锁复核，写盘时只能生成注释版审阅稿。 */
+export function crossEngineStructureReviewOnly(selected: readonly string[]) {
+  return selected.some(id => id.startsWith('narrow:') || id.startsWith('drop-column:'));
+}
+
 export interface CrossEngineStructurePlan {
   stamp: string;
   confirmation: string;
@@ -144,6 +150,7 @@ export interface CrossEngineStructurePlan {
 export interface CrossEngineStructureApplyResult {
   created?: true;
   added: number;
+  droppedColumns?: number;
   changedDefaults: number;
   changedNullability: number;
   widened: number;

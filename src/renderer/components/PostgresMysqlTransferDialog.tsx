@@ -3,7 +3,8 @@ import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { crossEngineTransferProfileConfigurationSchema, type CrossEngineTransferProfileConfiguration } from '../../shared/crossEngineTransferProfiles';
 import { crossEngineCompareReportZh as reportText, type CrossEngineCompareReportInput } from '../../shared/crossEngineCompareReport';
 import { crossEngineStructureReportZh as structureReportText } from '../../shared/crossEngineStructureReport';
-import type { CrossEngineStructureBatchResult, CrossEngineStructureComparison, CrossEngineStructurePlan } from '../../shared/crossEngineStructureCompare';
+import { crossEngineStructureReviewOnly, type CrossEngineStructureBatchResult, type CrossEngineStructureComparison,
+  type CrossEngineStructurePlan } from '../../shared/crossEngineStructureCompare';
 import { sameCompareScope } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits } from '../../shared/dataCompareProfiles';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
@@ -634,7 +635,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     if (alive.current) setPairs(current => current.map(value => value === pair ? updated : value));
   }
 
-  function applyStructure(index: number, selected: string[], confirmation: string) {
+  function applyStructure(index: number, selected: string[], confirmation: string, dropColumnsConfirmed?: true) {
     if (active.current || routeDraft || !structureRun) return;
     const { request, result } = structureRun;
     const table = request.tables[index], plan = result.tables[index]?.plan;
@@ -642,7 +643,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     if (!pair || !plan || !table || confirmation !== plan.confirmation) return;
     const taskId = uid();
     const apply = crossEngineStructureApplySchema.safeParse({ ...request, taskId, tables: [table], references: plan.references,
-      selected, stamp: plan.stamp, confirmation });
+      selected, stamp: plan.stamp, confirmation, dropColumnsConfirmed });
     if (!apply.success) { setError(apply.error.issues[0]?.message || text.invalid); return; }
     invalidate();
     startTransferTask(async () => {
@@ -652,6 +653,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       setStructureStatus([
         outcome.created ? structureText.created : '',
         outcome.added ? structureText.added(outcome.added) : '',
+        outcome.droppedColumns ? structureText.droppedColumns(outcome.droppedColumns) : '',
         outcome.changedDefaults ? structureText.defaultsChanged(outcome.changedDefaults) : '',
         outcome.changedNullability ? structureText.nullabilityChanged(outcome.changedNullability) : '',
         outcome.widened ? structureText.widened(outcome.widened) : '',
@@ -682,11 +684,11 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   function exportStructureSql(selections: CrossEngineStructureTableSelection[]) {
     if (active.current || routeDraft || !structureRun) return;
     const compare = { ...structureRun.request, taskId: uid() };
-    const reviewOnly = selections.some(selection => selection.selected.some(id => id.startsWith('narrow:')));
+    const reviewOnly = selections.some(selection => crossEngineStructureReviewOnly(selection.selected));
     setStructureStatus('');
     void run(async () => {
       const saved = await invoke('mysql.dataTransfer.crossExportStructureSql', { compare, selections });
-      if (alive.current && saved.status === 'saved') setStructureStatus((reviewOnly ? structureText.exportedNarrowReview : scriptText.exportedSql)(saved.name));
+      if (alive.current && saved.status === 'saved') setStructureStatus((reviewOnly ? structureText.exportedReview : scriptText.exportedSql)(saved.name));
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
@@ -700,11 +702,11 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
-  function applyStructureBatch(selections: CrossEngineStructureTableSelection[], confirmation: string) {
+  function applyStructureBatch(selections: CrossEngineStructureTableSelection[], confirmation: string, dropColumnsConfirmed?: true) {
     if (active.current || routeDraft || !structureRun) return;
     const { request, result } = structureRun;
     const taskId = uid();
-    const apply = crossEngineStructureBatchApplySchema.safeParse({ ...request, taskId, confirmation,
+    const apply = crossEngineStructureBatchApplySchema.safeParse({ ...request, taskId, confirmation, dropColumnsConfirmed,
       selections: selections.map(selection => ({ ...selection,
         references: (result.tables[selection.tableIndex]?.plan?.references ?? []).map(reference =>
           request.tables.findIndex(pair => pair.source === reference.source && pair.target === reference.target)),
@@ -1125,7 +1127,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         <><strong>{structureBatch.targets[structureBatch.result.stopped.tableIndex]}</strong>{' '}</>}{structureBatch.result.stopped.reason}</p>}
       <table><thead><tr><th>{receiptText.table}</th><th>{receiptText.state}</th></tr></thead>
         <tbody>{structureBatch.result.tables.map(row => <tr key={row.tableIndex}>
-          <th scope="row">{structureBatch.targets[row.tableIndex]}</th><td>{receiptText.stages[row.stage]}</td>
+          <th scope="row">{structureBatch.targets[row.tableIndex]}</th><td>{receiptText.stages[row.stage]}
+            {row.changes?.droppedColumns && <div>{structureText.droppedColumns(row.changes.droppedColumns)}</div>}</td>
         </tr>)}</tbody>
       </table>
     </section>}
