@@ -82,6 +82,22 @@ it('只勾选指定类别及其传递依赖，父表互相引用时不会重复�
   expect(original).toEqual(new Map([['other', [comment.id]]]));
 });
 
+it('字段改名只在专用类别批选，可按旧名称搜索，并排在其它结构语句之后', () => {
+  const rename: CrossEngineStructureOperation = { kind: 'rename-column', id: 'rename-column:1', name: 'new_ref',
+    from: 'old_ref', target: 'new_ref', statement: 'ALTER TABLE ONLY "public"."target" RENAME COLUMN "old_ref" TO "new_ref"' };
+  const table = pair('target', [rename, add]);
+  const plan = { ...table.plan!, mysql: false, tableSql: 'ONLY "public"."target"' };
+  const plans = [{ ...table, plan }], scope = new Set([0]);
+  expect(chooseCrossEngineStructureDifferences(plans, new Map(), scope, 'all', true))
+    .toMatchObject({ selection: new Map([[plan.stamp, [add.id]]]) });
+  expect(chooseCrossEngineStructureDifferences(plans, new Map(), scope, 'rename-column', true, ' OLD_REF '))
+    .toMatchObject({ selection: new Map([[plan.stamp, [rename.id]]]) });
+  expect(crossEngineStructureReviewOnly([rename.id])).toBe(true);
+  const adding = 'ALTER TABLE ONLY "public"."target"\n  ADD COLUMN ref int';
+  expect(crossEngineStructureStatements(plan, [rename.id, add.id])).toEqual([adding, rename.statement]);
+  expect(crossEngineStructureStatements(plan, [rename.id, add.id], { deferColumnRenames: true })).toEqual([adding]);
+});
+
 it('删除约束只在专用类别勾选，InnoDB 同表分开删除和新增外键', () => {
   const old: CrossEngineStructureOperation = { kind: 'drop-constraint', constraint: 'foreign', id: 'drop-foreign:1',
     name: 'obsolete', target: 'obsolete', columns: ['old_ref'], parent: 'archive', clause: 'DROP FOREIGN KEY obsolete' };

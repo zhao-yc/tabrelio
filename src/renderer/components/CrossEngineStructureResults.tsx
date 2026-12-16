@@ -72,6 +72,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   const [confirmedDrops, setConfirmedDrops] = useState<DropConfirmations>({});
   const hasCreation = plan.fields[0]?.kind === 'create';
   const hasAddition = plan.fields.some(field => field.kind === 'add');
+  const hasRename = plan.fields.some(field => field.kind === 'rename-column');
   const hasDrop = plan.fields.some(field => field.kind === 'drop-column');
   const hasDropIndexes = plan.fields.some(field => field.kind === 'drop-index');
   const hasDropConstraints = plan.fields.some(field => field.kind === 'drop-constraint');
@@ -87,12 +88,12 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   const hasIndexes = plan.fields.some(field => field.kind === 'key' && field.key === 'index');
   const hasForeign = plan.fields.some(field => field.kind === 'foreign');
   const hasChecks = plan.fields.some(field => field.kind === 'check');
-  const headings = [hasCreation && text.createMissing, hasAddition && text.addMissing, hasDrop && text.dropExtra,
+  const headings = [hasCreation && text.createMissing, hasAddition && text.addMissing, hasRename && text.renameColumns, hasDrop && text.dropExtra,
     hasDropIndexes && text.dropExtraIndexes, hasDropConstraints && text.dropExtraConstraints, hasDefault && text.syncDefaults,
     hasNullability && text.syncNullability, hasCapacity && text.syncCapacity, hasComments && text.syncComments,
     hasKeys && text.syncKeys, hasIndexes && text.syncIndexes, hasForeign && text.syncForeignKeys, hasChecks && text.syncChecks].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasDrop || hasDropIndexes || hasDropConstraints || hasDefault || hasNullability || hasCapacity || hasComments ||
+  const sync = hasRename || hasDrop || hasDropIndexes || hasDropConstraints || hasDefault || hasNullability || hasCapacity || hasComments ||
     hasKeys || hasIndexes || hasForeign || hasChecks;
   const missingParents = crossEngineMissingParents(plan, selected, new Set());
   const conflict = crossEngineStructureChangeConflict(plan, selected);
@@ -125,6 +126,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
             }}/>
           {field.kind === 'drop-column' ? text.dropColumn(field.target) : field.kind === 'drop-index' ? text.dropIndex(field.target) :
             field.kind === 'drop-constraint' ? (field.constraint === 'foreign' ? text.dropForeignKey(field.target) : text.dropCheck(field.target)) :
+            field.kind === 'rename-column' ? text.renameColumn(field.from, field.target) :
             field.kind === 'create' ? text.createTable(field.target) :
             field.name === field.target ? field.target : field.name + ' → ' + field.target}
           {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}{field.requires?.length ?
@@ -221,6 +223,9 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     return plan && selected?.length ? [{ plan, selection: { tableIndex, stamp: plan.stamp, selected } }] : [];
   });
   const availableDrops = dropConfirmations.filter(([kind]) => result.tables.some(({ plan }) => plan?.fields.some(field => field.kind === kind)));
+  const availableRename = result.tables.some(({ plan }) => plan?.fields.some(field => field.kind === 'rename-column'));
+  const batchRenames = reviewed.flatMap(({ plan, selection }) =>
+    plan.fields.flatMap(field => field.kind === 'rename-column' && selection.selected.includes(field.id) ? [field.statement] : []));
   const batchRequiredDrops = dropConfirmations.filter(([kind]) => reviewed.some(({ plan, selection }) =>
     plan.fields.some(field => field.kind === kind && selection.selected.includes(field.id))));
   const batchReviewOnly = reviewed.some(({ selection }) => crossEngineStructureReviewOnly(selection.selected));
@@ -271,8 +276,10 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
             onChange={event => { setOperationSearch(event.target.value); setBulkFeedback(undefined); }}/></label>
           <label>{text.differenceCategory} <select value={bulkCategory} aria-label={text.differenceCategory}
             onChange={event => { setBulkCategory(event.target.value as CrossEngineDifferenceCategory); setBulkFeedback(undefined); }}>
-            {Object.entries(text.bulkCategories).filter(([key]) => !key.startsWith('drop-') || availableDrops.some(([kind]) => kind === key))
-              .map(([key, label]) => <option key={key} value={key}>{availableDrops.length && key === 'all' ? text.bulkRegularChanges : label}</option>)}
+            {Object.entries(text.bulkCategories).filter(([key]) => (availableRename || key !== 'rename-column') &&
+              (!key.startsWith('drop-') || availableDrops.some(([kind]) => kind === key)))
+              .map(([key, label]) => <option key={key} value={key}>{(availableDrops.length || availableRename) && key === 'all' ?
+                text.bulkRegularChanges : label}</option>)}
           </select></label>
           <button type="button" disabled={!matching.length} onClick={() => selectMatching(true)}>{text.selectMatchedChanges}</button>
           <button type="button" disabled={!matching.some(Boolean)} onClick={() => selectMatching(false)}>{text.clearMatchedChanges}</button>
@@ -307,12 +314,14 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
         {!!creating.size && <p>{reviewed[0].plan.mysql ? text.mysqlCreationBatchOrder : text.creationBatchOrder}</p>}
         {reviewed.map(({ plan, selection }) => {
           const notes = result.tables[selection.tableIndex].creation?.notes;
+          const sql = crossEngineStructureStatements(plan, selection.selected, { deferColumnRenames: true });
           return <div key={plan.stamp}>
             <strong>{plan.confirmation}</strong>
             {!!notes?.length && <ul>{notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
-            <pre>{crossEngineStructureStatements(plan, selection.selected).join(';\n\n') + ';'}</pre>
+            {!!sql.length && <pre>{sql.join(';\n\n') + ';'}</pre>}
           </div>;
         })}
+        {!!batchRenames.length && <><p>{text.renameScope}</p><pre>{batchRenames.join(';\n\n') + ';'}</pre></>}
         {!!missingParents.length && <p>{text.missingParents(missingParents)}</p>}
         <button type="button" disabled={locked || !!missingParents.length}
           onClick={() => onSave(reviewed.map(item => item.selection))}>{batchReviewOnly ? text.exportReview : text.exportBatchSql}</button>

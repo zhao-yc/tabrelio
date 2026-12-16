@@ -402,6 +402,164 @@ for (const postgresTarget of [false, true]) {
   });
 }
 
+test('跨库批量改名 PostgreSQL 配对字段保留记录及父子依赖并刷新传输清单', async ({}, info) => {
+  test.setTimeout(150000);
+  const { name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name);
+  const parent = 'rename_pair_parent', child = 'rename_pair_child';
+  const qualified = (table: string) => '"public"."' + table + '"';
+  const parentSql = qualified(parent), childSql = qualified(child);
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    await mysql.query(`CREATE TABLE ${parent} (
+      id INT PRIMARY KEY, item_code INT NOT NULL DEFAULT 8, CONSTRAINT rename_code_key UNIQUE (item_code)
+    ) ENGINE=InnoDB`);
+    await mysql.query(`CREATE TABLE ${child} (id INT PRIMARY KEY, item_ref INT NOT NULL,
+      CONSTRAINT rename_owner_fk FOREIGN KEY (item_ref) REFERENCES ${parent}(item_code)) ENGINE=InnoDB`);
+    await postgres.query(`CREATE TABLE ${parentSql} (
+      id INT PRIMARY KEY, old_code INTEGER NOT NULL DEFAULT 4, CONSTRAINT rename_code_key UNIQUE (old_code)
+    )`);
+    await postgres.query(`CREATE TABLE ${childSql} (id INT PRIMARY KEY, old_ref INTEGER NOT NULL CHECK (old_ref > 0),
+      twice INTEGER GENERATED ALWAYS AS (old_ref * 2) STORED,
+      CONSTRAINT rename_owner_fk FOREIGN KEY (old_ref) REFERENCES ${parentSql}(old_code))`);
+    await postgres.query(`CREATE INDEX rename_ref_idx ON ${childSql} (old_ref)`);
+    await postgres.query(`CREATE VIEW public.rename_pair_view AS SELECT id, old_ref FROM ${childSql}`);
+    await postgres.query(`INSERT INTO ${parentSql} VALUES (1,7)`);
+    await postgres.query(`INSERT INTO ${childSql}(id,old_ref) VALUES (10,7)`);
+    const nativeIdentity = async () => (await postgres.query(`SELECT c.relname AS name, c.oid::text, pg_relation_filenode(c.oid)::text AS file
+      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relname=ANY($1) ORDER BY c.relname`,
+    [[parent, child, 'rename_code_key', 'rename_ref_idx', 'rename_pair_view']])).rows;
+    const before = await nativeIdentity();
+    const dialog = await open(true);
+    for (const [table, source, target] of [[parent, 'item_code', 'old_code'], [child, 'item_ref', 'old_ref']]) {
+      await dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption(table);
+      await dialog.getByLabel(text.postgresTarget + endpoint.table, { exact: true }).selectOption(qualified(table));
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${qualified(table)} ${source} ${text.targetField}`, { exact: true }).selectOption(target);
+    }
+    const matchKey = dialog.getByLabel(parentSql + ' ' + text.key, { exact: true });
+    await dialog.getByLabel(parentSql + ' ' + text.targetMode, { exact: true }).selectOption('merge');
+    await matchKey.selectOption('rename_code_key');
+    await dialog.getByText(text.compareKey, { exact: true }).first().click();
+    await dialog.getByRole('checkbox', { name: 'item_code → old_code', exact: true }).check();
+    const filterHeading = dialog.getByText(text.compareTargetFilter, { exact: true }).first();
+    await filterHeading.click();
+    const filterForm = filterHeading.locator('..').locator('form.filter-rule-form');
+    await filterForm.getByLabel(zh.table.text009).selectOption('old_code');
+    await filterForm.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+    await filterForm.getByLabel(zh.table.text011).fill('7');
+    await filterForm.locator('button[type="submit"]').click();
+
+    const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+    const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+    const preview = async () => {
+      await compare.click();
+      await expect(result).toBeVisible();
+      const select = result.getByRole('button', { name: structureText.selectMatchedChanges, exact: true });
+      await select.click();
+      await result.locator('summary').filter({ hasText: structureText.syncFields }).click();
+      await expect(result.getByRole('checkbox', { name: structureText.renameColumn('old_code', 'item_code'), exact: true })).not.toBeChecked();
+      await result.getByRole('button', { name: structureText.clearMatchedChanges, exact: true }).click();
+      await result.getByLabel(structureText.differenceCategory).selectOption('columns');
+      await select.click();
+      await result.getByLabel(structureText.differenceCategory).selectOption('rename-column');
+      await select.click();
+      await result.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+      const review = result.getByRole('region', { name: structureText.batchSqlTitle, exact: true });
+      await expect(review.locator('pre').first()).toContainText('ALTER COLUMN "old_code" SET DEFAULT 8');
+      await expect(review.locator('pre').last()).toContainText('RENAME COLUMN "old_ref" TO "item_ref"');
+      await review.getByLabel(structureText.confirmBatchDatabase).fill(name);
+      return review;
+    };
+    const initial = await preview();
+    const script = info.outputPath('字段改名审阅.sql');
+    await stubCrossEngineSqlSave(info, script);
+    await initial.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+    await expect(dialog.getByText(structureText.exportedReview('字段改名审阅.sql'), { exact: true })).toBeVisible();
+    const exported = await readFile(script, 'utf8');
+    const defaultAt = exported.indexOf('ALTER COLUMN "old_code" SET DEFAULT 8');
+    expect(defaultAt).toBeGreaterThanOrEqual(0);
+    expect(exported.indexOf('RENAME COLUMN "old_code" TO "item_code"')).toBeGreaterThan(defaultAt);
+    expect(exported.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+
+    await postgres.query(`ALTER TABLE ${childSql} ADD COLUMN item_ref INTEGER`);
+    await initial.getByRole('button', { name: structureText.applyBatch, exact: true }).click();
+    const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+    await expect(receipt.getByRole('alert')).toContainText('两端表结构已变化');
+    expect((await postgres.query(`SELECT old_code FROM ${parentSql}`)).rows).toEqual([{ old_code: 7 }]);
+    await compare.click();
+    await result.getByRole('button', { name: structureText.selectTable + ' ' + childSql, exact: true }).click();
+    await expect(result.getByText('来源字段名已被目标字段或其它配对使用', { exact: true })).toBeVisible();
+    await postgres.query(`ALTER TABLE ${childSql} DROP COLUMN item_ref`);
+
+    await (await preview()).getByRole('button', { name: structureText.applyBatch, exact: true }).click();
+    await expect(receipt.getByRole('status')).toContainText(structureText.batchVerified(2));
+    await expect(receipt.getByText(structureText.renamedColumns(1), { exact: true })).toHaveCount(2);
+    await expect(dialog.getByLabel(`${parentSql} item_code ${text.targetField}`, { exact: true })).toHaveValue('item_code');
+    await expect(dialog.getByLabel(`${childSql} item_ref ${text.targetField}`, { exact: true })).toHaveValue('item_ref');
+    await expect(matchKey).toHaveValue('rename_code_key');
+    await expect(dialog.getByText(text.selectedCompareKey(['item_code']), { exact: true })).toBeVisible();
+    await expect(filterHeading.locator('..')).toContainText('item_code');
+    expect(await nativeIdentity()).toEqual(before);
+    expect((await postgres.query(`SELECT item_code FROM ${parentSql}`)).rows).toEqual([{ item_code: 7 }]);
+    expect((await postgres.query(`SELECT item_ref,twice FROM ${childSql}`)).rows).toEqual([{ item_ref: 7, twice: 14 }]);
+    expect((await postgres.query('SELECT * FROM public.rename_pair_view')).rows).toEqual([{ id: 10, old_ref: 7 }]);
+    await expect(postgres.query(`INSERT INTO ${childSql} (id,item_ref) VALUES (11,99)`)).rejects.toMatchObject({ code: '23503' });
+    expect((await postgres.query(`INSERT INTO ${parentSql}(id) VALUES (2) RETURNING item_code`)).rows).toEqual([{ item_code: 8 }]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
+test('反向单表结构改名刷新共用 PostgreSQL 来源的多个配对', async ({}, info) => {
+  test.setTimeout(120000);
+  const { name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name), source = '"public"."rename_shared_source"', tables = ['rename_destination_a', 'rename_destination_b'];
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    await postgres.query(`CREATE TABLE ${source} (id INTEGER PRIMARY KEY, old_qty INTEGER NOT NULL)`);
+    await postgres.query(`INSERT INTO ${source} VALUES (1,7)`);
+    for (const table of tables) await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, quantity INT NOT NULL) ENGINE=InnoDB`);
+    const dialog = await open();
+    for (const table of tables) {
+      await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(source);
+      await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(table);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${table} old_qty ${text.targetField}`, { exact: true }).selectOption('quantity');
+    }
+    const headings = dialog.getByText(text.filter, { exact: true });
+    for (let index = 0; index < tables.length; index++) {
+      const heading = headings.nth(index);
+      await heading.click();
+      const form = heading.locator('..').locator('form.filter-rule-form');
+      await form.getByLabel(zh.table.text009).selectOption('old_qty');
+      await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+      await form.getByLabel(zh.table.text011).fill('7');
+      await form.locator('button[type="submit"]').click();
+    }
+    await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+    const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+    await result.getByLabel(structureText.reverseCompareScope).selectOption('0');
+    await result.getByRole('button', { name: structureText.reverseCompare, exact: true }).click();
+    await result.locator('summary').filter({ hasText: structureText.renameColumns }).click();
+    await result.getByRole('checkbox', { name: structureText.renameColumn('old_qty', 'quantity'), exact: true }).check();
+    await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+    await result.getByLabel(structureText.confirmTarget).fill(name + '.public.rename_shared_source');
+    await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+    await expect(dialog.getByRole('status').filter({ hasText: structureText.renamedColumns(1) })).toBeVisible();
+    for (const [index, table] of tables.entries()) {
+      await expect(dialog.getByLabel(`${table} quantity ${text.targetField}`, { exact: true })).toHaveValue('quantity');
+      await expect(headings.nth(index).locator('..')).toContainText('quantity');
+    }
+    expect((await postgres.query(`SELECT quantity FROM ${source}`)).rows).toEqual([{ quantity: 7 }]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
 for (const direction of ['文本 → PostgreSQL', 'MariaDB → PostgreSQL', 'PostgreSQL → MariaDB'] as const) {
   test(`跨库 UUID 匹配键 ${direction} 可核对、写入并复查待删除项`, async ({}, info) => {
     const textSource = direction === '文本 → PostgreSQL', reverse = direction !== 'PostgreSQL → MariaDB';

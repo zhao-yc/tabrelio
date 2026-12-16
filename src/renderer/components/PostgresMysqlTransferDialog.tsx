@@ -614,26 +614,43 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     } catch (reason) { setError(errorMessage(reason)); }
   }
 
-  /** 始终按传输清单的方向刷新目录，已核验的反向补列交换字段名后再加入映射。 */
+  /** 按传输清单的实际方向刷新。反向改名可能影响共用同一来源表的其它配对。 */
   async function refreshStructurePair(pair: Pair, plan: CrossEngineStructurePlan, selected: readonly string[], created: boolean,
     swapped: boolean, taskId: string) {
     const selectedIds = new Set(selected);
-    const fields = new Map(pair.fields.map(field => [field.source, field.target]));
-    const assigned = new Set(fields.values());
-    for (const change of plan.fields) {
-      if (change.kind !== 'add' || !selectedIds.has(change.id)) continue;
-      const [from, to] = swapped ? [change.target, change.name] : [change.name, change.target];
-      if (!fields.get(from) && !assigned.has(to)) {
-        fields.set(from, to);
-        assigned.add(to);
+    const changes = plan.fields.filter(field => selectedIds.has(field.id));
+    const renames = new Map(changes.flatMap(change => change.kind === 'rename-column' ? [[change.from, change.target] as const] : []));
+    const sourceName = (name: string) => swapped ? renames.get(name) ?? name : name;
+    const targetName = (name: string) => swapped ? name : renames.get(name) ?? name;
+    const renameRules = (rules: FilterRule[], name: (column: string) => string) => rules.map(rule => ({ ...rule, column: name(rule.column) }));
+    const affected = swapped && renames.size ? pairs.filter(other => other.source === pair.source) : [pair];
+    const refreshed = new Map<Pair, Pair>();
+    for (const current of affected) {
+      const fields = new Map(current.fields.map(field => [sourceName(field.source), targetName(field.target)]));
+      const assigned = new Set(fields.values());
+      if (current === pair) for (const change of changes) {
+        if (change.kind !== 'add') continue;
+        const [from, to] = swapped ? [change.target, change.name] : [change.name, change.target];
+        if (!fields.get(from) && !assigned.has(to)) {
+          fields.set(from, to);
+          assigned.add(to);
+        }
       }
+      const key = current.keys.find(key => key.name === current.selectedKey);
+      const compareFilter = current.compareTargetFilter;
+      const convertingCreation = current === pair && created;
+      const updated = await readConfiguredPair(reverse, { source, target }, {
+        ...current, fields: [...fields].map(([source, target]) => ({ source, target })),
+        filters: renameRules(current.filters, sourceName),
+        replacement: { ...current.replacement, filters: renameRules(current.replacement.filters, targetName) },
+        compareKey: current.compareKey?.map(targetName),
+        compareTargetFilter: compareFilter && { ...compareFilter, rules: renameRules(compareFilter.rules, targetName) },
+        destination: convertingCreation ? 'append' : current.destination,
+        key: !convertingCreation && key ? { ...key, columns: key.columns.map(targetName) } : undefined,
+      }, current === pair ? taskId : uid(), structureOnly);
+      refreshed.set(current, updated);
     }
-    const updated = await readConfiguredPair(reverse, { source, target }, {
-      ...pair, fields: [...fields].map(([source, target]) => ({ source, target })),
-      destination: created ? 'append' : pair.destination,
-      key: created ? undefined : pair.keys.find(key => key.name === pair.selectedKey),
-    }, taskId, structureOnly);
-    if (alive.current) setPairs(current => current.map(value => value === pair ? updated : value));
+    if (alive.current) setPairs(current => current.map(value => refreshed.get(value) ?? value));
   }
 
   function applyStructure(index: number, selected: string[], confirmation: CrossEngineStructureConfirmation) {
@@ -654,6 +671,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       setStructureStatus([
         outcome.created ? structureText.created : '',
         outcome.added ? structureText.added(outcome.added) : '',
+        outcome.renamedColumns ? structureText.renamedColumns(outcome.renamedColumns) : '',
         outcome.droppedColumns ? structureText.droppedColumns(outcome.droppedColumns) : '',
         outcome.droppedIndexes ? structureText.droppedIndexes(outcome.droppedIndexes) : '',
         outcome.droppedForeignKeys ? structureText.droppedForeignKeys(outcome.droppedForeignKeys) : '',
@@ -1132,6 +1150,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       <table><thead><tr><th>{receiptText.table}</th><th>{receiptText.state}</th></tr></thead>
         <tbody>{structureBatch.result.tables.map(row => <tr key={row.tableIndex}>
           <th scope="row">{structureBatch.targets[row.tableIndex]}</th><td>{receiptText.stages[row.stage]}
+            {row.changes?.renamedColumns && <div>{structureText.renamedColumns(row.changes.renamedColumns)}</div>}
             {row.changes?.droppedColumns && <div>{structureText.droppedColumns(row.changes.droppedColumns)}</div>}
             {row.changes?.droppedIndexes && <div>{structureText.droppedIndexes(row.changes.droppedIndexes)}</div>}
             {row.changes?.droppedForeignKeys && <div>{structureText.droppedForeignKeys(row.changes.droppedForeignKeys)}</div>}

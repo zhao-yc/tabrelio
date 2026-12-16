@@ -19,7 +19,7 @@ export interface CrossEngineStructureColumn {
 }
 
 export type CrossEngineStructureColumnChange =
-  'source-only' | 'target-only' | 'name-conflict' | 'unsupported-type' | 'type' | 'nullable' | 'position' | 'comment' | 'generated' | 'identity' |
+  'source-only' | 'target-only' | 'name' | 'name-conflict' | 'unsupported-type' | 'type' | 'nullable' | 'position' | 'comment' | 'generated' | 'identity' |
   'default' | 'unsupported-default';
 
 export interface CrossEngineStructureColumnDifference {
@@ -116,6 +116,7 @@ type StructureResizeOperation = ({ kind: 'widen' } | { kind: 'narrow' }) & { cla
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[] }
+  | { kind: 'rename-column'; from: string; statement: string; clause?: never; comment?: never }
   | { kind: 'drop-column'; clause: string; comment?: never }
   | ({ kind: 'drop-index'; columns: string[]; comment?: never } &
     ({ clause: string; dropIndex?: never } | { clause?: never; dropIndex: string }))
@@ -135,9 +136,9 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'check'; action: 'add' | 'replace' | 'enable' | 'validate'; expression: string;
     requires: string[]; clause: string; comment?: string }
 );
-/** 删除和缩容依赖应用内持锁复核，写盘时只能生成注释版审阅稿。 */
+/** 改名、删除和缩容依赖应用内持锁复核，写盘时生成注释版审阅稿。 */
 export function crossEngineStructureReviewOnly(selected: readonly string[]) {
-  return selected.some(id => /^(?:narrow|drop-column|drop-index|drop-foreign|drop-check):/.test(id));
+  return selected.some(id => /^(?:narrow|rename-column|drop-column|drop-index|drop-foreign|drop-check):/.test(id));
 }
 
 export interface CrossEngineStructurePlan {
@@ -153,6 +154,7 @@ export interface CrossEngineStructurePlan {
 export interface CrossEngineStructureApplyResult {
   created?: true;
   added: number;
+  renamedColumns?: number;
   droppedColumns?: number;
   droppedIndexes?: number;
   droppedForeignKeys?: number;
@@ -222,7 +224,8 @@ export function crossEngineStructureChangeConflict(plan: CrossEngineStructurePla
 }
 
 /** 预览和执行共用目录生成的 SQL。PostgreSQL 在列变更完成后创建索引。 */
-export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, ids: readonly string[]) {
+export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, ids: readonly string[],
+  { deferColumnRenames = false }: { deferColumnRenames?: boolean } = {}) {
   const selected = new Set(ids);
   const changes = plan.fields.filter(field => selected.has(field.id));
   if (!changes.length || changes.length !== ids.length || changes.length > crossEngineStructureChangeLimit)
@@ -232,6 +235,8 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const conflict = crossEngineStructureChangeConflict(plan, ids);
   if (conflict) throw Error(conflict);
   if (changes[0].kind === 'create') return [...changes[0].statements, ...changes[0].foreign];
+  const renames = changes.flatMap(field => field.kind === 'rename-column' ? [field.statement] : []);
+  if (plan.mysql && renames.length) throw Error('当前目标不支持跨库字段改名');
   const lateKeys = new Set(changes.flatMap(field => field.kind === 'key' && field.key === 'unique' && field.createIndex ? [field.id] : []));
   // PostgreSQL 独立唯一索引在扩容和增列后创建，依赖它的本批新外键随后安装。
   const deferred = new Set(changes.filter(field => field.kind === 'foreign' && field.requires.some(id => lateKeys.has(id))));
@@ -276,5 +281,6 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     ...(clauses.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  ')] : []),
     ...(setDefaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + setDefaults.join(',\n  ')] : []),
     ...changes.flatMap(field => field.comment ? [field.comment] : field.kind === 'key' && field.createIndex ? [field.createIndex] : []),
-    ...(deferred.size ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + [...deferred].map(field => field.clause).join(',\n  ')] : [])];
+    ...(deferred.size ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + [...deferred].map(field => field.clause).join(',\n  ')] : []),
+    ...(deferColumnRenames ? [] : renames)];
 }
