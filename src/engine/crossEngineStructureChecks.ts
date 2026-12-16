@@ -21,12 +21,30 @@ type CheckCatalogue = {
   constraintNames?: string[];
 };
 type Token = { kind: 'word' | 'column' | 'number' | 'string' | 'symbol'; value: string };
-type Value = { kind: 'column' | 'number'; sql: string } |
-  { kind: 'predicate'; sql: string; operator?: 'and' | 'or'; terms?: string[] };
+type Numeric = { kind: 'number' | 'null'; sql: string };
+type Membership = { left: string; values: string[]; negated: boolean };
+type Value = { kind: 'column'; sql: string } | Numeric |
+  { kind: 'predicate'; sql: string; operator?: 'and' | 'or'; terms?: string[]; membership?: Membership };
 type CheckColumn = { name: string; type: string; sourceType?: string };
 const unsupported = '无法等价转换 CHECK 表达式';
 const comparisons = new Set(['=', '!=', '<>', '<', '<=', '>', '>=']);
 const exactNumber = /^(?:(?:tinyint|smallint|mediumint|integer|int|bigint)(?:\(\d+\))?|(?:decimal|numeric)(?:\(\d+(?:,\d+)?\))?)(?:unsigned)?$/i;
+const integerBits = new Map([['smallint', 16n], ['int2', 16n], ['integer', 32n], ['int4', 32n], ['bigint', 64n], ['int8', 64n]]);
+
+function numericValue(value: Value): Numeric {
+  if (value.kind === 'number' || value.kind === 'null') return value;
+  throw Error(unsupported);
+}
+
+/** 只有不改变精确数值的整数或无 typmod 的 numeric 转换可以被省略。 */
+function exactNumericCast(value: Numeric, type: string): Numeric {
+  if (type === 'numeric' || value.kind === 'null') return value;
+  const bits = integerBits.get(type);
+  if (!bits || value.sql.includes('.')) throw Error(unsupported);
+  const number = BigInt(value.sql), limit = 1n << (bits - 1n);
+  if (number < -limit || number >= limit) throw Error(unsupported);
+  return value;
+}
 
 function checkTokens(expression: string, dialect: CheckDialect): Token[] {
   if (expression.length > 4096) throw Error(unsupported);
@@ -82,7 +100,7 @@ export function projectCrossEngineCheck(expression: string, source: CheckDialect
       if (!take(kind, value)) throw Error(unsupported);
     };
     const render = (value: Value, numeric: boolean) => {
-      if (numeric && value.kind === 'number') return value.sql;
+      if (numeric && (value.kind === 'number' || value.kind === 'null')) return value.sql;
       if (value.kind !== 'column') throw Error(unsupported);
       const column = columnFor(value.sql);
       if (!column || numeric && [column.type, column.sourceType ?? column.type]
@@ -97,6 +115,21 @@ export function projectCrossEngineCheck(expression: string, source: CheckDialect
     };
     const compare = (left: Value, operator: string, right: Value) =>
       predicate(render(left, true) + ' ' + (operator === '!=' ? '<>' : operator) + ' ' + render(right, true));
+    const numericCastType = () => {
+      if (source !== 'postgresql') throw Error(unsupported);
+      if (take('word', 'pg_catalog')) requireToken('symbol', '.');
+      const type = tokens[index++];
+      if (type?.kind !== 'word' || type.value !== 'numeric' && !integerBits.has(type.value)) throw Error(unsupported);
+      return type.value;
+    };
+    const membership = (left: string, values: string[], negated: boolean): Value => {
+      // 清单顺序和重复项不影响比较。NULL 必须保留，空数组的真值与单元素比较也按原语义生成。
+      const terms = [...new Set(values)].sort();
+      const sql = !terms.length ? '1 = ' + (negated ? '1' : '0') : terms.length === 1
+        ? left + (negated ? ' <> ' : ' = ') + terms[0]
+        : left + (negated ? ' NOT IN (' : ' IN (') + terms.join(', ') + ')';
+      return { ...predicate(sql), membership: { left, values: terms, negated } };
+    };
     const primary = (): Value => {
       const sign = take('symbol', '-') ? '-' : take('symbol', '+') ? '+' : '';
       if (take('symbol', '(')) {
@@ -111,28 +144,62 @@ export function projectCrossEngineCheck(expression: string, source: CheckDialect
       const token = tokens[index++];
       if (!token) throw Error(unsupported);
       if (token.kind === 'number') return { kind: 'number', sql: normalizedNumber(sign + token.value) };
+      if (!sign && token.kind === 'word' && token.value === 'null') return { kind: 'null', sql: 'NULL' };
       if (!sign && token.kind === 'string' && /^'[+-]?[0-9]+(?:\.[0-9]+)?'$/.test(token.value)) {
         requireToken('symbol', '::');
-        return readNumericCast(normalizedNumber(token.value.slice(1, -1)));
+        return exactNumericCast({ kind: 'number', sql: normalizedNumber(token.value.slice(1, -1)) }, numericCastType());
       }
       if (!sign && (token.kind === 'column' || token.kind === 'word' &&
         !['null', 'true', 'false', 'and', 'or', 'not', 'is', 'between'].includes(token.value)))
         return { kind: 'column', sql: token.value };
       throw Error(unsupported);
     };
-    const readNumericCast = (sql: string): Value => {
-      const type = tokens[index++];
-      if (type?.kind !== 'word' || type.value !== 'numeric' &&
-          (!['smallint', 'integer', 'bigint'].includes(type.value) || sql.includes('.'))) throw Error(unsupported);
-      return { kind: 'number', sql };
-    };
     const scalar = (): Value => {
       const left = primary();
-      if (!take('symbol', '::')) return left;
-      if (left.kind !== 'number') throw Error(unsupported);
-      return readNumericCast(left.sql);
+      return take('symbol', '::') ? exactNumericCast(numericValue(left), numericCastType()) : left;
+    };
+    const readList = (end: ')' | ']'): Numeric[] => {
+      // SQL IN 要求至少一项，PostgreSQL 的 ARRAY[] 则允许空数组。
+      if (end === ']' && take('symbol', end)) return [];
+      const values: Numeric[] = [];
+      do { values.push(numericValue(scalar())); } while (take('symbol', ','));
+      requireToken('symbol', end);
+      return values;
+    };
+    const readArray = () => {
+      let values: Numeric[];
+      if (take('word', 'array')) {
+        requireToken('symbol', '[');
+        values = readList(']');
+        if (!take('symbol', '::')) {
+          if (!values.length) throw Error(unsupported);
+          return values;
+        }
+      } else {
+        const token = tokens[index++];
+        const literal = token?.kind === 'string' && /^'\{([^{}]*)\}'$/.exec(token.value);
+        if (!literal) throw Error(unsupported);
+        values = literal[1].trim() ? literal[1].split(',').map(item => {
+          const raw = item.trim();
+          return /^null$/i.test(raw) ? { kind: 'null', sql: 'NULL' } : { kind: 'number', sql: normalizedNumber(raw) };
+        }) : [];
+        requireToken('symbol', '::');
+      }
+      const type = numericCastType();
+      requireToken('symbol', '[');
+      requireToken('symbol', ']');
+      return values.map(value => exactNumericCast(value, type));
     };
     const condition = (): Value => {
+      if (take('word', 'not')) {
+        // 括号固定 NOT 的作用范围，兼容 MySQL／MariaDB 的 HIGH_NOT_PRECEDENCE 模式。
+        requireToken('symbol', '(');
+        const inner = expressionAt('or');
+        requireToken('symbol', ')');
+        if (inner.kind !== 'predicate' || !inner.membership) throw Error(unsupported);
+        const { left, values, negated } = inner.membership;
+        return membership(left, values, !negated);
+      }
       const left = scalar();
       if (take('word', 'is')) {
         const negated = take('word', 'not');
@@ -145,9 +212,25 @@ export function projectCrossEngineCheck(expression: string, source: CheckDialect
         const upper = compare(left, '<=', scalar());
         return combine(lower, 'and', upper);
       }
+      const negated = take('word', 'not');
+      if (negated || take('word', 'in')) {
+        if (negated) requireToken('word', 'in');
+        requireToken('symbol', '(');
+        return membership(render(left, true), readList(')').map(value => value.sql), negated);
+      }
       const operator = tokens[index];
       if (operator?.kind !== 'symbol' || !comparisons.has(operator.value)) return left;
       index++;
+      if (source === 'postgresql') {
+        const all = take('word', 'all');
+        if (all || take('word', 'any') || take('word', 'some')) {
+          if (all ? !['<>', '!='].includes(operator.value) : operator.value !== '=') throw Error(unsupported);
+          requireToken('symbol', '(');
+          const values = readArray();
+          requireToken('symbol', ')');
+          return membership(render(left, true), values.map(value => value.sql), all);
+        }
+      }
       return compare(left, operator.value, scalar());
     };
     const expressionAt = (level: 'and' | 'or'): Value => {

@@ -131,6 +131,35 @@ describe('跨库结构比较', () => {
     expect(projectCrossEngineCheck('qty > -(qty)', mysql, mysql, checkColumn)).toBeUndefined();
   });
 
+  it('统一跨库数值清单、PostgreSQL 常量数组和 NOT IN 的三值逻辑', () => {
+    const pg = 'postgresql' as const;
+    const netSql = '(`库存``值` IN (-0.25, 9007199254740993, NULL))';
+    const pgSql = '("库存`值" NOT IN (-0.25, 9007199254740993, NULL))';
+    expect(projectCrossEngineCheck(`qty = ANY (ARRAY['-0.2500'::numeric, 9007199254740993, NULL::numeric, -0.25])`,
+      pg, mysql, checkColumn)).toBe(netSql);
+    expect(projectCrossEngineCheck(`qty = ANY ('{NULL,9007199254740993,-0.2500}'::numeric[])`, pg, mysql, checkColumn)).toBe(netSql);
+    expect(projectCrossEngineCheck('NOT ((qty IN (9007199254740993, NULL, -0.25)))', mysql, pg, checkColumn)).toBe(pgSql);
+    expect(projectCrossEngineCheck(`qty <> ALL (ARRAY[9007199254740993, -0.25, NULL]::numeric[])`, pg, pg, checkColumn)).toBe(pgSql);
+    expect(projectCrossEngineCheck('qty NOT IN (5,5)', mysql, pg, checkColumn)).toBe('("库存`值" <> 5)');
+    expect(projectCrossEngineCheck('qty IN (NULL)', mysql, pg, checkColumn)).toBe('("库存`值" = NULL)');
+    expect(projectCrossEngineCheck(`qty = ANY (ARRAY[]::integer[])`, pg, mysql, checkColumn)).toBe('(1 = 0)');
+    expect(projectCrossEngineCheck(`qty <> ALL ('{}'::integer[])`, pg, mysql, checkColumn)).toBe('(1 = 1)');
+  });
+
+  it('不转换会改变数值、比较类型或求值方式的清单', () => {
+    const unsupported = [
+      ['qty IN (qty + 1, 2)', mysql], ["qty IN ('1', 2)", mysql], ['qty IN (1e2)', mysql],
+      ['NOT qty IN (1,2)', mysql],
+      ['qty IN (SELECT n FROM values_table)', mysql], ['qty > ANY (ARRAY[1,2])', 'postgresql'],
+      ['qty = ANY (ARRAY[1.5,2]::integer[])', 'postgresql'], ["qty = ANY ('{32768}'::smallint[])", 'postgresql'],
+      ['qty = ANY (ARRAY[1::real,2])', 'postgresql'], ['qty = ANY (ARRAY[1,qty])', 'postgresql'],
+      ['qty = ANY (ARRAY[1,2]::public.numeric[])', 'postgresql'], ['qty <> ANY (ARRAY[1,2])', 'postgresql'],
+    ] as const;
+    for (const [sql, source] of unsupported) expect(projectCrossEngineCheck(sql, source, mysql, checkColumn)).toBeUndefined();
+    expect(projectCrossEngineCheck('qty IN (1, 2)', mysql, mysql,
+      () => ({ name: 'qty', type: 'decimal(10,2)', sourceType: 'double' }))).toBeUndefined();
+  });
+
   it.each(['qty = 1e3', 'qty > abs(0)', 'qty::real > 0', 'qty OPERATOR(other.>) 0',
     'qty > 0; SELECT 1', 'qty > unpaired', 'qty BETWEEN 0 AND 2 COLLATE "C"'])('将陌生 CHECK 留给手工核对 (%s)', sql => {
     expect(projectCrossEngineCheck(sql, 'postgresql', mysql, checkColumn)).toBeUndefined();

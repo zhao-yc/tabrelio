@@ -1615,6 +1615,90 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库同步数值清单 CHECK ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留精度和 NULL 语义`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = reverse ? 'check_members_reverse' : 'check_members_forward';
+    const pgTable = `"public"."${table}"`, target = reverse ? pgTable : table;
+    const postgres = pg(name), allowed = table + '_allow', blocked = table + '_deny', optional = table + '_optional', manual = table + '_manual';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const exclusion = reverse ? 'NOT (denied_code IN (4, 11, NULL))' : 'denied_code NOT IN (4, 11, NULL)';
+      if (reverse) await mysql.query("SET SESSION sql_mode=CONCAT_WS(',',NULLIF(@@SESSION.sql_mode,''),'HIGH_NOT_PRECEDENCE')");
+      const from = `id int PRIMARY KEY, qty DECIMAL(14,4), state_code BIGINT, denied_code INT, note_code INT,
+        CONSTRAINT ${allowed} CHECK (qty IN (12.5000, -1.75, 0.25, 12.5) AND state_code IN (9007199254740993, 7)),
+        CONSTRAINT ${blocked} CHECK (${exclusion}),
+        CONSTRAINT ${optional} CHECK (note_code IN (1, NULL)), CONSTRAINT ${manual} CHECK (qty IN (qty, qty + 1))`;
+      const to = `id int PRIMARY KEY, amount DECIMAL(14,4), status_code BIGINT, blocked_code INT, note_code INT,
+        CONSTRAINT ${optional} CHECK (note_code IN (NULL, 1, 1))`;
+      await postgres.query(`CREATE TABLE ${pgTable} (${reverse ? to : from})`);
+      await mysql.query(`CREATE TABLE ${table} (${reverse ? from : to}) ENGINE=InnoDB`);
+      if (reverse) {
+        await mysql.query(`INSERT INTO ${table} VALUES (99,0.25,7,8,99)`);
+        await expect(mysql.query(`INSERT INTO ${table} VALUES (100,0.25,7,4,99)`)).rejects.toThrow();
+      }
+      const execute = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const names = async () => reverse ? (await postgres.query(`SELECT conname AS name FROM pg_constraint
+        WHERE conrelid=$1::regclass AND contype='c' ORDER BY conname`, [pgTable])).rows.map(row => row.name) :
+        (await mysql!.query<mysql.RowDataPacket[]>(`SELECT CONSTRAINT_NAME AS name FROM information_schema.TABLE_CONSTRAINTS
+          WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND CONSTRAINT_TYPE='CHECK' ORDER BY CONSTRAINT_NAME`, [mysqlDb, table]))[0].map(row => row.name);
+      await execute(`INSERT INTO ${target} VALUES (1, 5, 7, 0, 99)`);
+
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      for (const [left, right] of [['qty', 'amount'], ['state_code', 'status_code'], ['denied_code', 'blocked_code']])
+        await dialog.getByLabel(`${target} ${left} ${text.targetField}`, { exact: true }).selectOption(right);
+      const result = dialog.getByRole('region', { name: structureText.title });
+      const checks = result.getByRole('table', { name: structureText.checkDifferences });
+      const alert = dialog.getByRole('alert');
+      const compare = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(checks.or(alert).first()).toBeVisible({ timeout: 15000 });
+        expect(await alert.allTextContents()).toEqual([]);
+        await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+        await expect(checks.getByRole('row').filter({ hasText: optional })).toContainText(structureText.checkStatus.same);
+        await expect(checks.getByRole('row').filter({ hasText: manual })).toContainText(structureText.checkStatus.manual);
+      };
+      const preview = async () => {
+        await compare();
+        await result.getByText(structureText.syncChecks, { exact: true }).click();
+        for (const constraint of [allowed, blocked])
+          await result.getByRole('checkbox', { name: new RegExp(`^${constraint}.*新增 CHECK`) }).check();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        const sql = result.locator('pre');
+        await expect(sql).toContainText('IN (-1.75, 0.25, 12.5)');
+        await expect(sql).toContainText('IN (7, 9007199254740993)');
+        await expect(sql).toContainText('NOT IN (11, 4, NULL)');
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      await preview();
+      await apply.click();
+      await expect(alert).toContainText('违反 CHECK 约束', { timeout: 15000 });
+      expect(await names()).toEqual([optional]);
+      await execute(`UPDATE ${target} SET amount=0.25 WHERE id=1`);
+
+      await preview();
+      await apply.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.addedChecks(2) });
+      await expect(status.or(alert).first()).toBeVisible({ timeout: 15000 });
+      expect(await alert.allTextContents()).toEqual([]);
+      expect(await names()).toHaveLength(3);
+      await execute(`INSERT INTO ${target} VALUES (2,-1.75,9007199254740993,8,99),(3,NULL,NULL,NULL,NULL)`);
+      await expect(execute(`INSERT INTO ${target} VALUES (4,-1.75,9007199254740992,8,99)`)).rejects.toThrow();
+      await expect(execute(`INSERT INTO ${target} VALUES (4,0.25,7,4,99)`)).rejects.toThrow();
+      await compare();
+      for (const constraint of [allowed, blocked])
+        await expect(checks.getByRole('row').filter({ hasText: constraint })).toContainText(structureText.checkStatus.same);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库同步已有 CHECK ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 核对替换与原位生效`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

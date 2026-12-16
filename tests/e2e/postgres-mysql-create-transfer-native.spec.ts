@@ -33,7 +33,8 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
       INSERT INTO public.forward_mk_parent(id,label) VALUES (7,'甲'),(8,'乙');
       CREATE TABLE public.forward_mk_child (id bigint PRIMARY KEY, parent_id bigint NOT NULL REFERENCES public.forward_mk_parent(id) ON DELETE CASCADE,
         amount numeric(30,8), flags bit(5), raw bytea, data json, moment timestamp(6) with time zone,
-        CONSTRAINT nonnegative_amount CHECK (amount >= 0.00), CONSTRAINT cascaded_parent CHECK (parent_id > 0));
+        CONSTRAINT nonnegative_amount CHECK (amount >= 0.00), CONSTRAINT known_child CHECK (id IN (91, 92, 93)),
+        CONSTRAINT cascaded_parent CHECK (parent_id > 0));
       CREATE INDEX forward_mk_amount ON public.forward_mk_child(amount DESC);
       INSERT INTO public.forward_mk_child VALUES
         (91,7,9007199254740993.01234000,B'10001',decode('00ff','hex'),'{"count":9007199254740993}','2026-12-14 12:07:06.000123+03'),
@@ -119,6 +120,7 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
     expect((await target.query('SELECT COUNT(*) AS n FROM mk_template_mysql'))[0]).toEqual([{ n: 0 }]);
     const violation = { errno: dialect === 'mysql' ? 3819 : 4025 };
     await expect(target.query('INSERT INTO mk_child_in(id,parent_id,net_amount) VALUES (93,7,-0.00000001)')).rejects.toMatchObject(violation);
+    await expect(target.query('INSERT INTO mk_child_in(id,parent_id,net_amount) VALUES (94,7,0)')).rejects.toMatchObject(violation);
     await expect(target.query('INSERT INTO mk_template_mysql(id,label) VALUES (1,NULL)')).rejects.toMatchObject(violation);
     await target.query("SET SESSION time_zone='+05:30'");
     await target.query("INSERT INTO mk_template_mysql(id,label) VALUES (-1,'需手工配置的原约束')");

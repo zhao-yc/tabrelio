@@ -34,6 +34,7 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await source.query(`CREATE TABLE mk_shipment (id INT PRIMARY KEY, supplier_id INT UNSIGNED NOT NULL, flags BIT(5),
       amount DECIMAL(30,8) NOT NULL DEFAULT 0, raw VARBINARY(8), data JSON,
       KEY shipment_amount (amount), CONSTRAINT nonnegative_amount CHECK (amount >= 0.00),
+      CONSTRAINT known_shipment CHECK (id IN (91, 92, 93)),
       CONSTRAINT mk_supplier_fk FOREIGN KEY (supplier_id) REFERENCES mk_supplier(id) ON DELETE CASCADE) ENGINE=InnoDB`);
     await source.query(`INSERT INTO mk_shipment VALUES (91,7,b'10001',9007199254740993.01234000,X'00FF','{"count":9007199254740993}'),
       (92,8,b'00101',0,X'',NULL)`);
@@ -186,6 +187,7 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
         { id: 92, flags: '00101', amount: '0.00000000', raw: '', data: null }]);
     expect((await target.query('SELECT id FROM public.mk_template_in')).rows).toEqual([]);
     await expect(target.query('INSERT INTO public.mk_shipment_in(id,supplier_id,net_amount) VALUES (93,7,-0.00000001)')).rejects.toMatchObject({ code: '23514' });
+    await expect(target.query('INSERT INTO public.mk_shipment_in(id,supplier_id,net_amount) VALUES (94,7,0)')).rejects.toMatchObject({ code: '23514' });
     await expect(target.query('INSERT INTO public.mk_template_in(id,label) VALUES (1,NULL)')).rejects.toMatchObject({ code: '23514' });
     await target.query("SET TIME ZONE 'Asia/Kolkata'");
     await target.query("INSERT INTO public.mk_template_in(id,label) VALUES (-2,'需手工配置的原约束')");
