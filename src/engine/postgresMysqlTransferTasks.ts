@@ -6,7 +6,7 @@ import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } fro
 import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema,
   sqliteMysqlTransferApplySchema, sqliteMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferApplyInput, type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
-import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, mysqlCompareTableStamp, stageCrossSyncRows,
+import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, findMysqlCrossSyncKey, mysqlCompareTableStamp, stageCrossSyncRows,
   verifyFilteredCrossSyncResult, type CrossSyncSelection } from './crossEngineCompareSync';
 import { orderTransferTables, readTransferRows, transferRowsWhere, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
   type TransferTable } from './mysqlDataTransfer';
@@ -125,9 +125,7 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
       if (selection?.targetFilter) result.syncWhere = transferRowsWhere(table, {
         table: table.name, filterMode: selection.targetFilter.mode, filters: selection.targetFilter.rules,
       });
-      const unique = selection && table.indexes.find(index => index.method === 'BTREE' && (index.kind === 'primary' || index.kind === 'unique') &&
-        index.parts.length === selection.keys.length && index.parts.every(part => part.columnName &&
-          part.prefixLength === undefined && selection.keys.includes(part.columnName)));
+      const unique = selection && findMysqlCrossSyncKey(table, selection.keys);
       if (selection && !unique) throw Error('目标表「' + target + '」的核对键须对应完整主键或唯一索引');
       const selectedKey = unique ? { name: unique.name, columns: unique.parts.map(part => part.columnName!) } : key;
       const columns = planTransferMergeTarget({ id, table, write, mapping: { table: source, fields, defaultFields: result.defaults } },

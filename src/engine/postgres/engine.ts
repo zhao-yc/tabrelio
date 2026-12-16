@@ -2044,7 +2044,7 @@ export class PostgresEngine {
           return this.use(profile, input.database, connection => readPostgresRoutine(connection, {
             connectionId: input.connectionId, database: input.database, kind: input.kind, name: input.name,
           }));
-        return this.use(profile, input.database, connection => readPostgresStructure(connection, input.table));
+        return this.use(profile, input.database, connection => readPostgresStructure(connection, input.table, input.includeCompareKeys === true ? true : undefined));
       }
       case 'postgres.columnEdit.preview':
       case 'postgres.columnEdit.apply':

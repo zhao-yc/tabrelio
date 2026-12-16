@@ -69,6 +69,15 @@ export function mysqlCompareTableStamp(table: TransferTable) {
     table.mode.split(',').filter(value => value !== 'NO_AUTO_VALUE_ON_ZERO')]);
 }
 
+/** 核对键的列集合须与一个完整普通唯一索引相同，预览和执行共用这份目录判定。 */
+export function findMysqlCrossSyncKey(table: TransferTable, keys: readonly string[]) {
+  return table.indexes.find(index => {
+    if (index.method !== 'BTREE' || index.kind !== 'primary' && index.kind !== 'unique' || index.parts.length !== keys.length) return false;
+    const columns = new Set(index.parts.flatMap(part => part.columnName && part.prefixLength === undefined ? [part.columnName] : []));
+    return columns.size === keys.length && keys.every(name => columns.has(name));
+  });
+}
+
 /** 仅接受比较时保留的原始值。写入服务仍执行选键、类型和最终回读校验。 */
 export function stageCrossSyncRows(staging: MysqlDataTransferStaging, selection: CrossSyncTable, check: () => void) {
   return staging.stageRows(check, async accept => {

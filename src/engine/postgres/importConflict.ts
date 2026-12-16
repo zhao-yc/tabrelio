@@ -14,13 +14,21 @@ interface ImportRelation {
 const budget = () => ({ rows: 257, bytes: 2 * 1024 * 1024 });
 const keyTypes = ['16', '17', '20', '21', '23', '25', '26', '1042', '1043', '1082', '1083', '1114', '1184', '1186', '1266', '1700', '2950'];
 interface PostgresImportKeyDetails extends PostgresImportKey { conflictColumns: string[]; collations: ReadonlyMap<string, string>; }
-type KeyPrivilege = 'UPDATE' | 'INSERT' | 'DELETE';
+type KeyPrivilege = 'SELECT' | 'UPDATE' | 'INSERT' | 'DELETE';
 
 /** 只公布非空、立即生效的完整唯一索引，确保临时键的比较规则与目标键一致。 */
 export async function readPostgresImportKeys(connection: PostgresConnection, relation: ImportRelation,
   privilege: KeyPrivilege = 'UPDATE', verifiedEnumTypes: readonly string[] = []): Promise<PostgresImportKey[]> {
   return (await readPostgresImportKeyDetails(connection, relation, privilege, verifiedEnumTypes))
     .map(({ id, name, columns }) => ({ id, name, columns }));
+}
+
+/** 核对阶段只确认原生唯一键，实际同步仍按照所选写入动作复核权限与依赖。 */
+export async function readPostgresCompareKeys(connection: PostgresConnection, relation: ImportRelation,
+  verifiedEnumTypes: readonly string[]) {
+  const names = new Map(relation.columns.map(column => [column.key, column.name]));
+  const keys = await readPostgresImportKeys(connection, relation, 'SELECT', verifiedEnumTypes);
+  return keys.map(({ name, columns }) => ({ name, columns: columns.map(column => names.get(column)!) }));
 }
 
 /** 冲突目标显式绑定索引的排序规则和运算符类，避免同列的其它唯一索引被隐式选中。 */
@@ -45,9 +53,9 @@ export async function readPostgresImportKeyDetails(connection: PostgresConnectio
     WHERE i.indrelid = $1::oid AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
       AND i.indpred IS NULL AND i.indexprs IS NULL AND k.position <= i.indnkeyatts
       AND pg_catalog.has_table_privilege($1::oid, 'SELECT') AND pg_catalog.has_table_privilege($1::oid, $4::text)
-      AND ($4::text = 'DELETE' OR pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP'))
-      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger tr JOIN targets t ON t.oid = tr.tgrelid
-        WHERE NOT tr.tgisinternal AND tr.tgenabled <> 'D')
+      AND ($4::text IN ('SELECT', 'DELETE') OR pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP'))
+      AND ($4::text = 'SELECT' OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger tr JOIN targets t ON t.oid = tr.tgrelid
+        WHERE NOT tr.tgisinternal AND tr.tgenabled <> 'D'))
       AND ($4::text <> 'UPDATE' OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint co JOIN targets t ON t.oid = co.confrelid
         WHERE co.contype = 'f' AND co.confupdtype IN ('c','n','d')))
     GROUP BY i.indexrelid, index_class.relname, i.indisprimary, i.indnkeyatts

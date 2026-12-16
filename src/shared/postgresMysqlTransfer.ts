@@ -267,6 +267,7 @@ export interface CrossEngineTransferCompareTable {
   compareKey?: string[];
   changed?: number;
   canSync?: boolean;
+  syncUnavailable?: 'target-key' | 'target-fields' | 'target-identity';
 }
 export interface CrossEngineTransferCompareResult {
   snapshotId?: string;

@@ -490,7 +490,7 @@ export interface CommandMap {
   'postgres.sequence.manage.preview': { input: import('./postgresSequence').PostgresSequenceManageInput; output: import('./postgresCreateTable').PostgresCreateTablePreview };
   'postgres.sequence.manage.apply': { input: import('./postgresCreateTable').PostgresCreateTableApply; output: import('./postgresCreateTable').PostgresCreateTableOutcome };
   'postgres.sequence.targets': { input: import('./postgresSequence').PostgresSequenceTargetsInput; output: import('./postgresSequence').PostgresSequenceTargets };
-  'postgres.structure.read': { input: import('./postgresStructure').PostgresStructureInput; output: import('./postgresStructure').PostgresStructureResult };
+  'postgres.structure.read': { input: import('./postgresStructure').PostgresStructureReadInput; output: import('./postgresStructure').PostgresStructureResult };
   'postgres.structure.definition': { input: import('./databaseSearch').PostgresDefinitionReadTarget; output: string };
   'postgres.structure.queryDefinition': { input: import('./postgresStructure').PostgresQueryObjectDefinitionInput; output: import('./postgresStructure').PostgresQueryObjectDefinition };
   'postgres.structure.dependencies': { input: import('./postgresStructure').PostgresStructureInput; output: import('./postgresDependencies').PostgresDependencies };

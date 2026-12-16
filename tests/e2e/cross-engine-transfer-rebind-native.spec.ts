@@ -4632,6 +4632,85 @@ for (const reverse of [false, true]) {
   });
 }
 
+for (const reverse of [false, true]) {
+  test(`跨库核对采用完整索引并拒绝不完整同步键 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), prefix = reverse ? 'native_pg_' : 'native_net_';
+    const [alpha, beta, gamma] = ['chosen', 'primary', 'incomplete'].map(suffix => prefix + suffix);
+    const pgName = (table: string) => `"public"."${table}"`;
+    const sourceName = reverse ? (table: string) => table : pgName;
+    const targetName = reverse ? pgName : (table: string) => table;
+    const pgPrimary = (table: string) => table + '_pkey';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      for (const table of [alpha, beta, gamma]) {
+        const fullKeys = (key: string) => table === gamma ? '' : `, PRIMARY KEY (tenant, ${key}), CONSTRAINT ${table}_external UNIQUE (external)`;
+        await postgres.query(`CREATE TABLE ${pgName(table)} (reference_code varchar(32) NOT NULL, tenant int NOT NULL, external int NOT NULL,
+          note varchar(32)${fullKeys('reference_code')})`);
+        await mysql.query(`CREATE TABLE ${table} (ref VARCHAR(32) NOT NULL, tenant INT NOT NULL, external INT NOT NULL,
+          note VARCHAR(32)${fullKeys('ref')}) ENGINE=InnoDB`);
+        await postgres.query(`INSERT INTO ${pgName(table)} VALUES ('A01-ref',1,10,'PG值')`);
+        await mysql.query(`INSERT INTO ${table} VALUES ('A01-ref',1,10,'网络库值')`);
+      }
+      await postgres.query(`CREATE UNIQUE INDEX ${gamma}_partial ON ${pgName(gamma)} (reference_code) WHERE tenant=1`);
+      await mysql.query(`CREATE UNIQUE INDEX ${gamma}_prefix ON ${gamma}(ref(3))`);
+      const dialog = await open(reverse, 'data');
+      const mappingLabel = (table: string) => `${targetName(table)} ${reverse ? 'ref' : 'reference_code'} ${text.targetField}`;
+      const pair = (table: string) => dialog.locator('details').filter({ has: page.getByLabel(mappingLabel(table), { exact: true }) }).first();
+      const keyControl = (table: string) => pair(table).getByLabel(`${targetName(table)} ${text.compareTargetKey}`, { exact: true });
+      for (const table of [alpha, beta, gamma]) {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(sourceName(table));
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName(table));
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+        await pair(table).getByText(text.compareKey, { exact: true }).click();
+        const primaryOption = keyControl(table).locator(`option[value="${reverse ? pgPrimary(table) : 'PRIMARY'}"]`);
+        if (table === gamma) await expect(keyControl(table)).toHaveCount(0);
+        else await expect(primaryOption).toHaveJSProperty('disabled', true);
+        await dialog.getByLabel(mappingLabel(table), { exact: true }).selectOption(reverse ? 'reference_code' : 'ref');
+        if (table !== gamma) await expect(primaryOption).toHaveJSProperty('disabled', false);
+      }
+      await keyControl(alpha).selectOption(`${alpha}_external`);
+      await pair(gamma).getByRole('checkbox', { name: reverse ? 'ref → reference_code' : 'reference_code → ref', exact: true }).check();
+      await dialog.getByText(text.compareTableScope(3, 3), { exact: true }).click();
+      const betaChoice = dialog.getByRole('checkbox', { name: `${sourceName(beta)} → ${targetName(beta)}`, exact: true });
+      await betaChoice.uncheck();
+      const fill = dialog.getByRole('button', { name: text.compareUsePrimaryKeys, exact: true });
+      await expect(fill).toBeDisabled();
+      await betaChoice.check();
+      await fill.click();
+      await expect(dialog.getByText(text.comparePrimaryKeysReady(1), { exact: true })).toBeVisible();
+      await expect(keyControl(alpha)).toHaveValue(`${alpha}_external`);
+      await expect(keyControl(beta)).toHaveValue(reverse ? pgPrimary(beta) : 'PRIMARY');
+      const keyOrder = ['tenant', reverse ? 'reference_code' : 'ref'];
+      await expect(pair(beta).getByText(text.selectedCompareKey(keyOrder), { exact: true })).toBeVisible();
+      await dialog.getByRole('button', { name: text.compareData, exact: true }).click();
+      const result = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const resultRow = (table: string) => result.getByRole('row').filter({ hasText: `${sourceName(table)} → ${targetName(table)}` });
+      await expect(resultRow(gamma)).toContainText(text.compareSyncUnavailable['target-key']);
+      await expect(resultRow(gamma).getByRole('cell')).toHaveText(['0', '0', '0', '1', text.openDifferences]);
+      await resultRow(gamma).getByRole('button', { name: text.openDifferences, exact: true }).click();
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      await details.getByLabel(text.differenceSide, { exact: true }).selectOption('changed');
+      const differenceRows = details.getByRole('table', { name: text.differenceRows, exact: true });
+      await expect(differenceRows.getByRole('row')).toHaveCount(2);
+      await expect(differenceRows.getByRole('checkbox')).toHaveCount(0);
+      await resultRow(beta).getByRole('button', { name: text.openDifferences, exact: true }).click();
+      await details.getByLabel(text.differenceSide, { exact: true }).selectOption('changed');
+      await differenceRows.getByRole('checkbox').check();
+      await result.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+      await dialog.getByRole('button', { name: text.compareSyncApply, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.written(1));
+      const read = async (table: string) => reverse ? (await postgres.query(`SELECT note FROM ${pgName(table)}`)).rows : (await mysql!.query(`SELECT note FROM ${table}`))[0];
+      expect(await read(beta)).toEqual([{ note: reverse ? '网络库值' : 'PG值' }]);
+      expect(await read(gamma)).toEqual([{ note: reverse ? 'PG值' : '网络库值' }]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 test('按表选择跨库核对范围，保留传输清单并沿用范围换向和导出', async ({}, info) => {
   test.setTimeout(120000);
   const { page, name, mysqlDb, pg, network, open } = fixture(info);

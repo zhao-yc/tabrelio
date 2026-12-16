@@ -85,7 +85,7 @@ import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema
   postgresTableTransferPreviewSchema } from './postgresTableTransfer';
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCatalogueSchema, postgresStructureCompareSchema, postgresStructureDependenciesSchema,
   postgresStructureSchemasSchema, postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
-import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema } from './postgresStructure';
+import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema, postgresStructureReadSchema } from './postgresStructure';
 import { postgresBackupCatalogueSchema, postgresBackupSetSchema, postgresSqliteImportPreviewSchema, postgresTableExportChooseSchema, postgresTableExportSchema, postgresTableImportCheckSchema, postgresTableImportChooseSchema, postgresTableImportSchema, postgresTablePageSchema, postgresTableCollectSchema, postgresTablePreviewSchema, postgresTableApplySchema, postgresTableReleaseSchema, postgresTableReferenceSchema, postgresRelatedTableSchema, postgresTableValuesSchema, postgresTableStatisticsSchema } from './postgresTable';
 import { sqliteImportPostgresSchema } from './postgresSqliteTransfer';
 import { sqliteImportMysqlSchema } from './mysqlSqliteTransfer';
@@ -420,7 +420,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.sequence.manage.preview': postgresSequenceManageSchema,
   'postgres.sequence.manage.apply': postgresCreateTableApplySchema,
   'postgres.sequence.targets': postgresSequenceTargetsSchema,
-  'postgres.structure.read': postgresStructureInputSchema,
+  'postgres.structure.read': postgresStructureReadSchema,
   'postgres.structure.definition': postgresDefinitionReadSchema,
   'postgres.structure.queryDefinition': postgresQueryObjectDefinitionSchema,
   'postgres.structure.dependencies': postgresStructureInputSchema,

@@ -50,12 +50,14 @@ const blank = { connectionId: '', database: '', table: '' };
 type Endpoint = typeof blank;
 type Connection = { id: string; name: string };
 type Key = { name: string; columns: string[] };
+type CompareKey = Key & { primary: boolean };
 type Replacement = { scope: PostgresReplacementScope; filters: FilterRule[]; mode: FilterMode };
 const emptyReplacement: Replacement = { scope: '', filters: [], mode: 'all' };
 type Pair = { source: string; target: string; fields: { source: string; target: string }[]; targets: { name: string; type: string }[]; targetColumns: string[];
   filters: FilterRule[]; mode: FilterMode; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string; replacement: Replacement;
-  compareKey?: string[]; compareTargetFilter?: { rules: FilterRule[]; mode: FilterMode }; referenceWhenUsed?: true };
-type PairSettings = Omit<Pair, 'targets' | 'targetColumns' | 'keys' | 'selectedKey'> & { key?: Key };
+  compareKeys: CompareKey[]; compareKey?: string[]; compareTargetFilter?: { rules: FilterRule[]; mode: FilterMode }; referenceWhenUsed?: true };
+type PairSettings = Omit<Pair, 'targets' | 'targetColumns' | 'keys' | 'selectedKey' | 'compareKeys'> & { key?: Key };
+const mappedKey = (pair: Pair, key: Key) => key.columns.every(name => pair.fields.some(field => field.target === name));
 function hasEmptyReplacementFilter(pair: Pair) {
   return pair.destination === 'replace' && pair.replacement.scope === 'filtered' &&
     !pair.replacement.filters.some(rule => rule.enabled !== false);
@@ -136,7 +138,10 @@ async function readPairCatalogue(reverse: boolean, source: Endpoint, target: End
   const network = reverse ? source : target, postgres = reverse ? target : source;
   const [networkResult, postgresResult] = await Promise.allSettled([
     creating && !reverse ? Promise.resolve(undefined) : invoke('mysql.dataTransfer.fields', { ...network, taskId }),
-    creating && reverse ? Promise.resolve(undefined) : reverse ? invoke('postgres.structure.read', postgres) : invoke('postgres.compareData.catalogue', postgres),
+    creating && reverse ? Promise.resolve(undefined) : reverse ? invoke('postgres.structure.read', {
+      ...postgres, ...(structureOnly ? {} : { includeCompareKeys: true }),
+    }) :
+      invoke('postgres.compareData.catalogue', postgres),
   ]);
   if (networkResult.status === 'rejected') throw networkResult.reason;
   if (postgresResult.status === 'rejected') throw postgresResult.reason;
@@ -150,16 +155,19 @@ async function readPairCatalogue(reverse: boolean, source: Endpoint, target: End
   if (!fields.length || !creating && (!targets.length || targets.length > limits.columns) || creating && fields.length > limits.columns) throw Error(text.invalid);
   const targetColumns = catalogue.map(column => column.name);
   const generatedTargets = new Set(catalogue.filter(column => column.generated).map(column => column.name));
-  const keys = postgresTable && !Array.isArray(postgresTable) ? matchingKeys(postgresTable) : mysqlTable?.transferMatchKeys ?? [];
-  return { fields, targets, keys, targetColumns, generatedTargets };
+  const targetStructure = postgresTable && !Array.isArray(postgresTable) ? postgresTable : undefined;
+  const keys = reverse ? targetStructure ? matchingKeys(targetStructure) : [] : mysqlTable?.transferMatchKeys ?? [];
+  const primaryName = reverse ? targetStructure?.indexes.find(index => index.primary)?.name : 'PRIMARY';
+  const compareKeys = (reverse ? targetStructure?.compareKeys ?? [] : keys).map(key => ({ ...key, primary: key.name === primaryName }));
+  return { fields, targets, keys, compareKeys, targetColumns, generatedTargets };
 }
 
 /** 单张添加和同名批量添加使用同一份字段目录及默认同名映射。 */
 async function readNewPair(reverse: boolean, source: Endpoint, target: Endpoint, destination: MysqlPostgresTransferMode, taskId: string,
   structureOnly: boolean): Promise<Pair> {
-  const { fields, targets, keys, targetColumns } = await readPairCatalogue(reverse, source, target, destination, taskId, structureOnly);
+  const { fields, targets, keys, compareKeys, targetColumns } = await readPairCatalogue(reverse, source, target, destination, taskId, structureOnly);
   const names = new Set(targets.map(column => column.name)), creating = crossTransferCreatesTable(destination);
-  return { source: source.table, target: target.table, targets, targetColumns, destination, mode: 'all', filters: [], keys, replacement: emptyReplacement,
+  return { source: source.table, target: target.table, targets, targetColumns, destination, mode: 'all', filters: [], keys, compareKeys, replacement: emptyReplacement,
     fields: fields.map(field => ({ source: field, target: creating || names.has(field) ? field : '' })) };
 }
 
@@ -167,7 +175,7 @@ async function readNewPair(reverse: boolean, source: Endpoint, target: Endpoint,
 async function readConfiguredPair(reverse: boolean, route: Route, settings: PairSettings, taskId: string, structureOnly: boolean,
   { omitGeneratedTargets = false } = {}): Promise<Pair> {
   const { key, ...pair } = settings;
-  const { fields, targets, keys, targetColumns, generatedTargets } = await readPairCatalogue(reverse, { ...route.source, table: pair.source },
+  const { fields, targets, keys, compareKeys, targetColumns, generatedTargets } = await readPairCatalogue(reverse, { ...route.source, table: pair.source },
     { ...route.target, table: pair.target }, pair.destination, taskId, structureOnly);
   const mapped = new Map(pair.fields.filter(field => field.target).map(field => [field.source, field.target]));
   const available = new Set(fields);
@@ -189,7 +197,8 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
       if (!targetColumns.includes(column)) throw Error(profileText.targetFilterFieldMissing(pair.target, column));
     if (crossTransferUsesKey(pair.destination) && key && !selectedKey) throw Error(profileText.keyChanged(pair.target, key.name));
   }
-  return { ...pair, targets, targetColumns, keys, selectedKey: selectedKey?.name, fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
+  return { ...pair, targets, targetColumns, keys, compareKeys, selectedKey: selectedKey?.name,
+    fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
 }
 
 export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transfer', onClose, onCommitted, onBusy, onContinueToTransfer }: {
@@ -641,6 +650,17 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     runComparison(request.data);
   }
 
+  /** 只补当前核对范围中尚未选键的表，保留已配置的显式业务键。 */
+  function chooseComparePrimaryKeys() {
+    if (active.current || routeDraft || !primaryCompareKeys.size) return;
+    invalidate();
+    setPairs(current => current.map(pair => {
+      const compareKey = primaryCompareKeys.get(pair.target);
+      return compareKey ? { ...pair, compareKey } : pair;
+    }));
+    setPairNotice(text.comparePrimaryKeysReady(primaryCompareKeys.size));
+  }
+
   function compareStructure() {
     if (active.current || routeDraft) return;
     const route: TransferRoute = { source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}) };
@@ -1005,6 +1025,10 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const existingPairs = pairs.filter(pair => !crossTransferCreatesTable(pair.destination) && pair.destination !== 'reference');
   const comparablePairs = pairs.filter(pair => crossTransferCanCompare(pair.destination, pair.referenceWhenUsed));
   const compareEntries = comparablePairs.filter(pair => !excludedCompareTargets.has(pair.target));
+  const primaryCompareKeys = new Map(compareEntries.flatMap(pair => {
+    const key = pair.compareKeys.find(key => key.primary && mappedKey(pair, key));
+    return key && !pair.compareKey?.length ? [[pair.target, key.columns] as const] : [];
+  }));
   const dataProfileOptions = dataOnly ? crossEngineDataCompareProfileConfigurationSchema.safeParse({
     ...dataProfileScope, source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
     tables: compareEntries.map(comparePair),
@@ -1191,6 +1215,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
           </div>
         </fieldset>
       </details>}
+      {!structureOnly && comparablePairs.length > 1 && <button type="button" disabled={!primaryCompareKeys.size}
+        onClick={chooseComparePrimaryKeys}>{text.compareUsePrimaryKeys}</button>}
       {transferOnly && (comparablePairs.length > 1 || creationPairs.length > 1) && <div className="schema-compare-pair-actions">
         <Field label={text.batchWriteMode}><select aria-label={text.batchWriteMode} value={currentBatchMode ?? ''}
           onChange={event => setBatchWriteMode(event.target.value ? event.target.value as MysqlPostgresTransferMode : undefined)}>
@@ -1237,6 +1263,18 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         {!structureOnly && comparablePairs.includes(pair) && pair.fields.some(field => field.target) && <details>
           <summary>{pair.compareKey?.length ? text.selectedCompareKey(pair.compareKey) : text.compareKey}</summary>
           <p>{text.compareKeyHint}</p>
+          {!!pair.compareKeys.length && <Field label={text.compareTargetKey}><select aria-label={pair.target + ' ' + text.compareTargetKey}
+            value={pair.compareKeys.find(key => key.columns.length === pair.compareKey?.length &&
+              key.columns.every((name, index) => name === pair.compareKey?.[index]))?.name ?? ''}
+            onChange={event => {
+              const key = pair.compareKeys.find(item => item.name === event.currentTarget.value);
+              if (!key || mappedKey(pair, key)) updatePair(pair.target, { compareKey: key?.columns });
+            }}>
+            <option value="">{text.compareChooseFields}</option>
+            {pair.compareKeys.map(key => <option key={key.name} value={key.name} disabled={!mappedKey(pair, key)}>
+              {text.compareTargetKeyOption(key.name, key.columns, key.primary)}
+            </option>)}
+          </select></Field>}
           <div className="cross-compare-key-fields">{pair.fields.filter(field => field.target).map(({ source, target }) => <label key={target}>
             <input type="checkbox" checked={pair.compareKey?.includes(target) ?? false} onChange={event => {
               const previous = pair.compareKey ?? [];
@@ -1319,7 +1357,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         {comparisonHasDifferences && <th>{text.differenceDetails}</th>}</tr></thead><tbody>
         {comparison.tables.map((table, index) => <tr key={table.target}><th scope="row">{table.source} → {table.target}
           {table.compareKey && <div>{text.selectedCompareKey(table.compareKey)}</div>}
-          {table.compareKey && !table.canSync && <small>{text.compareSyncUnavailable}</small>}</th>
+          {table.compareKey && !table.canSync && <small>{text.compareSyncUnavailable[table.syncUnavailable ?? 'target-identity']}</small>}</th>
           <td>{table.equal}</td><td>{table.sourceOnly}</td><td>{table.targetOnly}</td>
           {comparisonHasKeys && <td>{table.changed ?? '—'}</td>}
           {comparisonHasDifferences && <td>{!!(table.sourceOnly || table.targetOnly || table.changed) && <button type="button" disabled={locked}

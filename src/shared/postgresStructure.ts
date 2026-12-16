@@ -9,6 +9,8 @@ export const postgresStructureInputSchema = z.object({
   connectionId: identifier, database: identifier, table: identifier,
 }).strict();
 export type PostgresStructureInput = z.infer<typeof postgresStructureInputSchema>;
+export const postgresStructureReadSchema = postgresStructureInputSchema.extend({ includeCompareKeys: z.literal(true).optional() });
+export type PostgresStructureReadInput = z.infer<typeof postgresStructureReadSchema>;
 
 const editorIdentifier = identifier.refine(value => !/[\uD800-\uDFFF]/u.test(value) && new TextEncoder().encode(value).length <= 63);
 /** 查询编辑器只提交已解析的标识符，不发送 SQL 正文。 */
@@ -96,6 +98,7 @@ export const postgresStructureResultSchema = z.object({
   columns: z.array(structureColumn).max(2000),
   constraints: z.array(structureConstraint).max(2000),
   indexes: z.array(structureIndex).max(2000),
+  compareKeys: z.array(z.object({ name: identifier, columns: z.array(identifier).min(1).max(128) }).strict()).max(256).optional(),
   triggers: z.array(structureTrigger).max(2000).optional(),
   policies: z.array(postgresPolicyCatalogSchema).max(2000).optional(),
   policyStamp: z.string().regex(/^[a-f0-9]{64}$/).optional(),

@@ -8,6 +8,9 @@ import { startPostgresDdl } from './createTable';
 import { parsePostgresTableManageFacts, postgresTableCanDropSql, postgresTableCanTruncateSql, postgresTableManageFactsSql } from './tableManage';
 import { postgresCommentIdentitySql, postgresCommentStamp } from './tableComments';
 import { postgresIdentityStamp, postgresTableIdentityFactsSql } from './tableIdentity';
+import { readPostgresCompareKeys } from './importConflict';
+import { readPostgresScalarTransferEnums } from './tableTransferEnums';
+import { readRelation } from './tableWorkspace';
 
 // 依赖与结构使用相同的关系可见性；物化视图维护者也可核对依赖。
 export const postgresStructureVisibleSql = `(pg_catalog.has_table_privilege(c.oid, 'SELECT') OR pg_catalog.pg_has_role(c.relowner, 'USAGE')
@@ -213,10 +216,17 @@ FROM target t
 `;
 
 /** 用独立只读会话加载目录，服务端反编译文本保留实际表达式及必要的 schema 限定。 */
-export async function readPostgresStructure(connection: PostgresConnection, table: string): Promise<PostgresStructureResult> {
+export async function readPostgresStructure(connection: PostgresConnection, table: string, includeCompareKeys?: true): Promise<PostgresStructureResult> {
   const small = { rows: 2, bytes: 8192 };
   await startPostgresDdl(connection, true);
-  const { output } = await readPostgresStructureFacts(connection, table);
+  if (includeCompareKeys) await connection.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', undefined, small);
+  const { output, oid } = await readPostgresStructureFacts(connection, table);
+  if (includeCompareKeys && (output.kind === 'r' || output.kind === 'p')) {
+    const relation = await readRelation(connection, table);
+    if (relation.oid !== oid) throw Error('核对键所属的 PostgreSQL 表已变化');
+    const enums = await readPostgresScalarTransferEnums(connection, oid);
+    output.compareKeys = await readPostgresCompareKeys(connection, relation, [...enums.values()].map(field => field.typeOid));
+  }
   const committed = await connection.query('COMMIT', undefined, { ...small });
   if (committed.postgresCommand !== 'COMMIT') throw Error('PostgreSQL结构读取事务未完成');
   return output;
