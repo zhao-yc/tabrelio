@@ -128,6 +128,7 @@ SELECT pg_catalog.jsonb_build_object(
         'schema', rns.nspname, 'table', ref.relname, 'match', c.confmatchtype,
         'onUpdate', c.confupdtype, 'onDelete', c.confdeltype,
         'enforced', COALESCE((pg_catalog.to_jsonb(c)->>'conenforced')::boolean, true),
+        'temporal', COALESCE((pg_catalog.to_jsonb(c)->>'conperiod')::boolean, false),
         'pairs', (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object('local', a.attname, 'remote', b.attname) ORDER BY k.pos)
           FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, pos)
           JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum

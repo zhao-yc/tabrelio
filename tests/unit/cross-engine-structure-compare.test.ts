@@ -399,6 +399,33 @@ describe('跨库结构比较', () => {
     ]);
   });
 
+  it('只计划原位验证定义相同、唯一定位的 PostgreSQL 外键', () => {
+    const scope = { source: { database: 'a' }, target: { database: 'b' } };
+    const source = { name: 'owner_fk', parent: 'parent', columns: ['id'], parentColumns: ['id'], portable: true,
+      database: 'a', onDelete: 'CASCADE', onUpdate: 'RESTRICT' } as const;
+    const column = { name: 'id', position: 1, type: 'int', nullable: false, comment: '', generated: false, identity: false };
+    const child: CrossEngineForeignPair = {
+      pair: { source: 'child', target: '"public"."child"' },
+      table: { source: 'child', target: '"public"."child"', sourceComment: '', targetComment: '', keys: [],
+        columns: [{ source: column, target: column, expectedName: 'id', changes: [] }] },
+      source: { dialect: 'mysql', columns: [column], keys: [],
+        foreignKeys: [{ ...source, columns: ['id'], parentColumns: ['id'] }] },
+      target: { dialect: 'postgresql', editable: true, columns: [column], keys: [] },
+    };
+    const parent: CrossEngineForeignPair = { ...child, pair: { source: 'parent', target: '"app"."parent"' } };
+    const target = { ...source, name: 'mapped_owner_fk', parent: '"app"."parent"', columns: ['id'], parentColumns: ['id'],
+      database: undefined, validated: false, portable: false, validatable: true as const };
+    const plan = (foreignKeys: NonNullable<typeof child.target.foreignKeys>) =>
+      planCrossEngineForeignKeys(scope, { ...child, target: { ...child.target, foreignKeys } }, [parent], []);
+    const result = plan([target]);
+    expect(result.diffs).toMatchObject([{ status: 'different', target: { validated: false, name: target.name } }]);
+    expect(result.selected).toMatchObject([{ validate: true, target: target.name, clause: 'VALIDATE CONSTRAINT "mapped_owner_fk"' }]);
+    expect(result.references).toEqual([parent]);
+    expect(plan([{ ...target, name: source.name, onDelete: 'SET NULL' }]).selected).toEqual([]);
+    expect(plan([target, { ...target, name: 'duplicated_owner_fk' }]).selected).toEqual([]);
+    expect(plan([{ ...target, validatable: undefined, validated: true, portable: true }]).diffs).toMatchObject([{ status: 'same' }]);
+  });
+
   it('按目标类型核对常量默认值，保留精确数值和文字量边界', () => {
     const minimum = readPostgresStructureDefault("'-9223372036854775808'::bigint", 'bigint')!;
     expect(structureDefaultSql(minimum, 'BIGINT', false)).toBe('-9223372036854775808');

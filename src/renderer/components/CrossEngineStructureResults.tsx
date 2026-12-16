@@ -33,7 +33,8 @@ function KeyColumns({ value }: { value?: CrossEngineStructureKey }) {
 function ForeignColumns({ value, projected = false }: { value?: CrossEngineStructureForeignKey; projected?: boolean }) {
   return value ? <>{!projected && <div>{value.name}</div>}
     <code>{value.columns.join('、')} → {value.parent} ({value.parentColumns.join('、')})</code>
-    <div>{text.foreignActions(value.onDelete, value.onUpdate)}</div></> : text.none;
+    <div>{text.foreignActions(value.onDelete, value.onUpdate)}</div>
+    {value.validated === false && <div>{text.foreignNotValidated}</div>}</> : text.none;
 }
 
 function CheckDefinition({ value }: { value?: CrossEngineStructureCheck }) {
@@ -101,7 +102,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
             field.key === 'primary' ? text.addPrimary : text.addUnique} <code>{orderedColumns(field.columns, field.order)}</code></span>}
-          {field.kind === 'foreign' && <span>· {text.addForeignKey} <code>{field.definition.parent}</code></span>}
+          {field.kind === 'foreign' && <span>· {field.validate ? text.validateForeignKey : text.addForeignKey} <code>{field.definition.parent}</code></span>}
           {field.kind === 'check' && <span>· {text.checkActions[field.action]} <code>{field.expression}</code></span>}
         </label>;
       })}</div>

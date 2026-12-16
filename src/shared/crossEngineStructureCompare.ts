@@ -58,6 +58,7 @@ export interface CrossEngineStructureForeignKey {
   onDelete: CrossEngineStructureForeignAction;
   onUpdate: CrossEngineStructureForeignAction;
   portable: boolean;
+  validated?: boolean;
 }
 export interface CrossEngineStructureForeignDifference {
   source?: CrossEngineStructureForeignKey;
@@ -120,7 +121,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
     order?: CrossEngineStructureIndexOrder[]; replace?: boolean; comment?: never } &
     ({ clause: string; createIndex?: never; dropIndex?: never } | { clause?: never; createIndex: string; dropIndex?: string }))
   | { kind: 'foreign'; definition: CrossEngineStructureForeignKey; requires: string[]; clause: string; comment?: never;
-    support?: { name: string; columns: string[]; clause: string } }
+    validate?: true; support?: { name: string; columns: string[]; clause: string } }
   | { kind: 'check'; action: 'add' | 'replace' | 'enable' | 'validate'; expression: string;
     requires: string[]; clause: string; comment?: string }
 );
@@ -148,6 +149,7 @@ export interface CrossEngineStructureApplyResult {
   addedIndexes: number;
   replacedIndexes: number;
   addedForeignKeys: number;
+  validatedForeignKeys?: number;
   addedChecks?: number;
   changedChecks?: number;
 }

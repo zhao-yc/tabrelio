@@ -48,6 +48,7 @@ type Column = CrossEngineStructureColumn & { projection?: { type: string; note?:
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind']; replaceable?: boolean };
 type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys: Key[]; comment: string;
   foreignKeys?: CrossEngineForeignFact[];
+  postgresForeignIds?: Awaited<ReturnType<typeof readPostgresStructureFacts>>['foreignIds'];
   checks?: CrossEngineCheckFact[]; checkDialect?: CheckDialect; canAddChecks?: boolean; constraintNames?: string[];
   stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean; emptyStringIsNull?: boolean; constantAddition?: boolean;
   keyNames?: string[]; namespace?: string[]; mysqlChildKeys?: string[][]; descendingIndexes?: boolean;
@@ -155,7 +156,7 @@ function portableTypeKey(type: string, dialect: Catalogue['dialect']) {
 async function readPostgresCatalogue(connection: PostgresConnection, name: string, mysql: MysqlDialect, keySource?: Catalogue): Promise<Catalogue> {
   await connection.query('SET LOCAL standard_conforming_strings = on', undefined, noRows);
   const relation = await readLockedPostgresTransferRelation(connection, name);
-  const { oid, output, checkIds } = await readPostgresStructureFacts(connection, name);
+  const { oid, output, checkIds, foreignIds } = await readPostgresStructureFacts(connection, name);
   if (oid !== relation.oid) throw Error('PostgreSQL 表目录已变化，请重新比较');
   const types = new Map(relation.columns.map((column, index) => [column.name, relation.typeOids[index]]));
   const fields = output.columns.map((column, index) => {
@@ -188,16 +189,18 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
   const foreignKeys = output.constraints.flatMap((constraint): CrossEngineForeignFact[] => {
     const key = constraint.foreign;
     if (!key) return [];
+    const comparable = !constraint.inherited && !constraint.deferrable && key.enforced && !key.temporal && key.match === 's' &&
+      !/ON\s+DELETE\s+SET\s+(?:NULL|DEFAULT)\s*\(/i.test(constraint.definition);
     return [{ name: constraint.name, parent: postgresIdentifier(key.schema) + '.' + postgresIdentifier(key.table),
       columns: key.pairs.map(pair => pair.local), parentColumns: key.pairs.map(pair => pair.remote),
       onDelete: postgresCrossForeignAction[key.onDelete], onUpdate: postgresCrossForeignAction[key.onUpdate],
-      portable: constraint.validated && !constraint.inherited && !constraint.deferrable && key.enforced && key.match === 's' &&
-        !/ON\s+DELETE\s+SET\s+(?:NULL|DEFAULT)\s*\(/i.test(constraint.definition) }];
+      portable: constraint.validated && comparable, validated: constraint.validated,
+      ...(comparable && !constraint.validated ? { validatable: true } : {}) }];
   });
   const checks = output.constraints.flatMap(({ name, validated, inherited, check }): CrossEngineCheckFact[] => check ?
     [{ name, expression: check.expression, enforced: check.enforced, validated, portable: !inherited && !check.noInherit,
       comment: check.comment ?? undefined, oid: checkIds.get(name) }] : []);
-  return { dialect: 'postgresql', columns: fields, keys, foreignKeys, checks, checkDialect: 'postgresql', canAddChecks: !!output.editStamp,
+  return { dialect: 'postgresql', columns: fields, keys, foreignKeys, postgresForeignIds: foreignIds, checks, checkDialect: 'postgresql', canAddChecks: !!output.editStamp,
     comment: output.comment ?? '', namespace,
     keyNames: [...output.indexes.map(index => index.name), ...output.constraints.map(constraint => constraint.name)],
     editable: !!output.editStamp, constantAddition: (output.serverVersion ?? 0) >= 110000,
@@ -855,10 +858,19 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
         key.order?.every(part => part.direction === 'asc') && JSON.stringify(key.columns) === JSON.stringify(expectedKey.columns))))
     throw new CrossEngineStructureReadbackError('目标索引定义的回读与预览不一致');
   const pg = after.dialect === 'postgresql';
-  if (JSON.stringify(after.foreignKeys?.filter(key => !foreignKeys.has(key.name))) !== JSON.stringify(before.foreignKeys) ||
-      [...foreignKeys.values()].some(change => !after.foreignKeys?.some(key => key.name === change.target && key.portable &&
-        key.database === (pg ? undefined : before.mysql?.database) &&
-        crossEngineForeignIdentity(key, pg) === crossEngineForeignIdentity(change.definition, pg))))
+  if (JSON.stringify(after.foreignKeys?.filter(key => !foreignKeys.has(key.name))) !==
+      JSON.stringify(before.foreignKeys?.filter(key => !foreignKeys.get(key.name)?.validate)) ||
+      [...foreignKeys.values()].some(change => {
+        const read = after.foreignKeys?.find(key => key.name === change.target);
+        if (!read?.portable || read.database !== (pg ? undefined : before.mysql?.database) ||
+            crossEngineForeignIdentity(read, pg) !== crossEngineForeignIdentity(change.definition, pg)) return true;
+        if (!change.validate) return false;
+        // 原位验证须保留约束、父表及被引用索引的身份。
+        const previous = before.postgresForeignIds?.get(change.target);
+        const verified = after.postgresForeignIds?.get(change.target);
+        return read.validated !== true || !previous || !verified || previous.oid !== verified.oid ||
+          previous.reference !== verified.reference || previous.index !== verified.index;
+      }))
     throw new CrossEngineStructureReadbackError('目标外键定义的回读与预览不一致');
   // SHOW 偏移和字段扩容造成的 OID 变化不改写约束语义，原位验证则必须保留身份。
   const retainedChecks = (catalogue: Catalogue) => catalogue.checks?.filter(check => !checks.has(check.name))
@@ -874,11 +886,13 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     throw new CrossEngineStructureReadbackError('目标 CHECK 定义的回读与预览不一致');
   const addedChecks = [...checks.values()].filter(change => change.action === 'add').length;
   const changedChecks = checks.size - addedChecks;
+  const validatedForeignKeys = [...foreignKeys.values()].filter(change => change.validate).length;
   return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: widening.size,
     changedColumnComments: remarks.size, changedTableComment: !!tableRemark,
     addedKeys: [...keys.values()].filter(key => key.key !== 'index').length,
     addedIndexes: [...keys.values()].filter(key => key.key === 'index' && !key.replace).length,
-    replacedIndexes: [...keys.values()].filter(key => key.replace).length, addedForeignKeys: foreignKeys.size,
+    replacedIndexes: [...keys.values()].filter(key => key.replace).length, addedForeignKeys: foreignKeys.size - validatedForeignKeys,
+    ...(validatedForeignKeys ? { validatedForeignKeys } : {}),
     ...(addedChecks ? { addedChecks } : {}), ...(changedChecks ? { changedChecks } : {}) };
 }
 

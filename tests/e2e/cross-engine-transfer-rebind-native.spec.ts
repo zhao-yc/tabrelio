@@ -1289,6 +1289,40 @@ for (const reverse of [false, true]) {
       await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
       await expect(foreign.getByRole('row').filter({ hasText: fk })).toContainText(structureText.foreignStatus.same);
       await expect(foreign.getByRole('row').filter({ hasText: self })).toContainText(structureText.foreignStatus.same);
+      if (reverse) {
+        const original = fk + '_existing';
+        await postgres.query(`ALTER TABLE ${pgChild} DROP CONSTRAINT "${fk}";
+          UPDATE ${pgChild} SET account_id=99 WHERE local_id=1;
+          ALTER TABLE ${pgChild} ADD CONSTRAINT "${original}" FOREIGN KEY (account_id,account_zone)
+          REFERENCES ${pgParent}(parent_id,zone_id) ON UPDATE CASCADE ON DELETE RESTRICT NOT VALID;
+          COMMENT ON CONSTRAINT "${original}" ON ${pgChild} IS '原目标外键备注'`);
+        const readConstraint = async () => (await postgres.query(`SELECT oid::text, convalidated,
+          pg_catalog.obj_description(oid, 'pg_constraint') AS comment
+          FROM pg_catalog.pg_constraint WHERE conrelid=$1::regclass AND conname=$2`, [pgChild, original])).rows[0];
+        const before = await readConstraint();
+        expect(before).toMatchObject({ convalidated: false, comment: '原目标外键备注' });
+        const previewValidation = async () => {
+          await compare();
+          await expect(foreign.getByRole('row').filter({ hasText: original })).toContainText(structureText.foreignNotValidated);
+          await result.getByText(structureText.syncFields, { exact: true }).click();
+          await result.getByRole('checkbox', { name: new RegExp(`${original}.*${structureText.validateForeignKey}`) }).check();
+          await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+          await expect(result.locator('pre')).toHaveText(`ALTER TABLE ONLY ${pgChild}\n  VALIDATE CONSTRAINT "${original}";`);
+          await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(name + '.public.' + child);
+        };
+        await previewValidation();
+        await confirm.click();
+        await expect(dialog.getByRole('alert')).toContainText('找不到父记录');
+        expect(await readConstraint()).toEqual(before);
+        await postgres.query(`UPDATE ${pgChild} SET account_id=3 WHERE local_id=1`);
+        await previewValidation();
+        await confirm.click();
+        await expect(dialog.getByText(structureText.validatedForeignKeys(1), { exact: true })).toBeVisible();
+        expect(await readConstraint()).toEqual({ ...before, convalidated: true });
+        await compare();
+        await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+        await expect(foreign.getByRole('row').filter({ hasText: original })).toContainText(structureText.foreignStatus.same);
+      }
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);

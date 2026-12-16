@@ -7,7 +7,7 @@ import { postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
 import { identifier, qualified } from './sql';
 
-export type CrossEngineForeignFact = CrossEngineStructureForeignKey & { database?: string };
+export type CrossEngineForeignFact = CrossEngineStructureForeignKey & { database?: string; validatable?: true };
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind'] };
 type Column = { name: string; type: string; nullable: boolean; charset?: string | null; collation?: string | null };
 type Side = { dialect: 'postgresql' | 'mysql' | 'mariadb'; editable?: boolean; columns: Column[]; keys: Key[];
@@ -81,9 +81,25 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       ...(pg ? { database: undefined } : { database: scope.target.database }) };
     diff.expected = expected;
     // 同名异定义可能额外限制目标数据。即使另有等价外键，也要保留同名冲突。
-    const same = (named ? [named] : targetForeign).find(key => key.portable && crossEngineForeignIdentity(key, pg) === crossEngineForeignIdentity(expected, pg) &&
+    const equivalent = (named ? [named] : targetForeign).filter(key => crossEngineForeignIdentity(key, pg) === crossEngineForeignIdentity(expected, pg) &&
       (pg || key.database === expected.database));
+    const same = equivalent.find(key => key.portable);
     if (same) { diff.target = same; diff.status = 'same'; matched.add(same); continue; }
+    const pending = pg ? equivalent.filter(key => key.validatable && key.validated === false) : [];
+    if (pending.length > 1) { diff.reason = 'definition'; continue; }
+    // 只有引用定义完全一样且目标约束可唯一定位时，才允许原位验证。父表仍绑定原计划和目录锁。
+    if (pending.length === 1) {
+      const target = pending[0];
+      diff.target = target;
+      diff.status = 'different';
+      matched.add(target);
+      if (selected.some(change => change.validate && change.target === target.name)) continue;
+      if (!child.target.editable) { diff.reason = 'definition'; continue; }
+      selected.push({ kind: 'foreign', id: 'foreign:' + (index + 1), validate: true,
+        name: source.name, target: target.name, definition: expected, requires: [], clause: 'VALIDATE CONSTRAINT ' + postgresIdentifier(target.name) });
+      if (!self) references.add(parent);
+      continue;
+    }
     if (named) { diff.status = named.portable ? 'different' : 'manual'; diff.reason = 'definition'; continue; }
     diff.status = 'source-only';
     if (!child.target.editable || !pg && child.target.mysqlChildKeys === undefined) { diff.reason = 'definition'; continue; }
