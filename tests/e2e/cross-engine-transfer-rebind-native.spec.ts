@@ -1296,7 +1296,8 @@ for (const reverse of [false, true]) {
           ALTER TABLE ${pgChild} ADD CONSTRAINT "${original}" FOREIGN KEY (account_id,account_zone)
           REFERENCES ${pgParent}(parent_id,zone_id) ON UPDATE CASCADE ON DELETE RESTRICT NOT VALID;
           COMMENT ON CONSTRAINT "${original}" ON ${pgChild} IS '原目标外键备注'`);
-        const readConstraint = async () => (await postgres.query(`SELECT oid::text, convalidated,
+        const readConstraint = async () => (await postgres.query(`SELECT oid::text, conindid::text, confrelid::text,
+          confdeltype, confupdtype, convalidated,
           pg_catalog.obj_description(oid, 'pg_constraint') AS comment
           FROM pg_catalog.pg_constraint WHERE conrelid=$1::regclass AND conname=$2`, [pgChild, original])).rows[0];
         const before = await readConstraint();
@@ -1322,6 +1323,39 @@ for (const reverse of [false, true]) {
         await compare();
         await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
         await expect(foreign.getByRole('row').filter({ hasText: original })).toContainText(structureText.foreignStatus.same);
+
+        await mysql.query(`ALTER TABLE ${child} DROP FOREIGN KEY ${fk}`);
+        await mysql.query(`ALTER TABLE ${child} ADD CONSTRAINT ${fk} FOREIGN KEY (owner_ref,owner_tenant)
+          REFERENCES ${parent}(origin_id,origin_tenant) ON UPDATE RESTRICT ON DELETE SET NULL`);
+        const previewActions = async () => {
+          await compare();
+          await expect(foreign.getByRole('row').filter({ hasText: original })).toContainText(structureText.foreignStatus.different);
+          await result.getByText(structureText.syncFields, { exact: true }).click();
+          await result.getByRole('checkbox', { name: new RegExp(`${original}.*${structureText.replaceForeignActions}`) }).check();
+          await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+          await expect(result.locator('pre')).toContainText(`DROP CONSTRAINT "${original}" RESTRICT, ADD CONSTRAINT "${original}"`);
+          await expect(result.locator('pre')).toContainText('ON DELETE SET NULL ON UPDATE RESTRICT');
+          await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(name + '.public.' + child);
+        };
+        await previewActions();
+        await postgres.query(`COMMENT ON CONSTRAINT "${original}" ON ${pgChild} IS '预览后改写的备注'`);
+        await confirm.click();
+        await expect(dialog.getByRole('alert')).toContainText('两端表结构已变化');
+        const originalActions = await readConstraint();
+        expect(originalActions).toMatchObject({ oid: before.oid, confdeltype: 'r', confupdtype: 'c', comment: '预览后改写的备注' });
+        await previewActions();
+        await confirm.click();
+        await expect(dialog.getByText(structureText.replacedForeignKeys(1), { exact: true })).toBeVisible();
+        const changed = await readConstraint();
+        expect(changed.oid).not.toBe(before.oid);
+        expect(changed).toEqual({ ...originalActions, oid: changed.oid, confdeltype: 'n', confupdtype: 'r' });
+        await compare();
+        await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+        await expect(foreign.getByRole('row').filter({ hasText: original })).toContainText(structureText.foreignStatus.same);
+        await expect(postgres.query(`UPDATE ${pgParent} SET parent_id=4 WHERE parent_id=3`)).rejects.toMatchObject({ code: expect.stringMatching(/^(23001|23503)$/) });
+        await postgres.query(`DELETE FROM ${pgParent} WHERE parent_id=3`);
+        expect((await postgres.query(`SELECT account_id,account_zone FROM ${pgChild} WHERE local_id=1`)).rows)
+          .toEqual([{ account_id: null, account_zone: null }]);
       }
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }

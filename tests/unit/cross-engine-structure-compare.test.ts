@@ -10,6 +10,7 @@ import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructu
 import { crossEngineMissingParents, crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
 import { crossEngineStructureReverseScope, crossEngineTransferSavedConfigurationSchema,
   reverseCrossEngineStructureRequest } from '../../src/shared/postgresMysqlTransfer';
+import { postgresDdlLiteral } from '../../src/shared/postgresCreateTable';
 import { validateCommand } from '../../src/shared/validation';
 
 const facts = { position: 1, nullable: false, comment: '', generated: false, identity: false };
@@ -236,7 +237,7 @@ describe('跨库结构比较', () => {
     expect(crossEngineTransferSavedConfigurationSchema.parse(configuration)).toEqual(configuration);
     expect(validateCommand('mysql.dataTransfer.crossPreview', { ...configuration, taskId: scope.taskId })).toEqual({ ...configuration, taskId: scope.taskId });
     const plan: CrossEngineStructurePlan = { stamp: 'a'.repeat(64), confirmation: 'b.invoice', tableSql: '`b`.`invoice`', mysql: true,
-      fields: [{ kind: 'foreign', id: 'foreign:1', name: 'ref', target: 'ref', requires: [], clause: 'ADD CONSTRAINT ref FOREIGN KEY ...',
+      fields: [{ kind: 'foreign', action: 'add', id: 'foreign:1', name: 'ref', target: 'ref', requires: [], clause: 'ADD CONSTRAINT ref FOREIGN KEY ...',
         definition: { name: 'ref', parent: 'customer', columns: ['owner_id'], parentColumns: ['account_id'], onDelete: 'RESTRICT',
           onUpdate: 'RESTRICT', portable: true } }], references: [parent] };
     expect(crossEngineMissingParents(plan, ['foreign:1'], new Set())).toEqual([parent.target]);
@@ -399,7 +400,7 @@ describe('跨库结构比较', () => {
     ]);
   });
 
-  it('只计划原位验证定义相同、唯一定位的 PostgreSQL 外键', () => {
+  it('只计划验证或替换唯一定位且父子键配对一致的 PostgreSQL 外键', () => {
     const scope = { source: { database: 'a' }, target: { database: 'b' } };
     const source = { name: 'owner_fk', parent: 'parent', columns: ['id'], parentColumns: ['id'], portable: true,
       database: 'a', onDelete: 'CASCADE', onUpdate: 'RESTRICT' } as const;
@@ -412,18 +413,30 @@ describe('跨库结构比较', () => {
         foreignKeys: [{ ...source, columns: ['id'], parentColumns: ['id'] }] },
       target: { dialect: 'postgresql', editable: true, columns: [column], keys: [] },
     };
-    const parent: CrossEngineForeignPair = { ...child, pair: { source: 'parent', target: '"app"."parent"' } };
+    const parent: CrossEngineForeignPair = { ...child, pair: { source: 'parent', target: '"app"."parent"' },
+      target: { ...child.target, keys: [{ kind: 'primary', name: 'pk', columns: ['id'], portable: true }] } };
     const target = { ...source, name: 'mapped_owner_fk', parent: '"app"."parent"', columns: ['id'], parentColumns: ['id'],
       database: undefined, validated: false, portable: false, validatable: true as const };
     const plan = (foreignKeys: NonNullable<typeof child.target.foreignKeys>) =>
       planCrossEngineForeignKeys(scope, { ...child, target: { ...child.target, foreignKeys } }, [parent], []);
     const result = plan([target]);
     expect(result.diffs).toMatchObject([{ status: 'different', target: { validated: false, name: target.name } }]);
-    expect(result.selected).toMatchObject([{ validate: true, target: target.name, clause: 'VALIDATE CONSTRAINT "mapped_owner_fk"' }]);
+    expect(result.selected).toMatchObject([{ action: 'validate', target: target.name, clause: 'VALIDATE CONSTRAINT "mapped_owner_fk"' }]);
     expect(result.references).toEqual([parent]);
     expect(plan([{ ...target, name: source.name, onDelete: 'SET NULL' }]).selected).toEqual([]);
     expect(plan([target, { ...target, name: 'duplicated_owner_fk' }]).selected).toEqual([]);
     expect(plan([{ ...target, validatable: undefined, validated: true, portable: true }]).diffs).toMatchObject([{ status: 'same' }]);
+    const replacement = { ...target, validated: true, portable: true, validatable: undefined, replaceable: true as const,
+      onDelete: 'RESTRICT' as const, comment: "原备注 '\\" };
+    const planned = plan([replacement]);
+    expect(planned.selected).toMatchObject([{ action: 'replace', target: target.name,
+      clause: 'DROP CONSTRAINT "mapped_owner_fk" RESTRICT, ADD CONSTRAINT "mapped_owner_fk" FOREIGN KEY ("id") ' +
+        'REFERENCES "app"."parent" ("id") ON DELETE CASCADE ON UPDATE RESTRICT',
+      comment: 'COMMENT ON CONSTRAINT "mapped_owner_fk" ON "public"."child" IS ' + postgresDdlLiteral(replacement.comment) }]);
+    expect(planned.references).toEqual([parent]);
+    expect(plan([{ ...replacement, replaceable: undefined }]).selected).toEqual([]);
+    expect(plan([replacement, { ...replacement, name: 'ambiguous' }]).selected).toEqual([]);
+    expect(plan([{ ...replacement, name: source.name, parent: '"app"."other"' }]).selected).toEqual([]);
   });
 
   it('按目标类型核对常量默认值，保留精确数值和文字量边界', () => {

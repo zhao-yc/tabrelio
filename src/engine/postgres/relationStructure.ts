@@ -129,6 +129,11 @@ SELECT pg_catalog.jsonb_build_object(
         'onUpdate', c.confupdtype, 'onDelete', c.confdeltype,
         'enforced', COALESCE((pg_catalog.to_jsonb(c)->>'conenforced')::boolean, true),
         'temporal', COALESCE((pg_catalog.to_jsonb(c)->>'conperiod')::boolean, false),
+        'comment', pg_catalog.obj_description(c.oid, 'pg_constraint'),
+        'standardTriggers', t.relkind = 'r' AND ref.relkind = 'r' AND (
+          SELECT count(*) = 4 AND bool_and(g.tgisinternal AND g.tgenabled = 'O')
+          FROM pg_catalog.pg_trigger g WHERE g.tgconstraint = c.oid
+        ),
         'pairs', (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object('local', a.attname, 'remote', b.attname) ORDER BY k.pos)
           FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, pos)
           JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum

@@ -49,6 +49,7 @@ const structureConstraint = z.object({
   foreign: z.object({
     schema: identifier, table: identifier, enforced: z.boolean(),
     temporal: z.boolean().optional(),
+    standardTriggers: z.boolean().optional(), comment: optionalText.optional(),
     match: z.enum(['s', 'f', 'p']), onUpdate: z.enum(['a', 'r', 'c', 'n', 'd']), onDelete: z.enum(['a', 'r', 'c', 'n', 'd']),
     pairs: z.array(z.object({ local: identifier, remote: identifier }).strict()).max(128),
   }).strict().nullable().optional(),

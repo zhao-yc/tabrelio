@@ -3,11 +3,11 @@ import { crossEngineStructureChangeLimit, type CrossEngineStructureForeignAction
   type CrossEngineStructureForeignKey, type CrossEngineStructureKey, type CrossEngineStructureKeyDifference,
   type CrossEngineStructureOperation, type CrossEngineStructureReferencePair, type CrossEngineStructureTableComparison } from '../shared/crossEngineStructureCompare';
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
-import { postgresNewIdentifier } from '../shared/postgresCreateTable';
+import { postgresDdlLiteral, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
 import { identifier, qualified } from './sql';
 
-export type CrossEngineForeignFact = CrossEngineStructureForeignKey & { database?: string; validatable?: true };
+export type CrossEngineForeignFact = CrossEngineStructureForeignKey & { database?: string; validatable?: true; replaceable?: true; comment?: string };
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind'] };
 type Column = { name: string; type: string; nullable: boolean; charset?: string | null; collation?: string | null };
 type Side = { dialect: 'postgresql' | 'mysql' | 'mariadb'; editable?: boolean; columns: Column[]; keys: Key[];
@@ -34,7 +34,9 @@ const folded = (name: string, postgres: boolean) => postgres ? name : name.toLow
 export const mysqlForeignColumnFamily = (type: string) => type.toLowerCase().replace(/^integer\b/, 'int')
   .replace(/^(tinyint|smallint|mediumint|int|bigint|(?:var)?char|(?:var)?binary)\(\d+\)/, '$1').replace(/\s+/g, '');
 
-/** 同名冲突留在比较结果。已配置父表只有在唯一定位、且目标父键可验证时才进入计划。 */
+const referenceKey = (key: CrossEngineForeignFact) => JSON.stringify([key.database, key.parent, key.columns, key.parentColumns]);
+
+/** 已配置父表只有在唯一定位、且目标父键可验证时才进入计划。 */
 export function planCrossEngineForeignKeys(scope: { source: { database: string }; target: { database: string } }, child: CrossEngineForeignPair,
   pairs: readonly CrossEngineForeignPair[], fields: readonly CrossEngineStructureOperation[]) {
   const pg = child.target.dialect === 'postgresql';
@@ -93,17 +95,28 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       diff.target = target;
       diff.status = 'different';
       matched.add(target);
-      if (selected.some(change => change.validate && change.target === target.name)) continue;
+      if (selected.some(change => change.target === target.name)) continue;
       if (!child.target.editable) { diff.reason = 'definition'; continue; }
-      selected.push({ kind: 'foreign', id: 'foreign:' + (index + 1), validate: true,
+      selected.push({ kind: 'foreign', id: 'foreign:' + (index + 1), action: 'validate',
         name: source.name, target: target.name, definition: expected, requires: [], clause: 'VALIDATE CONSTRAINT ' + postgresIdentifier(target.name) });
       if (!self) references.add(parent);
       continue;
     }
-    if (named) { diff.status = named.portable ? 'different' : 'manual'; diff.reason = 'definition'; continue; }
-    diff.status = 'source-only';
+    const linked = pg ? targetForeign.filter(key => referenceKey(key) === referenceKey(expected)) : [];
+    const existing = named ?? (linked.length === 1 ? linked[0] : undefined);
+    if (existing) {
+      diff.target = existing;
+      diff.status = existing.portable || existing.validatable ? 'different' : 'manual';
+      matched.add(existing);
+    }
+    // 保留原父键与约束名称。出现多条相同关系、同名异关系或自定义约束触发器时交由用户核对。
+    if (existing || linked.length) {
+      if (!existing?.replaceable || linked.length !== 1 || linked[0] !== existing ||
+          child.source.foreignKeys?.some(other => other !== source && referenceKey(other) === referenceKey(source)) ||
+          selected.some(change => change.target === existing.name)) { diff.reason = 'definition'; continue; }
+    } else diff.status = 'source-only';
     if (!child.target.editable || !pg && child.target.mysqlChildKeys === undefined) { diff.reason = 'definition'; continue; }
-    if (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(source.name).success || names.has(folded(source.name, pg))) {
+    if (!existing && (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(source.name).success || names.has(folded(source.name, pg)))) {
       diff.reason = 'name'; continue;
     }
 
@@ -168,12 +181,16 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
     }
     if (requires.size >= crossEngineStructureChangeLimit) { diff.reason = 'fields'; continue; }
     const quote = pg ? postgresIdentifier : identifier;
+    const target = existing?.name ?? source.name;
+    const quoted = quote(target);
     const targetParent = pg ? expected.parent : qualified(scope.target.database, expected.parent);
-    const clause = `ADD CONSTRAINT ${quote(source.name)} FOREIGN KEY (${local.map(quote).join(', ')}) ` +
+    const add = `ADD CONSTRAINT ${quoted} FOREIGN KEY (${local.map(quote).join(', ')}) ` +
       `REFERENCES ${targetParent} (${remote.map(quote).join(', ')}) ON DELETE ${source.onDelete} ON UPDATE ${source.onUpdate}`;
-    selected.push({ kind: 'foreign', id: 'foreign:' + (index + 1), name: source.name, target: source.name, definition: expected,
-      requires: [...requires], support, clause });
-    names.add(folded(source.name, pg));
+    const comment = existing?.comment === undefined ? undefined : 'COMMENT ON CONSTRAINT ' + quoted + ' ON ' +
+      crossEngineForeignParent(child.pair.target, true) + ' IS ' + postgresDdlLiteral(existing.comment);
+    selected.push({ kind: 'foreign', id: 'foreign:' + (index + 1), action: existing ? 'replace' : 'add', name: source.name, target,
+      definition: expected, requires: [...requires], support, comment, clause: existing ? 'DROP CONSTRAINT ' + quoted + ' RESTRICT, ' + add : add });
+    names.add(folded(target, pg));
     if (!self) references.add(parent);
   }
   for (const target of targetForeign) if (!matched.has(target)) diffs.push({ target, status: target.portable ? 'target-only' : 'manual' });

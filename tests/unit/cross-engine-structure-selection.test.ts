@@ -14,7 +14,7 @@ function pair(target: string, fields: CrossEngineStructureOperation[],
 const add: CrossEngineStructureOperation = { kind: 'add', id: 'add:1', name: 'ref', target: 'ref', clause: 'ADD COLUMN ref int' };
 const check: CrossEngineStructureOperation = { kind: 'check', action: 'add', id: 'check:1', name: 'positive_ref', target: 'positive_ref',
   expression: 'ref > 0', requires: [add.id], clause: 'ADD CHECK (ref > 0)' };
-const foreign: CrossEngineStructureOperation = { kind: 'foreign', id: 'foreign:1', name: 'parent_fk', target: 'parent_fk',
+const foreign: CrossEngineStructureOperation = { kind: 'foreign', action: 'add', id: 'foreign:1', name: 'parent_fk', target: 'parent_fk',
   definition: { name: 'parent_fk', parent: 'PARENT', columns: ['ref'], parentColumns: ['id'],
     onUpdate: 'NO ACTION', onDelete: 'NO ACTION', portable: true },
   requires: [add.id], clause: 'ADD FOREIGN KEY (ref) REFERENCES parent (id)' };

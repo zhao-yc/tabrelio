@@ -120,8 +120,8 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | ({ kind: 'key'; key: CrossEngineStructureKeyDifference['kind']; columns: string[]; requires: string[]; checkNotNull: string[];
     order?: CrossEngineStructureIndexOrder[]; replace?: boolean; comment?: never } &
     ({ clause: string; createIndex?: never; dropIndex?: never } | { clause?: never; createIndex: string; dropIndex?: string }))
-  | { kind: 'foreign'; definition: CrossEngineStructureForeignKey; requires: string[]; clause: string; comment?: never;
-    validate?: true; support?: { name: string; columns: string[]; clause: string } }
+  | { kind: 'foreign'; action: 'add' | 'validate' | 'replace'; definition: CrossEngineStructureForeignKey;
+    requires: string[]; clause: string; comment?: string; support?: { name: string; columns: string[]; clause: string } }
   | { kind: 'check'; action: 'add' | 'replace' | 'enable' | 'validate'; expression: string;
     requires: string[]; clause: string; comment?: string }
 );
@@ -150,6 +150,7 @@ export interface CrossEngineStructureApplyResult {
   replacedIndexes: number;
   addedForeignKeys: number;
   validatedForeignKeys?: number;
+  replacedForeignKeys?: number;
   addedChecks?: number;
   changedChecks?: number;
 }

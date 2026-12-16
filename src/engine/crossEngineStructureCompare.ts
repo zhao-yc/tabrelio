@@ -195,6 +195,7 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
       columns: key.pairs.map(pair => pair.local), parentColumns: key.pairs.map(pair => pair.remote),
       onDelete: postgresCrossForeignAction[key.onDelete], onUpdate: postgresCrossForeignAction[key.onUpdate],
       portable: constraint.validated && comparable, validated: constraint.validated,
+      comment: key.comment ?? undefined, ...(comparable && key.standardTriggers ? { replaceable: true } : {}),
       ...(comparable && !constraint.validated ? { validatable: true } : {}) }];
   });
   const checks = output.constraints.flatMap(({ name, validated, inherited, check }): CrossEngineCheckFact[] => check ?
@@ -859,17 +860,18 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     throw new CrossEngineStructureReadbackError('目标索引定义的回读与预览不一致');
   const pg = after.dialect === 'postgresql';
   if (JSON.stringify(after.foreignKeys?.filter(key => !foreignKeys.has(key.name))) !==
-      JSON.stringify(before.foreignKeys?.filter(key => !foreignKeys.get(key.name)?.validate)) ||
+      JSON.stringify(before.foreignKeys?.filter(key => !foreignKeys.has(key.name) || foreignKeys.get(key.name)?.action === 'add')) ||
       [...foreignKeys.values()].some(change => {
         const read = after.foreignKeys?.find(key => key.name === change.target);
         if (!read?.portable || read.database !== (pg ? undefined : before.mysql?.database) ||
             crossEngineForeignIdentity(read, pg) !== crossEngineForeignIdentity(change.definition, pg)) return true;
-        if (!change.validate) return false;
-        // 原位验证须保留约束、父表及被引用索引的身份。
+        if (change.action === 'add') return false;
+        // 验证保留外键身份。替换重新生成外键，但须保留原父表、索引绑定和备注。
         const previous = before.postgresForeignIds?.get(change.target);
         const verified = after.postgresForeignIds?.get(change.target);
-        return read.validated !== true || !previous || !verified || previous.oid !== verified.oid ||
-          previous.reference !== verified.reference || previous.index !== verified.index;
+        return read.validated !== true || !previous || !verified || previous.reference !== verified.reference || previous.index !== verified.index ||
+          read.comment !== before.foreignKeys?.find(key => key.name === change.target)?.comment ||
+          (change.action === 'validate' ? previous.oid !== verified.oid : !read.replaceable || previous.oid === verified.oid);
       }))
     throw new CrossEngineStructureReadbackError('目标外键定义的回读与预览不一致');
   // SHOW 偏移和字段扩容造成的 OID 变化不改写约束语义，原位验证则必须保留身份。
@@ -886,13 +888,15 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     throw new CrossEngineStructureReadbackError('目标 CHECK 定义的回读与预览不一致');
   const addedChecks = [...checks.values()].filter(change => change.action === 'add').length;
   const changedChecks = checks.size - addedChecks;
-  const validatedForeignKeys = [...foreignKeys.values()].filter(change => change.validate).length;
+  const validatedForeignKeys = [...foreignKeys.values()].filter(change => change.action === 'validate').length;
+  const replacedForeignKeys = [...foreignKeys.values()].filter(change => change.action === 'replace').length;
   return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: widening.size,
     changedColumnComments: remarks.size, changedTableComment: !!tableRemark,
     addedKeys: [...keys.values()].filter(key => key.key !== 'index').length,
     addedIndexes: [...keys.values()].filter(key => key.key === 'index' && !key.replace).length,
-    replacedIndexes: [...keys.values()].filter(key => key.replace).length, addedForeignKeys: foreignKeys.size - validatedForeignKeys,
+    replacedIndexes: [...keys.values()].filter(key => key.replace).length, addedForeignKeys: foreignKeys.size - validatedForeignKeys - replacedForeignKeys,
     ...(validatedForeignKeys ? { validatedForeignKeys } : {}),
+    ...(replacedForeignKeys ? { replacedForeignKeys } : {}),
     ...(addedChecks ? { addedChecks } : {}), ...(changedChecks ? { changedChecks } : {}) };
 }
 

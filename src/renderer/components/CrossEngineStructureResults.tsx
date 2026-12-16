@@ -102,7 +102,8 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
             field.key === 'primary' ? text.addPrimary : text.addUnique} <code>{orderedColumns(field.columns, field.order)}</code></span>}
-          {field.kind === 'foreign' && <span>· {field.validate ? text.validateForeignKey : text.addForeignKey} <code>{field.definition.parent}</code></span>}
+          {field.kind === 'foreign' && <span>· {field.action === 'validate' ? text.validateForeignKey :
+            field.action === 'replace' ? text.replaceForeignActions : text.addForeignKey} <code>{field.definition.parent}</code></span>}
           {field.kind === 'check' && <span>· {text.checkActions[field.action]} <code>{field.expression}</code></span>}
         </label>;
       })}</div>
