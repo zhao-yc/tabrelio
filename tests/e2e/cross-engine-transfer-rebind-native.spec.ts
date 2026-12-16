@@ -1699,6 +1699,70 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库同步文本清单 CHECK ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留大小写和末尾空格`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = reverse ? 'check_text_reverse' : 'check_text_forward';
+    const pgTable = `"public"."${table}"`, target = reverse ? pgTable : table;
+    const postgres = pg(name), allowed = table + '_allow', denied = table + '_deny', manual = table + '_manual';
+    const noPad = process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb' ? 'utf8mb4_nopad_bin' : 'utf8mb4_0900_bin';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const checksSql = `, CONSTRAINT ${allowed} CHECK (state IN ('open', 'é','O''Reilly','')),
+        CONSTRAINT ${denied} CHECK (remark NOT IN ('blocked', 'hidden', NULL))`;
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, state varchar(40), remark text, unsupported varchar(40)
+        ${reverse ? '' : checksSql})`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, state varchar(40) COLLATE utf8mb4_bin,
+        remark ${reverse ? 'text' : 'longtext'} COLLATE ${reverse ? noPad : 'utf8mb4_bin'}, unsupported varchar(40) COLLATE utf8mb4_general_ci
+        ${reverse ? checksSql + `, CONSTRAINT ${manual} CHECK (unsupported IN ('closed', 'open'))` : ''})
+        ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+      const execute = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const sourceExecute = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      await sourceExecute(`INSERT INTO ${reverse ? table : pgTable} VALUES (1,'é','blocked ',NULL)`);
+      await expect(sourceExecute(`INSERT INTO ${reverse ? table : pgTable} VALUES (2,'Open',NULL,NULL)`)).rejects.toThrow();
+
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title });
+      const checks = result.getByRole('table', { name: structureText.checkDifferences });
+      const alert = dialog.getByRole('alert');
+      const compare = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(alert).first()).toBeVisible({ timeout: 15000 });
+        expect(await alert.allTextContents()).toEqual([]);
+        await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+        await expect(checks).toBeVisible();
+        if (reverse) await expect(checks.getByRole('row').filter({ hasText: manual })).toContainText(structureText.checkStatus.manual);
+      };
+      await compare();
+      await result.getByText(structureText.syncChecks, { exact: true }).click();
+      for (const constraint of [allowed, denied])
+        await result.getByRole('checkbox', { name: new RegExp(`^${constraint}.*新增 CHECK`) }).check();
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      await expect(result.locator('pre')).toContainText(reverse ? 'pg_catalog.rtrim("state")' : 'CAST(`state` AS BINARY)');
+      await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.addedChecks(2) });
+      await expect(status.or(alert).first()).toBeVisible({ timeout: 15000 });
+      expect(await alert.allTextContents()).toEqual([]);
+      await execute(`INSERT INTO ${target} VALUES (1,'é','blocked ',NULL),(2,'O''Reilly',NULL,NULL),(3,'',NULL,NULL),(4,NULL,NULL,NULL)`);
+      await expect(execute(`INSERT INTO ${target} VALUES (5,'Open',NULL,NULL)`)).rejects.toThrow();
+      await expect(execute(`INSERT INTO ${target} VALUES (5,'e\u0301',NULL,NULL)`)).rejects.toThrow();
+      await expect(execute(`INSERT INTO ${target} VALUES (5,'open','blocked',NULL)`)).rejects.toThrow();
+      if (reverse) await execute(`INSERT INTO ${target} VALUES (5,'open ',NULL,NULL)`);
+      else await expect(execute(`INSERT INTO ${target} VALUES (5,'open ',NULL,NULL)`)).rejects.toThrow();
+      await compare();
+      for (const constraint of [allowed, denied])
+        await expect(checks.getByRole('row').filter({ hasText: constraint })).toContainText(structureText.checkStatus.same);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库同步已有 CHECK ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 核对替换与原位生效`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

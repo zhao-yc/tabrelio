@@ -38,8 +38,9 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
       CONSTRAINT mk_supplier_fk FOREIGN KEY (supplier_id) REFERENCES mk_supplier(id) ON DELETE CASCADE) ENGINE=InnoDB`);
     await source.query(`INSERT INTO mk_shipment VALUES (91,7,b'10001',9007199254740993.01234000,X'00FF','{"count":9007199254740993}'),
       (92,8,b'00101',0,X'',NULL)`);
-    const template = 'CREATE TABLE mk_template (id INT PRIMARY KEY, label VARCHAR(64), created_at DATETIME(3) DEFAULT (UTC_TIMESTAMP(3)), ' +
-      'CONSTRAINT present_label CHECK (label IS NOT NULL), ';
+    const template = 'CREATE TABLE mk_template (id INT PRIMARY KEY, label VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, ' +
+      "created_at DATETIME(3) DEFAULT (UTC_TIMESTAMP(3)), CONSTRAINT present_label CHECK (label IS NOT NULL), " +
+      "CONSTRAINT known_label CHECK (label IN ('此行不会复制', '仅结构')), ";
     await source.query(template + (dialect === 'mysql' ?
       'CONSTRAINT inactive_id CHECK (id > 0) NOT ENFORCED) ENGINE=InnoDB' :
       'CONSTRAINT manual_id CHECK (id + 1 > 0)) ENGINE=InnoDB'));
@@ -190,7 +191,8 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await expect(target.query('INSERT INTO public.mk_shipment_in(id,supplier_id,net_amount) VALUES (94,7,0)')).rejects.toMatchObject({ code: '23514' });
     await expect(target.query('INSERT INTO public.mk_template_in(id,label) VALUES (1,NULL)')).rejects.toMatchObject({ code: '23514' });
     await target.query("SET TIME ZONE 'Asia/Kolkata'");
-    await target.query("INSERT INTO public.mk_template_in(id,label) VALUES (-2,'需手工配置的原约束')");
+    await expect(target.query("INSERT INTO public.mk_template_in(id,label) VALUES (1,'其它状态')")).rejects.toMatchObject({ code: '23514' });
+    await target.query("INSERT INTO public.mk_template_in(id,label) VALUES (-2,'仅结构 ')");
     expect((await target.query(`SELECT ABS(EXTRACT(EPOCH FROM (created_at-timezone('UTC', statement_timestamp())))) < 30 AS utc_default
       FROM public.mk_template_in`)).rows).toEqual([{ utc_default: true }]);
     expect((await target.query('SELECT id FROM public.mk_existing ORDER BY id')).rows).toEqual([{ id: 1 }, { id: 2 }]);

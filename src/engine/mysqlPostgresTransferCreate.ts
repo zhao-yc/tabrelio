@@ -3,7 +3,7 @@ import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../s
 import { postgresIdentifier as quote, postgresRelationName } from '../shared/postgresSql';
 import type { ReadColumnDefault } from '../shared/tableColumnPatches';
 import type { MysqlPostgresTransferPreviewInput } from '../shared/postgresMysqlTransfer';
-import { projectCrossEngineCheck } from './crossEngineStructureChecks';
+import { mysqlCheckText, projectCrossEngineCheck } from './crossEngineStructureChecks';
 import { readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import type { TransferTable } from './mysqlDataTransfer';
@@ -144,11 +144,15 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
   if (fields.some(field => field.type.character)) notes.push('字符字段使用目标数据库的排序规则，大小写及空格比较规则可能变化');
   const checkFields = new Map(entry.fields.map(({ source }, index) =>
     [source.toLowerCase(), { source: sources.get(source)!, target: fields[index] }]));
+  const checkDialect = { ...table.context, oracleText: table.mode.split(',').includes('ORACLE') };
+  const checkText = connection.serverEncoding === 'UTF8' ? 'unknown' as const : undefined;
   const checks = table.checks.flatMap(check => {
-    const expression = check.enforced && projectCrossEngineCheck(check.sql, table.context, 'postgresql', reference => {
+    const expression = check.enforced && projectCrossEngineCheck(check.sql, checkDialect, 'postgresql', reference => {
       const field = checkFields.get(reference.toLowerCase());
       if (!field || field.source.generated || field.source.autoIncrement || field.target.identity) return;
-      return { name: field.target.name, type: field.target.type.sql, sourceType: field.source.type };
+      const { charset, collation } = field.source.characterEncoding ?? {};
+      return { name: field.target.name, type: field.target.type.sql, sourceType: field.source.type, checkText,
+        sourceCheckText: mysqlCheckText(table.dialect, field.source.type, charset, collation) ?? null };
     });
     if (expression) return [{ name: objectName(sql, 'check:' + check.name), expression }];
     notes.push('来源 CHECK「' + check.name + '」需要在目标重新配置');
@@ -231,7 +235,9 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
       if (checks.length || fields.some(field => field.timestampDefault)) {
         const { oid, output } = await readPostgresStructureFacts(connection, entry.target);
         const byName = new Map(output.constraints.map(constraint => [constraint.name, constraint]));
-        const columns = new Map(relation.columns.map(column => [column.name, column]));
+        const columns = new Map(relation.columns.map((column, index) => [column.name, {
+          ...column, checkText: ['25', '1043'].includes(relation.typeOids[index]) ? checkText : undefined,
+        }]));
         if (oid !== relation.oid || checks.some(expected => {
           const item = byName.get(expected.name);
           return !item?.validated || item.inherited || !item.check?.enforced || item.check.noInherit ||

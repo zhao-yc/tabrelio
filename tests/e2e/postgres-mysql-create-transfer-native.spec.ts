@@ -40,7 +40,7 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
         (91,7,9007199254740993.01234000,B'10001',decode('00ff','hex'),'{"count":9007199254740993}','2026-12-14 12:07:06.000123+03'),
         (92,8,0,B'00101',decode('','hex'),NULL,NULL);
       CREATE TABLE public.forward_mk_template(id int PRIMARY KEY, label varchar(32), created_at timestamp(3) with time zone DEFAULT now(),
-        CONSTRAINT present_label CHECK (label IS NOT NULL));
+        CONSTRAINT present_label CHECK (label IS NOT NULL), CONSTRAINT known_label CHECK (label IN ('仅结构', '已完成')));
       INSERT INTO public.forward_mk_template(id,label) VALUES (1,'仅结构');`);
     await source.query('ALTER TABLE public.forward_mk_template ADD CONSTRAINT positive_id CHECK (id > 0) NOT VALID');
     const profiles: ConnectionProfile[] = [
@@ -123,7 +123,8 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
     await expect(target.query('INSERT INTO mk_child_in(id,parent_id,net_amount) VALUES (94,7,0)')).rejects.toMatchObject(violation);
     await expect(target.query('INSERT INTO mk_template_mysql(id,label) VALUES (1,NULL)')).rejects.toMatchObject(violation);
     await target.query("SET SESSION time_zone='+05:30'");
-    await target.query("INSERT INTO mk_template_mysql(id,label) VALUES (-1,'需手工配置的原约束')");
+    await expect(target.query("INSERT INTO mk_template_mysql(id,label) VALUES (1,'仅结构 ')")).rejects.toMatchObject(violation);
+    await target.query("INSERT INTO mk_template_mysql(id,label) VALUES (-1,'已完成')");
     expect((await target.query('SELECT ABS(TIMESTAMPDIFF(SECOND,created_at,UTC_TIMESTAMP(3))) < 30 AS utc_default FROM mk_template_mysql'))[0])
       .toEqual([{ utc_default: 1 }]);
     expect((await target.query(`SELECT REFERENCED_TABLE_NAME AS parent, REFERENCED_COLUMN_NAME AS field FROM information_schema.KEY_COLUMN_USAGE

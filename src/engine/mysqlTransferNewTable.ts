@@ -3,7 +3,7 @@ import type { ResultSetHeader } from 'mysql2';
 import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import type { CrossEngineStructureDefault } from '../shared/crossEngineStructureCompare';
 import type { PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
-import { projectCrossEngineCheck } from './crossEngineStructureChecks';
+import { mysqlCheckText, projectCrossEngineCheck } from './crossEngineStructureChecks';
 import { readMysqlStructureDefault, sameStructureDefault } from './crossEngineStructureDefaults';
 import { mysqlDataTransferServerSeries, readTransferAutoIncrement, readTransferRows, writeTransferRows,
   type TransferContext, type TransferRows, type TransferRowTable } from './mysqlDataTransfer';
@@ -23,7 +23,7 @@ type Field = { source: string; column: WireColumn; nullable: boolean; sql: strin
 type Index = { kind: 'primary' | 'unique' | 'ordinary'; name: string; columns: string[]; sql: string; descending?: boolean[] };
 const charset = ' ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin';
 
-export interface CreateTargetFacts { dialect: 'mysql' | 'mariadb'; noBackslashEscapes: boolean; pageSize: number; }
+export interface CreateTargetFacts { dialect: 'mysql' | 'mariadb'; noBackslashEscapes: boolean; oracleText?: boolean; pageSize: number; }
 export interface MysqlTransferCreation {
   target: string; write: TransferRowTable; fields: Field[]; indexes: Index[];
   comment?: string; checks?: { name: string; expression: string }[];
@@ -69,7 +69,9 @@ export async function targetFacts(context: TransferContext, target: MysqlDataTra
   if (rows.length !== 1 || current.schemaName !== target.database || !/^[A-Z0-9_,]*$/.test(current.mode) ||
     ![4096, 8192, 16384, 32768, 65536].includes(pageSize) || ![0, 1, 2].includes(Number(current.identifierCase)))
     throw Error('无法核对目标数据库及 InnoDB 配置');
-  const facts: CreateTargetFacts = { dialect, pageSize, noBackslashEscapes: current.mode.split(',').includes('NO_BACKSLASH_ESCAPES') };
+  const modes = current.mode.split(',');
+  const facts: CreateTargetFacts = { dialect, pageSize, noBackslashEscapes: modes.includes('NO_BACKSLASH_ESCAPES'),
+    oracleText: modes.includes('ORACLE') };
   return { facts, mode: current.mode, identityStep: Number(current.step) === 1 && Number(current.offset) === 1,
     stamp: JSON.stringify([dialect, version, current]), fold: Number(current.identifierCase) !== 0,
     storesLowercase: Number(current.identifierCase) === 1 };
@@ -128,12 +130,16 @@ async function verifyTable(context: TransferContext, endpoint: MysqlDataTransfer
     return !actual || actual.kind !== index.kind || JSON.stringify(actual.parts.map(part => part.columnName)) !== JSON.stringify(index.columns);
   })) throw Error('目标表「' + name + '」的主键或索引不一致');
   if (expected.checks?.length) {
-    const fields = new Map(table.columns.map(column => [column.name.toLowerCase(), column]));
+    const fields = new Map(table.columns.map(column => {
+      const { charset, collation } = column.characterEncoding ?? {};
+      return [column.name.toLowerCase(), { ...column, checkText: mysqlCheckText(table.dialect, column.type, charset, collation) }] as const;
+    }));
+    const checkDialect = { ...table.context, oracleText: table.mode.split(',').includes('ORACLE') };
     const checks = new Map(table.checks.map(check => [check.name, check]));
     // 原子改名前后都证明 CHECK 仍绑定到同一批目标字段并处于启用状态。
     for (const check of expected.checks) {
       const actual = checks.get(check.name);
-      if (!actual?.enforced || projectCrossEngineCheck(actual.sql, table.context, table.context,
+      if (!actual?.enforced || projectCrossEngineCheck(actual.sql, checkDialect, checkDialect,
         field => fields.get(field.toLowerCase())) !== check.expression)
         throw Error('目标表「' + name + '」的 CHECK 与建表预览不一致');
     }

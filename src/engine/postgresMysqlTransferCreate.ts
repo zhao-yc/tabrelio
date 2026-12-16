@@ -3,7 +3,7 @@ import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { postgresRelationName } from '../shared/postgresSql';
 import type { PostgresMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../shared/postgresStructure';
-import { projectCrossEngineCheck } from './crossEngineStructureChecks';
+import { mysqlCheckText, projectCrossEngineCheck, readPostgresCheckText } from './crossEngineStructureChecks';
 import { projectStructureDefault, readPostgresStructureDefault, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import { mysqlForeignColumnFamily } from './crossEngineStructureForeignKeys';
 import { transferColumnExpression, type TransferTable } from './mysqlDataTransfer';
@@ -99,6 +99,7 @@ function portableDefault(column: Column, type: ReturnType<typeof postgresMysqlCr
 /** 源端结构、主键顺序、索引和外键都从原生目录读取，DDL 只从验证后的模型生成。 */
 export async function preparePostgresMysqlCreations(connection: PostgresConnection, input: Pick<PostgresMysqlTransferPreviewInput, 'tables'>,
   facts: CreateTargetFacts, planForeign = true, existingParents: readonly Parent[] = []) {
+  await connection.query('SET LOCAL standard_conforming_strings = on', undefined, { rows: 0, bytes: 0 });
   const output: PostgresMysqlCreateTarget[] = [];
   const structures: PostgresStructureResult[] = [];
   for (const entry of input.tables) {
@@ -106,6 +107,7 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
     const { oid, output: structure } = await readPostgresStructureFacts(connection, entry.source);
     if (oid !== relation.oid) throw Error('来源表目录已变化，请重新预览');
     const native = new Map(structure.columns.map(column => [column.name, column]));
+    const checkText = structure.constraints.some(constraint => constraint.check) ? await readPostgresCheckText(connection, oid) : undefined;
     const sourceTypes = new Map(relation.columns.map((column, index) => [column.name, relation.typeOids[index]]));
     const names = new Map(entry.fields.map(field => [field.source, field.target]));
     const notes: string[] = [];
@@ -178,7 +180,8 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
         notes.push('字段「' + column.name + '」保留已有数值，身份序列需要在目标重新配置');
       }
     }
-    const checkDialect = { dialect: facts.dialect, mode: { ansiQuotes: false, noBackslashEscapes: facts.noBackslashEscapes } };
+    const checkDialect = { dialect: facts.dialect, oracleText: facts.oracleText,
+      mode: { ansiQuotes: false, noBackslashEscapes: facts.noBackslashEscapes } };
     // 保留可能级联改写或删除记录的外键。CHECK 与这类外键共用子键时不能保证来源行为。
     const cascadingColumns = new Set(structure.constraints.flatMap(({ foreign }) => foreign &&
       (!['a', 'r'].includes(foreign.onUpdate) || !['a', 'r'].includes(foreign.onDelete)) ?
@@ -190,7 +193,10 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
         projectCrossEngineCheck(check.expression, 'postgresql', checkDialect, reference => {
           const source = native.get(reference), field = mapped.get(names.get(reference) ?? '');
           if (!source || !field || source.generation || source.identity || field.identity || cascadingColumns.has(reference)) return;
-          return { name: field.column.name, type: field.column.type, sourceType: source.type };
+          const { charset, collation } = field.column.characterEncoding ?? {};
+          return { name: field.column.name, type: field.column.type, sourceType: source.type,
+            checkText: mysqlCheckText(facts.dialect, field.column.type, charset, collation),
+            sourceCheckText: checkText?.get(reference) ?? null };
         });
       if (!expression) {
         notes.push('来源 CHECK「' + name + '」需要在目标重新配置');
@@ -206,7 +212,8 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
     output.push({ target: entry.target, entry, fields, indexes, checks, notes, foreign: [],
       comment: structure.comment && !structure.comment.includes('\0') && [...structure.comment].length <= 2048 ? structure.comment : undefined,
       write: { name: entry.target, dialect: facts.dialect, columns: fields.map(field => field.column) },
-      sourceStamp: hash([relation.stamp, structure.columns, structure.constraints, structure.indexes, structure.comment, fields.map(field => field.identity)]) });
+      sourceStamp: hash([relation.stamp, structure.columns, structure.constraints, structure.indexes, structure.comment,
+        fields.map(field => field.identity), checkText && [...checkText]]) });
   }
   // 结构比较按完整配对清单另行解析父表，包含已经存在的目标。
   if (!planForeign) return output;

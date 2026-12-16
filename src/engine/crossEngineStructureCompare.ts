@@ -15,7 +15,8 @@ import type { TableCheckTarget } from '../shared/tableChecks';
 import { columnRestateAccess, tableColumnDefaultRisks, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { assertCrossEngineCapacityIndexes, assertCrossEngineCapacityValues, crossEngineCapacityIncrease,
   crossEngineCapacityPlan, crossEngineCapacityType } from './crossEngineStructureCapacity';
-import { nativeCrossEngineCheck, planCrossEngineChecks, type CheckDialect, type CrossEngineCheckFact } from './crossEngineStructureChecks';
+import { mysqlCheckText, nativeCrossEngineCheck, planCrossEngineChecks, readPostgresCheckText,
+  type CheckDialect, type CheckText, type CrossEngineCheckFact } from './crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment, readCrossEngineCommentBudgets, type CrossEngineCommentBudgets } from './crossEngineStructureComments';
 import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault,
   structureDefaultSql, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
@@ -47,12 +48,12 @@ import { readIndexStructure } from './tableIndexRead';
 type Pair = CrossEngineStructureCompareInput['tables'][number];
 type MysqlDialect = 'mysql' | 'mariadb';
 type Column = CrossEngineStructureColumn & { projection?: { type: string; note?: string; addType?: string }; plain?: boolean;
-  charset?: string | null; collation?: string | null };
+  charset?: string | null; collation?: string | null; checkText?: CheckText };
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind']; replaceable?: boolean; constraint?: string };
 type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys: Key[]; comment: string;
   foreignKeys?: CrossEngineForeignFact[];
   postgresForeignIds?: Awaited<ReturnType<typeof readPostgresStructureFacts>>['foreignIds'];
-  checks?: CrossEngineCheckFact[]; checkDialect?: CheckDialect; canAddChecks?: boolean; constraintNames?: string[];
+  checks?: CrossEngineCheckFact[]; checkDialect?: CheckDialect; utf8CheckText?: boolean; canAddChecks?: boolean; constraintNames?: string[];
   stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean; emptyStringIsNull?: boolean; constantAddition?: boolean;
   keyNames?: string[]; namespace?: string[]; mysqlChildKeys?: string[][]; descendingIndexes?: boolean;
   mysqlKeyRebuilds?: ReadonlySet<string>;
@@ -72,7 +73,8 @@ const createdResult: CrossEngineStructureApplyResult = { created: true, added: 0
   changedColumnComments: 0, changedTableComment: false, addedKeys: 0, addedIndexes: 0, replacedIndexes: 0, addedForeignKeys: 0 };
 class CrossEngineStructureReadbackError extends Error {}
 
-function columnFacts({ projection: _projection, plain: _plain, charset: _charset, collation: _collation, ...column }: Column): CrossEngineStructureColumn { return column; }
+function columnFacts({ projection: _projection, plain: _plain, charset: _charset, collation: _collation,
+  checkText: _checkText, ...column }: Column): CrossEngineStructureColumn { return column; }
 function keyFacts({ kind: _kind, replaceable: _replaceable, constraint: _constraint, ...key }: Key): CrossEngineStructureKey { return key; }
 
 /** 已有 MariaDB 原生 UUID 与 PostgreSQL UUID 直接配对；字符存储继续使用常规投影。 */
@@ -170,6 +172,9 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
   const relation = await readLockedPostgresTransferRelation(connection, name);
   const { oid, output, checkIds, foreignIds } = await readPostgresStructureFacts(connection, name);
   if (oid !== relation.oid) throw Error('PostgreSQL 表目录已变化，请重新比较');
+  // 变更前后均使用相同字段证据，首次添加 CHECK 不会改变已有字段的排序规则事实。
+  const checkText = relation.typeOids.some(type => type === '25' || type === '1043') ? await readPostgresCheckText(connection, oid) : undefined;
+  const utf8CheckText = connection.serverEncoding === 'UTF8';
   const types = new Map(relation.columns.map((column, index) => [column.name, relation.typeOids[index]]));
   const fields = output.columns.map((column, index) => {
     const oid = types.get(column.name);
@@ -182,7 +187,8 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     return { name: column.name, type: column.type, position: index + 1, nullable: column.nullable,
       comment: column.comment ?? '', generated: !!column.generation, identity: !!column.identity, projection,
       defaultValue: readPostgresStructureDefault(column.defaultExpression, column.type), collation: column.collation,
-      plain: !column.generation && !column.identity };
+      plain: !column.generation && !column.identity,
+      checkText: checkText?.get(column.name) };
   });
   const deferrable = new Set(output.constraints.filter(item => item.deferrable).map(item => item.name));
   const standard = output.indexes.length ? await readPostgresStandardStructureKeys(connection, oid) : new Map<string, boolean>();
@@ -214,11 +220,11 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
   const checks = output.constraints.flatMap(({ name, validated, inherited, check }): CrossEngineCheckFact[] => check ?
     [{ name, expression: check.expression, enforced: check.enforced, validated, portable: !inherited && !check.noInherit,
       comment: check.comment ?? undefined, oid: checkIds.get(name) }] : []);
-  return { dialect: 'postgresql', columns: fields, keys, foreignKeys, postgresForeignIds: foreignIds, checks, checkDialect: 'postgresql', canAddChecks: !!output.editStamp,
+  return { dialect: 'postgresql', columns: fields, keys, foreignKeys, postgresForeignIds: foreignIds, checks, checkDialect: 'postgresql', utf8CheckText, canAddChecks: !!output.editStamp,
     comment: output.comment ?? '', namespace,
     keyNames: [...output.indexes.map(index => index.name), ...output.constraints.map(constraint => constraint.name)],
     editable: !!output.editStamp, constantAddition: (output.serverVersion ?? 0) >= 110000,
-    stamp: [connection.serverIdentity, relation.fingerprint, output, [...standard], namespace] };
+    stamp: [connection.serverIdentity, relation.fingerprint, output, [...standard], namespace, checkText && [...checkText]] };
 }
 
 /** SHOW 与独立表目录核对后才生成 CHECK 变更，陌生表达式仍显示在比较结果中。 */
@@ -286,6 +292,8 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
       defaultValue: verifiedDefaults.get(column.name) ?? readMysqlStructureDefault(column.default,
         typeName === 'JSON' ? 'JSON' : type, encodings.get(column.name)?.charset),
       charset: encodings.get(column.name)?.charset, collation: encodings.get(column.name)?.collation,
+      checkText: mysqlCheckText(read.context.dialect, typeName === 'JSON' ? 'JSON' : type,
+        encodings.get(column.name)?.charset, encodings.get(column.name)?.collation),
       plain: column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)) };
   });
   const indexes = readSchemaCompareIndexes(document).indexes;
@@ -319,7 +327,7 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
   if (metadata.rows.length !== 1 || typeof meta.comment !== 'string') throw Error('无法核对 MySQL／MariaDB 表备注');
   // 表选项中的自增计数会随数据写入改变。签名绑定字段和约束定义、实际库表及服务器身份。
   return { dialect: read.context.dialect, columns, keys, foreignKeys, comment: meta.comment, editable: meta.engine === 'InnoDB' && meta.partitioned === 'NO', descendingIndexes,
-    checks, canAddChecks, checkDialect: document.context,
+    checks, canAddChecks, checkDialect: { ...document.context, oracleText: read.normalizedMode.split(',').includes('ORACLE') },
     keyNames: indexes.map(index => index.name),
     constraintNames: outgoing.complete ? outgoing.foreignKeys.flatMap(key => key.name ? [key.name] : []) : undefined,
     mysqlChildKeys: outgoing.complete ? outgoing.foreignKeys.map(key => key.childColumnNames) : undefined,

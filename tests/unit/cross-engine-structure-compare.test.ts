@@ -160,6 +160,29 @@ describe('跨库结构比较', () => {
       () => ({ name: 'qty', type: 'decimal(10,2)', sourceType: 'double' }))).toBeUndefined();
   });
 
+  it('双向回读文本清单，保留大小写、末尾空格、空字符串和 NULL', () => {
+    const exact = { name: '状态', type: 'varchar(40)', checkText: 'exact' } as const;
+    const padded = { ...exact, checkText: 'pad-space' } as const;
+    const pg = 'postgresql' as const;
+    const maria = { ...mysql, dialect: 'mariadb' } as const;
+    const check = `((status)::text = ANY ((ARRAY['开'::character varying, ' '::character varying, ''::character varying,
+      'O''Reilly'::character varying, NULL::character varying])::text[]))`;
+    const bytes = "(CAST(`状态` AS BINARY) IN (NULL, X'', X'20', X'4f275265696c6c79', X'e5bc80'))";
+    expect(projectCrossEngineCheck(check, pg, mysql, () => exact)).toBe(bytes);
+    expect(projectCrossEngineCheck("cast(`状态` as char charset binary) in (NULL,X'',0x20,0x4f275265696c6c79,0xe5bc80)",
+      mysql, mysql, () => padded)).toBe(bytes);
+    const paddedSql = `(pg_catalog.convert_to(pg_catalog.rtrim("状态"), 'UTF8') NOT IN (NULL, pg_catalog.decode('', 'hex'), pg_catalog.decode('6f70656e', 'hex')))`;
+    expect(projectCrossEngineCheck("NOT (status IN ('open  ', _utf8mb4'open', ' ', NULL))", mysql, pg, () => padded)).toBe(paddedSql);
+    expect(projectCrossEngineCheck(`convert_to(rtrim("状态"::text), 'UTF8'::name) <> ALL
+      (ARRAY[NULL::bytea, decode(''::text, 'hex'::text), decode('6f70656e'::text, 'hex'::text)])`, pg, pg, () => exact)).toBe(paddedSql);
+    expect(projectCrossEngineCheck("status IN (' ', 'open')", maria, { ...maria, oracleText: true }, () => padded)).toBeUndefined();
+    expect(projectCrossEngineCheck("status IN ('open', 'closed')", mysql, pg, () => ({ ...exact, checkText: 'unknown' }))).toBeUndefined();
+    expect(projectCrossEngineCheck("status IN ('open', 0)", mysql, pg, () => exact)).toBeUndefined();
+    expect(projectCrossEngineCheck("status >= 'open'", mysql, pg, () => exact)).toBeUndefined();
+    expect(projectCrossEngineCheck("status = 'open'", mysql, pg, () => ({ ...exact, sourceType: 'char(40)' }))).toBeUndefined();
+    expect(projectCrossEngineCheck("status IN ('open', 'closed')", mysql, pg, () => ({ ...exact, sourceCheckText: null }))).toBeUndefined();
+  });
+
   it.each(['qty = 1e3', 'qty > abs(0)', 'qty::real > 0', 'qty OPERATOR(other.>) 0',
     'qty > 0; SELECT 1', 'qty > unpaired', 'qty BETWEEN 0 AND 2 COLLATE "C"'])('将陌生 CHECK 留给手工核对 (%s)', sql => {
     expect(projectCrossEngineCheck(sql, 'postgresql', mysql, checkColumn)).toBeUndefined();
