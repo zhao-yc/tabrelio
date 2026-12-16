@@ -544,6 +544,7 @@ export interface CommandMap {
   'mysql.dataTransfer.crossCompareStructure': { input: import('./postgresMysqlTransfer').CrossEngineStructureCompareInput; output: import('./crossEngineStructureCompare').CrossEngineStructureComparison };
   'mysql.dataTransfer.crossExportStructureSql': { input: import('./postgresMysqlTransfer').CrossEngineStructureExportInput; output: import('./structureScriptExport').StructureScriptExportResult };
   'mysql.dataTransfer.crossApplyStructure': { input: import('./postgresMysqlTransfer').CrossEngineStructureApplyInput; output: import('./crossEngineStructureCompare').CrossEngineStructureApplyResult };
+  'mysql.dataTransfer.crossApplyStructureBatch': { input: import('./postgresMysqlTransfer').CrossEngineStructureBatchApplyInput; output: import('./crossEngineStructureCompare').CrossEngineStructureBatchResult };
   'mysql.dataTransfer.crossComparePage': { input: import('./postgresMysqlTransfer').CrossEngineComparePageInput; output: import('./postgresMysqlTransfer').CrossEngineComparePage };
   'mysql.dataTransfer.crossCompareRecord': { input: import('./postgresMysqlTransfer').CrossEngineCompareRecordInput; output: import('./postgresMysqlTransfer').CrossEngineCompareRecord };
   'mysql.dataTransfer.crossCompareFillSelection': { input: import('./postgresMysqlTransfer').CrossEngineCompareFillInput; output: import('./postgresMysqlTransfer').CrossEngineCompareFillResult };

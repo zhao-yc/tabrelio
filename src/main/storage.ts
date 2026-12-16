@@ -283,7 +283,7 @@ export class LocalStore {
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     for (const task of storedTasks) if (task.structureSyncReceipt !== undefined &&
-      (task.kind === 'schema.compareApply' || task.kind === 'schema.compareBatchApply' || isPostgresStructureSyncCommand(task.kind))) {
+      (task.kind === 'schema.compareApply' || task.kind === 'schema.compareBatchApply' || task.kind === 'mysql.dataTransfer.crossApplyStructureBatch' || isPostgresStructureSyncCommand(task.kind))) {
       const restored = recoverStructureSyncTask(task);
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }

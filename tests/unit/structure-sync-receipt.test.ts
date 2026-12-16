@@ -11,7 +11,8 @@ import { advanceSqliteStructureReceipt, restoreSqliteStructureSyncReceipt } from
 import { recoverSqliteIndexesTask } from '../../src/shared/sqliteIndexesFact';
 import { validateCommand } from '../../src/shared/validation';
 import {
-  createPostgresStructureReceipt, mergeStructureSyncProgress, settlePostgresStructureReceipt, settleSqliteStructureReceipt, settleStructureSyncReceipt,
+  createCrossEngineStructureReceipt, createPostgresStructureReceipt, mergeStructureSyncProgress, recoverStructureSyncTask,
+  settlePostgresStructureReceipt, settleSqliteStructureReceipt, settleStructureSyncReceipt,
   structureSyncProgressSchema, structureSyncReceiptSchema, structureSyncTaskKind,
   type StructureSyncProgress, type StructureSyncReceipt,
 } from '../../src/shared/structureSyncReceipt';
@@ -115,6 +116,28 @@ it('拒绝其它目标与未核验的完成事件', () => {
   const forged = { ...planned, tables: [{ ...planned.tables[0], stage: 'verified' }, ...planned.tables.slice(1)] };
   expect(structureSyncProgressSchema.safeParse(forged).success).toBe(false);
   expect(structureSyncProgressSchema.safeParse({ ...planned, sql: '原始 SQL' }).success).toBe(false);
+});
+
+it('跨库逐表进度接受 PostgreSQL 限定名，恢复时保留已核验的 MySQL 表', () => {
+  const tables = ['alpha', 'beta', 'gamma'].map(name => ({ source: `"${'schema_'.repeat(8)}"."${name}_archive"`, target: name }));
+  const receipt = createCrossEngineStructureReceipt({ taskId: '4d89d79c-d998-4fbb-beb8-ed25a022e555',
+    source: { connectionId: 'source-id', database: 'source_db' }, target: planned.target,
+    confirmation: 'target_db', tables, selections: [0,1,2].map(tableIndex => ({ tableIndex, references: [], stamp: 'a'.repeat(64), selected: ['add:1'] })),
+  }, '来源连接', pending.target);
+  const observations = planned.tables.map((row, index) => ({ ...row, source: { ...row.source, table: tables[index].source } }));
+  expect(structureSyncProgressSchema.safeParse({ ...planned, tables: observations }).success).toBe(false);
+  const progress = structureSyncProgressSchema.parse({ ...planned, crossEngine: true, tables: [
+    { ...observations[0], stage: 'verified', verified: 1, warnings: 0 },
+    { ...observations[1], stage: 'submitted' }, observations[2],
+  ] });
+  const active = mergeStructureSyncProgress(receipt, progress, displayName)!;
+  const kind = structureSyncTaskKind(active);
+  expect(kind).toBe('mysql.dataTransfer.crossApplyStructureBatch');
+  const restarted = recoverStructureSyncTask({ id: '跨库任务', kind, status: 'running', progress: 0,
+    message: '', startedAt: '2026-12-16T00:00:00Z', structureSyncReceipt: active });
+  expect(restarted.structureSyncReceipt?.outcome).toBe('unknown');
+  expect(restarted.structureSyncReceipt?.tables.map(table => table.stage)).toEqual(['verified', 'unverified', 'unverified']);
+  expect(JSON.stringify(restarted)).not.toContain('source-id');
 });
 
 it('PostgreSQL 整批提交后才核验计数，同时保留大小写不同的对象及补建用途', () => {

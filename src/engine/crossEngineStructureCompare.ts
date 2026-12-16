@@ -3,14 +3,14 @@ import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { crossEngineStructureChangeLimit, crossEngineStructureCombinationKey, crossEngineStructureStatements, type CrossEngineStructureKeyOperation,
   type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
-import type { CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
+import type { CrossEngineStructureApplyResult, CrossEngineStructureBatchResult, CrossEngineStructureBatchRow, CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
   CrossEngineStructureComparison, CrossEngineStructureIndexOrder, CrossEngineStructureKey, CrossEngineStructureKeyDifference,
   CrossEngineStructureTableComparison } from '../shared/crossEngineStructureCompare';
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
 import { postgresStructureScript } from '../shared/postgresStructureScript';
-import type { CrossEngineStructureApplyInput, CrossEngineStructureCompareInput, CrossEngineStructureExportInput } from '../shared/postgresMysqlTransfer';
+import type { CrossEngineStructureApplyInput, CrossEngineStructureBatchApplyInput, CrossEngineStructureCompareInput, CrossEngineStructureExportInput } from '../shared/postgresMysqlTransfer';
 import { columnRestateAccess, tableColumnDefaultRisks, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { assertCrossEngineCapacityIndexes, crossEngineCapacityIncrease, crossEngineCapacityType } from './crossEngineStructureCapacity';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment, readCrossEngineCommentBudgets, type CrossEngineCommentBudgets } from './crossEngineStructureComments';
@@ -572,14 +572,15 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
   return { pair, source, target, table: compareCrossEngineStructurePair(pair, source, target) };
 }
 
-function selectedStructurePlan(input: CrossEngineStructureApplyInput, source: Catalogue, target: Catalogue, owner: Owner,
-  related: readonly ComparedPair[]) {
-  const [pair] = input.tables, table = compareCrossEngineStructurePair(pair, source, target);
-  const plan = structurePlan(input, { pair, source, target, table }, owner, related);
-  if (!plan || input.stamp !== plan.stamp || input.confirmation !== plan.confirmation)
+type StructureSelection = { tableIndex: number; pair: Pair; references: readonly Pair[]; stamp: string; selected: string[]; confirmation?: string };
+
+function selectedStructurePlan(scope: Scope, selection: StructureSelection, bound: Map<Pair, ComparedPair>, owner: Owner) {
+  const child = bound.get(selection.pair)!;
+  const plan = structurePlan(scope, child, owner, selection.references.map(reference => bound.get(reference)!));
+  if (!plan || selection.stamp !== plan.stamp || selection.confirmation !== undefined && selection.confirmation !== plan.confirmation)
     throw Error('两端表结构已变化或目标名称有误，请重新比较后确认');
-  const changes = plan.fields.filter(field => input.selected.includes(field.id));
-  return { sql: crossEngineStructureStatements(plan, input.selected), changes };
+  const changes = plan.fields.filter(field => selection.selected.includes(field.id));
+  return { ...child, sql: crossEngineStructureStatements(plan, selection.selected), changes };
 }
 
 /** 对目标原字符集做无副作用的往返转换，避免即时 DDL 提交后才发现文本已替换。 */
@@ -680,117 +681,204 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     replacedIndexes: [...keys.values()].filter(key => key.replace).length, addedForeignKeys: foreignKeys.size };
 }
 
-/** 锁定目标后重算同一计划。PG 回读通过才提交，InnoDB 使用单条有明确算法的 DDL。 */
+function structureBatchError(reason: unknown, changes: CrossEngineStructureOperation[] | undefined) {
+  const { code, postgresSqlState } = (reason ?? {}) as { code?: string; postgresSqlState?: string };
+  if ((code === 'ER_DUP_ENTRY' || postgresSqlState === '23505') && changes?.some(change => change.kind === 'key'))
+    return { reason: '目标数据存在重复键值，无法新增所选键', rejected: true };
+  if ((code === 'ER_NO_REFERENCED_ROW_2' || postgresSqlState === '23503') && changes?.some(change => change.kind === 'foreign'))
+    return { reason: '目标表存在找不到父记录的外键值，服务器已拒绝本批结构变更', rejected: true };
+  if (typeof code === 'string' && /^ER_[A-Z_0-9]+$/.test(code))
+    return { reason: '服务器返回结构同步错误（' + code + '），请重新比较实际结构', rejected: false };
+  return { reason: reason instanceof Error ? reason.message : '结构同步未完成，请重新比较实际结构', rejected: false };
+}
+
+type StructureBatchProgress = (rows: readonly CrossEngineStructureBatchRow[], finished: boolean) => void;
+
+/** 旧单表入口与批量入口共用锁、签名复核、DDL 及回读路径。 */
 export async function applyCrossEngineStructure(context: TransferContext, input: CrossEngineStructureApplyInput, owner: Owner,
   profile: PostgresConnectionProfile, useTarget: Target, submitting: () => void) {
-  const [pair] = input.tables;
-  const references = input.references ?? [];
-  const pgTarget = 'direction' in input;
-  const targetKey = (table: string) => pgTarget ? crossEngineForeignParent(table, true) : table.toLowerCase();
-  if (new Set([pair, ...references].map(item => targetKey(item.target))).size !== references.length + 1)
-    throw Error('跨库结构同步的父子表配对重复');
-  if ('direction' in input) {
-    await beginMysqlTransferSource(context);
-    const source = await readMysqlCatalogue(context, input.source, pair.source);
-    return useTarget(async connection => {
-      if (connection.database !== input.target.database || !connection.serverIdentity) throw Error('无法核对实际 PostgreSQL 目标库');
-      const { schema, name } = postgresRelationName(pair.target);
-      await connection.query('BEGIN ISOLATION LEVEL READ COMMITTED', undefined, noRows);
-      let commit = false;
-      try {
-        await connection.query("SET LOCAL lock_timeout = '5s'", undefined, noRows);
-        await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
-        const table = postgresIdentifier(schema) + '.' + postgresIdentifier(name);
-        for (const relation of [table, ...references.map(item => targetKey(item.target))].sort()) {
-          await connection.query('LOCK TABLE ONLY ' + relation + ' IN ' +
-            (relation === table ? 'ACCESS EXCLUSIVE' : 'SHARE ROW EXCLUSIVE') + ' MODE', undefined, noRows);
-        }
-        const target = await readPostgresCatalogue(connection, pair.target, source.dialect, source);
-        const related: ComparedPair[] = [];
-        for (const parent of references) related.push(await readCrossEnginePair(context, connection, input.source, parent, true));
-        const { sql, changes } = selectedStructurePlan(input, source, target, owner, related);
-        if (changes.some(change => change.kind === 'nullability' && !change.nullable || change.kind === 'key' && change.checkNotNull.length)) {
-          await connection.query('SET LOCAL row_security = off', undefined, noRows);
-          await assertNoNullForStructure(changes, 'ONLY ' + table, postgresIdentifier,
-            async statement => (await connection.query(statement, undefined, { rows: 1, bytes: 4096 })).rows);
-        }
-        try {
-          for (const statement of sql) {
-            context.checkCancelled();
-            await connection.query(statement, undefined, noRows);
-          }
-        } catch (reason) {
-          const state = (reason as { postgresSqlState?: string })?.postgresSqlState;
-          if (changes.some(change => change.kind === 'key') && state === '23505')
-            throw Error('目标数据存在重复键值，无法新增所选键');
-          if (changes.some(change => change.kind === 'foreign') && state === '23503')
-            throw Error('目标表存在找不到父记录的外键值，服务器已拒绝本批结构变更');
-          throw reason;
-        }
-        const outcome = verifyStructureChanges(pair, source, target, await readPostgresCatalogue(connection, pair.target, source.dialect), changes);
-        context.checkCancelled();
-        submitting();
-        commit = true;
-        const reply = await connection.query('COMMIT', undefined, noRows);
-        const state = connection.state();
-        if (reply.postgresCommand !== 'COMMIT' || !state.transactionKnown || state.transactionOpen) throw Error('未确认提交');
-        return outcome;
-      } catch (reason) {
-        if (commit) throw Error('PostgreSQL 结构同步提交结果待核对，请重新比较目标表');
-        await connection.query('ROLLBACK', undefined, noRows).catch(() => undefined);
-        throw reason;
-      }
-    });
+  const result = await applyStructureSelections(context, input, 'direction' in input, owner, profile, useTarget, submitting,
+    [{ tableIndex: 0, pair: input.tables[0], references: input.references ?? [], stamp: input.stamp,
+      selected: input.selected, confirmation: input.confirmation }]);
+  const row = result.tables[0];
+  if (row.stage === 'verified' && !result.stopped) return row.changes;
+  throw Error(result.stopped?.reason ?? '结构同步未完成，请重新比较实际结构');
+}
+
+export function applyCrossEngineStructureBatch(context: TransferContext, input: CrossEngineStructureBatchApplyInput, owner: Owner,
+  profile: PostgresConnectionProfile, useTarget: Target, submitting: () => void, progress: StructureBatchProgress) {
+  const selections = [...input.selections].sort((a, b) => a.tableIndex - b.tableIndex).map(selection => ({
+    ...selection, pair: input.tables[selection.tableIndex], references: selection.references.map(index => input.tables[index]),
+  }));
+  return applyStructureSelections(context, input, 'direction' in input, owner, profile, useTarget, submitting, selections, progress);
+}
+
+/** 只锁所选表及计划绑定的父表。所有签名和无写入预检通过后才发送第一条 DDL。 */
+async function applyStructureSelections(context: TransferContext, scope: Scope, pgTarget: boolean, owner: Owner,
+  profile: PostgresConnectionProfile, useTarget: Target, submitting: () => void,
+  selections: StructureSelection[], progress?: StructureBatchProgress): Promise<CrossEngineStructureBatchResult> {
+  const changesNeeded = new Set(selections.map(selection => selection.pair));
+  const relationSql = (pair: Pair) => pgTarget ? crossEngineForeignParent(pair.target, true) : qualified(scope.target.database, pair.target);
+  const key = (pair: Pair) => pgTarget ? relationSql(pair) : pair.target.toLowerCase();
+  const unique = new Map<string, Pair>();
+  for (const pair of selections.flatMap(selection => [selection.pair, ...selection.references])) {
+    const existing = unique.get(key(pair));
+    if (existing && existing !== pair) throw Error('跨库结构同步的父子表配对重复');
+    unique.set(key(pair), pair);
   }
-  await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
-  const table = qualified(input.target.database, pair.target);
-  const lockTables = [table + ' WRITE', ...references.map(item => qualified(input.target.database, item.target) + ' READ')].sort();
-  await structureTaskQuery(context, 'LOCK TABLES ' + lockTables.join(', '));
-  let submitted = false;
-  let addsKey = false;
-  let addsForeign = false;
+  const needed = [...unique.values()].sort((a, b) => relationSql(a) < relationSql(b) ? -1 : 1);
+  const rows: CrossEngineStructureBatchRow[] = selections.map(({ tableIndex }) => ({ tableIndex, stage: 'not-sent', warnings: null }));
+  const result: CrossEngineStructureBatchResult = { outcome: 'not-sent', tables: rows };
+  const readBound = async (connection: PostgresConnection, budgets?: CrossEngineCommentBudgets) => {
+    const bound = new Map<Pair, ComparedPair>();
+    let bytes = 0;
+    for (const pair of needed) {
+      context.checkCancelled();
+      const read = await readCrossEnginePair(context, connection, pgTarget ? scope.source : scope.target, pair, pgTarget, budgets);
+      bytes += Buffer.byteLength(JSON.stringify([read.source.stamp, read.target.stamp]));
+      if (bytes > 4 * resultBytes) throw Error('跨库结构快照超过预算，请分批同步');
+      bound.set(pair, read);
+    }
+    return bound;
+  };
+  let current: number | undefined;
+  let currentPlan: ReturnType<typeof selectedStructurePlan> | undefined;
+  const resolve = (bound: Map<Pair, ComparedPair>) => selections.map((selection, index) => {
+    current = index;
+    return selectedStructurePlan(scope, selection, bound, owner);
+  });
+
+  if (pgTarget) {
+    try {
+      await beginMysqlTransferSource(context);
+      await useTarget(async connection => {
+        if (connection.database !== scope.target.database || !connection.serverIdentity) throw Error('无法核对实际 PostgreSQL 目标库');
+        await connection.query('BEGIN ISOLATION LEVEL READ COMMITTED', undefined, noRows);
+        let sentDdl = false, committing = false;
+        try {
+          await connection.query("SET LOCAL lock_timeout = '5s'", undefined, noRows);
+          await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
+          for (const pair of needed) {
+            await connection.query('LOCK TABLE ONLY ' + relationSql(pair) + ' IN ' +
+              (changesNeeded.has(pair) ? 'ACCESS EXCLUSIVE' : 'SHARE ROW EXCLUSIVE') + ' MODE', undefined, noRows);
+          }
+          const plans = resolve(await readBound(connection));
+          if (plans.some(({ changes }) => changes.some(change => change.kind === 'nullability' && !change.nullable || change.kind === 'key' && change.checkNotNull.length))) {
+            await connection.query('SET LOCAL row_security = off', undefined, noRows);
+            for (const [index, { changes, pair }] of plans.entries()) {
+              current = index;
+              await assertNoNullForStructure(changes, 'ONLY ' + relationSql(pair), postgresIdentifier,
+                async statement => (await connection.query(statement, undefined, { rows: 1, bytes: 4096 })).rows);
+            }
+          }
+          const verified: CrossEngineStructureApplyResult[] = [];
+          for (const [index, plan] of plans.entries()) {
+            current = index;
+            currentPlan = plan;
+            for (const statement of plan.sql) {
+              context.checkCancelled();
+              sentDdl = true;
+              await connection.query(statement, undefined, noRows);
+            }
+            verified.push(verifyStructureChanges(plan.pair, plan.source, plan.target,
+              await readPostgresCatalogue(connection, plan.pair.target, context.managed.status.dialect), plan.changes));
+          }
+          context.checkCancelled();
+          current = undefined;
+          submitting();
+          committing = true;
+          const reply = await connection.query('COMMIT', undefined, noRows);
+          const state = connection.state();
+          if (reply.postgresCommand !== 'COMMIT' || !state.transactionKnown || state.transactionOpen) throw Error('未确认提交');
+          result.outcome = 'verified';
+          result.tables = rows.map(({ tableIndex }, index) => ({ tableIndex, stage: 'verified', warnings: null, changes: verified[index] }));
+        } catch (reason) {
+          if (committing) {
+            result.outcome = 'unknown';
+            result.stopped = { reason: 'PostgreSQL 结构同步提交结果待核对，请重新比较目标表' };
+          } else {
+            const reply = await connection.query('ROLLBACK', undefined, noRows).catch(() => undefined);
+            const state = connection.state();
+            if (sentDdl) result.outcome = reply?.postgresCommand === 'ROLLBACK' && state.transactionKnown && !state.transactionOpen ? 'rolled-back' : 'unknown';
+            result.stopped = { tableIndex: current === undefined ? undefined : rows[current].tableIndex,
+              reason: structureBatchError(reason, currentPlan?.changes).reason };
+          }
+          if (result.outcome !== 'not-sent') {
+            const stage = result.outcome === 'rolled-back' ? 'rolled-back' : 'unverified';
+            result.tables = rows.map(({ tableIndex }) => ({ tableIndex, stage, warnings: null }));
+          }
+        }
+      });
+    } catch (reason) {
+      result.stopped ??= { reason: structureBatchError(reason, currentPlan?.changes).reason };
+    }
+    return result;
+  }
+
+  let locked = false;
   try {
-    return await withPostgresMysqlSource(context, input.source, profile, async connection => {
+    await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+    await structureTaskQuery(context, 'LOCK TABLES ' + needed.map(pair => relationSql(pair) + (changesNeeded.has(pair) ? ' WRITE' : ' READ')).join(', '));
+    locked = true;
+    await withPostgresMysqlSource(context, scope.source, profile, async connection => {
       await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
       const budgets = await readCrossEngineCommentBudgets(context);
-      const target = await readMysqlCatalogue(context, input.target, pair.target, budgets);
-      const source = await readPostgresCatalogue(connection, pair.source, target.dialect);
-      const related: ComparedPair[] = [];
-      for (const parent of references) related.push(await readCrossEnginePair(context, connection, input.target, parent, false, budgets));
-      const { sql, changes } = selectedStructurePlan(input, source, target, owner, related);
-      await verifyMysqlDefaultEncoding(context, target, changes);
-      addsKey = changes.some(change => change.kind === 'key');
-      addsForeign = changes.some(change => change.kind === 'foreign');
-      const widened = changes.some(change => change.kind === 'widen');
-      const rebuild = widened || addsKey || addsForeign || changes.some(change => ['nullability', 'column-comment', 'table-comment'].includes(change.kind));
-      if (rebuild) {
+      const plans = resolve(await readBound(connection, budgets));
+      const rebuilds = new Set<number>();
+      for (const [index, plan] of plans.entries()) {
+        current = index;
+        const { changes, target, pair } = plan;
+        await verifyMysqlDefaultEncoding(context, target, changes);
+        const checkIndexes = changes.some(change => change.kind === 'widen' || change.kind === 'key' || change.kind === 'foreign');
+        if (!checkIndexes && !changes.some(change => change.kind === 'nullability' || change.kind === 'column-comment' || change.kind === 'table-comment')) continue;
         if (!target.mysql) throw Error('无法核对目标原生表定义');
-        await assertNoNullForStructure(changes, table, identifier,
+        rebuilds.add(index);
+        await assertNoNullForStructure(changes, relationSql(pair), identifier,
           async statement => (await structureTaskQuery<Record<string, unknown>[]>(context, statement)).rows);
-        if (widened || addsKey || addsForeign) await assertCrossEngineCapacityIndexes(context, target.mysql.document, input.target.database, pair.target,
+        if (checkIndexes) await assertCrossEngineCapacityIndexes(context, target.mysql.document, scope.target.database, pair.target,
           changes, new Map(target.columns.map(column => [column.name, column.charset])));
-        await prepareMysqlStructureRebuild(context, target.mysql.document, target.mysql.mode);
       }
-      const { rows } = await structureTaskQuery<ResultSetHeader>(context, sql[0], () => { submitted = true; submitting(); });
-      if (rebuild && rows.warningStatus !== 0) {
-        const warnings = await structureTaskQuery<{ Code: number }[]>(context, 'SHOW WARNINGS LIMIT 10');
-        const codes = [...new Set(warnings.rows.map(warning => warning.Code).filter(Number.isInteger))];
-        throw new CrossEngineStructureReadbackError('目标表重建返回未核对的警告' + (codes.length ? '（' + codes.join('、') + '）' : ''));
+      const rebuild = plans.find((_, index) => rebuilds.has(index))?.target.mysql;
+      current = undefined;
+      if (rebuild) await prepareMysqlStructureRebuild(context, rebuild.document, rebuild.mode);
+      for (const [index, plan] of plans.entries()) {
+        current = index;
+        currentPlan = plan;
+        const { tableIndex } = rows[index];
+        const { rows: reply } = await structureTaskQuery<ResultSetHeader>(context, plan.sql[0], () => {
+          submitting();
+          rows[index] = { tableIndex, stage: 'submitted', warnings: null };
+          progress?.(rows, false);
+        });
+        rows[index].warnings = reply.warningStatus;
+        if (rebuilds.has(index) && reply.warningStatus !== 0) {
+          const warnings = await structureTaskQuery<{ Code: number }[]>(context, 'SHOW WARNINGS LIMIT 10');
+          const codes = [...new Set(warnings.rows.map(warning => warning.Code).filter(Number.isInteger))];
+          throw new CrossEngineStructureReadbackError('目标表重建返回未核对的警告' + (codes.length ? '（' + codes.join('、') + '）' : ''));
+        }
+        const after = await readMysqlCatalogue(context, scope.target, plan.pair.target);
+        const changes = verifyStructureChanges(plan.pair, plan.source, plan.target, after, plan.changes);
+        rows[index] = { tableIndex, changes, stage: 'verified', warnings: reply.warningStatus };
+        progress?.(rows, false);
       }
-      return verifyStructureChanges(pair, source, target, await readMysqlCatalogue(context, input.target, pair.target), changes);
+      current = undefined;
+      result.outcome = 'verified';
     });
   } catch (reason) {
-    if (submitted) {
-      if (reason instanceof CrossEngineStructureReadbackError) throw Error(reason.message + '，请重新比较实际结构');
-      const code = (reason as { code?: string })?.code;
-      if (addsKey && code === 'ER_DUP_ENTRY') throw Error('目标数据存在重复键值，无法新增所选键');
-      if (addsForeign && code === 'ER_NO_REFERENCED_ROW_2') throw Error('目标表存在找不到父记录的外键值，服务器已拒绝本批结构变更');
-      if (typeof code === 'string' && /^ER_[A-Z_0-9]+$/.test(code)) throw Error('服务器返回结构同步错误（' + code + '），请重新比较实际结构');
-      throw Error('结构同步发送后未能完成核验，请重新比较实际结构');
+    const { reason: message, rejected } = structureBatchError(reason, currentPlan?.changes);
+    const row = current === undefined ? undefined : rows[current];
+    const serverRejected = rejected && row?.warnings === null;
+    if (current !== undefined && row?.stage === 'submitted') {
+      rows[current] = { tableIndex: row.tableIndex, stage: serverRejected ? 'rejected' : 'unverified', warnings: row.warnings };
     }
-    throw reason;
+    if (result.outcome !== 'verified')
+      result.outcome = rows.some(item => item.stage !== 'not-sent') ? 'incomplete' : 'not-sent';
+    result.stopped = { tableIndex: row?.tableIndex,
+      reason: row?.stage === 'submitted' && !serverRejected ? message + '，请重新比较实际结构' : message };
   } finally {
-    // 独立会话关闭时也会释放写锁。
-    await structureTaskQuery(context, 'UNLOCK TABLES').catch(() => undefined);
+    // 独立会话关闭也会释放写锁。终态事件保留已逐表回读的事实。
+    if (locked) await structureTaskQuery(context, 'UNLOCK TABLES').catch(() => undefined);
+    progress?.(rows, true);
   }
+  return result;
 }

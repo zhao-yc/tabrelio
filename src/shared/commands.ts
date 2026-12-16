@@ -110,6 +110,7 @@ export const publicCommands: Record<Command, true> = {
   'mysql.dataTransfer.crossCompareStructure': true,
   'mysql.dataTransfer.crossExportStructureSql': true,
   'mysql.dataTransfer.crossApplyStructure': true,
+  'mysql.dataTransfer.crossApplyStructureBatch': true,
   'mysql.dataTransfer.crossComparePage': true, 'mysql.dataTransfer.crossCompareRecord': true, 'mysql.dataTransfer.crossCompareRelease': true,
   'mysql.dataTransfer.crossCompareFillSelection': true,
   'mysql.dataTransfer.crossCompareSelectionPage': true,

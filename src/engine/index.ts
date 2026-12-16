@@ -51,10 +51,10 @@ import { dataSyncSqlReviewSchema } from '../shared/dataSyncSqlReview';
 import { MysqlDataTransferTasks, type MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { PostgresMysqlTransferTasks } from './postgresMysqlTransferTasks';
 import { compareCrossEngineTransfer } from './crossEngineTransferCompare';
-import { applyCrossEngineStructure, compareCrossEngineStructure, exportCrossEngineStructureScript } from './crossEngineStructureCompare';
+import { applyCrossEngineStructure, applyCrossEngineStructureBatch, compareCrossEngineStructure, exportCrossEngineStructureScript } from './crossEngineStructureCompare';
 import { CrossEngineCompareSnapshots } from './crossEngineCompareSnapshots';
 import { crossEngineCompareReportInputSchema } from '../shared/crossEngineCompareReport';
-import { crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureApplySchema, crossEngineStructureCompareSchema, crossEngineStructureExportSchema, crossEngineSyncPreviewSchema,
+import { crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineStructureExportSchema, crossEngineSyncPreviewSchema,
   crossEngineTransferCompareSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
@@ -656,11 +656,14 @@ export class Engine {
       case 'mysql.dataTransfer.crossCompare':
       case 'mysql.dataTransfer.crossCompareStructure':
       case 'mysql.dataTransfer.crossStructureScript':
+      case 'mysql.dataTransfer.crossApplyStructureBatch':
       case 'mysql.dataTransfer.crossApplyStructure': {
         const { sourceProfile, targetProfile, connectionRevision, owner, ...value } = input;
         const script = command === 'mysql.dataTransfer.crossStructureScript' ? crossEngineStructureExportSchema.parse(value) : undefined;
         const comparison = script ? { kind: 'script' as const, request: script.compare, script } : command === 'mysql.dataTransfer.crossApplyStructure'
           ? { kind: 'sync' as const, request: crossEngineStructureApplySchema.parse(value) }
+          : command === 'mysql.dataTransfer.crossApplyStructureBatch'
+          ? { kind: 'batch' as const, request: crossEngineStructureBatchApplySchema.parse(value) }
           : command === 'mysql.dataTransfer.crossCompareStructure'
           ? { kind: 'structure' as const, request: crossEngineStructureCompareSchema.parse(value) }
           : { kind: 'data' as const, request: crossEngineTransferCompareSchema.parse(value) };
@@ -670,21 +673,39 @@ export class Engine {
         if (!owner || (mysql?.dialect !== 'mysql' && mysql?.dialect !== 'mariadb') || mysql.id !== endpoint.connectionId ||
           postgres?.dialect !== 'postgresql' || postgres.id !== pgEndpoint.connectionId) throw Error('缺少可信的跨库核对连接');
         this.copySourceProfile({ connectionId: endpoint.connectionId, profile: mysql });
-        const label = comparison.kind === 'sync' ? '跨库结构同步' : comparison.kind === 'structure' ? '跨库结构比较' :
+        const writingStructure = comparison.kind === 'sync' || comparison.kind === 'batch';
+        const label = writingStructure ? '跨库结构同步' : comparison.kind === 'structure' ? '跨库结构比较' :
           comparison.kind === 'script' ? '复核跨库结构同步 SQL' : '跨库数据核对';
         const scope = { owner, revision: connectionRevision };
         let submitted = false;
         const protect = () => submitted;
+        const batch = comparison.kind === 'batch' ? comparison.request : undefined;
+        const shapeTargets = comparison.kind === 'sync' ? [...comparison.request.tables, ...(comparison.request.references ?? [])]
+          : batch ? [...new Set(batch.selections.flatMap(item => [item.tableIndex, ...item.references]))].map(index => batch.tables[index]) : [];
         const run = <T>(read: (context: import('./mysqlDataTransfer').TransferContext) => Promise<T>) =>
           this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId, () =>
             this.withIndependentTask(endpoint.connectionId, request.taskId, (managed, control) =>
               read({ managed, ...control, stopRead: () => this.stopIndependentRead(request.taskId, label, null) }),
             undefined, label, 'no-default-database', undefined, false, undefined,
-            comparison.kind === 'sync' && !reverse
-              ? { target: { database: endpoint.database, table: comparison.request.tables[0].target }, commitProtected: protect } : undefined,
-            undefined, comparison.kind === 'sync' ? protect : undefined)));
+            writingStructure && !reverse
+              ? { targets: shapeTargets.map(pair => ({ database: endpoint.database, table: pair.target })), commitProtected: protect } : undefined,
+            undefined, writingStructure ? protect : undefined)));
         if (comparison.kind === 'sync') return run(context => applyCrossEngineStructure(context, comparison.request, scope, postgres,
           action => this.postgres.useCrossTransferTarget(postgres, pgEndpoint.database, context.managed.signal, action), () => { submitted = true; }));
+        if (comparison.kind === 'batch') return run(context => applyCrossEngineStructureBatch(context, comparison.request, scope, postgres,
+          action => this.postgres.useCrossTransferTarget(postgres, pgEndpoint.database, context.managed.signal, action), () => { submitted = true; },
+          (rows, finished) => {
+            if (reverse) return;
+            const selections = new Map(comparison.request.selections.map(selection => [selection.tableIndex, selection.selected.length]));
+            this.emit({ taskId: comparison.request.taskId, status: 'running', progress: 0, message: label, structureSyncProgress: {
+              crossEngine: true, target: comparison.request.target, finished, tables: rows.map(row => {
+                const pair = comparison.request.tables[row.tableIndex], selected = selections.get(row.tableIndex)!;
+                const stage = row.stage === 'rolled-back' ? 'unverified' : row.stage;
+                return { table: pair.target, source: { ...comparison.request.source, table: pair.source }, selected, stage,
+                  verified: stage === 'verified' ? selected : 0, warnings: row.warnings };
+              }),
+            } });
+          }));
         if (comparison.kind === 'structure') return run(context => compareCrossEngineStructure(context, comparison.request, postgres, scope));
         if (comparison.kind === 'script') return run(context => exportCrossEngineStructureScript(context, comparison.script, postgres, scope));
         const pgReport = { connection: postgres.name, dialect: postgres.dialect };

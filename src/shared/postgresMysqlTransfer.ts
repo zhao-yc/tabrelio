@@ -124,10 +124,9 @@ export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransfer
 
 const forwardStructurePair = forwardReadTable.omit({ filter: true }).partial({ fields: true });
 const reverseStructurePair = reverseReadTable.omit({ filter: true }).partial({ fields: true });
-export const crossEngineStructureCompareSchema = z.union([
-  endpoints.extend({ ...task, tables: transferTables(forwardStructurePair, true) }),
-  reverseEndpoints.extend({ ...task, tables: transferTables(reverseStructurePair) }),
-]);
+const forwardStructure = endpoints.extend({ ...task, tables: transferTables(forwardStructurePair, true) });
+const reverseStructure = reverseEndpoints.extend({ ...task, tables: transferTables(reverseStructurePair) });
+export const crossEngineStructureCompareSchema = z.union([forwardStructure, reverseStructure]);
 export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
 const structureSelection = { stamp: z.string().regex(/^[a-f0-9]{64}$/),
   selected: z.array(z.string().regex(/^(?:(?:add|default|nullability|widen|column-comment|key|foreign):[1-9]\d{0,4}|table-comment:0)$/)).min(1).max(crossEngineStructureChangeLimit)
@@ -138,7 +137,8 @@ export const crossEngineStructureApplySchema = z.union([
   reverseEndpoints.extend({ ...structureApply, tables: z.tuple([reverseStructurePair]), references: transferTables(reverseStructurePair).optional() }),
 ]);
 export type CrossEngineStructureApplyInput = z.infer<typeof crossEngineStructureApplySchema>;
-const structureTableSelection = z.object({ tableIndex: z.number().int().min(0).max(limits.tables - 1), ...structureSelection }).strict();
+const structureTableIndex = z.number().int().min(0).max(limits.tables - 1);
+const structureTableSelection = z.object({ tableIndex: structureTableIndex, ...structureSelection }).strict();
 export type CrossEngineStructureTableSelection = z.infer<typeof structureTableSelection>;
 
 // 文件路径由主进程选择，SQL 只从复核后的目录生成。渲染端仅提交表位置、预览签名及已选操作。
@@ -147,6 +147,18 @@ export const crossEngineStructureExportSchema = z.object({ compare: crossEngineS
 }).strict().refine(({ compare, selections }) => selections.every(item => item.tableIndex < compare.tables.length) &&
   new Set(selections.map(item => item.tableIndex)).size === selections.length, '请选择比较结果中不重复的目标表');
 export type CrossEngineStructureExportInput = z.infer<typeof crossEngineStructureExportSchema>;
+
+const structureBatchSelection = structureTableSelection.extend({
+  references: z.array(structureTableIndex).max(limits.tables - 1),
+}).refine(({ tableIndex, references }) => !references.includes(tableIndex) && new Set(references).size === references.length,
+  '外键父表配对不能重复或引用本表位置');
+
+const structureBatch = { selections: z.array(structureBatchSelection).min(2).max(limits.tables), confirmation: z.string().min(1).max(2048) };
+export const crossEngineStructureBatchApplySchema = z.union([forwardStructure.extend(structureBatch), reverseStructure.extend(structureBatch)])
+  .refine(({ target, tables, selections, confirmation }) => confirmation === target.database &&
+  selections.every(item => item.tableIndex < tables.length && item.references.every(index => index < tables.length)) &&
+  new Set(selections.map(item => item.tableIndex)).size === selections.length, '请核对目标库名称及批量表配对');
+export type CrossEngineStructureBatchApplyInput = z.infer<typeof crossEngineStructureBatchApplySchema>;
 
 /** 按原来源的标识符规则核对新目标，允许同一来源参与原批次的多个表配对。 */
 export function canReverseCrossEngineCompareBatch(input: CrossEngineTransferCompareInput) {

@@ -101,15 +101,17 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
   </details>;
 }
 
-export function CrossEngineStructureResults({ result, direction, locked, onClose, onSave, onApply }: {
-  result: CrossEngineStructureComparison; direction: string; locked: boolean; onClose(): void;
+export function CrossEngineStructureResults({ result, direction, targetDatabase, locked, onClose, onSave, onApply, onBatchApply }: {
+  result: CrossEngineStructureComparison; direction: string; targetDatabase: string; locked: boolean; onClose(): void;
   onSave(selections: CrossEngineStructureTableSelection[]): void;
   onApply(index: number, selected: string[], confirmation: string): void;
+  onBatchApply(selections: CrossEngineStructureTableSelection[], confirmation: string): void;
 }) {
   const [open, setOpen] = useState(0);
   const [differencesOnly, setDifferencesOnly] = useState(true);
   const [chosen, setChosen] = useState<ReadonlyMap<string, string[]>>(new Map());
   const [batchReview, setBatchReview] = useState(false);
+  const [batchConfirmation, setBatchConfirmation] = useState('');
   const reviewed = result.tables.flatMap(({ plan }, tableIndex) => {
     const selected = plan && chosen.get(plan.stamp);
     return plan && selected?.length ? [{ plan, selection: { tableIndex, stamp: plan.stamp, selected } }] : [];
@@ -141,7 +143,9 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
       </table>
     </div>}
     {reviewed.length > 1 && <>
-      <button type="button" disabled={locked} aria-expanded={batchReview} onClick={() => setBatchReview(value => !value)}>{text.previewBatchSql}</button>
+      <button type="button" disabled={locked} aria-expanded={batchReview} onClick={() => {
+        setBatchReview(value => !value); setBatchConfirmation('');
+      }}>{text.previewBatchSql}</button>
       {batchReview && <section aria-label={text.batchSqlTitle}>
         <p>{text.batchSqlScope(reviewed.length, reviewed[0].plan.mysql)}</p>
         {reviewed.map(({ plan, selection }) => <div key={plan.stamp}>
@@ -149,6 +153,12 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
           <pre>{crossEngineStructureStatements(plan, selection.selected).join(';\n\n') + ';'}</pre>
         </div>)}
         <button type="button" disabled={locked} onClick={() => onSave(reviewed.map(item => item.selection))}>{text.exportBatchSql}</button>
+        <label>{text.confirmBatchDatabase} <code>{targetDatabase}</code>
+          <input aria-label={text.confirmBatchDatabase} value={batchConfirmation} disabled={locked} autoComplete="off" spellCheck={false}
+            onChange={event => setBatchConfirmation(event.target.value)}/>
+        </label>
+        <button type="button" className="primary" disabled={locked || batchConfirmation !== targetDatabase}
+          onClick={() => onBatchApply(reviewed.map(item => item.selection), batchConfirmation)}>{text.applyBatch}</button>
       </section>}
     </>}
     <div className="schema-compare-pair-actions">
@@ -158,7 +168,7 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
     {plan && <SyncColumns key={plan.stamp} plan={plan} locked={locked} selected={selected}
       onSelect={ids => {
         setChosen(current => new Map(current).set(plan.stamp, ids));
-        setBatchReview(false);
+        setBatchReview(false); setBatchConfirmation('');
       }} onSave={() => onSave([{ tableIndex: open, stamp: plan.stamp, selected }])}
       onApply={(selected, confirmation) => onApply(open, selected, confirmation)}/>}
     {showComment && <div><strong>{text.tableComment}</strong> · {text.source} {table.sourceComment || text.none} · {text.target} {table.targetComment || text.none}</div>}

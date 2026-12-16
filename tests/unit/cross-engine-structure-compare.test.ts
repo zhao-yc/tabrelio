@@ -89,6 +89,20 @@ describe('跨库结构比较', () => {
     expect(() => validateCommand(command, { ...request, selections: [{ ...selection, selected: ['add:1', 'add:1'] }] })).toThrow();
   });
 
+  it('跨库批量确认绑定目标库与各表不同的父表位置', () => {
+    const tables = [{ source: '"public"."orders"', target: 'invoice' }, { source: '"public"."parent"', target: 'account' }];
+    const selections = [{ tableIndex: 0, stamp: 'a'.repeat(64), selected: ['foreign:1'], references: [1] },
+      { tableIndex: 1, stamp: 'b'.repeat(64), selected: ['add:1'], references: [] }];
+    const command = 'mysql.dataTransfer.crossApplyStructureBatch';
+    const request = { ...scope, tables, selections, confirmation: 'b' };
+    expect(validateCommand(command, request)).toEqual(request);
+    expect(() => validateCommand(command, { ...request, confirmation: 'a' })).toThrow();
+    expect(() => validateCommand(command, { ...request, selections: [selections[0], selections[0]] })).toThrow();
+    for (const references of [[0], [1,1], [2]]) {
+      expect(() => validateCommand(command, { ...request, selections: [{ ...selections[0], references }, selections[1]] })).toThrow();
+    }
+  });
+
   it('补列语句按目录顺序合并，确认请求只接受不同的字段名和原计划签名', () => {
     const stamp = 'a'.repeat(64);
     const plan: CrossEngineStructurePlan = { stamp, confirmation: 'b.invoice', tableSql: '`b`.`invoice`', mysql: true,

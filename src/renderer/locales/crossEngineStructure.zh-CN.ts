@@ -66,8 +66,12 @@ export const crossEngineStructureZh = {
   previewBatchSql: '预览所选表的同步 SQL',
   batchSqlTitle: '所选表的同步 SQL',
   batchSqlScope: (tables: number, mysql: boolean) => `已选 ${tables} 张表。` +
-    (mysql ? '脚本按清单顺序执行，遇错应停止，已成功的 DDL 会保留。' : '脚本按清单顺序在一个目标事务中执行。'),
+    (mysql ? '客户端按清单逐表执行并回读，遇错停止，已成功的 DDL 会保留。' : '客户端按清单在一个目标事务中执行并回读。'),
   exportBatchSql: '另存所选表的同步 SQL',
+  confirmBatchDatabase: '输入目标数据库名',
+  applyBatch: '确认同步所选表',
+  batchReceipt: '跨库批量结构同步结果',
+  batchVerified: (tables: number) => `已同步并回读核对 ${tables} 张目标表。`,
   confirmTarget: '输入完整目标表名',
   applyAddition: '确认补列',
   applySync: '确认结构同步',

@@ -8,6 +8,7 @@ import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresData
 import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
 import { structureScriptExportZh as scriptText } from '../../src/shared/structureScriptExport';
+import { structureSyncReceiptZh as receiptText } from '../../src/shared/structureSyncReceipt';
 import { postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { crossEngineStructureZh as structureText } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
@@ -947,6 +948,100 @@ for (const reverse of [false, true]) {
       await expect(foreign.getByRole('row').filter({ hasText: self })).toContainText(structureText.foreignStatus.same);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
+  test(`跨库批量结构同步 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 复核整批并保留原生终态`, async ({}, info) => {
+    test.setTimeout(140000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), suffix = reverse ? 'reverse' : 'forward';
+    const names = ['parent', 'child', 'tail'].map(role => `batch_ddl_${role}_${suffix}`);
+    const qualified = names.map(table => `"public"."${table}"`);
+    const unique = `batch_code_${suffix}`, foreign = `batch_owner_${suffix}`;
+    const displayed = reverse ? qualified : names, db = reverse ? name : mysqlDb;
+    let networkTarget: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect();
+      const mysql = networkTarget = await network(mysqlDb);
+      const create = (table: string, parent: string, child: boolean, source: boolean) => `CREATE TABLE ${table}(id int PRIMARY KEY` +
+        (child ? ',parent_id int,code int NOT NULL' : '') + (source ? ',extra int DEFAULT 42' : '') +
+        (source && child ? `,CONSTRAINT ${unique} UNIQUE(code),CONSTRAINT ${foreign} FOREIGN KEY(parent_id) REFERENCES ${parent}(id)` : '') + ')';
+      for (const [index, table] of names.entries()) {
+        await postgres.query(create(qualified[index], qualified[0], index === 1, !reverse));
+        await mysql.query(create(table, names[0], index === 1, reverse) + ' ENGINE=InnoDB');
+      }
+      const writeTarget = (sql: string) => reverse ? postgres.query(sql) : mysql.query(sql);
+      await writeTarget(`INSERT INTO ${displayed[0]}(id) VALUES (1)`);
+      await writeTarget(`INSERT INTO ${displayed[1]}(id,parent_id,code) VALUES (1,1,7),(2,1,7)`);
+      await writeTarget(`INSERT INTO ${displayed[2]}(id) VALUES (1)`);
+      const dialog = await open(reverse);
+      for (const [index, table] of names.entries()) {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : qualified[index]);
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(displayed[index]);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      }
+      const compare = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+      const selectTable = (table: string) => compare.getByRole('button', { name: `${structureText.selectTable} ${table}`, exact: true });
+      const preview = async (indexes: number[]) => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(compare).toBeVisible();
+        for (const index of indexes) {
+          await selectTable(displayed[index]).click();
+          await compare.getByText(index === 1 ? structureText.syncFields : structureText.addMissing, { exact: true }).click();
+          await compare.getByRole('checkbox', { name: 'extra', exact: true }).check();
+          if (index === 1) {
+            await compare.getByRole('checkbox', { name: new RegExp(`^${unique}.*${structureText.addUnique}`) }).check();
+            await compare.getByRole('checkbox', { name: new RegExp(`^${foreign}.*${structureText.addForeignKey}`) }).check();
+          }
+        }
+        await compare.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+        const confirmation = compare.getByRole('textbox', { name: structureText.confirmBatchDatabase, exact: true });
+        const apply = compare.getByRole('button', { name: structureText.applyBatch, exact: true });
+        await confirmation.fill(db + '_错误');
+        await expect(apply).toBeDisabled();
+        await confirmation.fill(db);
+        await expect(apply).toBeEnabled();
+        return apply;
+      };
+      const nativeExtras = async () => {
+        const sql = 'SELECT table_name AS name FROM information_schema.columns WHERE table_schema=' +
+          (reverse ? '$1' : '?') + " AND column_name='extra' ORDER BY table_name";
+        const rows = reverse ? (await postgres.query(sql, ['public'])).rows : (await mysql.query(sql, [mysqlDb]))[0] as { name: string }[];
+        return rows.map(row => row.name).filter(table => names.includes(table)).sort();
+      };
+      const stored = () => page.evaluate(() => window.dbark.invoke('tasks.list', {}).then(tasks => tasks
+        .filter(task => task.kind === 'mysql.dataTransfer.crossApplyStructureBatch').map(task => task.structureSyncReceipt)));
+      const shown = async () => (await receipt.getByRole('row').allTextContents()).slice(1).map((line, index) => line.slice(displayed[index].length));
+
+      const stale = await preview([0,1,2]);
+      if (reverse) await mysql.query(`ALTER TABLE ${names[2]} COMMENT='过期'`);
+      else await postgres.query(`COMMENT ON TABLE ${qualified[2]} IS '过期'`);
+      await stale.click();
+      await expect(receipt.getByRole('alert')).toContainText('两端表结构已变化');
+      expect(await shown()).toEqual(Array(3).fill(receiptText.stages['not-sent']));
+      expect(await nativeExtras()).toEqual([]);
+      if (reverse) await mysql.query(`ALTER TABLE ${names[2]} COMMENT=''`);
+      else await postgres.query(`COMMENT ON TABLE ${qualified[2]} IS NULL`);
+
+      await (await preview([0,1,2])).click();
+      await expect(receipt.getByRole('alert')).toContainText('目标数据存在重复键值');
+      const partial = reverse ? ['rolled-back', 'rolled-back', 'rolled-back'] as const : ['verified', 'rejected', 'not-sent'] as const;
+      expect(await shown()).toEqual(partial.map(stage => receiptText.stages[stage]));
+      expect(await nativeExtras()).toEqual(reverse ? [] : [names[0]]);
+      await expect.poll(async () => (await stored()).find(task => task?.outcome === (reverse ? 'rolled-back' : 'incomplete'))
+        ?.tables.map(table => table.stage)).toEqual(partial);
+
+      await writeTarget(`UPDATE ${displayed[1]} SET code=8 WHERE id=2`);
+      await (await preview(reverse ? [0,1,2] : [1,2])).click();
+      await expect(receipt.getByRole('status')).toHaveText(structureText.batchVerified(reverse ? 3 : 2));
+      expect(await nativeExtras()).toEqual([...names].sort());
+      if (reverse) await expect(postgres.query(`INSERT INTO ${qualified[1]}(id,parent_id,code) VALUES (3,9,10)`)).rejects.toMatchObject({ code: '23503', constraint: foreign });
+      else await expect(mysql.query(`INSERT INTO ${names[1]}(id,parent_id,code) VALUES (3,9,10)`)).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+      await expect.poll(async () => (await stored()).find(task => task?.outcome === 'verified')?.tables.map(table => table.stage))
+        .toEqual(Array(reverse ? 3 : 2).fill('verified'));
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), networkTarget?.end()]); }
     await confirmOwnedDesktopExit(info);
   });
 

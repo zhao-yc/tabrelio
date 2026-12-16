@@ -126,6 +126,17 @@ export interface CrossEngineStructureApplyResult {
   addedForeignKeys: number;
 }
 
+export type CrossEngineStructureBatchRow = { tableIndex: number; warnings: number | null } & (
+  { stage: 'verified'; changes: CrossEngineStructureApplyResult } |
+  { stage: 'not-sent' | 'submitted' | 'rejected' | 'unverified' | 'rolled-back'; changes?: never }
+);
+
+export interface CrossEngineStructureBatchResult {
+  outcome: 'verified' | 'incomplete' | 'unknown' | 'not-sent' | 'rolled-back';
+  tables: CrossEngineStructureBatchRow[];
+  stopped?: { tableIndex?: number; reason: string };
+}
+
 export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineStructureOperation[]) =>
   fields.map(field => field.id).sort().join('+');
 

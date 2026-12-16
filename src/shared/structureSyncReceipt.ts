@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import type { TaskRecord } from './contracts';
+import type { CrossEngineStructureBatchResult } from './crossEngineStructureCompare';
 import { schemaCompareLimits, schemaCompareScopeSchema, schemaCompareTargetSchema } from './schemaCompare';
 import { batchPairLimit } from './dataCompareBatch';
 import { postgresStructureSelectionLimit, type PostgresStructureBatchApplyInput, type PostgresStructureSyncApplyInput } from './postgresStructureCompare';
 import type { PostgresViewBatchApplyInput, PostgresViewSyncApplyInput } from './postgresViewCompare';
 import type { PostgresTableOutcome } from './postgresTable';
+import type { CrossEngineStructureBatchApplyInput } from './postgresMysqlTransfer';
 import { postgresIdentifier, postgresRelationName } from './postgresSql';
 import { sqliteStructureSyncCommands, sqliteStructureSyncObjectLimit } from './sqliteStructureSync';
 
@@ -32,9 +34,14 @@ const uniqueTables = ({ tables }: { tables: readonly { table: string }[] }) =>
   new Set(tables.map(({ table }) => table.toLowerCase())).size === tables.length;
 
 /** 引擎内部事件只带这批已绑定的表与确认事实。主进程另核对原任务和库。 */
-export const structureSyncProgressSchema = z.object({
+const schemaCompareProgress = z.object({
   target: schemaCompareScopeSchema, tables: z.array(progressTable).min(1).max(schemaCompareLimits.snapshots), finished: z.boolean(),
-}).strict().refine(uniqueTables).refine(value => !value.finished || value.tables.every(table => table.stage !== 'submitted'));
+}).strict();
+const crossEngineProgressTable = z.object({ ...facts, table: name, stage: mysqlStage,
+  source: schemaCompareScopeSchema.extend({ table: relation }) }).strict().refine(coherent);
+export const structureSyncProgressSchema = z.union([schemaCompareProgress, schemaCompareProgress.extend({
+  crossEngine: z.literal(true), tables: z.array(crossEngineProgressTable).min(2).max(batchPairLimit),
+})]).refine(uniqueTables).refine(value => !value.finished || value.tables.every(table => table.stage !== 'submitted'));
 export type StructureSyncProgress = z.infer<typeof structureSyncProgressSchema>;
 
 const atomicStages = {
@@ -44,7 +51,7 @@ const atomicStages = {
 
 /** 持久化回执记录显示名及数量，不保存差异定义、说明原文或预览能力。 */
 export const structureSyncReceiptSchema = z.object({
-  mode: z.enum(['single', 'batch']), viewSync: z.literal(true).optional(), sqliteWriter: z.enum(sqliteStructureSyncCommands).optional(),
+  mode: z.enum(['single', 'batch']), viewSync: z.literal(true).optional(), crossEngine: z.literal(true).optional(), sqliteWriter: z.enum(sqliteStructureSyncCommands).optional(),
   target: z.object({ connection, database, dialect: z.enum(['mysql', 'mariadb', 'postgresql', 'sqlite']), table: relation.optional() }).strict(),
   planned: z.number().int().min(1).max(sqliteStructureSyncObjectLimit),
   outcome: z.enum(['pending', 'verified', 'incomplete', 'unknown', 'not-sent', 'not-committed', 'rolled-back']),
@@ -53,6 +60,8 @@ export const structureSyncReceiptSchema = z.object({
   const single = receipt.mode === 'single';
   if (single ? receipt.planned !== 1 || !receipt.target.table || receipt.tables.some(table => table.table !== receipt.target.table) : receipt.target.table)
     return false;
+  if (receipt.crossEngine && (single || receipt.planned < 2 || receipt.planned > batchPairLimit || receipt.viewSync || receipt.target.dialect === 'sqlite' ||
+      receipt.tables.length !== receipt.planned || receipt.tables.some(table => table.kind || table.create))) return false;
   if (receipt.target.dialect === 'sqlite') {
     const expected = atomicStages[receipt.outcome];
     const keys = receipt.tables.map(({ kind, table }) => (kind === 'trigger' ? 'trigger' : 'relation') + '\0' +
@@ -70,7 +79,7 @@ export const structureSyncReceiptSchema = z.object({
       receipt.tables.every(table => table.stage === expected && table.warnings === null && table.kind !== 'trigger' &&
         (expected === 'verified' || table.verified === 0) && (!receipt.viewSync || table.kind === 'view'));
   }
-  return !receipt.viewSync && (single || receipt.planned > 1) && receipt.planned <= schemaCompareLimits.snapshots &&
+  return !receipt.viewSync && (single || receipt.planned > 1) && receipt.planned <= (receipt.crossEngine ? batchPairLimit : schemaCompareLimits.snapshots) &&
     uniqueTables(receipt) && (!receipt.tables.length || receipt.tables.length === receipt.planned) &&
     receipt.outcome !== 'not-committed' && receipt.outcome !== 'rolled-back' &&
     receipt.tables.every(table => !table.kind && !table.create && mysqlStage.safeParse(table.stage).success && table.selected <= schemaCompareLimits.selections) &&
@@ -103,10 +112,36 @@ export function isPostgresStructureSyncCommand(command: string): command is Post
 
 export function structureSyncTaskKind(receipt: StructureSyncReceipt) {
   if (receipt.sqliteWriter) return receipt.sqliteWriter;
+  if (receipt.crossEngine) return 'mysql.dataTransfer.crossApplyStructureBatch';
   if (receipt.target.dialect === 'postgresql') return receipt.viewSync
     ? receipt.mode === 'single' ? 'postgres.structureCompare.view.apply' : 'postgres.structureCompare.view.batch.apply'
     : receipt.mode === 'single' ? 'postgres.structureCompare.apply' : 'postgres.structureCompare.batch.apply';
   return receipt.mode === 'single' ? 'schema.compareApply' : 'schema.compareBatchApply';
+}
+
+/** 双端范围与选择数来自原始请求。持久回执只记录对象、数量和状态。 */
+export function createCrossEngineStructureReceipt(input: CrossEngineStructureBatchApplyInput, sourceName: string,
+  target: StructureSyncReceipt['target']): StructureSyncReceipt {
+  const tables = [...input.selections].sort((a, b) => a.tableIndex - b.tableIndex).map(selection => {
+    const pair = input.tables[selection.tableIndex];
+    return { table: pair.target, source: { connection: sourceName, database: input.source.database, table: pair.source },
+      stage: target.dialect === 'postgresql' ? 'pending' : 'not-sent', selected: selection.selected.length, verified: 0, warnings: null };
+  });
+  return structureSyncReceiptSchema.parse({ outcome: 'pending', mode: 'batch', crossEngine: true, planned: tables.length, target, tables });
+}
+
+export function settleCrossEngineStructureReceipt(receipt: StructureSyncReceipt, result: CrossEngineStructureBatchResult): StructureSyncReceipt {
+  if (!receipt.crossEngine || receipt.outcome !== 'pending' || result.tables.length !== receipt.planned) return receipt;
+  if (receipt.target.dialect === 'postgresql') return settlePostgresStructureReceipt(receipt,
+    result.outcome === 'verified' ? 'committed' : result.outcome === 'rolled-back' ? 'rolledBack' : result.outcome === 'not-sent' ? 'notSent' : 'unknown');
+  const tables = receipt.tables.map((table, index) => {
+    const row = result.tables[index];
+    const stage = row.stage === 'submitted' || row.stage === 'rolled-back' ? 'unverified' : row.stage;
+    return { ...table, stage, verified: stage === 'verified' ? table.selected : 0,
+      warnings: stage === 'verified' || stage === 'unverified' ? row.warnings : null };
+  });
+  const parsed = structureSyncReceiptSchema.safeParse({ ...receipt, tables, outcome: result.outcome });
+  return parsed.success ? parsed.data : settleStructureSyncReceipt(receipt, 'lost');
 }
 
 export function structureSyncTaskStatus(receipt: StructureSyncReceipt, status: TaskRecord['status']): TaskRecord['status'] {
@@ -178,7 +213,8 @@ export function settleSqliteStructureReceipt(receipt: StructureSyncReceipt,
 /** 原计划固定后，只接受同一顺序和身份的结果，不让旧进度擦掉已核验事实。 */
 export function mergeStructureSyncProgress(receipt: StructureSyncReceipt, progress: StructureSyncProgress,
   displayName: (connectionId: string) => string): StructureSyncReceipt | undefined {
-  if (receipt.outcome !== 'pending' || progress.target.database !== receipt.target.database || progress.tables.length !== receipt.planned) return;
+  if (receipt.outcome !== 'pending' || progress.target.database !== receipt.target.database || progress.tables.length !== receipt.planned ||
+      !!receipt.crossEngine !== ('crossEngine' in progress)) return;
   const tables = progress.tables.map(({ source, ...table }, index) => {
     const previous = receipt.tables[index];
     if (!previous) return { ...table, source: { connection: displayName(source.connectionId), database: source.database, table: source.table } };

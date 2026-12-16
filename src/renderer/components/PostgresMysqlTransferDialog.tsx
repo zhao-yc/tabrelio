@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { crossEngineTransferProfileConfigurationSchema, type CrossEngineTransferProfileConfiguration } from '../../shared/crossEngineTransferProfiles';
 import { crossEngineCompareReportZh as reportText } from '../../shared/crossEngineCompareReport';
-import type { CrossEngineStructureComparison } from '../../shared/crossEngineStructureCompare';
+import type { CrossEngineStructureBatchResult, CrossEngineStructureComparison } from '../../shared/crossEngineStructureCompare';
 import { sameCompareScope } from '../../shared/dataCompareBatch';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
@@ -10,7 +10,7 @@ import { mysqlDataTransferLimits as limits } from '../../shared/mysqlDataTransfe
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { postgresNewIdentifier } from '../../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
-import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, crossEngineStructureCompareSchema, crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema,
+import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema,
   crossEngineTransferConfigurationSchema, crossTransferCreatesTable, crossTransferUsesKey, reverseCrossEngineCompareRequest,
   mysqlPostgresTransferTitle, postgresMysqlTransferTitle, type CrossEngineCompareFillResult, type CrossEngineSyncRow,
   type CrossEngineStructureCompareInput, type CrossEngineStructureTableSelection, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareResult,
@@ -18,6 +18,7 @@ import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, cro
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
+import { structureSyncReceiptZh as receiptText } from '../../shared/structureSyncReceipt';
 import { suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
 import { errorMessage, invoke, uid } from '../lib';
 import { dataCompareResultZh as reviewText } from '../locales/dataCompareResult.zh-CN';
@@ -143,6 +144,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const [comparisonRun, setComparisonRun] = useState<{ request: CrossEngineTransferCompareInput; result: CrossEngineTransferCompareResult }>();
   const [structureRun, setStructureRun] = useState<{ request: CrossEngineStructureCompareInput; result: CrossEngineStructureComparison }>();
   const [structureStatus, setStructureStatus] = useState('');
+  const [structureBatch, setStructureBatch] = useState<{ result: CrossEngineStructureBatchResult; targets: string[] }>();
   const [reverseScope, setReverseScope] = useState('');
   const [reportStatus, setReportStatus] = useState('');
   const [comparisonTable, setComparisonTable] = useState<number>();
@@ -184,7 +186,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
 
   function invalidate() {
     release(); setPreview(undefined); setSyncRoute(undefined); clearComparison(); setStructureRun(undefined);
-    setConfirmation(''); setReceipt(undefined); setError(''); setRouteNotice(''); setStructureStatus('');
+    setConfirmation(''); setReceipt(undefined); setError(''); setRouteNotice(''); setStructureStatus(''); setStructureBatch(undefined);
   }
   async function run(action: () => Promise<void | false>, taskId?: string) {
     if (active.current) return false;
@@ -476,6 +478,45 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
+  function applyStructureBatch(selections: CrossEngineStructureTableSelection[], confirmation: string) {
+    if (active.current || routeDraft || !structureRun) return;
+    const { request, result } = structureRun;
+    const taskId = uid();
+    const apply = crossEngineStructureBatchApplySchema.safeParse({ ...request, taskId, confirmation,
+      selections: selections.map(selection => ({ ...selection,
+        references: (result.tables[selection.tableIndex]?.plan?.references ?? []).map(reference =>
+          request.tables.findIndex(pair => pair.source === reference.source && pair.target === reference.target)),
+      })),
+    });
+    if (!apply.success) { setError(apply.error.issues[0]?.message || text.invalid); return; }
+    invalidate();
+    startTransferTask(async () => {
+      const receipt = await invoke('mysql.dataTransfer.crossApplyStructureBatch', apply.data);
+      if (!alive.current) return;
+      setTask(undefined);
+      setStructureBatch({ result: receipt, targets: request.tables.map(table => table.target) });
+      if (receipt.tables.some(row => row.stage === 'verified' || row.stage === 'unverified')) onCommitted(request.target.connectionId);
+      let refreshFailed = false;
+      // 逐表回读成功后更新映射。被拒绝、回滚和未发送的表继续保留原配对。
+      for (const row of receipt.tables) {
+        if (row.stage !== 'verified') continue;
+        const table = request.tables[row.tableIndex], plan = result.tables[row.tableIndex]?.plan;
+        const original = pairs.find(pair => pair.source === table.source && pair.target === table.target);
+        if (!plan || !original) continue;
+        const selected = new Set(selections.find(selection => selection.tableIndex === row.tableIndex)?.selected);
+        const added = new Map(plan.fields.filter(field => field.kind === 'add' && selected.has(field.id)).map(field => [field.name, field.target]));
+        const fields = original.fields.map(field => ({ ...field, target: added.get(field.source) ?? field.target }));
+        try {
+          const refreshed = await readConfiguredPair('direction' in request, {
+            source: { ...request.source, table: table.source }, target: { ...request.target, table: table.target },
+          }, { ...original, fields, key: original.keys.find(key => key.name === original.selectedKey) }, uid());
+          if (alive.current) setPairs(current => current.map(pair => pair === original ? refreshed : pair));
+        } catch { refreshFailed = true; }
+      }
+      if (alive.current && refreshFailed) setError(structureText.refreshFailed);
+    }, taskId);
+  }
+
   function reverseComparison() {
     if (active.current || routeDraft || !comparisonRun) return;
     try {
@@ -763,9 +804,21 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       </details>)}
     </fieldset>}
     {structureRun && <CrossEngineStructureResults result={structureRun.result} locked={locked}
+      targetDatabase={structureRun.request.target.database}
       direction={text.comparisonDirection(describeEndpoint(structureRun.request.source), describeEndpoint(structureRun.request.target))}
-      onClose={() => setStructureRun(undefined)} onSave={exportStructureSql} onApply={applyStructure}/>}
+      onClose={() => setStructureRun(undefined)} onSave={exportStructureSql} onApply={applyStructure} onBatchApply={applyStructureBatch}/>}
     {structureStatus && <div role="status">{structureStatus}</div>}
+    {structureBatch && <section className="schema-compare-results" aria-label={structureText.batchReceipt}>
+      <p role="status">{structureBatch.result.outcome === 'verified' ? structureText.batchVerified(structureBatch.result.tables.length)
+        : receiptText[structureBatch.result.outcome]}</p>
+      {structureBatch.result.stopped && <p role="alert">{structureBatch.result.stopped.tableIndex !== undefined &&
+        <><strong>{structureBatch.targets[structureBatch.result.stopped.tableIndex]}</strong>{' '}</>}{structureBatch.result.stopped.reason}</p>}
+      <table><thead><tr><th>{receiptText.table}</th><th>{receiptText.state}</th></tr></thead>
+        <tbody>{structureBatch.result.tables.map(row => <tr key={row.tableIndex}>
+          <th scope="row">{structureBatch.targets[row.tableIndex]}</th><td>{receiptText.stages[row.stage]}</td>
+        </tr>)}</tbody>
+      </table>
+    </section>}
     {comparisonRun && comparison && <section className="schema-compare-results" aria-label={text.comparisonTitle}>
       <p role="status">{comparisonHasDifferences ? text.comparisonDifferent : text.comparisonEqual}</p>
       <p>{text.comparisonDirection(describeEndpoint(comparisonRun.request.source), describeEndpoint(comparisonRun.request.target))}</p>
