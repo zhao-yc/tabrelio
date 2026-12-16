@@ -206,6 +206,7 @@ export interface CommandMap {
   'cellFiles.saveText': { input: import('./binaryCellFiles').TextCellFileSaveInput; output: import('./binaryCellFiles').BinaryCellFileSaveOutput };
   'dataCompare.report.save': { input: { report: import('./dataCompareReport').DataCompareReportDocument }; output: { name: string } | null };
   'dataCompare.crossEngineReport.save': { input: import('./crossEngineCompareReport').CrossEngineCompareReportInput; output: { name: string; tableCount: number } | null };
+  'structureCompare.crossEngineReport.save': { input: import('./crossEngineStructureReport').CrossEngineStructureReportInput; output: { name: string; tableCount: number } | null };
   'structureCompare.report.save': { input: { report: import('./structureCompareReport').StructureCompareReportDocument }; output: { name: string } | null };
   'files.importPresets.list': { input: Record<string, never>; output: import('./importPresets').ImportPresetSnapshot };
   'files.importPresets.save': { input: import('./importPresets').ImportPresetSaveInput; output: import('./importPresets').ImportPresetSnapshot };

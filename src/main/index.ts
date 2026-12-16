@@ -70,6 +70,8 @@ import { readBinaryCellFile, writeBinaryCellFile, writeOwnedLocalFile, writeText
 import { privateAtomicFileIO } from '../engine/atomicFile';
 import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportZh, encodeDataCompareReport } from '../shared/dataCompareReport';
 import { crossEngineCompareReportZh } from '../shared/crossEngineCompareReport';
+import { crossEngineStructureReportZh } from '../shared/crossEngineStructureReport';
+import { CrossEngineStructureReports } from './crossEngineStructureReports';
 import { structureCompareBatchReportFormat, structureCompareReportBytes, structureCompareReportZh } from '../shared/structureCompareReport';
 import { TableFilteredUpdateOwners } from './tableFilteredUpdateOwners';
 import { mergeTableFilteredUpdateProgress } from './tableFilteredUpdateProgress';
@@ -1303,6 +1305,7 @@ const sqliteStructureSyncPlans = new SqliteStructureSyncPlans();
 const sqliteStructureSyncTasks = new Map<string, StructureSyncReceipt>();
 const structureScriptChoosing = new WeakSet<object>();
 const mysqlStructureScriptExports = new WeakMap<object, { invalidated: boolean }>();
+const crossEngineStructureReports = new CrossEngineStructureReports();
 
 function networkCompareOwner(owner: MainInvocation): string {
   const document = owner.owner.document;
@@ -2650,14 +2653,16 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'query.cancel' && filteredUpdates.has(input.taskId)) return filteredUpdates.cancel(input.taskId, columns!);
   // 选择与写盘绑定原主文档。只用本机连接概要保护 SQLite 文件，不连接数据库。
   if (command === 'binaryCellFiles.open' || command === 'binaryCellFiles.save' || command === 'cellFiles.saveText' || command === 'dataCompare.report.save' ||
-      command === 'dataCompare.crossEngineReport.save' || command === 'structureCompare.report.save' ||
+      command === 'dataCompare.crossEngineReport.save' || command === 'structureCompare.report.save' || command === 'structureCompare.crossEngineReport.save' ||
       command === 'relationshipDiagram.savePng' || command === 'gridRange.savePng' || command === 'gridRange.choosePng') {
-    const crossReportRevision = command === 'dataCompare.crossEngineReport.save' ? store.connectionRevision() : undefined;
+    const crossStructureReport = command === 'structureCompare.crossEngineReport.save';
+    const crossReportRevision = crossStructureReport || command === 'dataCompare.crossEngineReport.save' ? store.connectionRevision() : undefined;
     const assertCurrent = () => {
       columnsMain.assertCapturedOwner(columns);
       if (shuttingDown) throw Error(binaryCellFileText.shuttingDown);
       if (crossReportRevision !== undefined && crossReportRevision !== store.connectionRevision())
         throw Error('导出期间连接已变化，请重新核对');
+      if (crossStructureReport) crossEngineStructureReports.current(columns!.owner.document, crossReportRevision!, input.snapshotId);
     };
     assertCurrent();
     if (binaryCellFileActive) throw Error(binaryCellFileText.busy);
@@ -2667,10 +2672,12 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         assertCurrent();
         // 跨库报告从引擎快照冻结内容，文件授权只覆盖本次保存。
         const crossReport: { json: string; tableCount: number } | undefined = crossReportRevision === undefined ? undefined :
+          crossStructureReport ? crossEngineStructureReports.encode(columns!.owner.document, crossReportRevision, input) :
           await broker.request('mysql.dataTransfer.crossCompareReport', {
             ...input, owner: networkCompareOwner(columns!), connectionRevision: crossReportRevision,
           });
         assertCurrent();
+        const crossReportText = crossReport && (crossStructureReport ? crossEngineStructureReportZh : crossEngineCompareReportZh);
         const structureReport = command === 'structureCompare.report.save';
         const report = crossReport?.json ?? (structureReport ? JSON.stringify(input.report) + '\n' :
           command === 'dataCompare.report.save' ? encodeDataCompareReport(input.report) : undefined);
@@ -2679,7 +2686,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         const reportText = structureReport ? structureCompareReportZh : dataCompareReportZh;
         const reportBytes = structureReport ? structureCompareReportBytes : dataCompareReportBytes;
         if (report && Buffer.byteLength(report, 'utf8') > reportBytes)
-          throw Error(crossReport ? crossEngineCompareReportZh.budget :
+          throw Error(crossReportText ? crossReportText.budget :
             structureBatchReport ? structureCompareReportZh.batchBudget : batchReport ? dataCompareReportZh.batchBudget : reportText.budget);
         const filters = [{ name: binaryCellFileText.allFiles, extensions: ['*'] }];
         if (command === 'binaryCellFiles.open') {
@@ -2702,9 +2709,9 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
             choosingGridPng || command === 'gridRange.savePng' ? gridRangePngText : undefined;
           const chosen = await dialog.showSaveDialog(window!, png ?
             { title: png.title, defaultPath: png.name, filters: [{ name: png.filter, extensions: ['png'] }] } :
-            report ? { title: crossReport ? crossEngineCompareReportZh.save : structureBatchReport ? structureCompareReportZh.batchSave : reportText.save,
-              defaultPath: crossReport ? crossEngineCompareReportZh.defaultName :
-                structureBatchReport ? structureCompareReportZh.batchName : batchReport ? dataCompareReportZh.batchName : reportText.defaultName,
+            report ? { title: crossReportText?.save ?? (structureBatchReport ? structureCompareReportZh.batchSave : reportText.save),
+              defaultPath: crossReportText?.defaultName ?? (
+                structureBatchReport ? structureCompareReportZh.batchName : batchReport ? dataCompareReportZh.batchName : reportText.defaultName),
               filters: [{ name: reportText.fileType, extensions: ['json'] }] } :
             command === 'cellFiles.saveText' ?
             { title: textCellFileTitle, defaultPath: 'cell.txt', filters: [{ name: 'UTF-8 文本', extensions: ['txt'] }, ...filters] } :
@@ -4505,6 +4512,13 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
           connectionConfig.assertAvailable(input.target.connectionId);
         }
         if (shuttingDown || store.connectionRevision() !== input.connectionRevision) throw Error('核对期间连接已变化，请重新核对');
+        if (command === 'mysql.dataTransfer.crossCompareStructure') {
+          const reportId = crossEngineStructureReports.capture(columns!.owner.document, input.connectionRevision, {
+            source: { connection: input.sourceProfile.name, dialect: input.sourceProfile.dialect, database: input.source.database },
+            target: { connection: input.targetProfile.name, dialect: input.targetProfile.dialect, database: input.target.database },
+          }, result);
+          result = { ...result, reportId };
+        }
       } catch (reason) {
         const snapshotId = crossTransferCompare ? result.snapshotId : input.snapshotId;
         if (snapshotId) await broker.request('mysql.dataTransfer.crossCompareRelease', { snapshotId, owner: input.owner }).catch(() => undefined);
@@ -4997,7 +5011,7 @@ else {
         const profileFileRequest = payload.command.startsWith('dataTransferProfileFiles.') || payload.command.startsWith('dataCompareProfileFiles.');
         if (payload.command.startsWith('externalSqlEditor.') || profileFileRequest) columns = columnsMain.capture(event);
         if (payload.command === 'dataCompare.report.save' || payload.command === 'dataCompare.crossEngineReport.save' || payload.command === 'structureCompare.report.save' ||
-            payload.command === 'dataSync.exportSqlReview') columns = columnsMain.capture(event);
+            payload.command === 'structureCompare.crossEngineReport.save' || payload.command === 'dataSync.exportSqlReview') columns = columnsMain.capture(event);
         if (payload.command.startsWith('queries.external')) columns = columnsMain.capture(event);
         const sqliteImportRequest = payload.command.startsWith('sqlite.tableImport.') || payload.command.startsWith('sqlite.importSource.') || payload.command === 'query.cancel' && !!payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && (!!tasks.get(payload.input.taskId)?.kind.startsWith('sqlite.tableImport.') || tasks.get(payload.input.taskId)?.kind === 'sqlite.importSource.inspect') && sqliteTableImports.owns(payload.input.taskId);
         if (sqliteImportRequest) columns = columnsMain.capture(event);

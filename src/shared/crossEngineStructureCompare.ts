@@ -101,6 +101,7 @@ export interface CrossEngineStructureTableComparison {
 
 export interface CrossEngineStructureComparison {
   tables: CrossEngineStructureTableComparison[];
+  reportId?: string;
 }
 
 export const crossEngineStructureChangeLimit = 32;

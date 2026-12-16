@@ -126,6 +126,7 @@ import { tableFilteredDeletePreviewInputSchema, tableFilteredDeleteApplyInputSch
 import { binaryCellFileOpenSchema, binaryCellFileSaveSchema, textCellFileSaveSchema } from './binaryCellFiles';
 import { dataCompareReportDocumentSchema } from './dataCompareReport';
 import { crossEngineCompareReportInputSchema } from './crossEngineCompareReport';
+import { crossEngineStructureReportInputSchema } from './crossEngineStructureReport';
 import { structureCompareReportDocumentSchema } from './structureCompareReport';
 import { relationshipDiagramPngSchema } from './relationshipDiagramPng';
 import { gridRangePngSchema } from './gridRangePng';
@@ -962,6 +963,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'cellFiles.saveText': textCellFileSaveSchema,
   'dataCompare.report.save': z.object({ report: dataCompareReportDocumentSchema }).strict(),
   'dataCompare.crossEngineReport.save': crossEngineCompareReportInputSchema,
+  'structureCompare.crossEngineReport.save': crossEngineStructureReportInputSchema,
   'structureCompare.report.save': z.object({ report: structureCompareReportDocumentSchema }).strict(),
   'schema.databaseDrop.get': z.object({ connectionId: id, database: databaseDropName, taskId: id }).strict(),
   'schema.databaseDrop.preview': z.object({ snapshotId: id, taskId: id }).strict(),

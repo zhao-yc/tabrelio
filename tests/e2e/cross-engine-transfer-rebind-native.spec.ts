@@ -4,6 +4,8 @@ import mysql from 'mysql2/promise';
 import type { Locator, TestInfo } from '@playwright/test';
 import type { ConnectionProfile } from '../../src/shared/contracts';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh as reportText, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
+import { crossEngineStructureReportFormat, crossEngineStructureReportZh as structureReportText,
+  type CrossEngineStructureReport } from '../../src/shared/crossEngineStructureReport';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
@@ -167,10 +169,30 @@ for (const reverse of [false, true]) {
       };
       await compare();
       await assertSkipped();
+      const saveReport = result.getByRole('button', { name: structureReportText.save, exact: true });
+      const all: CrossEngineStructureReport = JSON.parse(await saveCrossEngineReportFile(dialog, saveReport, info,
+        '全部表结构差异', structureReportText, 4, true));
+      expect(all).toMatchObject({ format: crossEngineStructureReportFormat, version: 1,
+        source: { database: reverse ? mysqlDb : name }, target: { database: reverse ? name : mysqlDb } });
+      expect(all.tables.map(table => table.target)).toEqual([...tables.map(originalTarget), reverse ? pgName(vacant) : vacant]);
+      expect(all.tables[3].creation?.notes).toBeDefined();
+      expect(all.tables[0].columns.find(column => column.source?.name === 'quantity')).toMatchObject({
+        source: { defaultValue: { value: '2' } }, target: { defaultValue: { value: '8' } }, changes: ['default'],
+      });
+      expect(all.tables.every(table => !('plan' in table))).toBe(true);
+      await result.getByRole('button', { name: `${structureText.selectTable} ${originalTarget(tables[1])}`, exact: true }).click();
+      const one: CrossEngineStructureReport = JSON.parse(await saveCrossEngineReportFile(dialog,
+        result.getByRole('button', { name: structureReportText.saveTable, exact: true }), info, '当前表结构差异', structureReportText, 1));
+      expect(one.tables).toEqual([all.tables[1]]);
+      expect(one.comparedAt).toBe(all.comparedAt);
       await reverseRange.selectOption('0');
       await reverseButton.click();
       await expect(restore).toBeVisible();
       await expect(result.getByText(`${originalTarget(tables[0])} → ${formSource(tables[0])}`, { exact: true })).toBeVisible();
+      const switched: CrossEngineStructureReport = JSON.parse(await saveCrossEngineReportFile(dialog, saveReport, info,
+        '换向结构差异', structureReportText, 1));
+      expect(switched).toMatchObject({ source: all.target, target: all.source,
+        tables: [{ source: originalTarget(tables[0]), target: formSource(tables[0]) }] });
       await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
       const mapping = result.getByRole('table', { name: structureText.columnDifferences }).getByRole('row').filter({ hasText: 'local_id' });
       await expect(mapping.getByRole('cell').nth(2).getByText('id', { exact: true })).toBeVisible();
@@ -1758,8 +1780,16 @@ test('跨库同批补建 InnoDB 表及同步已有表，保留已发布表和逐
   await confirmOwnedDesktopExit(info);
 });
 
-/** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */
 async function saveCrossEngineReport(dialog: Locator, action: Locator, info: TestInfo, name: string, cancelFirst = false) {
+  const report: CrossEngineCompareReport = JSON.parse(await saveCrossEngineReportFile(dialog, action, info, name, reportText, 1, cancelFirst));
+  expect(report.format).toBe(crossEngineCompareReportFormat);
+  expect(report.tables).toHaveLength(1);
+  return report;
+}
+
+/** 仅替代本例的系统路径选择，报告仍经预加载和主进程生成及写入。 */
+async function saveCrossEngineReportFile(dialog: Locator, action: Locator, info: TestInfo, name: string,
+  labels: { save: string; defaultName: string; saved: (count: number) => string }, tableCount: number, cancelFirst = false) {
   const filePath = info.outputPath(name + '.json');
   await mkdir(info.outputDir, { recursive: true });
   await ownedDesktopResources(info).application.evaluate(({ dialog, BrowserWindow }, input) => {
@@ -1773,7 +1803,7 @@ async function saveCrossEngineReport(dialog: Locator, action: Locator, info: Tes
       dialog.showSaveDialog = original;
       return { canceled: false, filePath: input.filePath };
     }) as typeof original;
-  }, { filePath, title: reportText.save, defaultName: reportText.defaultName, cancelFirst });
+  }, { filePath, title: labels.save, defaultName: labels.defaultName, cancelFirst });
   if (cancelFirst) {
     await action.click();
     await expect(action).toBeEnabled();
@@ -1781,11 +1811,8 @@ async function saveCrossEngineReport(dialog: Locator, action: Locator, info: Tes
   }
   await action.click();
   await expect(action).toBeEnabled();
-  await expect(dialog.getByText(reportText.saved(1), { exact: true })).toBeVisible();
-  const report: CrossEngineCompareReport = JSON.parse(await readFile(filePath, 'utf8'));
-  expect(report.format).toBe(crossEngineCompareReportFormat);
-  expect(report.tables).toHaveLength(1);
-  return report;
+  await expect(dialog.getByText(labels.saved(tableCount), { exact: true })).toBeVisible();
+  return readFile(filePath, 'utf8');
 }
 
 for (const reverse of [false, true]) {

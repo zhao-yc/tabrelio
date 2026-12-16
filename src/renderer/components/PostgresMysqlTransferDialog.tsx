@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { crossEngineTransferProfileConfigurationSchema, type CrossEngineTransferProfileConfiguration } from '../../shared/crossEngineTransferProfiles';
 import { crossEngineCompareReportZh as reportText } from '../../shared/crossEngineCompareReport';
+import { crossEngineStructureReportZh as structureReportText } from '../../shared/crossEngineStructureReport';
 import type { CrossEngineStructureBatchResult, CrossEngineStructureComparison, CrossEngineStructurePlan } from '../../shared/crossEngineStructureCompare';
 import { sameCompareScope } from '../../shared/dataCompareBatch';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
@@ -492,6 +493,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
 
   function runStructureComparison(request: CrossEngineStructureCompareInput, derived = false) {
     if (!derived) setStructureRun(undefined);
+    setStructureStatus('');
     startTransferTask(async () => {
       const result = await invoke('mysql.dataTransfer.crossCompareStructure', request);
       // 父表仍参与外键配对及结构核对，保留的配对不会生成可提交的父表改动。
@@ -579,6 +581,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     void run(async () => {
       const saved = await invoke('mysql.dataTransfer.crossExportStructureSql', { compare, selections });
       if (alive.current && saved.status === 'saved') setStructureStatus(scriptText.exportedSql(saved.name));
+    }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
+  }
+
+  function exportStructureReport(tableIndex?: number) {
+    const snapshotId = structureRun?.result.reportId;
+    if (active.current || routeDraft || !snapshotId) return;
+    setStructureStatus('');
+    void run(async () => {
+      const saved = await invoke('structureCompare.crossEngineReport.save', { snapshotId, tableIndex });
+      if (alive.current && saved) setStructureStatus(structureReportText.saved(saved.tableCount));
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
@@ -937,7 +949,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       direction={text.comparisonDirection(describeEndpoint(structureRun.request.source), describeEndpoint(structureRun.request.target))}
       reverseScope={crossEngineStructureReverseScope(structureRun.request)} onReverse={reverseStructureComparison}
       onOriginal={structureRun.derived ? compareStructure : undefined}
-      onClose={() => setStructureRun(undefined)} onSave={exportStructureSql} onApply={applyStructure} onBatchApply={applyStructureBatch}/>}
+      onClose={() => setStructureRun(undefined)} onSave={exportStructureSql} onSaveReport={exportStructureReport}
+      onApply={applyStructure} onBatchApply={applyStructureBatch}/>}
     {structureStatus && <div role="status">{structureStatus}</div>}
     {structureBatch && <section className="schema-compare-results" aria-label={structureText.batchReceipt}>
       <p role="status">{structureBatch.result.outcome === 'verified' ? structureText.batchVerified(structureBatch.result.tables.length)

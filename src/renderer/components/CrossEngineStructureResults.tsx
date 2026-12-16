@@ -3,6 +3,7 @@ import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngine
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureIndexOrder,
   type CrossEngineStructureKey, type CrossEngineStructureForeignKey, type CrossEngineStructureCheck } from '../../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureTableSelection } from '../../shared/postgresMysqlTransfer';
+import { crossEngineStructureReportZh as reportText } from '../../shared/crossEngineStructureReport';
 import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
 import { chooseCrossEngineStructureDifferences, matchesCrossEngineDifference,
   type CrossEngineDifferenceCategory } from '../crossEngineStructureSelection';
@@ -121,12 +122,13 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
 }
 
 export function CrossEngineStructureResults({ result, direction, targetDatabase, locked, reverseScope, onReverse, onOriginal,
-  onClose, onSave, onApply, onBatchApply }: {
+  onClose, onSave, onSaveReport, onApply, onBatchApply }: {
   result: CrossEngineStructureComparison; direction: string; targetDatabase: string; locked: boolean; onClose(): void;
   reverseScope: { indexes: number[]; together: boolean };
   onReverse(index?: number): void;
   onOriginal?(): void;
   onSave(selections: CrossEngineStructureTableSelection[]): void;
+  onSaveReport(index?: number): void;
   onApply(index: number, selected: string[], confirmation: string): void;
   onBatchApply(selections: CrossEngineStructureTableSelection[], confirmation: string): void;
 }) {
@@ -179,6 +181,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   return <section className="cross-compare-details" aria-label={text.title}>
     <div className="schema-compare-pair-actions">
       <strong>{text.title}</strong>
+      <button type="button" disabled={locked || !result.reportId} onClick={() => onSaveReport()}>{reportText.save}</button>
       <button type="button" disabled={locked} onClick={onClose}>{text.close}</button>
     </div>
     <p>{direction}</p>
@@ -254,6 +257,8 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     <div className="schema-compare-pair-actions">
       <strong>{table.source} → {table.target}</strong>
       <label><input type="checkbox" checked={differencesOnly} onChange={event => setDifferencesOnly(event.target.checked)}/>{text.onlyDifferences}</label>
+      {result.tables.length > 1 && <button type="button" disabled={locked || !result.reportId}
+        onClick={() => onSaveReport(open)}>{reportText.saveTable}</button>}
     </div>
     {table.creation && <>
       <p>{text.targetMissing}</p>
