@@ -145,14 +145,21 @@ test('跨引擎混合数据传输先发布新表，记录整批回滚后可按�
       INSERT INTO mixed_write_empty VALUES (40);
       INSERT INTO mixed_write_extra VALUES (50);
       CREATE TABLE source_reference_parent(id int PRIMARY KEY);
-      CREATE TABLE source_reference_child(id int PRIMARY KEY, parent_id int REFERENCES source_reference_parent(id));
+      CREATE TABLE source_dep_base(id int PRIMARY KEY);
+      CREATE TABLE source_dep_mid(id int PRIMARY KEY, base_id int REFERENCES source_dep_base(id));
+      CREATE TABLE source_reference_child(id int PRIMARY KEY, parent_id int REFERENCES source_reference_parent(id),
+        middle_id int REFERENCES source_dep_mid(id));
       INSERT INTO source_reference_parent VALUES (7), (8);
-      INSERT INTO source_reference_child VALUES (81,7);`);
+      INSERT INTO source_dep_base VALUES (50), (51);
+      INSERT INTO source_dep_mid VALUES (21,50);
+      INSERT INTO source_reference_child VALUES (81,7,21);`);
     await db.query('CREATE TABLE mixed_dst_existing(owner_id INT PRIMARY KEY, value VARCHAR(24)) ENGINE=InnoDB');
     await db.query("INSERT INTO mixed_dst_existing VALUES (1,'旧值')");
     await db.query('CREATE TABLE target_reference_parent(parent_key INT PRIMARY KEY, label VARCHAR(24) NOT NULL) ENGINE=InnoDB');
     await db.query("INSERT INTO target_reference_parent VALUES (7,'目标原值')");
     await db.query("CREATE TRIGGER trg_reference_insert BEFORE INSERT ON target_reference_parent FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='父表禁止插入'");
+    await db.query('CREATE TABLE source_dep_base(id INT PRIMARY KEY, label VARCHAR(24) NOT NULL) ENGINE=InnoDB');
+    await db.query("INSERT INTO source_dep_base VALUES (50,'已有祖父表')");
     const profiles: ConnectionProfile[] = [
       { ...login, database: name, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
       { ...login, database: mysqlDb, port: mysqlPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
@@ -289,22 +296,38 @@ test('跨引擎混合数据传输先发布新表，记录整批回滚后可按�
     await add.click();
     await dialog.getByLabel(`target_reference_parent id ${text.targetField}`, { exact: true }).selectOption('parent_key');
     await create('source_reference_child', 'target_reference_child');
+    const includeParents = dialog.getByRole('button', { name: text.includeParents, exact: true });
+    await db.query('CREATE VIEW source_dep_mid AS SELECT 9 AS id');
+    await includeParents.click();
+    await expect(alert).toContainText(text.parentTargetOccupied('"public"."source_dep_mid"', 'source_dep_mid'));
+    await expect(dialog.getByRole('button', { name: `${text.remove} source_dep_base`, exact: true })).toHaveCount(0);
+    await expect(dialog.getByLabel(`target_reference_parent id ${text.targetField}`, { exact: true })).toHaveValue('parent_key');
+    await db.query('DROP VIEW source_dep_mid');
+    await includeParents.click();
+    await expect(dialog.getByText(text.parentsAdded(1, 1), { exact: true })).toBeVisible();
     await preview();
     const parentPreview = dialog.getByRole('row').filter({ hasText: '→ target_reference_parent' });
     await expect(parentPreview).toContainText(text.reference);
     await expect(dialog.locator('pre').filter({ hasText: 'FOREIGN KEY (`parent_id`)' })).toContainText('`target_reference_parent` (`parent_key`)');
+    await expect(dialog.locator('pre').filter({ hasText: 'FOREIGN KEY (`base_id`)' })).toContainText('`source_dep_base` (`id`)');
     await db.query("ALTER TABLE target_reference_parent COMMENT='重新核对'");
     await submit.click();
     await expect(alert).toContainText('目标表定义已变化');
     await expect(db.query('SELECT 1 FROM target_reference_child')).rejects.toMatchObject({ code: 'ER_NO_SUCH_TABLE' });
     await preview();
     await submit.click();
-    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(1, 1));
+    const committed = dialog.getByRole('status').filter({ hasText: text.committed });
+    const terminal = committed.or(alert);
+    await expect(terminal.first()).toBeVisible({ timeout: 30000 });
+    expect(await terminal.allTextContents()).toEqual([expect.stringContaining(text.created(2, 2))]);
     expect((await db.query('SELECT parent_key, label FROM target_reference_parent'))[0]).toEqual([{ parent_key: 7, label: '目标原值' }]);
-    expect(await newRows('target_reference_child')).toEqual([{ id: 81, parent_id: 7 }]);
-    await expect(db.query('INSERT INTO target_reference_child VALUES (82,8)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+    expect(await newRows('source_dep_base')).toEqual([{ id: 50, label: '已有祖父表' }]);
+    expect(await newRows('source_dep_mid')).toEqual([{ id: 21, base_id: 50 }]);
+    expect(await newRows('target_reference_child')).toEqual([{ id: 81, parent_id: 7, middle_id: 21 }]);
+    await expect(db.query('INSERT INTO target_reference_child VALUES (82,8,21)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
     await db.query('DROP TABLE target_reference_child');
     await db.query('DROP TABLE target_reference_parent');
+    await db.query('DROP TABLE source_dep_mid, source_dep_base');
     expect(pageErrors).toEqual([]);
     await db.query('DROP TABLE mixed_dst_good, mixed_dst_bad, mixed_dst_extra, mixed_dst_empty');
     await db.query('DROP TABLE mixed_dst_existing');

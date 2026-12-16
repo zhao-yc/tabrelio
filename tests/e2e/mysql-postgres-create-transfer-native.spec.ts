@@ -41,9 +41,14 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await source.query('CREATE TABLE mk_seed (id INT PRIMARY KEY) ENGINE=InnoDB');
     await source.query('INSERT INTO mk_seed VALUES (2)');
     await source.query('CREATE TABLE mk_ref_parent (id INT PRIMARY KEY) ENGINE=InnoDB');
-    await source.query('CREATE TABLE mk_ref_child (id INT PRIMARY KEY, parent_id INT, FOREIGN KEY (parent_id) REFERENCES mk_ref_parent(id)) ENGINE=InnoDB');
+    await source.query('CREATE TABLE mk_dep_base (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await source.query('CREATE TABLE mk_dep_mid (id INT PRIMARY KEY, base_id INT, FOREIGN KEY (base_id) REFERENCES mk_dep_base(id)) ENGINE=InnoDB');
+    await source.query(`CREATE TABLE mk_ref_child (id INT PRIMARY KEY, parent_id INT, middle_id INT,
+      FOREIGN KEY (parent_id) REFERENCES mk_ref_parent(id), FOREIGN KEY (middle_id) REFERENCES mk_dep_mid(id)) ENGINE=InnoDB`);
     await source.query('INSERT INTO mk_ref_parent VALUES (10), (11)');
-    await source.query('INSERT INTO mk_ref_child VALUES (101,10)');
+    await source.query('INSERT INTO mk_dep_base VALUES (50), (51)');
+    await source.query('INSERT INTO mk_dep_mid VALUES (20,50)');
+    await source.query('INSERT INTO mk_ref_child VALUES (101,10,20)');
     await target.query('CREATE TABLE public.mk_existing (id int PRIMARY KEY); INSERT INTO public.mk_existing VALUES (1)');
     await target.query(`CREATE TABLE public.mk_ref_destination (owner_id int PRIMARY KEY, label text NOT NULL);
       INSERT INTO public.mk_ref_destination VALUES (10,'目标父键');
@@ -91,6 +96,10 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await target.query(`CREATE SCHEMA paired;
       CREATE TABLE paired.mk_bulk_alpha(id int PRIMARY KEY);
       INSERT INTO paired.mk_bulk_alpha VALUES (100);
+      CREATE TABLE public.mk_dep_base(id int PRIMARY KEY);
+      INSERT INTO public.mk_dep_base VALUES (900);
+      CREATE TABLE paired.mk_dep_base(id int PRIMARY KEY, label text NOT NULL);
+      INSERT INTO paired.mk_dep_base VALUES (50,'指定 schema 内的父表');
       CREATE SEQUENCE paired.mk_bulk_taken;`);
     await source.query('INSERT INTO mk_bulk_beta VALUES (19)');
     await dialog.getByRole('button', { name: text.suggestPairs, exact: true }).click();
@@ -111,16 +120,17 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     expect((await target.query('SELECT id FROM public.mk_bulk_beta')).rows).toEqual([]);
     for (const table of ['mk_bulk_alpha', 'mk_bulk_beta'])
       await dialog.getByRole('button', { name: `${text.remove} "paired"."${table}"`, exact: true }).click();
-    const add = async (from: string, to: string, mode: 'append' | 'create' | 'create-structure' | 'reference') => {
+    const add = async (from: string, to: string, mode: 'append' | 'create' | 'create-structure' | 'reference', targetSchema = 'public') => {
+      const qualified = `"${targetSchema}"."${to}"`;
       await dialog.getByLabel(text.targetMode, { exact: true }).selectOption(mode);
       await dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption(from);
-      if (mode === 'append' || mode === 'reference') await dialog.getByLabel(text.postgresTarget + endpoint.table, { exact: true }).selectOption('"public"."' + to + '"');
+      if (mode === 'append' || mode === 'reference') await dialog.getByLabel(text.postgresTarget + endpoint.table, { exact: true }).selectOption(qualified);
       else {
-        await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+        await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption(targetSchema);
         await dialog.getByLabel(text.targetTableName, { exact: true }).fill(to);
       }
       await dialog.getByRole('button', { name: text.add, exact: true }).click();
-      await expect(dialog.getByRole('button', { name: text.remove + ' "public"."' + to + '"', exact: true })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: `${text.remove} ${qualified}`, exact: true })).toBeVisible();
     };
     await add('mk_shipment', 'mk_shipment_in', 'create');
     await add('mk_supplier', 'mk_supplier_in', 'create');
@@ -172,15 +182,21 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
       await dialog.getByRole('button', { name: `${text.remove} "public"."${table}"`, exact: true }).click();
     await add('mk_ref_parent', 'mk_ref_destination', 'reference');
     await dialog.getByLabel(`"public"."mk_ref_destination" id ${text.targetField}`, { exact: true }).selectOption('owner_id');
-    await add('mk_ref_child', 'mk_ref_child_copy', 'create');
+    await add('mk_ref_child', 'mk_ref_child_copy', 'create', 'paired');
+    await dialog.getByRole('button', { name: text.includeParents, exact: true }).click();
+    await expect(dialog.getByText(text.parentsAdded(1, 1), { exact: true })).toBeVisible();
     await preview();
     await expect(dialog.getByRole('row').filter({ hasText: '→ "public"."mk_ref_destination"' })).toContainText(text.reference);
     await expect(dialog.locator('pre').filter({ hasText: 'FOREIGN KEY ("parent_id")' })).toContainText('"mk_ref_destination" ("owner_id")');
+    await expect(dialog.locator('pre').filter({ hasText: 'FOREIGN KEY ("base_id")' })).toContainText('"paired"."mk_dep_base" ("id")');
     await submit.click();
-    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(1, 1));
+    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(2, 2));
     expect((await target.query('SELECT owner_id, label FROM public.mk_ref_destination')).rows).toEqual([{ owner_id: 10, label: '目标父键' }]);
-    expect((await target.query('SELECT id, parent_id FROM public.mk_ref_child_copy')).rows).toEqual([{ id: 101, parent_id: 10 }]);
-    await expect(target.query('INSERT INTO public.mk_ref_child_copy VALUES (102,11)')).rejects.toMatchObject({ code: '23503' });
+    expect((await target.query('SELECT id FROM public.mk_dep_base')).rows).toEqual([{ id: 900 }]);
+    expect((await target.query('SELECT id, label FROM paired.mk_dep_base')).rows).toEqual([{ id: 50, label: '指定 schema 内的父表' }]);
+    expect((await target.query('SELECT id, base_id FROM paired.mk_dep_mid')).rows).toEqual([{ id: 20, base_id: 50 }]);
+    expect((await target.query('SELECT id, parent_id, middle_id FROM paired.mk_ref_child_copy')).rows).toEqual([{ id: 101, parent_id: 10, middle_id: 20 }]);
+    await expect(target.query('INSERT INTO paired.mk_ref_child_copy VALUES (102,11,20)')).rejects.toMatchObject({ code: '23503' });
     expect(pageErrors).toEqual([]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await source?.end(); await target.end(); }

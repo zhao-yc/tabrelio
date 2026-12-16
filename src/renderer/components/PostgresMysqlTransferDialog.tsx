@@ -19,6 +19,7 @@ import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, cro
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
 import { structureSyncReceiptZh as receiptText } from '../../shared/structureSyncReceipt';
+import { readCrossEngineParents } from '../crossEngineTransferDependencies';
 import { suggestCrossEngineMixedPairs, suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
 import { errorMessage, invoke, uid } from '../lib';
 import { dataCompareResultZh as reviewText } from '../locales/dataCompareResult.zh-CN';
@@ -136,7 +137,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const [newName, setNewName] = useState<string>();
   const [pairs, setPairs] = useState<Pair[]>([]);
   const [routeDraft, setRouteDraft] = useState<Route>();
-  const [routeNotice, setRouteNotice] = useState('');
+  const [pairNotice, setPairNotice] = useState('');
   const [suggestions, setSuggestions] = useState<Suggestions>();
   const [suggestionFilter, setSuggestionFilter] = useState(''), [suggestionPage, setSuggestionPage] = useState(0);
   const [checkedSuggestions, setCheckedSuggestions] = useState<ReadonlySet<string>>(new Set());
@@ -190,7 +191,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
 
   function invalidate() {
     release(); setPreview(undefined); setSyncRoute(undefined); clearComparison(); setStructureRun(undefined);
-    setConfirmation(''); setReceipt(undefined); setError(''); setRouteNotice(''); setStructureStatus(''); setStructureBatch(undefined);
+    setConfirmation(''); setReceipt(undefined); setError(''); setPairNotice(''); setStructureStatus(''); setStructureBatch(undefined);
   }
   async function run(action: () => Promise<void | false>, taskId?: string) {
     if (active.current) return false;
@@ -308,6 +309,33 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
+  /** 目录、占名及所有父键字段都核对后才加入清单，取消或失败保留原配对。 */
+  function includeParents() {
+    void runPairRead(async (nextTaskId, current) => {
+      const check = () => { if (!current()) throw Error(text.parentsCancelled); };
+      const nextTask = () => { check(); return nextTaskId(); };
+      setPairNotice('');
+      const additions = await readCrossEngineParents({ reverse, source: scope(source), target: scope(target), current: pairs, check, nextTask });
+      check();
+      if (!additions.length) { setPairNotice(text.parentsSatisfied); return; }
+      const next: Pair[] = [];
+      for (const parent of additions) {
+        const pair = await readNewPair(reverse, { ...source, table: parent.source }, { ...target, table: parent.target }, parent.destination, nextTask());
+        check();
+        const mapped = new Set(pair.fields.filter(field => field.target).map(field => field.source));
+        const missing = [...parent.requiredColumns].filter(name => !mapped.has(name));
+        if (missing.length) throw Error(text.parentFieldsUnmapped(parent.source, missing));
+        // 已有父表只需绑定外键键列，别把其它同名字段当成本批的引用依据。
+        if (parent.destination === 'reference') pair.fields = pair.fields.map(field =>
+          parent.requiredColumns.has(field.source) ? field : { ...field, target: '' });
+        next.push(pair);
+      }
+      invalidate(); resetSuggestions(); setPairs(items => [...items, ...next]);
+      const referenced = next.filter(pair => pair.destination === 'reference').length;
+      setPairNotice(text.parentsAdded(next.length - referenced, referenced));
+    }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
+  }
+
   const transferDraft = {
     source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
     tables: pairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
@@ -359,7 +387,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       }
       invalidate(); resetSuggestions(); setNewName(undefined);
       setSource(route.source); setTarget(route.target); setPairs(next);
-      setRouteDraft(undefined); setRouteNotice(text.routeChanged(next.length));
+      setRouteDraft(undefined); setPairNotice(text.routeChanged(next.length));
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
@@ -773,8 +801,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       <button type="button" disabled={locked || !canAdd} onClick={addPair}>{text.add}</button>
       <button type="button" disabled={locked || !canSuggest} onClick={() => loadSuggestions(suggestions?.mode, suggestions?.schema)}>
         {suggestions ? text.refreshSuggestions : text.suggestPairs}</button>
+      {hasCreations && <button type="button" disabled={locked} onClick={includeParents}>{text.includeParents}</button>}
       {!!pairs.length && !routeDraft && <button type="button" disabled={busy} onClick={() => {
-        setError(''); setRouteNotice('');
+        setError(''); setPairNotice('');
         setRouteDraft({ source: { ...scope(source), table: '' }, target: { ...scope(target), table: '' } });
       }}>{text.rebindRoute}</button>}
     </div>
@@ -793,7 +822,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       </div>
       <ErrorBox message={error}/>
     </fieldset>}
-    {routeNotice && <p role="status">{routeNotice}</p>}
+    {pairNotice && <p role="status">{pairNotice}</p>}
     {suggestions && <fieldset disabled={locked} className="schema-compare-results"><legend>{text.suggestedPairs}</legend>
       <Field label={text.suggestionMode}><select aria-label={text.suggestionMode} value={suggestions.mode}
         onChange={event => loadSuggestions(event.target.value as Suggestions['mode'], suggestions.schema)}>
