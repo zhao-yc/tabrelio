@@ -9,6 +9,7 @@ import type { CrossEngineTransferCompareInput } from '../shared/postgresMysqlTra
 import { countComparedRow, packCompareRow, unpackCompareHex, type CompareValueFormat, type CompletedCrossEngineCompare,
   type PackedChangedRow, type PackedCompareRow } from './crossEngineCompareSnapshots';
 import { mysqlCompareTableStamp, type CrossSyncProof } from './crossEngineCompareSync';
+import { crossEngineJsonProof } from './crossEngineJson';
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferTable, type TransferValues } from './mysqlDataTransfer';
 import { readTransferTableId } from './mysqlDataTransferParents';
@@ -87,7 +88,8 @@ export function openPostgresCompareTarget(connection: PostgresConnection, relati
   const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
   // 浮点保留位模式，时间和 bytea 使用连接固定的输出格式。
   return streamPostgresTransferRows(connection, fields.map(field => ({
-    sql: `pg_catalog.encode(pg_catalog.convert_to((${field.actual()}), 'UTF8'), 'hex')`, convert: value => value,
+    sql: `pg_catalog.encode(pg_catalog.convert_to((${field.actual()}), 'UTF8'), 'hex')`,
+    convert: value => field.jsonb ? hex(crossEngineJsonProof(Buffer.from(value, 'hex').toString('utf8'), true)) : value,
   })), from, check);
 }
 
@@ -121,7 +123,7 @@ async function mysqlTargetReaders(connection: PostgresConnection, context: Trans
     try { mysqlId = await readTransferTableId(context, endpoint, table.name); }
     catch { context.checkCancelled(); }
   }
-  const source = await openPostgresMysqlRows(connection, pair, projection, context.checkCancelled);
+  const source = await openPostgresMysqlRows(connection, pair, projection, context);
   return { from: sameValues(source.read, mysql.formats), to: sameValues(mysql.read, mysql.formats),
     stamp: mysqlCompareTableStamp(table), mysqlId, sourceStamp: source.stamp };
 }

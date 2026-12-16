@@ -155,7 +155,7 @@ async function readDefinitions(context: TransferContext, input: MysqlPostgresTra
 }
 
 /** 从同一个 MySQL／MariaDB 只读快照取全批，摘要使用服务器读取的原生值。 */
-async function readSource(context: TransferContext, input: MysqlPostgresTransferPreviewInput, tables: TransferTable[],
+async function readSource(context: TransferContext, connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput, tables: TransferTable[],
   targets: TargetPlan[], key: Buffer, plan?: Plan, staging?: MysqlDataTransferStaging, sync?: CrossSyncSelection) {
   const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
   let encodedBytes = 0;
@@ -184,10 +184,34 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
     const readsRows = crossTransferReadsRows(entry.mode);
     if (readsRows) assertTransferJsonVersion(table.version, [sourceTable]);
     const where = entry.filter && transferRowsWhere(table, { table: entry.source, filterMode: entry.filter.mode, filters: entry.filter.rules });
-    const observe = (value: Parameters<typeof mysqlPostgresCopyLine>[1]) => {
+    const jsonbColumns = fields.flatMap((field, index) => field.jsonb ? [index] : []);
+    const documents: string[] = [];
+    let documentBytes = 0;
+    // 预览期间就让目标 PostgreSQL 解析数字和字符范围。绑定原文，聚合查询只返回计数。
+    const verifyJsonb = async () => {
+      if (!documents.length) return;
+      context.checkCancelled();
+      const reply = await connection.query(
+        'SELECT pg_catalog.count(input.value::pg_catalog.jsonb) FROM pg_catalog.json_array_elements_text($1::pg_catalog.json) AS input(value)',
+        [JSON.stringify(documents)], { rows: 1, bytes: 256 }).catch(() => {
+        context.checkCancelled();
+        throw Error('目标 PostgreSQL 无法保存所选 jsonb 文档');
+      });
+      if (reply.truncated || reply.rows[0]?.c0 !== String(documents.length)) throw Error('未确认全部目标 jsonb 文档');
+      documents.length = 0;
+      documentBytes = 0;
+    };
+    const observe = async (value: Parameters<typeof mysqlPostgresCopyLine>[1]) => {
       const bytes = Buffer.byteLength(mysqlPostgresCopyLine(fields, value));
       encodedBytes += bytes;
       if (bytes > limits.rowBytes || encodedBytes > limits.bytes) throw Error('转换后的来源记录超过数据传输字节上限');
+      for (const index of jsonbColumns) {
+        const raw = value[index];
+        if (raw === null) continue;
+        if (documents.length >= 64 || documentBytes + raw.length > 512 * 1024) await verifyJsonb();
+        documents.push(Buffer.from(raw, 'hex').toString('utf8'));
+        documentBytes += raw.length;
+      }
     };
     if (selection?.deletions.length) {
       const indexes = selection.keys.map(name => entry.fields.findIndex(field => field.target === name));
@@ -199,10 +223,12 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
           where: selectedWhere, accept: raw => accept(mysqlPostgresCompareValues(keyFields, raw)),
         }));
     }
+    if (selection && jsonbColumns.length) for (const row of selection.rows) await observe(row);
     const rows = selection ? await stageCrossSyncRows(staging!, selection, context.checkCancelled) :
       !readsRows ? { records: 0, bytes: 0, digest: '0' } :
       staging ? await staging.stage(context, input.source, sourceTable, budget, where, observe) :
-      await readTransferRows(context, input.source, sourceTable, budget, key, { where, accept: async row => { observe(row); } });
+      await readTransferRows(context, input.source, sourceTable, budget, key, { where, accept: observe });
+    await verifyJsonb();
     if (previous && JSON.stringify(previous.rows) !== JSON.stringify(rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');
     budget.rows -= rows.records;
     budget.bytes -= rows.bytes;
@@ -278,7 +304,7 @@ export class MysqlPostgresTransferTasks {
           const { targets, order } = await prepareTargets(connection, input, source, false, context.checkCancelled, sync);
           const staging = targets.some(target => target.keyed) ? new MysqlDataTransferStaging(key) : undefined;
           try {
-            const observed = await readSource(context, input, source, targets, key, undefined, staging, sync);
+            const observed = await readSource(context, connection, input, source, targets, key, undefined, staging, sync);
             if (staging) await prepareWrites(connection, input, targets, observed, staging, context.checkCancelled, undefined, sync);
             await connection.query('ROLLBACK', undefined, noRows());
             return { targets, order, observed };
@@ -331,7 +357,7 @@ export class MysqlPostgresTransferTasks {
             const source = await readDefinitions(context, plan.input);
             const { targets, order, enumSql } = await prepareTargets(connection, plan.input, source, true, context.checkCancelled, plan.sync);
             if (order.some((index, position) => index !== plan.order[position])) throw Error('目标外键顺序已变化，请重新预览');
-            const observed = await readSource(context, plan.input, source, targets, staging.digestKey, plan, staging, plan.sync);
+            const observed = await readSource(context, connection, plan.input, source, targets, staging.digestKey, plan, staging, plan.sync);
             const { commands, deletes, verifyScopes } = await prepareWrites(connection, plan.input, targets, observed, staging, context.checkCancelled, plan, plan.sync);
             await staging.dispose();
             disposed = true;

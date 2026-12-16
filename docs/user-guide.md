@@ -834,6 +834,8 @@ MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也
 
 跨库传输支持不带时区的 PostgreSQL `time`、纯时分秒的 PostgreSQL `interval` 以及 MySQL／MariaDB `TIME`。从 MySQL／MariaDB 新建 PostgreSQL 表时使用 `interval` 保留负值、超过 24 小时的时长和小数秒。写入已有 PostgreSQL `time` 列时，值须落在 00:00:00 至 24:00:00 且符合目标精度。从 PostgreSQL 向 MySQL／MariaDB 写入时，月、日分量或超出目标范围及精度的值会在预览中拦截。补列和结构同步可保留符合目标类型的常量默认值。[MySQL TIME](https://dev.mysql.com/doc/refman/8.4/en/time.html) · [MariaDB TIME](https://mariadb.com/docs/server/reference/data-types/data-and-time-data-types/time) · [PostgreSQL 日期时间类型](https://www.postgresql.org/docs/18/datatype-datetime.html)
 
+PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` 列，MySQL／MariaDB 的 `JSON` 也可以写入已有 PostgreSQL `jsonb` 列。写入二进制 JSON 前会核对重复对象成员、目标能保存的字符和精确数值。MySQL 的转换结果若改变数值或内容，应用会在预览中指出字段。新建 MySQL 表时，PostgreSQL `jsonb` 使用原生 `JSON`，PostgreSQL `json` 使用 `LONGTEXT` 保留原文。新建 MariaDB 表时使用保留文本的 `JSON` 别名。JSON 常量或表达式默认值可在目标表中另行配置。[MySQL JSON](https://dev.mysql.com/doc/refman/8.4/en/json.html) · [PostgreSQL JSON 类型](https://www.postgresql.org/docs/18/datatype-json.html)
+
 在 PostgreSQL 与 MySQL／MariaDB 双向新建表时，已启用且可等价转换的 CHECK 会随建表迁移，沿用字段配对和目标名称。建表 SQL 会展示迁移的约束，确认后回读目标定义。缺少引用字段、未验证或涉及复杂表达式的 CHECK 会在预览中提示手工配置。涉及级联外键子键的来源 CHECK 迁往 InnoDB 时也会提示手工配置。[MySQL CHECK 与外键限制](https://dev.mysql.com/doc/refman/8.4/en/create-table-check-constraints.html)
 
 在「按同名批量配对」的「配对范围」中，可以选择同时加入已有表和缺表，并为缺表选择仅建结构或同时复制数据。已有表沿用当前的写入方式，当前为新建方式时则追加到已有表。PostgreSQL 作为目标时，两类候选均在选定的目标 schema 内配对。候选逐表显示实际写入方式，勾选后可一次加入清单。如果待建名称已被占用，刷新候选后再添加。

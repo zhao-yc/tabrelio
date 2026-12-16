@@ -33,7 +33,7 @@ async function prepare(context: TransferContext, input: PostgresMysqlTransferPre
       if (prior && plan.sourceStamp !== prior.stamp) throw Error('来源表「' + plan.entry.source + '」的结构或序列已变化，请重新预览');
       let rows: TransferRows = { records: 0, bytes: 0, digest: '0' };
       if (plan.entry.mode !== 'create-structure') {
-        const source = await openPostgresMysqlRows(connection, plan.entry, plan.write, context.checkCancelled, true);
+        const source = await openPostgresMysqlRows(connection, plan.entry, plan.write, context, true);
         rows = staging ? await staging.stageRows(context.checkCancelled, accept => source.read(budget, key, accept)) : await source.read(budget, key);
         if (prior && !sameRows(rows, prior.rows)) throw Error('来源表「' + plan.entry.source + '」的记录已变化，请重新预览');
         budget.rows -= rows.records;

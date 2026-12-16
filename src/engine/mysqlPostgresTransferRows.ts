@@ -4,6 +4,7 @@ import { postgresIdentifier as quote } from '../shared/postgresSql';
 import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareSync';
 import { canonicalCrossEngineTime, postgresClockOrInterval } from './crossEngineTime';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
+import { crossEngineJsonProof } from './crossEngineJson';
 import type { TransferRowTable, TransferValues } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
 import { identifier } from './sql';
@@ -76,6 +77,7 @@ export function mysqlPostgresSourceKeyWhere(columns: MysqlColumn[], fields: Mysq
 export interface MysqlPostgresField {
   target: string; cast: string; actual(qualifier?: string): string; floating: boolean;
   enumType?: true;
+  jsonb?: true;
   convert(raw: string): { input: string; proof?: string };
 }
 
@@ -121,6 +123,14 @@ export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTa
     if (value.includes('\0')) throw incompatible();
     return value;
   });
+  if (kind === 'JSON' && oid === '3802') return {
+    ...field('jsonb', value => value), jsonb: true,
+    convert: raw => {
+      const input = utf8.decode(Buffer.from(raw, 'hex'));
+      try { return { input, proof: crossEngineJsonProof(input, true) }; }
+      catch (error) { throw Error('目标字段「' + target.name + '」的' + (error as Error).message); }
+    },
+  };
   if (kind === 'BIT' && oid === '1560') {
     const width = Number(/^bit\s*\(\s*(\d+)\s*\)$/i.exec(source.type)?.[1] ?? 1);
     if (!Number.isInteger(width) || width < 1 || width > 64) throw incompatible();
@@ -215,7 +225,8 @@ export async function stageMysqlPostgresInput(connection: PostgresConnection, sl
   } finally { stream.destroy(); }
   let proofIndex = 0;
   return { stage, values: fields.map((field, index) => inputs[index] + '::' + field.cast).join(', '),
-    wanted: 'SELECT ' + fields.map((field, index) => (field.floating ? proofs[proofIndex++] : inputs[index]) + c).join(', ') + ' FROM ' + stage };
+    wanted: 'SELECT ' + fields.map((field, index) => (field.floating ? proofs[proofIndex++] :
+      field.jsonb ? '(' + inputs[index] + '::pg_catalog.jsonb::pg_catalog.text)' : inputs[index]) + c).join(', ') + ' FROM ' + stage };
 }
 
 export function mysqlPostgresProof(fields: readonly MysqlPostgresField[], qualifier?: string) {

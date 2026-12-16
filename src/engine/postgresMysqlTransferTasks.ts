@@ -225,7 +225,7 @@ async function streamSource(context: TransferContext, input: PostgresMysqlTransf
         const entry = input.tables[index], projection = tables[index];
         const indexes = table.keys.map(key => entry.fields.findIndex(field => field.target === key));
         const reader = await openPostgresMysqlRows(connection, { ...entry, fields: indexes.map(slot => entry.fields[slot]) },
-          { ...projection, columns: indexes.map(slot => projection.columns[slot]) }, context.checkCancelled, false,
+          { ...projection, columns: indexes.map(slot => projection.columns[slot]) }, context, false,
           table.deletions.map(row => indexes.map(slot => row[slot])));
         await assertCrossSyncSourceAbsence(table, reader.stamp, key, indexes, budget, reader.read);
       }
@@ -277,7 +277,7 @@ async function streamSource(context: TransferContext, input: PostgresMysqlTransf
         evidence.push({ stamp, rows: emptyRows });
         continue;
       }
-      const source = await openPostgresMysqlRows(connection, entry, projections[index], context.checkCancelled, index >= tables.length);
+      const source = await openPostgresMysqlRows(connection, entry, projections[index], context, index >= tables.length);
       if (expected && source.stamp !== expected[index].stamp) throw Error('来源表「' + entry.source + '」已变化，请重新预览');
       const rows = staging ? await staging.stageRows(context.checkCancelled, accept => source.read(budget, key, accept)) : await source.read(budget, key);
       if (expected && !sameRows(rows, expected[index].rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');

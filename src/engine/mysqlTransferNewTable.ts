@@ -113,7 +113,7 @@ async function verifyTable(context: TransferContext, endpoint: MysqlDataTransfer
     const planned = expected.fields[index].column;
     const sameType = planned.enumLabels ? column.typeName === 'ENUM' && column.enumLabelCount === planned.enumLabels.length &&
       (!column.enumLabels || JSON.stringify(column.enumLabels) === JSON.stringify(planned.enumLabels)) :
-      normalizeType(column.type) === normalizeType(planned.type);
+      planned.typeName === 'JSON' ? column.typeName === 'JSON' : normalizeType(column.type) === normalizeType(planned.type);
     return column.name !== planned.name || !sameType || column.generated;
   }))
     throw Error('目标表「' + name + '」的物理身份或字段定义不一致');

@@ -70,8 +70,10 @@ export function postgresMysqlCreateType(oid: string, type: string,
       return { sql: 'VARCHAR(' + size + ')', kind: 'VARCHAR', width: size * 4,
         ...(oid === '1042' ? { note: '定长字符转换为 VARCHAR' } : {}) };
   }
-  if (['25', '1042', '1043', '114', '3802'].includes(oid)) return { sql: 'LONGTEXT', kind: 'LONGTEXT', width: Infinity,
-    ...(['114', '3802'].includes(oid) ? { note: 'JSON 按原文存入 LONGTEXT' } : oid !== '25' ? { note: '字符字段转换为 LONGTEXT' } : {}) };
+  if (oid === '3802' || oid === '114' && facts.dialect === 'mariadb') return { sql: 'JSON', kind: 'JSON', width: Infinity,
+    ...(facts.dialect === 'mysql' ? { note: '写入原生 JSON 前核对成员及数值' } : {}) };
+  if (['25', '1042', '1043', '114'].includes(oid)) return { sql: 'LONGTEXT', kind: 'LONGTEXT', width: Infinity,
+    ...(oid === '114' ? { note: 'JSON 按原文存入 LONGTEXT' } : oid !== '25' ? { note: '字符字段转换为 LONGTEXT' } : {}) };
   if (oid === '1700') {
     const size = /^numeric\((\d+),\s*(-?\d+)\)$/.exec(type);
     if (size) {

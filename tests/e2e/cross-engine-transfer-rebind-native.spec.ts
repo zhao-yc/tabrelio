@@ -890,6 +890,119 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库原生 JSON 和 jsonb ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保真传输与按键同步`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const maria = process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb';
+    const table = reverse ? 'native_json_reverse' : 'native_json_forward', pgTable = `"public"."${table}"`;
+    const source = reverse ? table : pgTable, target = reverse ? pgTable : table, copyName = table + '_copy';
+    const copyTable = reverse ? `"public"."${copyName}"` : copyName;
+    const sourcePicker = (reverse ? text.mysqlSource : text.source) + endpoint.table;
+    const postgres = pg(name);
+    const original = '{"z":18446744073709551615,"a":[9007199254740993,null,0.125],"s":"😀"}';
+    const raw = maria ? '{ "x":9007199254740993, "tag":"中文", "tag":"原文" }' : '{ "x":9007199254740993, "tag":"中文" }';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${pgTable}(id int PRIMARY KEY, doc jsonb, raw_doc json${reverse ? '' : ', extra_doc jsonb'})`);
+      await mysql.query(`CREATE TABLE ${table}(id int PRIMARY KEY, doc JSON, raw_doc JSON${reverse ? ', extra_doc JSON' : ''}) ENGINE=InnoDB`);
+      const addSource = async (id: number, doc: string | null, textValue: string) => {
+        if (reverse) await mysql!.execute(`INSERT INTO ${source}(id,doc,raw_doc) VALUES (?,?,?)`, [id, doc, textValue]);
+        else await postgres.query(`INSERT INTO ${source}(id,doc,raw_doc) VALUES ($1,$2,$3)`, [id, doc, textValue]);
+      };
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const existing = async () => {
+        const dialog = await open(reverse);
+        await dialog.getByLabel(sourcePicker, { exact: true }).selectOption(source);
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+        return dialog;
+      };
+      await addSource(1, original, raw);
+      await addSource(2, null, 'null');
+      const reject = async (doc: string, rawValue: string, error: string) => {
+        await addSource(9, doc, rawValue);
+        const dialog = await existing();
+        await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+        await expect(dialog.getByRole('alert')).toContainText(error);
+        await expect(dialog.getByRole('button', { name: text.apply, exact: true })).toHaveCount(0);
+        if (reverse) await mysql!.query(`DELETE FROM ${source} WHERE id=9`);
+        else await postgres.query(`DELETE FROM ${source} WHERE id=9`);
+      };
+      if (reverse) {
+        await reject('{"nul":"\\u0000"}', 'null', 'Unicode');
+        if (maria) {
+          await reject('{"x":1,"\\u0078":2}', 'null', '重复');
+          await reject('{"outside":1e200000}', 'null', '无法保存所选 jsonb 文档');
+        }
+      } else if (!maria) {
+        await reject('null', '{"x":1,"\\u0078":2}', '重复');
+        await reject('{"number":0.123456789012345678901}', 'null', '丢失精度或改变');
+      }
+
+      const copy = await open(reverse);
+      await copy.getByLabel(text.targetMode, { exact: true }).selectOption('create');
+      await copy.getByLabel(sourcePicker, { exact: true }).selectOption(source);
+      if (reverse) await copy.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+      await copy.getByLabel(text.targetTableName, { exact: true }).fill(copyName);
+      await copy.getByRole('button', { name: text.add, exact: true }).click();
+      await copy.getByRole('button', { name: text.previewTransfer, exact: true }).click();
+      await copy.getByRole('button', { name: text.applyTransfer, exact: true }).click();
+      await expect(copy.getByRole('status').filter({ hasText: text.created(1, 2) }).or(copy.getByRole('alert')).first()).toBeVisible();
+      expect(await copy.getByRole('alert').allTextContents()).toEqual([]);
+      const read = async (relation: string) => {
+        const readValue = reverse ? "doc->>'z' AS large, doc->'a'->>0 AS first, doc->>'s' AS emoji, raw_doc::text AS raw_value" :
+          "JSON_UNQUOTE(JSON_EXTRACT(doc,'$.z')) AS large, JSON_UNQUOTE(JSON_EXTRACT(doc,'$.a[0]')) AS first, JSON_UNQUOTE(JSON_EXTRACT(doc,'$.s')) AS emoji, CAST(raw_doc AS CHAR) AS raw_value";
+        const rows = await targetSql(`SELECT id, ${readValue} FROM ${relation} ORDER BY id`);
+        return ('rows' in rows ? rows.rows : rows[0]) as { id: number; large: string | null; first: string | null; emoji: string | null; raw_value: string }[];
+      };
+      const first = { id: 1, large: '18446744073709551615', first: '9007199254740993', emoji: '😀' };
+      expect(await read(copyTable)).toMatchObject([first, { id: 2, large: null, first: null, raw_value: 'null' }]);
+      if (!reverse || maria) expect((await read(copyTable))[0].raw_value).toBe(raw);
+      if (!reverse) {
+        const [definition] = await mysql.query(`SHOW CREATE TABLE ${copyName}`);
+        expect((definition as Record<string, string>[])[0]['Create Table']).toMatch(maria ? /json_valid\(`doc`\)/i : /`doc` json/i);
+      }
+
+      const dialog = await existing();
+      const alert = dialog.getByRole('alert');
+      await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+      await dialog.getByRole('button', { name: text.apply, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed }).or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      const structure = dialog.getByRole('region', { name: structureText.title, exact: true });
+      await structure.getByText(structureText.addMissing, { exact: true }).click();
+      await structure.getByRole('checkbox', { name: 'extra_doc', exact: true }).check();
+      await structure.getByRole('button', { name: structureText.previewAddition, exact: true }).click();
+      await structure.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      await structure.getByRole('button', { name: structureText.applyAddition, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: structureText.added(1) }).or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+
+      await targetSql(`UPDATE ${target} SET doc='{}' WHERE id=1`);
+      await dialog.getByText(text.compareKey, { exact: true }).click();
+      await dialog.getByRole('checkbox', { name: 'id → id', exact: true }).check();
+      await dialog.getByRole('button', { name: text.compareTarget, exact: true }).click();
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      await comparison.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      const rows = details.getByRole('table', { name: text.differenceRows, exact: true }).locator('tbody tr');
+      await expect(rows).toHaveCount(1);
+      await rows.getByRole('checkbox').check();
+      await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+      await expect(dialog.getByRole('region', { name: text.compareSyncPreview, exact: true })).toContainText(
+        text.keyCounts({ inserted: 0, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }));
+      await dialog.getByRole('button', { name: text.compareSyncApply, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.written(1) }).or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      expect(await read(target)).toMatchObject([first, { id: 2, large: null, first: null, raw_value: 'null' }]);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库 TIME 和 interval ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留时长、默认值与匹配键`, async ({}, info) => {
     test.setTimeout(150000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

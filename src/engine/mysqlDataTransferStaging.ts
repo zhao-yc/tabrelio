@@ -20,9 +20,9 @@ export class MysqlDataTransferStaging {
   }
 
   async stage(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable, budget: { rows: number; bytes: number },
-    sourceWhere?: string, observe?: (row: TransferValues) => void): Promise<TransferRows> {
+    sourceWhere?: string, observe?: (row: TransferValues) => void | Promise<void>): Promise<TransferRows> {
     return this.stageRows(context.checkCancelled, accept => readTransferRows(context, endpoint, table, budget, this.digestKey, {
-      where: sourceWhere, accept: async (row, bytes) => { observe?.(row); await accept(row, bytes); },
+      where: sourceWhere, accept: async (row, bytes) => { await observe?.(row); await accept(row, bytes); },
     }));
   }
 

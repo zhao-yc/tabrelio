@@ -107,6 +107,9 @@ function structureEnumSql(creations: readonly MysqlPostgresCreation[], additions
 
 /** 枚举类型名称可以不同，但只有每个位置的标签一致才能同步现有属性。 */
 function pairedColumnProjection(column: Column, existing: Column | undefined, target: Catalogue): Column['projection'] {
+  if (existing && (target.dialect === 'postgresql' && column.type.toUpperCase() === 'JSON' && existing.type === 'jsonb' ||
+      target.dialect !== 'postgresql' && /^(json|jsonb)$/.test(column.type) && existing.type.toUpperCase() === 'JSON'))
+    return { type: existing.type };
   if (target.dialect === 'postgresql' && existing && postgresClockOrInterval(existing.type)?.kind === 'clock') {
     const precision = mysqlTimePrecision(column.type);
     if (precision !== undefined) {
@@ -288,21 +291,23 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
 
 /** SHOW 与独立表目录核对后才生成 CHECK 变更，陌生表达式仍显示在比较结果中。 */
 async function mysqlCrossEngineChecks(context: TransferContext, target: TableCheckTarget,
-  document: TableColumnDefinitionDocument, version: string) {
+  document: TableColumnDefinitionDocument, version: string, jsonAliases: ReadonlySet<string>) {
   let definition: ReturnType<typeof readTableCheckDefinition>;
   try { definition = readTableCheckDefinition(document, version); }
   catch { return { checks: [], canAddChecks: false }; }
   const { checks, coverage } = definition;
+  // MariaDB 的内联 JSON_VALID 已参与类型识别，不应作为独立约束再次同步。
+  const independent = (check: typeof checks[number]) => !check.columnName || !jsonAliases.has(check.columnName);
   const capable = tableCheckVersionCapabilities(document.context.dialect, version).writable;
   try {
     if (capable && coverage === 'complete') {
       const verified = checks.length ? await readTransferChecks(context, target, document, version) : [];
-      return { checks: verified.map(({ parsed, check }): CrossEngineCheckFact => ({ name: check.name, expression: check.sql,
+      return { checks: verified.filter(({ parsed }) => independent(parsed)).map(({ parsed, check }): CrossEngineCheckFact => ({ name: check.name, expression: check.sql,
         enforced: check.enforced, portable: true, ...(parsed.location === 'table' ? { range: parsed.range.start } : {}) })),
         canAddChecks: true };
     }
   } catch { context.checkCancelled(); }
-  return { checks: checks.map((check): CrossEngineCheckFact => ({ name: check.name ?? check.columnName ?? 'CHECK',
+  return { checks: checks.filter(independent).map((check): CrossEngineCheckFact => ({ name: check.name ?? check.columnName ?? 'CHECK',
     expression: check.expression, enforced: check.enforced, portable: false })), canAddChecks: false };
 }
 
@@ -335,10 +340,14 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     }
   }
   const columns: Column[] = [];
+  const jsonAliases = new Set<string>();
   for (const [index, column] of document.columns.entries()) {
     const type = column.type.raw, token = tableDefinitionTokens(type, read.context)[0];
-    const typeName = read.context.dialect === 'mariadb' && editableColumnType(column, read.context, encodings.get(column.name))?.kind === 'json'
-      ? 'JSON' : token?.value.toUpperCase() ?? '';
+    const jsonAlias = read.context.dialect === 'mariadb' &&
+      column.attributes.filter(attribute => attribute.kind === 'check').length === 1 &&
+      editableColumnType(column, read.context, encodings.get(column.name))?.kind === 'json';
+    if (jsonAlias) jsonAliases.add(column.name);
+    const typeName = jsonAlias ? 'JSON' : token?.value.toUpperCase() ?? '';
     const nullable = nullability.get(column.name);
     if (nullable === undefined) throw Error('无法核对 MySQL／MariaDB 字段可空性');
     let projection: Column['projection'];
@@ -366,7 +375,8 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
       charset: encodings.get(column.name)?.charset, collation: encodings.get(column.name)?.collation,
       checkText: mysqlCheckText(read.context.dialect, typeName === 'JSON' ? 'JSON' : type,
         encodings.get(column.name)?.charset, encodings.get(column.name)?.collation),
-      plain: column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)) });
+      plain: column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind) ||
+        jsonAlias && attribute.kind === 'check') });
   }
   const indexes = readSchemaCompareIndexes(document).indexes;
   const outgoing = readSchemaCompareForeignKeys(read, document);
@@ -374,7 +384,7 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     [{ name: key.name, database: key.parentTarget.database, parent: key.parentTarget.table, columns: key.childColumnNames,
       parentColumns: key.parentColumnNames, onDelete: key.onDelete, onUpdate: key.onUpdate, portable: !key.opaqueReasons.length }] : []);
   const foreignRanges = new Map(outgoing.foreignKeys.flatMap(key => key.name ? [[key.name, key.range.start] as const] : []));
-  const { checks, canAddChecks } = await mysqlCrossEngineChecks(context, { ...endpoint, table: name }, document, read.serverVersion);
+  const { checks, canAddChecks } = await mysqlCrossEngineChecks(context, { ...endpoint, table: name }, document, read.serverVersion, jsonAliases);
   const [major, minor, patch] = read.serverVersion.replace(/^5\.5\.5-/, '').match(/^\d+\.\d+\.\d+/)?.[0].split('.').map(Number) ?? [];
   const descendingIndexes = read.context.dialect === 'mysql' ? major >= 8 : major > 10 || major === 10 && minor >= 8;
   const utcDefaults = read.context.dialect === 'mysql' ? major === 8 && (minor === 4 || minor === 0 && patch >= 13) :

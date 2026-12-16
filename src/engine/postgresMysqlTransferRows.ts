@@ -8,7 +8,8 @@ import type { PostgresMysqlTransferTable } from '../shared/postgresMysqlTransfer
 import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareSync';
 import { canonicalCrossEngineTime, mysqlCrossEngineTime, mysqlTimePrecision } from './crossEngineTime';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
-import { addTransferRowDigest, type TransferContext, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
+import { addTransferRowDigest, assertTransferJsonVersion, type TransferContext, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
+import { mysqlJsonTransferNormalizer } from './crossEngineJson';
 import { PostgresConnection } from './postgres/connection';
 import { inPostgresCompareSnapshot } from './postgres/dataCompare';
 import { readPostgresScalarTransferEnums } from './postgres/tableTransferEnums';
@@ -45,6 +46,7 @@ export function postgresMysqlColumn(oid: string, name: string, target: Column, c
     });
   }
   if (sourceEnum && textTypes.has(kind)) return output(asText, exact);
+  if ((oid === '114' || oid === '3802') && kind === 'JSON') return output(asText, exact);
   if (textOids.has(oid) && textTypes.has(kind) || oid === '17' && binaryTypes.has(kind) || creating && oid === '1700' && kind === 'LONGTEXT')
     return output(oid === '17' ? field : asText, exact);
   if (oid === '2950' && kind === 'UUID') return output(asText, exact);
@@ -138,7 +140,8 @@ export async function readLockedPostgresTransferRelation(connection: PostgresCon
 }
 
 export async function openPostgresMysqlRows(connection: PostgresConnection, entry: Pick<PostgresMysqlTransferTable, 'source' | 'fields' | 'filter'>,
-  target: TransferRowTable, check: () => void, creating = false, deletionKeys?: readonly TransferValues[]) {
+  target: TransferRowTable, context: TransferContext, creating = false, deletionKeys?: readonly TransferValues[]) {
+  assertTransferJsonVersion(context.managed.status.version, [target]);
   const relation = await readLockedPostgresTransferRelation(connection, entry.source);
   const enumerations = await readPostgresScalarTransferEnums(connection, relation.oid);
   const columnIndexes = new Map(relation.columns.map((column, index) => [column.name, index]));
@@ -202,12 +205,13 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
   const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
   const stamp = JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint,
     ...(enumerations.size ? [[...enumerations].map(([name, { type }]) => [name, type.oid, type.labels])] : [])]);
-  return { stamp, read: streamPostgresTransferRows(connection, fields, from, check) };
+  return { stamp, read: streamPostgresTransferRows(connection, fields, from, context.checkCancelled, mysqlJsonTransferNormalizer(context, target)) };
 }
 
 /** COPY 只发送目录列的十六进制及独立 NULL 标记，逐行核对预算与终包。 */
 export function streamPostgresTransferRows(connection: PostgresConnection,
-  fields: readonly { sql: string; convert(raw: string): string }[], from: string, check: () => void) {
+  fields: readonly { sql: string; convert(raw: string): string }[], from: string, check: () => void,
+  normalize?: (rows: TransferValues[]) => Promise<void>) {
   return async (budget: { rows: number; bytes: number }, key: Buffer,
     accept?: (row: TransferValues, bytes: number) => Promise<void>): Promise<TransferRows> => {
     const width = fields.map(field => 'COALESCE(pg_catalog.octet_length(' + field.sql + '), 0)::bigint + 8').join(' + ');
@@ -217,6 +221,23 @@ export function streamPostgresTransferRows(connection: PostgresConnection,
     if (![expected, rawBytes, largest].every(size => Number.isSafeInteger(size) && size >= 0) || expected > budget.rows ||
         rawBytes > budget.bytes || largest > limits.rowBytes) throw Error('来源记录超过本批的行数或字节上限');
     let records = 0, bytes = 0, sum = 0n, pending = '';
+    const batch: TransferValues[] = [];
+    let batchBytes = 0;
+    const rowSize = (row: TransferValues) => row.reduce((length, value) => length + (value?.length ?? 0) + 8, 0);
+    const consume = async (values: TransferValues) => {
+      const size = rowSize(values);
+      bytes += size;
+      if (size > limits.rowBytes || bytes > budget.bytes) throw Error('转换后的记录超过本批字节上限');
+      sum = addTransferRowDigest(sum, key, values);
+      if (accept) await accept(values, size);
+    };
+    const flush = async () => {
+      if (!normalize || !batch.length) return;
+      await normalize(batch);
+      for (const values of batch) await consume(values);
+      batch.length = 0;
+      batchBytes = 0;
+    };
     const select = 'SELECT ' + fields.map(field => field.sql).join(', ') + from;
     const copied = await connection.copyOut('COPY (' + select + ") TO STDOUT WITH (FORMAT text, ENCODING 'UTF8', NULL '-')", async chunk => {
       check();
@@ -232,16 +253,18 @@ export function streamPostgresTransferRows(connection: PostgresConnection,
           if (value.length % 2 || !/^[0-9a-f]*$/.test(value)) throw Error('来源 COPY 返回未经核对的字段编码');
           return fields[index].convert(value);
         });
-        const size = values.reduce((length, value) => length + (value?.length ?? 0) + 8, 0);
-        bytes += size;
-        if (size > limits.rowBytes || bytes > budget.bytes) throw Error('转换后的记录超过本批字节上限');
-        sum = addTransferRowDigest(sum, key, values);
-        if (accept) await accept(values, size);
+        if (normalize) {
+          const size = rowSize(values);
+          if (batch.length >= 64 || batchBytes + size > 512 * 1024) await flush();
+          batch.push(values);
+          batchBytes += size;
+        } else await consume(values);
       }
       pending = data.slice(position);
       if (pending.length > limits.rowBytes) throw Error('来源 COPY 单行超过字节上限');
     });
     if (pending || copied !== expected || records !== expected) throw Error('来源 COPY 未确认全部预期记录');
+    await flush();
     return { records, bytes, digest: sum.toString(16) };
   };
 }
