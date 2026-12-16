@@ -560,6 +560,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         outcome.addedKeys ? structureText.addedKeys(outcome.addedKeys) : '',
         outcome.addedIndexes ? structureText.addedIndexes(outcome.addedIndexes) : '',
         outcome.replacedIndexes ? structureText.replacedIndexes(outcome.replacedIndexes) : '',
+        outcome.replacedUniqueKeys ? structureText.replacedUniqueKeys(outcome.replacedUniqueKeys) : '',
         outcome.addedForeignKeys ? structureText.addedForeignKeys(outcome.addedForeignKeys) : '',
         outcome.validatedForeignKeys ? structureText.validatedForeignKeys(outcome.validatedForeignKeys) : '',
         outcome.replacedForeignKeys ? structureText.replacedForeignKeys(outcome.replacedForeignKeys) : '',

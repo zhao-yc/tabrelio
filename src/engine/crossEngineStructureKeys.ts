@@ -10,7 +10,10 @@ const catalogueBudget = { rows: 4000, bytes: 1024 * 1024 };
 export async function readPostgresStandardStructureKeys(connection: PostgresConnection, oid: string): Promise<Map<string, boolean>> {
   const { rows, truncated } = await connection.query(`SELECT idx.relname::text AS name,
       NOT i.indisclustered AND NOT i.indisreplident AND idx.reltablespace=0 AND idx.reloptions IS NULL
-        AND pg_catalog.obj_description(idx.oid,'pg_class') IS NULL AS replaceable
+        AND idx.relkind='i' AND NOT idx.relispartition AND pg_catalog.obj_description(idx.oid,'pg_class') IS NULL
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c WHERE c.conindid=i.indexrelid AND
+          (c.contype='f' OR c.contype='u' AND (NOT c.conislocal OR c.coninhcount<>0 OR c.conparentid<>0 OR
+            pg_catalog.obj_description(c.oid,'pg_constraint') IS NOT NULL))) AS replaceable
     FROM pg_catalog.pg_index i
     JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid
     JOIN pg_catalog.pg_am am ON am.oid=idx.relam AND am.amname='btree'

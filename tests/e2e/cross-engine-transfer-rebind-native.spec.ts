@@ -750,22 +750,32 @@ for (const reverse of [false, true]) {
     const targetKey = reverse ? table + '_pkey' : 'PRIMARY';
     const sourceKey = reverse ? 'PRIMARY' : table + '_pkey';
     const emailKey = table + '_email_key', slotKey = table + '_slot_group_key', occupied = table + '_occupied';
+    const standalone = table + '_standalone', protectedKey = table + '_protected', dependent = table + '_child';
     let mysql: Awaited<ReturnType<typeof network>> | undefined;
     try {
       await postgres.connect(); mysql = await network(mysqlDb);
       const source = 'source_id bigint PRIMARY KEY, email varchar(40), group_code int NOT NULL, slot int, tag varchar(12), ' +
-        `other_code int, CONSTRAINT ${emailKey} UNIQUE (email), CONSTRAINT ${slotKey} UNIQUE (slot,group_code), CONSTRAINT ${occupied} UNIQUE (tag)`;
-      const target = 'local_id bigint NULL, email varchar(20), group_code int NOT NULL, tag varchar(12), other_code int, ' +
-        `CONSTRAINT ${occupied} UNIQUE (other_code)`;
+        `other_code int, guard_code int, CONSTRAINT ${emailKey} UNIQUE (email), CONSTRAINT ${slotKey} UNIQUE (slot,group_code), ` +
+        `CONSTRAINT ${occupied} UNIQUE (tag), CONSTRAINT ${standalone} UNIQUE (group_code,other_code), CONSTRAINT ${protectedKey} UNIQUE (other_code)`;
+      const target = 'local_id bigint NULL, email varchar(20), group_code int NOT NULL, tag varchar(12), other_code int, guard_code int, ' +
+        `CONSTRAINT ${occupied} UNIQUE (other_code), CONSTRAINT ${protectedKey} UNIQUE (guard_code)`;
       await postgres.query(`CREATE TABLE ${pgTable} (${reverse ? target : source})`);
       await mysql.query(`CREATE TABLE ${table} (${reverse ? source : target}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci`);
+      let hasDependent = false;
+      const addDependent = async () => {
+        if (reverse) await postgres.query(`CREATE TABLE public.${dependent}(guard_code int REFERENCES ${pgTable}(guard_code))`);
+        else await mysql!.query(`CREATE TABLE ${dependent}(guard_code int, FOREIGN KEY (guard_code) REFERENCES ${table}(guard_code)) ENGINE=InnoDB`);
+        hasDependent = true;
+      };
       if (reverse) {
+        await postgres.query(`CREATE UNIQUE INDEX ${standalone} ON ${pgTable}(tag,other_code)`);
         await mysql.query(`ALTER TABLE ${table} ADD UNIQUE INDEX special_key (tag(2))`);
         await postgres.query(`CREATE INDEX keep_lookup ON ${pgTable}(group_code)`);
         await postgres.query(`CREATE TABLE public.occupied_relation(id int)`);
         await postgres.query(`CREATE INDEX ${emailKey} ON public.occupied_relation(id)`);
         await postgres.query(`INSERT INTO ${pgTable}(local_id,email,group_code,tag,other_code) VALUES (NULL,'same',10,'a',101),(2,'same',20,'b',102)`);
       } else {
+        await mysql.query(`ALTER TABLE ${table} ADD UNIQUE INDEX ${standalone}(tag,other_code)`);
         await postgres.query(`CREATE UNIQUE INDEX special_key ON ${pgTable} (tag varchar_pattern_ops)`);
         await mysql.query(`ALTER TABLE ${table} ADD INDEX keep_lookup (group_code)`);
         await mysql.query(`INSERT INTO ${table}(local_id,email,group_code,tag,other_code) VALUES (NULL,'Same',10,'a',101),(2,'same',20,'b',102)`);
@@ -798,8 +808,11 @@ for (const reverse of [false, true]) {
       const sql = result.locator('pre');
       const preview = async (fields: Locator[]) => {
         await goCompare();
-        await result.getByText(structureText.syncFields, { exact: true }).click();
-        await expect(result.getByRole('checkbox', { name: new RegExp(`^(special_key|${occupied})`) })).toHaveCount(0);
+        const heading = result.getByText(structureText.syncFields, { exact: true }).or(result.getByText(structureText.syncKeys, { exact: true }));
+        if (!await heading.isVisible()) await info.attach('结构候选', { body: await result.ariaSnapshot(), contentType: 'text/plain' });
+        await heading.click();
+        await expect(result.getByRole('checkbox', { name: /^special_key/ })).toHaveCount(0);
+        if (hasDependent) await expect(result.getByRole('checkbox', { name: new RegExp(`^${protectedKey}`) })).toHaveCount(0);
         for (const key of fields) {
           if (!await key.count()) await info.attach('结构候选', { body: await result.ariaSnapshot(), contentType: 'text/plain' });
           await expect(key).toBeVisible();
@@ -823,6 +836,16 @@ for (const reverse of [false, true]) {
       await expect(dialog.getByRole('alert')).toContainText('目标字段「local_id」仍含 NULL');
       expect(await indexes()).toEqual(before);
 
+      if (!reverse && process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb') {
+        await addDependent();
+        await preview([email, slot]);
+        await confirm.click();
+        await expect(dialog.getByRole('alert')).toContainText('MariaDB 拒绝重建被外键引用的目标表');
+        expect(await indexes()).toEqual(before);
+        expect(await emailLength()).toEqual([{ length: 20 }]);
+        await mysql.query(`DROP TABLE ${dependent}`);
+        hasDependent = false;
+      }
       await preview([email, slot]);
       await expect(sql).toContainText(/ADD COLUMN .*slot/);
       await expect(sql).toContainText(reverse ? /ADD CONSTRAINT "tabrelio_[a-f0-9]+" UNIQUE \("email"\)/ : 'ADD UNIQUE INDEX `' + emailKey + '` (`email`)');
@@ -861,6 +884,45 @@ for (const reverse of [false, true]) {
       await expect(keys.getByRole('row').filter({ hasText: slotKey })).toContainText(structureText.keyStatus.same);
       await expect(keys.getByRole('row').filter({ hasText: 'special_key' })).toContainText(structureText.keyStatus.manual);
       await expect(keys.getByRole('row').filter({ hasText: occupied })).toContainText(structureText.keyStatus.different);
+      const shape = async (key: string) => reverse ? (await postgres.query(`SELECT i.indisunique AS "unique", c.contype AS constraint_kind,
+        pg_catalog.pg_get_indexdef(i.indexrelid) AS definition FROM pg_catalog.pg_index i
+        JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid LEFT JOIN pg_catalog.pg_constraint c ON c.conindid=i.indexrelid AND c.contype='u'
+        WHERE i.indrelid=$1::regclass AND idx.relname=$2`, [pgTable, key])).rows :
+        (await mysql!.query(`SELECT COLUMN_NAME AS column_name, NON_UNIQUE AS non_unique FROM information_schema.STATISTICS
+          WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME=? ORDER BY SEQ_IN_INDEX`, [mysqlDb, table, key]))[0];
+      const replace = result.getByRole('checkbox', { name: new RegExp(`^${occupied}.*${structureText.replaceUnique}.*tag`) });
+      const replaceStandalone = result.getByRole('checkbox', { name: new RegExp(`^${standalone}.*${structureText.replaceUnique}.*group_code`) });
+      const keyShapes = async () => [await shape(occupied), await shape(standalone), await shape(protectedKey)];
+      const original = await keyShapes();
+      const targetSql = reverse ? pgTable : table;
+      const mutate = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await mutate(`UPDATE ${targetSql} SET tag='a' WHERE local_id=2`);
+      await preview([replace, replaceStandalone]);
+      await expect(sql).toContainText(reverse ? `DROP CONSTRAINT "${occupied}" RESTRICT` : `DROP INDEX \`${occupied}\``);
+      await expect(sql).toContainText(reverse ? `CREATE UNIQUE INDEX "${standalone}"` : `ADD UNIQUE INDEX \`${standalone}\``);
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText('目标数据存在重复键值');
+      expect(await keyShapes()).toEqual(original);
+      await mutate(`UPDATE ${targetSql} SET tag='b' WHERE local_id=2`);
+      await addDependent();
+      await preview([replace, replaceStandalone]);
+      await confirm.click();
+      await expect(dialog.getByText(structureText.replacedUniqueKeys(2), { exact: true })).toBeVisible();
+      if (reverse) {
+        expect(await shape(occupied)).toMatchObject([{ unique: true, constraint_kind: 'u', definition: expect.stringContaining('(tag)') }]);
+        expect(await shape(standalone)).toMatchObject([{ unique: true, constraint_kind: null, definition: expect.stringContaining('(group_code, other_code)') }]);
+      } else {
+        expect(await shape(occupied)).toMatchObject([{ non_unique: 0, column_name: 'tag' }]);
+        expect(await shape(standalone)).toMatchObject([{ non_unique: 0, column_name: 'group_code' }, { non_unique: 0, column_name: 'other_code' }]);
+      }
+      expect(await shape(protectedKey)).toEqual(original[2]);
+      await expect(mutate(`INSERT INTO ${targetSql}(local_id,group_code,tag,other_code) VALUES (6,17,'a',101)`))
+        .rejects.toMatchObject({ code: reverse ? '23505' : 'ER_DUP_ENTRY' });
+      await mutate(`INSERT INTO ${targetSql}(local_id,group_code,tag,other_code) VALUES (7,17,'unique',101)`);
+      await goCompare();
+      await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+      await expect(keys.getByRole('row').filter({ hasText: occupied })).toContainText(structureText.keyStatus.same);
+      await expect(keys.getByRole('row').filter({ hasText: standalone })).toContainText(structureText.keyStatus.same);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);

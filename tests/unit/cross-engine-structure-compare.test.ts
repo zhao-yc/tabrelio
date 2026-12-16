@@ -363,6 +363,20 @@ describe('跨库结构比较', () => {
     ]);
   });
 
+  it('PostgreSQL 在独立唯一索引重建后安装依赖它的外键', () => {
+    const plan: CrossEngineStructurePlan = { stamp: 'a'.repeat(64), confirmation: 'db.public.data', tableSql: 'ONLY "public"."data"', mysql: false,
+      fields: [{ kind: 'key', id: 'key:1', name: 'uq', target: 'uq', columns: ['code'], key: 'unique', requires: [], checkNotNull: [],
+        replace: true, dropIndex: 'DROP INDEX "public"."uq" RESTRICT', createIndex: 'CREATE UNIQUE INDEX "uq" ON "public"."data" ("code")' },
+      { kind: 'foreign', action: 'add', id: 'foreign:1', name: 'fk', target: 'fk', requires: ['key:1'],
+        clause: 'ADD CONSTRAINT "fk" FOREIGN KEY ("ref") REFERENCES "public"."data" ("code")', definition: {
+          name: 'fk', parent: '"public"."data"', columns: ['ref'], parentColumns: ['code'], onDelete: 'RESTRICT', onUpdate: 'RESTRICT', portable: true,
+        } }] };
+    expect(crossEngineStructureStatements(plan, ['foreign:1', 'key:1'])).toEqual([
+      'DROP INDEX "public"."uq" RESTRICT', 'CREATE UNIQUE INDEX "uq" ON "public"."data" ("code")',
+      'ALTER TABLE ONLY "public"."data"\n  ADD CONSTRAINT "fk" FOREIGN KEY ("ref") REFERENCES "public"."data" ("code")',
+    ]);
+  });
+
   it('只从唯一配对的父表映射引用列，为 InnoDB 缺失的子索引生成一条原生定义', () => {
     const origin = { ...facts, name: 'origin_id', type: 'integer', projection: { type: 'INT' } };
     const destination = { ...facts, name: 'cloud_id', type: 'int' };

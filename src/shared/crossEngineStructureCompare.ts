@@ -46,7 +46,7 @@ export interface CrossEngineStructureKeyDifference {
   expectedOrder?: CrossEngineStructureIndexOrder[];
   nativeNullOrder?: boolean;
   status: 'same' | 'different' | 'source-only' | 'target-only' | 'manual';
-  syncUnavailable?: 'name' | 'fields' | 'foreign-key' | 'limit' | 'descending' | 'definition';
+  syncUnavailable?: 'name' | 'fields' | 'foreign-key' | 'limit' | 'descending' | 'definition' | 'dependencies';
 }
 
 export type CrossEngineStructureForeignAction = 'NO ACTION' | 'RESTRICT' | 'CASCADE' | 'SET NULL' | 'SET DEFAULT';
@@ -148,6 +148,7 @@ export interface CrossEngineStructureApplyResult {
   addedKeys: number;
   addedIndexes: number;
   replacedIndexes: number;
+  replacedUniqueKeys?: number;
   addedForeignKeys: number;
   validatedForeignKeys?: number;
   replacedForeignKeys?: number;
@@ -195,7 +196,10 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   if (changes.some(field => crossEngineStructureDependencies(field).some(id => !selected.has(id))))
     throw Error('请一并选择依赖的字段或键变更');
   if (changes[0].kind === 'create') return [...changes[0].statements, ...changes[0].foreign];
-  let clauses = changes.flatMap(field => field.clause ? [field.clause] : []);
+  const lateKeys = new Set(changes.flatMap(field => field.kind === 'key' && field.key === 'unique' && field.createIndex ? [field.id] : []));
+  // PostgreSQL 独立唯一索引在扩容和增列后创建，依赖它的本批新外键随后安装。
+  const deferred = new Set(changes.filter(field => field.kind === 'foreign' && field.requires.some(id => lateKeys.has(id))));
+  let clauses = changes.flatMap(field => field.clause && !deferred.has(field) ? [field.clause] : []);
   if (plan.mysql) {
     const groups = new Map<string, CrossEngineStructureOperation[]>();
     for (const field of changes) {
@@ -222,5 +226,6 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   }
   return [...changes.flatMap(field => field.kind === 'key' && field.dropIndex ? [field.dropIndex] : []),
     ...(clauses.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  ')] : []),
-    ...changes.flatMap(field => field.comment ? [field.comment] : field.kind === 'key' && field.createIndex ? [field.createIndex] : [])];
+    ...changes.flatMap(field => field.comment ? [field.comment] : field.kind === 'key' && field.createIndex ? [field.createIndex] : []),
+    ...(deferred.size ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + [...deferred].map(field => field.clause).join(',\n  ')] : [])];
 }
