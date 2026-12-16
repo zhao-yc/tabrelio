@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStructureCompare';
+import { readMysqlStructureDefault, readPostgresStructureDefault, structureAdditionDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
 import { crossEngineStructureStatements } from '../../src/shared/crossEngineStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
 
@@ -87,5 +88,22 @@ describe('跨库结构比较', () => {
     expect(validateCommand('mysql.dataTransfer.crossApplyStructure', input)).toEqual(input);
     expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['first', 'first'] })).toThrow();
     expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, sql: 'ALTER TABLE a' })).toThrow();
+  });
+
+  it('按目标类型核对常量默认值，保留精确数值和文字量边界', () => {
+    const minimum = readPostgresStructureDefault("'-9223372036854775808'::bigint", 'bigint')!;
+    expect(structureAdditionDefaultSql(minimum, 'BIGINT', false)).toBe('-9223372036854775808');
+    expect(structureAdditionDefaultSql(minimum, 'integer', true)).toBeUndefined();
+    const decimal = readMysqlStructureDefault({ kind: 'literal', valueType: 'text', value: '01234567890123456.123450' }, 'decimal(22,6)')!;
+    expect(structureAdditionDefaultSql(decimal, 'numeric(22,6)', true)).toBe('1234567890123456.12345');
+    expect(structureAdditionDefaultSql(decimal, 'numeric(21,6)', true)).toBeUndefined();
+    const quoted = readPostgresStructureDefault("E'雪 ''引号'' \\\\ 原文 '::character varying", 'character varying(20)')!;
+    expect(quoted).toEqual({ kind: 'text', value: "雪 '引号' \\ 原文 " });
+    expect(structureAdditionDefaultSql(quoted, 'VARCHAR(20)', false)).toBe("'雪 ''引号'' \\\\ 原文 '");
+    expect(structureAdditionDefaultSql(quoted, 'VARCHAR(20)', false, true)).toBe("'雪 ''引号'' \\ 原文 '");
+    expect(structureAdditionDefaultSql({ kind: 'text', value: '' }, 'VARCHAR(20)', false, false, true)).toBeUndefined();
+    expect(readPostgresStructureDefault("seed('1')", 'integer')).toEqual({ kind: 'manual' });
+    expect(readPostgresStructureDefault('NULL::integer', 'integer')).toBeUndefined();
+    expect(readMysqlStructureDefault({ kind: 'expression', sql: '(1+1)' }, 'int')).toEqual({ kind: 'manual' });
   });
 });

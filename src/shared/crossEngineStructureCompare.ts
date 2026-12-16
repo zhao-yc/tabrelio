@@ -1,3 +1,7 @@
+export type CrossEngineStructureDefault =
+  | { kind: 'number' | 'text' | 'boolean'; value: string }
+  | { kind: 'manual' };
+
 export interface CrossEngineStructureColumn {
   name: string;
   type: string;
@@ -6,10 +10,12 @@ export interface CrossEngineStructureColumn {
   comment: string;
   generated: boolean;
   identity: boolean;
+  defaultValue?: CrossEngineStructureDefault;
 }
 
 export type CrossEngineStructureColumnChange =
-  'source-only' | 'target-only' | 'name-conflict' | 'unsupported-type' | 'type' | 'nullable' | 'position' | 'comment' | 'generated' | 'identity';
+  'source-only' | 'target-only' | 'name-conflict' | 'unsupported-type' | 'type' | 'nullable' | 'position' | 'comment' | 'generated' | 'identity' |
+  'default' | 'unsupported-default';
 
 export interface CrossEngineStructureColumnDifference {
   source?: CrossEngineStructureColumn;

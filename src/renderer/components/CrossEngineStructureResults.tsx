@@ -9,6 +9,8 @@ function ColumnDefinition({ column }: { column?: CrossEngineStructureColumn }) {
     <strong>{column.name}</strong> <code>{column.type}</code>
     <div>{text.columnOrder(column.position)} · {column.nullable ? text.nullable : text.nonNull}
       {column.generated && ' · ' + text.generated}{column.identity && ' · ' + text.identity}</div>
+    {column.defaultValue && <div>{text.fieldDefault} <code>{column.defaultValue.kind === 'manual' ? text.manualDefault :
+      column.defaultValue.kind === 'text' ? JSON.stringify(column.defaultValue.value) : column.defaultValue.value}</code></div>}
     {column.comment && <div>{column.comment}</div>}
   </>;
 }

@@ -7,6 +7,7 @@ import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
 import type { CrossEngineStructureApplyInput, CrossEngineStructureCompareInput } from '../shared/postgresMysqlTransfer';
+import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, structureAdditionDefaultSql } from './crossEngineStructureDefaults';
 import { beginMysqlTransferSource, type TransferContext } from './mysqlDataTransfer';
 import { mysqlPostgresCreateType } from './mysqlPostgresTransferCreate';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
@@ -24,7 +25,7 @@ type MysqlDialect = 'mysql' | 'mariadb';
 type Column = CrossEngineStructureColumn & { projection?: { type: string; note?: string; addType?: string }; plain?: boolean };
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind'] };
 type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys: Key[]; comment: string;
-  stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean };
+  stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean; emptyStringIsNull?: boolean; constantAddition?: boolean };
 type Owner = { owner: string; revision: number };
 type Scope = Pick<CrossEngineStructureCompareInput, 'source' | 'target'>;
 type Target = <T>(action: (connection: PostgresConnection) => Promise<T>) => Promise<T>;
@@ -67,6 +68,9 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
       if (left.comment !== existing.comment) changes.push('comment');
       if (left.generated !== existing.generated) changes.push('generated');
       if (left.identity !== existing.identity) changes.push('identity');
+      const expectedDefault = projectStructureDefault(left.defaultValue, target.dialect === 'postgresql');
+      if (expectedDefault?.kind === 'manual' || existing.defaultValue?.kind === 'manual') changes.push('unsupported-default');
+      else if (expectedDefault?.kind !== existing.defaultValue?.kind || expectedDefault?.value !== existing.defaultValue?.value) changes.push('default');
     }
     columns.push({ source: left, ...(existing ? { target: columnFacts(existing) } : {}), expectedName,
       expectedType: projection?.type, note: projection?.note, changes });
@@ -101,6 +105,7 @@ function portableTypeKey(type: string, dialect: Catalogue['dialect']) {
 }
 
 async function readPostgresCatalogue(connection: PostgresConnection, name: string, mysql: MysqlDialect): Promise<Catalogue> {
+  await connection.query('SET LOCAL standard_conforming_strings = on', undefined, noRows);
   const relation = await readLockedPostgresTransferRelation(connection, name);
   const { oid, output } = await readPostgresStructureFacts(connection, name);
   if (oid !== relation.oid) throw Error('PostgreSQL 表目录已变化，请重新比较');
@@ -115,7 +120,8 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     } catch { /* 不可转换的来源列仍参与结构比较。 */ }
     return { name: column.name, type: column.type, position: index + 1, nullable: column.nullable,
       comment: column.comment ?? '', generated: !!column.generation, identity: !!column.identity, projection,
-      plain: !column.defaultExpression && !column.generation && !column.identity };
+      defaultValue: readPostgresStructureDefault(column.defaultExpression, column.type),
+      plain: !column.generation && !column.identity };
   });
   const deferrable = new Set(output.constraints.filter(item => item.deferrable).map(item => item.name));
   const keys = output.indexes.filter(index => index.unique).map((index): Key => {
@@ -126,7 +132,8 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
         !deferrable.has(index.constraint ?? '') && !index.parts?.some(part => !part.key) && !/\)\s+(WHERE|WITH)\b/i.test(index.definition) };
   });
   return { dialect: 'postgresql', columns: fields, keys, comment: output.comment ?? '',
-    editable: !!output.editStamp, stamp: [connection.serverIdentity, relation.fingerprint, output] };
+    editable: !!output.editStamp, constantAddition: (output.serverVersion ?? 0) >= 110000,
+    stamp: [connection.serverIdentity, relation.fingerprint, output] };
 }
 
 async function readMysqlCatalogue(context: TransferContext, endpoint: { connectionId: string; database: string }, name: string):
@@ -149,8 +156,8 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     return { name: column.name, type: typeName === 'JSON' ? 'JSON' : type, position: index + 1, nullable, comment: column.comment ?? '',
       generated: column.attributes.some(attribute => attribute.kind === 'generated'),
       identity: column.attributes.some(attribute => attribute.kind === 'auto-increment'), projection,
-      plain: ['none', 'null'].includes(column.default.kind) &&
-        column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)) };
+      defaultValue: readMysqlStructureDefault(column.default, typeName === 'JSON' ? 'JSON' : type),
+      plain: column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)) };
   });
   const keys = readSchemaCompareIndexes(document).indexes.flatMap((index): Key[] => index.kind === 'primary' || index.kind === 'unique' ? [{
     kind: index.kind, name: index.name, columns: index.parts.map(part => part.columnName ?? '表达式'),
@@ -166,11 +173,12 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
   if (metadata.rows.length !== 1 || typeof meta.comment !== 'string') throw Error('无法核对 MySQL／MariaDB 表备注');
   // 表选项中的自增计数会随数据写入改变。签名绑定字段和约束定义、实际库表及服务器身份。
   return { dialect: read.context.dialect, columns, keys, comment: meta.comment, editable: meta.engine === 'InnoDB' && meta.partitioned === 'NO',
+    constantAddition: true, emptyStringIsNull: read.normalizedMode.split(',').includes('EMPTY_STRING_IS_NULL'),
     stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, meta],
     noBackslashEscapes: read.context.mode.noBackslashEscapes };
 }
 
-/** 只为可无损追加的普通可空列生成 DDL。其它字段差异留在比较结果中。 */
+/** 普通字段携带可精确表示的常量默认值；非空字段用该常量初始化已存在的记录。 */
 function additionFor(scope: Scope, pair: Pair, source: Catalogue, target: Catalogue, table: CrossEngineStructureTableComparison,
   owner: Owner): CrossEngineStructureAddition | undefined {
   if (!target.editable) return;
@@ -183,7 +191,11 @@ function additionFor(scope: Scope, pair: Pair, source: Catalogue, target: Catalo
   for (const diff of table.columns) {
     if (diff.changes.length !== 1 || diff.changes[0] !== 'source-only' || !diff.source || !diff.expectedName) continue;
     const sourceColumn = byName.get(diff.source.name), addType = sourceColumn?.projection?.addType;
-    if (!sourceColumn?.plain || !sourceColumn.nullable || !addType) continue;
+    if (!sourceColumn?.plain || !addType) continue;
+    const value = projectStructureDefault(sourceColumn.defaultValue, pg);
+    const defaultSql = value && target.constantAddition &&
+      structureAdditionDefaultSql(value, addType, pg, target.noBackslashEscapes, target.emptyStringIsNull);
+    if (value ? !defaultSql : !sourceColumn.nullable) continue;
     const name = diff.expectedName, remark = sourceColumn.comment;
     if (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(name).success || !postgresDdlText.safeParse(remark).success ||
         !pg && [...remark].length > 1024) continue;
@@ -191,7 +203,9 @@ function additionFor(scope: Scope, pair: Pair, source: Catalogue, target: Catalo
     const encoding = !pg && /^(VARCHAR\(|LONGTEXT$)/i.test(addType) ? ' CHARACTER SET utf8mb4' : '';
     const comment = remark && pg ? 'COMMENT ON COLUMN ' + tableName + '.' + quoted + ' IS ' + postgresDdlLiteral(remark) : undefined;
     const inline = remark && !pg ? ' COMMENT ' + stringLiteral(remark, target.noBackslashEscapes) : '';
-    fields.push({ name: sourceColumn.name, target: name, clause: 'ADD COLUMN ' + quoted + ' ' + addType + encoding + ' NULL' + inline, comment });
+    const nullable = sourceColumn.nullable ? ' NULL' : ' NOT NULL';
+    const defaultClause = defaultSql ? ' DEFAULT ' + defaultSql : '';
+    fields.push({ name: sourceColumn.name, target: name, clause: 'ADD COLUMN ' + quoted + ' ' + addType + encoding + nullable + defaultClause + inline, comment });
   }
   if (!fields.length) return;
   const plan = { confirmation, tableSql: (pg ? 'ONLY ' : '') + tableName, instant: !pg, fields };
@@ -243,7 +257,7 @@ function verifyAddition(pair: Pair, source: Catalogue, before: Catalogue, after:
       names.some((name, index) => {
         const actual = after.columns[before.columns.length + index];
         const difference = result.columns.find(column => column.target?.name === name);
-        return actual.name !== name || !actual.plain || !actual.nullable || !difference ||
+        return actual.name !== name || !actual.plain || !difference ||
           difference.changes.some(change => change !== 'position');
       })) throw Error('新增字段或原表定义的回读与预览不一致');
 }
