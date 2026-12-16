@@ -47,7 +47,7 @@ export interface CrossEngineStructureTableComparison {
   targetComment: string;
   columns: CrossEngineStructureColumnDifference[];
   keys: CrossEngineStructureKeyDifference[];
-  addition?: CrossEngineStructureAddition;
+  plan?: CrossEngineStructurePlan;
 }
 
 export interface CrossEngineStructureComparison {
@@ -56,21 +56,30 @@ export interface CrossEngineStructureComparison {
 
 export const crossEngineStructureColumnLimit = 32;
 
-export interface CrossEngineStructureAddition {
+export type CrossEngineStructureOperation =
+  | { kind: 'add'; name: string; target: string; clause: string; comment?: string }
+  | { kind: 'default'; name: string; target: string; clause: string; value?: CrossEngineStructureDefault; comment?: never };
+
+export interface CrossEngineStructurePlan {
   stamp: string;
   confirmation: string;
   tableSql: string;
   instant: boolean;
-  fields: { name: string; target: string; clause: string; comment?: string }[];
+  fields: CrossEngineStructureOperation[];
 }
 
-/** 预览和执行共用目录生成的片段，并始终按来源字段顺序追加。 */
-export function crossEngineStructureStatements(plan: CrossEngineStructureAddition, fields: readonly string[]) {
+export interface CrossEngineStructureApplyResult {
+  added: number;
+  changedDefaults: number;
+}
+
+/** 预览和执行共用目录生成的片段，并按来源字段顺序合并为一条 ALTER。 */
+export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, fields: readonly string[]) {
   const selected = new Set(fields);
-  const additions = plan.fields.filter(field => selected.has(field.name));
-  if (!additions.length || additions.length !== fields.length || additions.length > crossEngineStructureColumnLimit)
-    throw Error('请选择仍可追加的字段');
+  const changes = plan.fields.filter(field => selected.has(field.name));
+  if (!changes.length || changes.length !== fields.length || changes.length > crossEngineStructureColumnLimit)
+    throw Error('请选择仍可同步的字段');
   return ['ALTER TABLE ' + plan.tableSql + '\n  ' +
-    additions.map(field => field.clause).join(',\n  ') + (plan.instant ? ',\n  ALGORITHM=INSTANT' : ''),
-  ...additions.flatMap(field => field.comment ? [field.comment] : [])];
+    changes.map(field => field.clause).join(',\n  ') + (plan.instant ? ',\n  ALGORITHM=INSTANT' : ''),
+  ...changes.flatMap(field => field.comment ? [field.comment] : [])];
 }

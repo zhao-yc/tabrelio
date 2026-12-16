@@ -658,7 +658,7 @@ export class Engine {
       case 'mysql.dataTransfer.crossApplyStructure': {
         const { sourceProfile, targetProfile, connectionRevision, owner, ...value } = input;
         const comparison = command === 'mysql.dataTransfer.crossApplyStructure'
-          ? { kind: 'addition' as const, request: crossEngineStructureApplySchema.parse(value) }
+          ? { kind: 'sync' as const, request: crossEngineStructureApplySchema.parse(value) }
           : command === 'mysql.dataTransfer.crossCompareStructure'
           ? { kind: 'structure' as const, request: crossEngineStructureCompareSchema.parse(value) }
           : { kind: 'data' as const, request: crossEngineTransferCompareSchema.parse(value) };
@@ -668,7 +668,7 @@ export class Engine {
         if (!owner || (mysql?.dialect !== 'mysql' && mysql?.dialect !== 'mariadb') || mysql.id !== endpoint.connectionId ||
           postgres?.dialect !== 'postgresql' || postgres.id !== pgEndpoint.connectionId) throw Error('缺少可信的跨库核对连接');
         this.copySourceProfile({ connectionId: endpoint.connectionId, profile: mysql });
-        const label = comparison.kind === 'addition' ? '跨库结构同步补列' : comparison.kind === 'structure' ? '跨库结构比较' : '跨库数据核对';
+        const label = comparison.kind === 'sync' ? '跨库结构同步' : comparison.kind === 'structure' ? '跨库结构比较' : '跨库数据核对';
         const scope = { owner, revision: connectionRevision };
         let submitted = false;
         const protect = () => submitted;
@@ -677,10 +677,10 @@ export class Engine {
             this.withIndependentTask(endpoint.connectionId, request.taskId, (managed, control) =>
               read({ managed, ...control, stopRead: () => this.stopIndependentRead(request.taskId, label, null) }),
             undefined, label, 'no-default-database', undefined, false, undefined,
-            comparison.kind === 'addition' && !reverse
+            comparison.kind === 'sync' && !reverse
               ? { target: { database: endpoint.database, table: comparison.request.tables[0].target }, commitProtected: protect } : undefined,
-            undefined, comparison.kind === 'addition' ? protect : undefined)));
-        if (comparison.kind === 'addition') return run(context => applyCrossEngineStructure(context, comparison.request, scope, postgres,
+            undefined, comparison.kind === 'sync' ? protect : undefined)));
+        if (comparison.kind === 'sync') return run(context => applyCrossEngineStructure(context, comparison.request, scope, postgres,
           action => this.postgres.useCrossTransferTarget(postgres, pgEndpoint.database, context.managed.signal, action), () => { submitted = true; }));
         if (comparison.kind === 'structure') return run(context => compareCrossEngineStructure(context, comparison.request, postgres, scope));
         const pgReport = { connection: postgres.name, dialect: postgres.dialect };

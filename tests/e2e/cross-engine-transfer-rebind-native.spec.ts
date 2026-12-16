@@ -194,12 +194,94 @@ for (const reverse of [false, true]) {
       if (reverse) await postgres.query(`ALTER TABLE ${qualified} ALTER COLUMN with_default SET DEFAULT -42`);
       else await mysql.query(`ALTER TABLE ${table} ALTER COLUMN with_default SET DEFAULT -42`);
       await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
-      await comparison.getByText(structureText.addMissing, { exact: true }).click();
+      await comparison.getByText(structureText.syncFields, { exact: true }).click();
       await expect(comparison.getByRole('checkbox', { name: 'unselected', exact: true })).toBeVisible();
       await expect(comparison.getByRole('checkbox', { name: 'added_note', exact: true })).toHaveCount(0);
       const columns = comparison.getByRole('table', { name: structureText.columnDifferences, exact: true });
       await expect(columns.getByRole('row').filter({ hasText: 'with_default' })).toContainText(structureText.columnChanges.default);
       await expect(columns.getByRole('row').filter({ hasText: 'exact_amount' })).not.toContainText(structureText.columnChanges.default);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
+  test(`同步已有异名字段默认值 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留旧值与列定义`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = reverse ? 'sync_defaults_reverse' : 'sync_defaults_forward', pgTable = `"public"."${table}"`;
+    const postgres = pg(name), newTitle = "café 'tag' \\ next", sourceTitle = reverse ? newTitle : '汉字';
+    const sourceColumns = 'amount decimal(10,2) NOT NULL DEFAULT -5.25, clears int, needs_value int NOT NULL, wrong_type int DEFAULT 1, new_note varchar(10)';
+    const targetColumns = 'amount decimal(10,2) NOT NULL DEFAULT 9.5, clears int DEFAULT 11, needs_value int NOT NULL DEFAULT 13, wrong_type bigint DEFAULT 8';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const pgColumns = reverse ? `local_title varchar(40) NOT NULL DEFAULT 'old', ${targetColumns}` :
+        `title varchar(40) DEFAULT $$${sourceTitle}$$, ${sourceColumns}`;
+      const mysqlColumns = reverse ? `title varchar(40) DEFAULT ?, ${sourceColumns}` :
+        `local_title varchar(40) CHARACTER SET latin1 NOT NULL DEFAULT 'old', ${targetColumns}`;
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${pgColumns})`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${mysqlColumns}) ENGINE=InnoDB`, reverse ? [sourceTitle] : []);
+      if (reverse) await postgres.query(`INSERT INTO ${pgTable} VALUES (1,'existing',10,23,18,88)`);
+      else await mysql.query(`INSERT INTO ${table} VALUES (1,'existing',10,23,18,88)`);
+      const dialog = await open(reverse), targetName = reverse ? pgTable : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${targetName} title ${text.targetField}`, { exact: true }).selectOption('local_title');
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const preview = async (amount = '-5.25') => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
+        expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await result.getByRole('checkbox', { name: /^title → local_title.*设置默认值$/ }).check();
+        await result.getByRole('checkbox', { name: /^amount.*设置默认值$/ }).check();
+        await result.getByRole('checkbox', { name: /^clears.*清除默认值$/ }).check();
+        await result.getByRole('checkbox', { name: /^needs_value.*清除默认值$/ }).check();
+        await result.getByRole('checkbox', { name: 'new_note', exact: true }).check();
+        await expect(result.getByRole('checkbox', { name: /wrong_type/ })).toHaveCount(0);
+        await result.getByRole('button', { name: structureText.previewSync }).click();
+        await expect(result.locator('pre')).toContainText(/ALTER COLUMN .*local_title.*SET DEFAULT/);
+        await expect(result.locator('pre')).toContainText(/ALTER COLUMN .*amount.*SET DEFAULT/);
+        await expect(result.locator('pre')).toContainText('SET DEFAULT ' + amount);
+        await expect(result.locator('pre')).toContainText(reverse ? /ALTER COLUMN .*clears.*DROP DEFAULT/ : /ALTER COLUMN .*clears.*SET DEFAULT NULL/);
+        await expect(result.locator('pre')).toContainText(/ALTER COLUMN .*needs_value.*DROP DEFAULT/);
+        await expect(result.locator('pre')).toContainText(/ADD COLUMN .*new_note/);
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const confirm = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const insertTarget = (id: number) => reverse
+        ? postgres.query(`INSERT INTO ${pgTable}(id) VALUES ($1)`, [id])
+        : mysql!.query(`INSERT INTO ${table}(id) VALUES (?)`, [id]);
+
+      await preview();
+      if (reverse) await mysql.query(`ALTER TABLE ${table} ALTER COLUMN amount SET DEFAULT -8.75`);
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText(reverse ?
+        '两端表结构已变化' : '字段「local_title」的字符集无法完整保留该默认值');
+      await insertTarget(2);
+      if (!reverse) await postgres.query(`ALTER TABLE ${pgTable} ALTER COLUMN title SET DEFAULT $$${newTitle}$$`);
+
+      await preview(reverse ? '-8.75' : '-5.25');
+      await confirm.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.defaultsChanged(4) });
+      await expect(status).toContainText(structureText.added(1));
+      await expect(insertTarget(3)).rejects.toMatchObject({ code: reverse ? '23502' : 'ER_NO_DEFAULT_FOR_FIELD' });
+      if (reverse) await postgres.query(`INSERT INTO ${pgTable}(id,needs_value) VALUES (3,24)`);
+      else await mysql.query(`INSERT INTO ${table}(id,needs_value) VALUES (3,24)`);
+      const columns = 'id,local_title,amount,clears,needs_value,wrong_type,new_note';
+      const rows = reverse ? (await postgres.query(`SELECT ${columns} FROM ${pgTable} ORDER BY id`)).rows :
+        (await mysql.query(`SELECT ${columns} FROM ${table} ORDER BY id`))[0];
+      expect((rows as Record<string, unknown>[]).map(row => ({ ...row, wrong_type: Number(row.wrong_type) }))).toEqual([
+        { id: 1, local_title: 'existing', amount: '10.00', clears: 23, needs_value: 18, wrong_type: 88, new_note: null },
+        { id: 2, local_title: 'old', amount: '9.50', clears: 11, needs_value: 13, wrong_type: 8, new_note: null },
+        { id: 3, local_title: newTitle, amount: reverse ? '-8.75' : '-5.25', clears: null, needs_value: 24, wrong_type: 8, new_note: null },
+      ]);
+      const nullable = reverse ? (await postgres.query(
+        "SELECT is_nullable AS nullable FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name='local_title'", [table])).rows :
+        (await mysql.query("SELECT IS_NULLABLE AS nullable FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='local_title'", [mysqlDb, table]))[0];
+      expect(nullable).toEqual([{ nullable: 'NO' }]);
+      await expect(dialog.getByLabel(`${targetName} new_note ${text.targetField}`, { exact: true })).toHaveValue('new_note');
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);

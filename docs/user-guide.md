@@ -826,7 +826,9 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 两端表都已存在时，点击「比较两端表结构」。应用优先采用已设置的异名字段映射，其余列按同名配对。可核对来源类型转换后的预期目标类型，以及两端可空性、常量默认值、顺序、备注、生成及自增标记、主键与唯一索引的列顺序。类型或默认值无法换算，或键含表达式、谓词、前缀时会提示手工核对。结构比较只读两端目录。
 
-在结果中展开「同步缺失字段」，勾选可转换的普通字段，预览实际 SQL，输入显示的完整目标表名后确认。每次同步一张表的选中字段，保留可移植的字段备注及可精确转换的整数、定点数和文本常量默认值。非空字段需要可转换的常量默认值。已有记录的新增字段使用该默认值，可空且无默认值时为 NULL。补列后回读默认值、可空性等定义，并把字段加入原传输映射。目标支持可编辑的独立 PostgreSQL 表和可即时补列的未分区 InnoDB 表。PostgreSQL 11 及更新版本支持带常量默认值的补列，MySQL／MariaDB 需要目标的 ALTER 和 LOCK TABLES 权限。任一侧结构发生变化时，请重新比较。[PostgreSQL 补列说明](https://www.postgresql.org/docs/17/ddl-alter.html) · [MySQL 即时补列说明](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 即时补列说明](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/instant-add-column-for-innodb)
+在结果中展开「同步缺失字段」或「同步字段差异」，勾选可转换的普通字段，预览实际 SQL，输入显示的完整目标表名后确认。每次同步一张表的选中字段，保留可移植的字段备注及可精确转换的整数、定点数和文本常量默认值。非空字段需要可转换的常量默认值。已有记录的新增字段使用该默认值，可空且无默认值时为 NULL。补列后回读默认值、可空性等定义，并把字段加入原传输映射。目标支持可编辑的独立 PostgreSQL 表和可即时补列的未分区 InnoDB 表。PostgreSQL 11 及更新版本支持带常量默认值的补列，MySQL／MariaDB 需要目标的 ALTER 和 LOCK TABLES 权限。任一侧结构发生变化时，请重新比较。[PostgreSQL 补列说明](https://www.postgresql.org/docs/17/ddl-alter.html) · [MySQL 即时补列说明](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 即时补列说明](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/instant-add-column-for-innodb)
+
+已有普通字段的目标类型与投影类型一致，同时出现「默认值不同」时，可以在「同步默认值」勾选要设置或清除的默认值，预览 SQL 并确认目标表。同一张表需要补列和同步已有默认值时，可以从「同步字段差异」一起确认。同步沿用已配对的异名字段并回读实际列定义，MySQL／MariaDB 目标会在执行前核对文本默认值能否按目标字段字符集完整保存。清除 InnoDB 可空字段的原默认值时，预览会显示 `SET DEFAULT NULL`。此类默认值更新适用于以后使用默认值的写入。[PostgreSQL 修改默认值](https://www.postgresql.org/docs/17/ddl-alter.html) · [MySQL 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 即时 DDL](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-instant-alter-algorithm)
 
 展开「跨库传输方案」可将当前批次另存、更新或删除。方案保存方向、两端库、表配对、字段映射、写入方式、传输匹配键、核对匹配键和两端筛选。可另存为方案文件，在另一台电脑导入后绑定已保存的连接。应用方案时重新读取目录。连接路由变更或方案中的字段、匹配键失效时，窗口会保留当前配对和预览。成功载入后，可直接点击「核对目标数据」，或重新预览并确认传输。
 

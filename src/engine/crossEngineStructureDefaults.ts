@@ -63,7 +63,7 @@ export function projectStructureDefault(value: Default, postgresTarget: boolean)
 }
 
 /** 目标声明必须精确容纳常量，避免服务端截断或舍入后才发现与预览不同。 */
-export function structureAdditionDefaultSql(value: CrossEngineStructureDefault, type: string, postgresTarget: boolean,
+export function structureDefaultSql(value: CrossEngineStructureDefault, type: string, postgresTarget: boolean,
   noBackslashEscapes = false, emptyStringIsNull = false): string | undefined {
   if (value.kind === 'text') {
     const capacity = /^(?:varchar|character varying)\((\d+)\)$/i.exec(type)?.[1];

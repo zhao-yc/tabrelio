@@ -1,13 +1,13 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import type { PostgresConnectionProfile } from '../shared/contracts';
-import { crossEngineStructureStatements, type CrossEngineStructureAddition } from '../shared/crossEngineStructureCompare';
+import { crossEngineStructureStatements, type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
   CrossEngineStructureComparison, CrossEngineStructureKey, CrossEngineStructureKeyDifference, CrossEngineStructureTableComparison } from '../shared/crossEngineStructureCompare';
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
 import type { CrossEngineStructureApplyInput, CrossEngineStructureCompareInput } from '../shared/postgresMysqlTransfer';
-import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, structureAdditionDefaultSql } from './crossEngineStructureDefaults';
+import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from './crossEngineStructureDefaults';
 import { beginMysqlTransferSource, type TransferContext } from './mysqlDataTransfer';
 import { mysqlPostgresCreateType } from './mysqlPostgresTransferCreate';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
@@ -22,7 +22,7 @@ import { editableColumnType, tableDefinitionTokens } from './tableColumnDefiniti
 
 type Pair = CrossEngineStructureCompareInput['tables'][number];
 type MysqlDialect = 'mysql' | 'mariadb';
-type Column = CrossEngineStructureColumn & { projection?: { type: string; note?: string; addType?: string }; plain?: boolean };
+type Column = CrossEngineStructureColumn & { projection?: { type: string; note?: string; addType?: string }; plain?: boolean; charset?: string | null };
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind'] };
 type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys: Key[]; comment: string;
   stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean; emptyStringIsNull?: boolean; constantAddition?: boolean };
@@ -31,10 +31,10 @@ type Scope = Pick<CrossEngineStructureCompareInput, 'source' | 'target'>;
 type Target = <T>(action: (connection: PostgresConnection) => Promise<T>) => Promise<T>;
 const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const resultBytes = 16 * 1024 * 1024;
-const additionKey = randomBytes(32);
+const planKey = randomBytes(32);
 const noRows = { rows: 0, bytes: 0 };
 
-function columnFacts({ projection: _projection, plain: _plain, ...column }: Column): CrossEngineStructureColumn { return column; }
+function columnFacts({ projection: _projection, plain: _plain, charset: _charset, ...column }: Column): CrossEngineStructureColumn { return column; }
 
 /** 按两端目录顺序核对。显式映射优先，其余字段只配对到尚未使用的同名目标。 */
 export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, target: Catalogue): CrossEngineStructureTableComparison {
@@ -157,6 +157,7 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
       generated: column.attributes.some(attribute => attribute.kind === 'generated'),
       identity: column.attributes.some(attribute => attribute.kind === 'auto-increment'), projection,
       defaultValue: readMysqlStructureDefault(column.default, typeName === 'JSON' ? 'JSON' : type),
+      charset: encodings.get(column.name)?.charset,
       plain: column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)) };
   });
   const keys = readSchemaCompareIndexes(document).indexes.flatMap((index): Key[] => index.kind === 'primary' || index.kind === 'unique' ? [{
@@ -178,23 +179,38 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     noBackslashEscapes: read.context.mode.noBackslashEscapes };
 }
 
-/** 普通字段携带可精确表示的常量默认值；非空字段用该常量初始化已存在的记录。 */
-function additionFor(scope: Scope, pair: Pair, source: Catalogue, target: Catalogue, table: CrossEngineStructureTableComparison,
-  owner: Owner): CrossEngineStructureAddition | undefined {
+/** 既有列用 ALTER COLUMN 修改默认值，补列和修改可在同一条 ALTER 内提交。 */
+function structurePlan(scope: Scope, pair: Pair, source: Catalogue, target: Catalogue, table: CrossEngineStructureTableComparison,
+  owner: Owner): CrossEngineStructurePlan | undefined {
   if (!target.editable) return;
   const pg = target.dialect === 'postgresql';
   const pgName = pg ? postgresRelationName(pair.target) : undefined;
   const tableName = pgName ? postgresIdentifier(pgName.schema) + '.' + postgresIdentifier(pgName.name) : qualified(scope.target.database, pair.target);
   const confirmation = scope.target.database + '.' + (pgName ? pgName.schema + '.' + pgName.name : pair.target);
   const byName = new Map(source.columns.map(column => [column.name, column]));
-  const fields: CrossEngineStructureAddition['fields'] = [];
+  const targetColumns = new Map(target.columns.map(column => [column.name, column]));
+  const fields: CrossEngineStructureOperation[] = [];
   for (const diff of table.columns) {
-    if (diff.changes.length !== 1 || diff.changes[0] !== 'source-only' || !diff.source || !diff.expectedName) continue;
-    const sourceColumn = byName.get(diff.source.name), addType = sourceColumn?.projection?.addType;
-    if (!sourceColumn?.plain || !addType) continue;
+    if (!diff.source || !diff.expectedName) continue;
+    const sourceColumn = byName.get(diff.source.name), projection = sourceColumn?.projection;
+    if (!sourceColumn?.plain || !projection) continue;
     const value = projectStructureDefault(sourceColumn.defaultValue, pg);
+    if (diff.target) {
+      const existing = targetColumns.get(diff.target.name);
+      if (!existing?.plain || !diff.changes.includes('default') || diff.changes.includes('type')) continue;
+      const literal = value && structureDefaultSql(value, projection.type, pg, target.noBackslashEscapes, target.emptyStringIsNull);
+      if (value && !literal) continue;
+      const quoted = pg ? postgresIdentifier(existing.name) : identifier(existing.name);
+      // InnoDB 的可空列显式恢复 DEFAULT NULL，保留 INSERT 省略该字段的语义。
+      const action = literal ? ' SET DEFAULT ' + literal : !pg && existing.nullable ? ' SET DEFAULT NULL' : ' DROP DEFAULT';
+      fields.push({ kind: 'default', name: sourceColumn.name, target: existing.name, value,
+        clause: 'ALTER COLUMN ' + quoted + action });
+      continue;
+    }
+    const addType = projection.addType;
+    if (!addType || diff.changes.length !== 1 || diff.changes[0] !== 'source-only') continue;
     const defaultSql = value && target.constantAddition &&
-      structureAdditionDefaultSql(value, addType, pg, target.noBackslashEscapes, target.emptyStringIsNull);
+      structureDefaultSql(value, addType, pg, target.noBackslashEscapes, target.emptyStringIsNull);
     if (value ? !defaultSql : !sourceColumn.nullable) continue;
     const name = diff.expectedName, remark = sourceColumn.comment;
     if (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(name).success || !postgresDdlText.safeParse(remark).success ||
@@ -205,11 +221,12 @@ function additionFor(scope: Scope, pair: Pair, source: Catalogue, target: Catalo
     const inline = remark && !pg ? ' COMMENT ' + stringLiteral(remark, target.noBackslashEscapes) : '';
     const nullable = sourceColumn.nullable ? ' NULL' : ' NOT NULL';
     const defaultClause = defaultSql ? ' DEFAULT ' + defaultSql : '';
-    fields.push({ name: sourceColumn.name, target: name, clause: 'ADD COLUMN ' + quoted + ' ' + addType + encoding + nullable + defaultClause + inline, comment });
+    fields.push({ kind: 'add', name: sourceColumn.name, target: name,
+      clause: 'ADD COLUMN ' + quoted + ' ' + addType + encoding + nullable + defaultClause + inline, comment });
   }
   if (!fields.length) return;
   const plan = { confirmation, tableSql: (pg ? 'ONLY ' : '') + tableName, instant: !pg, fields };
-  const stamp = createHmac('sha256', additionKey)
+  const stamp = createHmac('sha256', planKey)
     .update(JSON.stringify([owner, scope.source, scope.target, pair, source.stamp, target.stamp, plan])).digest('hex');
   return { ...plan, stamp };
 }
@@ -229,7 +246,7 @@ export async function compareCrossEngineStructure(context: TransferContext, inpu
       const postgres = await readPostgresCatalogue(connection, reverse ? pair.target : pair.source, network.dialect);
       const [source, target] = reverse ? [network, postgres] : [postgres, network];
       const table = compareCrossEngineStructurePair(pair, source, target);
-      table.addition = additionFor(input, pair, source, target, table, owner);
+      table.plan = structurePlan(input, pair, source, target, table, owner);
       bytes += Buffer.byteLength(JSON.stringify(table));
       if (bytes > resultBytes) throw Error('跨库结构比较超过结果上限，请分批比较');
       compared.push(table);
@@ -240,26 +257,50 @@ export async function compareCrossEngineStructure(context: TransferContext, inpu
   return { tables };
 }
 
-function additionStatements(input: CrossEngineStructureApplyInput, source: Catalogue, target: Catalogue, owner: Owner) {
+function selectedStructurePlan(input: CrossEngineStructureApplyInput, source: Catalogue, target: Catalogue, owner: Owner) {
   const [pair] = input.tables, table = compareCrossEngineStructurePair(pair, source, target);
-  const plan = additionFor(input, pair, source, target, table, owner);
+  const plan = structurePlan(input, pair, source, target, table, owner);
   if (!plan || input.stamp !== plan.stamp || input.confirmation !== plan.confirmation)
     throw Error('两端表结构已变化或目标名称有误，请重新比较后确认');
-  return { sql: crossEngineStructureStatements(plan, input.selected),
-    names: plan.fields.filter(field => input.selected.includes(field.name)).map(field => field.target) };
+  const changes = plan.fields.filter(field => input.selected.includes(field.name));
+  return { sql: crossEngineStructureStatements(plan, input.selected), changes };
 }
 
-function verifyAddition(pair: Pair, source: Catalogue, before: Catalogue, after: Catalogue, names: string[]) {
+/** 对目标原字符集做无副作用的往返转换，避免即时 DDL 提交后才发现文本已替换。 */
+async function verifyMysqlDefaultEncoding(context: TransferContext, target: Catalogue, changes: CrossEngineStructureOperation[]) {
+  const charsetByColumn = new Map(target.columns.map(column => [column.name, column.charset]));
+  const checks = changes.flatMap(change => {
+    if (change.kind !== 'default' || change.value?.kind !== 'text') return [];
+    const charset = charsetByColumn.get(change.target);
+    if (!charset || !/^[a-z][a-z0-9_]*$/i.test(charset)) throw Error('无法核对目标字段「' + change.target + '」的字符集');
+    return charset === 'utf8mb4' ? [] : [{ name: change.target, charset,
+      hex: Buffer.from(change.value.value, 'utf8').toString('hex').toUpperCase() }];
+  });
+  if (!checks.length) return;
+  const expressions = checks.map(({ charset }, index) =>
+    'HEX(CONVERT(CONVERT(CONVERT(UNHEX(?) USING utf8mb4) USING ' + charset + ') USING utf8mb4)) AS c' + index);
+  const { rows } = await structureTaskQuery<Record<string, string>[]>(context, 'SELECT ' + expressions.join(', '),
+    undefined, checks.map(check => check.hex));
+  const failed = checks.find((check, index) => rows.length !== 1 || rows[0]['c' + index] !== check.hex);
+  if (failed) throw Error('目标字段「' + failed.name + '」的字符集无法完整保留该默认值');
+}
+
+/** 回读时，默认值更新只允许已选列的 DEFAULT 变化。 */
+function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue, after: Catalogue, changes: CrossEngineStructureOperation[]) {
+  const additions = changes.filter(change => change.kind === 'add');
+  const defaults = new Map(changes.filter(change => change.kind === 'default').map(change => [change.target, change.value]));
+  const expected = before.columns.map(column => defaults.has(column.name) ? { ...column, defaultValue: defaults.get(column.name) } : column);
   const result = compareCrossEngineStructurePair(pair, source, after);
-  if (after.columns.length !== before.columns.length + names.length ||
-      JSON.stringify(after.columns.slice(0, before.columns.length)) !== JSON.stringify(before.columns) ||
+  if (after.columns.length !== before.columns.length + additions.length ||
+      JSON.stringify(after.columns.slice(0, before.columns.length)) !== JSON.stringify(expected) ||
       JSON.stringify(after.keys) !== JSON.stringify(before.keys) || after.comment !== before.comment ||
-      names.some((name, index) => {
+      additions.some(({ target: name }, index) => {
         const actual = after.columns[before.columns.length + index];
         const difference = result.columns.find(column => column.target?.name === name);
         return actual.name !== name || !actual.plain || !difference ||
           difference.changes.some(change => change !== 'position');
-      })) throw Error('新增字段或原表定义的回读与预览不一致');
+      })) throw Error('目标字段或原表定义的回读与预览不一致');
+  return { added: additions.length, changedDefaults: defaults.size };
 }
 
 /** 锁定目标后重算同一计划。PG 回读通过才提交，InnoDB 只发送单条即时 DDL。 */
@@ -279,21 +320,21 @@ export async function applyCrossEngineStructure(context: TransferContext, input:
         await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
         await connection.query('LOCK TABLE ONLY ' + postgresIdentifier(schema) + '.' + postgresIdentifier(name) + ' IN ACCESS EXCLUSIVE MODE', undefined, noRows);
         const target = await readPostgresCatalogue(connection, pair.target, source.dialect);
-        const { sql, names } = additionStatements(input, source, target, owner);
+        const { sql, changes } = selectedStructurePlan(input, source, target, owner);
         for (const statement of sql) {
           context.checkCancelled();
           await connection.query(statement, undefined, noRows);
         }
-        verifyAddition(pair, source, target, await readPostgresCatalogue(connection, pair.target, source.dialect), names);
+        const outcome = verifyStructureChanges(pair, source, target, await readPostgresCatalogue(connection, pair.target, source.dialect), changes);
         context.checkCancelled();
         submitting();
         commit = true;
         const reply = await connection.query('COMMIT', undefined, noRows);
         const state = connection.state();
         if (reply.postgresCommand !== 'COMMIT' || !state.transactionKnown || state.transactionOpen) throw Error('未确认提交');
-        return { added: names.length };
+        return outcome;
       } catch (reason) {
-        if (commit) throw Error('PostgreSQL 补列提交结果待核对，请重新比较目标表');
+        if (commit) throw Error('PostgreSQL 结构同步提交结果待核对，请重新比较目标表');
         await connection.query('ROLLBACK', undefined, noRows).catch(() => undefined);
         throw reason;
       }
@@ -307,16 +348,16 @@ export async function applyCrossEngineStructure(context: TransferContext, input:
       await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
       const target = await readMysqlCatalogue(context, input.target, pair.target);
       const source = await readPostgresCatalogue(connection, pair.source, target.dialect);
-      const { sql, names } = additionStatements(input, source, target, owner);
+      const { sql, changes } = selectedStructurePlan(input, source, target, owner);
+      await verifyMysqlDefaultEncoding(context, target, changes);
       await structureTaskQuery(context, sql[0], () => { submitted = true; submitting(); });
-      verifyAddition(pair, source, target, await readMysqlCatalogue(context, input.target, pair.target), names);
-      return { added: names.length };
+      return verifyStructureChanges(pair, source, target, await readMysqlCatalogue(context, input.target, pair.target), changes);
     });
   } catch (reason) {
     if (submitted) {
       const code = (reason as { code?: string })?.code;
-      if (typeof code === 'string' && /^ER_[A-Z_0-9]+$/.test(code)) throw Error('服务器返回补列错误（' + code + '），请重新比较实际结构');
-      throw Error('目标补列发送后未能完成核验，请重新比较实际结构');
+      if (typeof code === 'string' && /^ER_[A-Z_0-9]+$/.test(code)) throw Error('服务器返回结构同步错误（' + code + '），请重新比较实际结构');
+      throw Error('结构同步发送后未能完成核验，请重新比较实际结构');
     }
     throw reason;
   } finally {

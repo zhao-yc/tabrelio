@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { crossEngineStructureColumnLimit, crossEngineStructureStatements, type CrossEngineStructureAddition,
+import { crossEngineStructureColumnLimit, crossEngineStructureStatements, type CrossEngineStructurePlan,
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureKey } from '../../shared/crossEngineStructureCompare';
 import { crossEngineStructureZh as text } from '../locales/crossEngineStructure.zh-CN';
 
@@ -19,15 +19,18 @@ function KeyColumns({ value }: { value?: CrossEngineStructureKey }) {
   return value ? <><div>{value.name}</div><code>{value.columns.join('、') || text.expression}</code></> : text.none;
 }
 
-function AddMissingColumns({ plan, locked, onApply }: {
-  plan: CrossEngineStructureAddition; locked: boolean; onApply(selected: string[], confirmation: string): void;
+function SyncColumns({ plan, locked, onApply }: {
+  plan: CrossEngineStructurePlan; locked: boolean; onApply(selected: string[], confirmation: string): void;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [review, setReview] = useState(false);
   const [confirmation, setConfirmation] = useState('');
+  const hasAddition = plan.fields.some(field => field.kind === 'add');
+  const hasDefault = plan.fields.some(field => field.kind === 'default');
   return <details>
-    <summary>{text.addMissing}</summary>
-    <p>{text.additionScope}</p>
+    <summary>{hasDefault ? hasAddition ? text.syncFields : text.syncDefaults : text.addMissing}</summary>
+    {hasAddition && <p>{text.additionScope}</p>}
+    {hasDefault && <p>{text.defaultScope}</p>}
     <fieldset className="cross-compare-record" disabled={locked}>
       <div className="cross-compare-key-fields">{plan.fields.map(field => <label key={field.name}>
         <input type="checkbox" checked={selected.includes(field.name)}
@@ -37,8 +40,9 @@ function AddMissingColumns({ plan, locked, onApply }: {
             setReview(false); setConfirmation('');
           }}/>
         {field.name === field.target ? field.target : field.name + ' → ' + field.target}
+        {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}</span>}
       </label>)}</div>
-      <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{text.previewAddition}</button>
+      <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{hasDefault ? text.previewSync : text.previewAddition}</button>
       {review && <>
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
         <label>{text.confirmTarget} <code>{plan.confirmation}</code>
@@ -46,7 +50,7 @@ function AddMissingColumns({ plan, locked, onApply }: {
             onChange={event => setConfirmation(event.target.value)}/>
         </label>
         <button type="button" className="primary" disabled={confirmation !== plan.confirmation}
-          onClick={() => onApply(selected, confirmation)}>{text.applyAddition}</button>
+          onClick={() => onApply(selected, confirmation)}>{hasDefault ? text.applySync : text.applyAddition}</button>
       </>}
     </fieldset>
   </details>;
@@ -84,7 +88,7 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
       <strong>{table.source} → {table.target}</strong>
       <label><input type="checkbox" checked={differencesOnly} onChange={event => setDifferencesOnly(event.target.checked)}/>{text.onlyDifferences}</label>
     </div>
-    {table.addition && <AddMissingColumns key={table.addition.stamp} plan={table.addition} locked={locked}
+    {table.plan && <SyncColumns key={table.plan.stamp} plan={table.plan} locked={locked}
       onApply={(selected, confirmation) => onApply(open, selected, confirmation)}/>}
     {showComment && <div><strong>{text.tableComment}</strong> · {text.source} {table.sourceComment || text.none} · {text.target} {table.targetComment || text.none}</div>}
     {(columns.length || keys.length) ? <div className="schema-compare-results cross-compare-grid">
