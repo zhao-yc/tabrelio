@@ -115,6 +115,76 @@ for (const reverse of [false, true]) {
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
   });
+
+  test(`同步缺失字段 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留已有记录并拒绝旧计划`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'add_columns_reverse' : 'add_columns_forward', qualified = `"public"."${table}"`;
+    const comment = "中文 '备注' \\ 原文";
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified} (id int PRIMARY KEY, ${reverse ? 'kept varchar(20)' :
+        'added_note varchar(20), added_number int, unselected text, with_default int DEFAULT 5, required_value int NOT NULL'})`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${reverse ?
+        'added_note varchar(20) COMMENT ?, added_number int, unselected text, with_default int DEFAULT 5, required_value int NOT NULL' :
+        'kept varchar(20)'}) ENGINE=InnoDB`, reverse ? [comment] : []);
+      if (reverse) {
+        await postgres.query(`INSERT INTO ${qualified} VALUES (7,'保留')`);
+        await mysql.query(`INSERT INTO ${table} VALUES (7,'来源',23,'未选中',5,2)`);
+      } else {
+        await mysql.query(`INSERT INTO ${table} VALUES (7,'保留')`);
+        await postgres.query(`INSERT INTO ${qualified} VALUES (7,'来源',23,'未选中',5,2)`);
+        await postgres.query(`COMMENT ON COLUMN ${qualified}.added_note IS $$${comment}$$`);
+      }
+      const dialog = await open(reverse), target = reverse ? qualified : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : qualified);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const comparison = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const confirm = comparison.getByRole('button', { name: structureText.applyAddition, exact: true });
+      const preview = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(comparison.or(dialog.getByRole('alert')).first()).toBeVisible();
+        expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+        await expect(comparison).toBeVisible();
+        await comparison.getByText(structureText.addMissing, { exact: true }).click();
+        await expect(comparison.getByRole('checkbox', { name: 'with_default', exact: true })).toHaveCount(0);
+        await expect(comparison.getByRole('checkbox', { name: 'required_value', exact: true })).toHaveCount(0);
+        await comparison.getByRole('checkbox', { name: 'added_number', exact: true }).check();
+        await comparison.getByRole('checkbox', { name: 'added_note', exact: true }).check();
+        await comparison.getByRole('button', { name: structureText.previewAddition, exact: true }).click();
+        await expect(comparison.locator('pre')).toContainText(/ADD COLUMN .*added_note[\s\S]+ADD COLUMN .*added_number/);
+        await expect(confirm).toBeDisabled();
+        await comparison.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      await preview();
+      if (reverse) await postgres.query(`ALTER TABLE ${qualified} ADD COLUMN drift integer`);
+      else await mysql.query(`ALTER TABLE ${table} ADD COLUMN drift integer`);
+      await confirm.click();
+      await expect(dialog.getByText('两端表结构已变化或目标名称有误，请重新比较后确认', { exact: false })).toBeVisible();
+      const readAdded = async () => reverse
+        ? (await postgres.query(`SELECT column_name AS name FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name LIKE 'added_%'`, [table])).rows
+        : (await mysql!.query(`SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME LIKE 'added_%'`, [mysqlDb, table]))[0];
+      expect(await readAdded()).toHaveLength(0);
+      await preview();
+      await confirm.click();
+      await expect(dialog.getByRole('status').filter({ hasText: structureText.added(2) })).toBeVisible();
+      const rows = reverse ? (await postgres.query(`SELECT id, kept, added_note, added_number FROM ${qualified}`)).rows :
+        (await mysql.query(`SELECT id, kept, added_note, added_number FROM ${table}`))[0];
+      expect(rows).toEqual([{ id: 7, kept: '保留', added_note: null, added_number: null }]);
+      const remarks = reverse ? (await postgres.query(`SELECT col_description(a.attrelid,a.attnum) AS comment FROM pg_attribute a WHERE a.attrelid=$1::regclass AND a.attname='added_note'`, [qualified])).rows :
+        (await mysql.query(`SELECT COLUMN_COMMENT AS comment FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='added_note'`, [mysqlDb, table]))[0];
+      expect(remarks).toEqual([{ comment }]);
+      await expect(dialog.getByLabel(`${target} added_note ${text.targetField}`, { exact: true })).toHaveValue('added_note');
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      await comparison.getByText(structureText.addMissing, { exact: true }).click();
+      await expect(comparison.getByRole('checkbox', { name: 'unselected', exact: true })).toBeVisible();
+      await expect(comparison.getByRole('checkbox', { name: 'added_note', exact: true })).toHaveCount(0);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */

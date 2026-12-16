@@ -3078,11 +3078,12 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'schema.columns.release') return columnsMain.release(columnRequest!, input);
   const sqliteMysqlPreview = command === 'mysql.dataTransfer.sqlitePreview', sqliteMysqlApply = command === 'mysql.dataTransfer.sqliteApply';
   const sqliteMysqlTransfer = sqliteMysqlPreview || sqliteMysqlApply;
+  const crossStructureApply = command === 'mysql.dataTransfer.crossApplyStructure';
   const crossTransferCompare = command === 'mysql.dataTransfer.crossCompare' || command === 'mysql.dataTransfer.crossCompareStructure';
   const crossTransferDetail = command === 'mysql.dataTransfer.crossComparePage' || command === 'mysql.dataTransfer.crossCompareRecord' ||
     command === 'mysql.dataTransfer.crossCompareFillSelection' || command === 'mysql.dataTransfer.crossCompareSelectionPage';
   const dataTransfer = sqliteMysqlTransfer || command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||
-    command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply' || crossTransferCompare;
+    command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply' || crossTransferCompare || crossStructureApply;
   const transferApply = sqliteMysqlApply || command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply';
   const structureSyncApply = command === 'schema.compareApply' || command === 'schema.compareBatchApply';
   if (dataTransfer) {
@@ -4242,7 +4243,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   const taskId: string | undefined = command !== 'query.cancel' ? input.taskId : undefined;
   const startedAt = new Date().toISOString(); const start = Date.now();
   if (taskId) {
-    if ((transferApply || structureSyncApply) && store.tasks().some(task => task.id === taskId)) throw Error('任务编号已使用，请重新发起操作');
+    if ((transferApply || structureSyncApply || crossStructureApply) && store.tasks().some(task => task.id === taskId)) throw Error('任务编号已使用，请重新发起操作');
     if (tasks.has(taskId)||completionTasks.has(taskId)||savedQueryPages?.owns(taskId)||historyPages?.owns(taskId)||(typeof historyDelete!=='undefined'&&historyDelete?.owns(taskId))) throw new Error('任务编号已使用，请重新发起操作');
     const task: TaskRecord = { id: taskId, kind: command, status: 'running', progress: 0, message: tableValueOptionsRead ? '正在读取服务器不同值' : command === 'query.databaseSwitch' ? '正在切换默认数据库' : '正在执行', startedAt };
     tasks.set(taskId, task); store.saveTask(task);

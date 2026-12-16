@@ -1,5 +1,5 @@
 import { mysqlDataTransferApplySchema, mysqlDataTransferDependenciesSchema, mysqlDataTransferFieldsSchema, mysqlDataTransferPreviewSchema, mysqlDataTransferReleaseSchema } from './mysqlDataTransfer';
-import { crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureCompareSchema,
+import { crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureApplySchema, crossEngineStructureCompareSchema,
   crossEngineTransferApplySchema, crossEngineTransferCompareSchema, crossEngineTransferPreviewSchema, postgresMysqlTransferReleaseSchema,
   sqliteMysqlTransferApplySchema, sqliteMysqlTransferPreviewSchema } from './postgresMysqlTransfer';
 import { mysqlStagedTableApplySchema, mysqlStagedTablePreviewSchema, mysqlStagedTableReleaseSchema } from './mysqlStagedTable';
@@ -471,6 +471,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'mysql.dataTransfer.crossPreview': crossEngineTransferPreviewSchema,
   'mysql.dataTransfer.crossCompare': crossEngineTransferCompareSchema,
   'mysql.dataTransfer.crossCompareStructure': crossEngineStructureCompareSchema,
+  'mysql.dataTransfer.crossApplyStructure': crossEngineStructureApplySchema,
   'mysql.dataTransfer.crossComparePage': crossEngineComparePageSchema,
   'mysql.dataTransfer.crossCompareRecord': crossEngineCompareRecordSchema,
   'mysql.dataTransfer.crossCompareFillSelection': crossEngineCompareFillSchema,

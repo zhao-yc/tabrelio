@@ -1,7 +1,12 @@
+import { createHmac, randomBytes } from 'node:crypto';
 import type { PostgresConnectionProfile } from '../shared/contracts';
+import { crossEngineStructureStatements, type CrossEngineStructureAddition } from '../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
   CrossEngineStructureComparison, CrossEngineStructureKey, CrossEngineStructureKeyDifference, CrossEngineStructureTableComparison } from '../shared/crossEngineStructureCompare';
-import type { CrossEngineStructureCompareInput } from '../shared/postgresMysqlTransfer';
+import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
+import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
+import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
+import type { CrossEngineStructureApplyInput, CrossEngineStructureCompareInput } from '../shared/postgresMysqlTransfer';
 import { beginMysqlTransferSource, type TransferContext } from './mysqlDataTransfer';
 import { mysqlPostgresCreateType } from './mysqlPostgresTransferCreate';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
@@ -10,19 +15,25 @@ import { postgresMysqlCreateType } from './postgresMysqlTransferCreate';
 import { readLockedPostgresTransferRelation, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { readSchemaComparisonTarget } from './schemaCompare';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
-import { qualified } from './sql';
+import { identifier, qualified, stringLiteral } from './sql';
 import { structureDocumentOf, structureTaskQuery } from './structureDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 
 type Pair = CrossEngineStructureCompareInput['tables'][number];
 type MysqlDialect = 'mysql' | 'mariadb';
-type Column = CrossEngineStructureColumn & { projection?: { type: string; note?: string } };
+type Column = CrossEngineStructureColumn & { projection?: { type: string; note?: string; addType?: string }; plain?: boolean };
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind'] };
-type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys: Key[]; comment: string };
+type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys: Key[]; comment: string;
+  stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean };
+type Owner = { owner: string; revision: number };
+type Scope = Pick<CrossEngineStructureCompareInput, 'source' | 'target'>;
+type Target = <T>(action: (connection: PostgresConnection) => Promise<T>) => Promise<T>;
 const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const resultBytes = 16 * 1024 * 1024;
+const additionKey = randomBytes(32);
+const noRows = { rows: 0, bytes: 0 };
 
-function columnFacts({ projection: _projection, ...column }: Column): CrossEngineStructureColumn { return column; }
+function columnFacts({ projection: _projection, plain: _plain, ...column }: Column): CrossEngineStructureColumn { return column; }
 
 /** 按两端目录顺序核对。显式映射优先，其余字段只配对到尚未使用的同名目标。 */
 export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, target: Catalogue): CrossEngineStructureTableComparison {
@@ -36,7 +47,7 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
   const mappedNames = new Map<string, string>();
   const columns: CrossEngineStructureColumnDifference[] = [];
   for (const column of source.columns) {
-    const { projection, ...left } = column, explicit = configured.get(sourceName(left.name));
+    const { projection } = column, left = columnFacts(column), explicit = configured.get(sourceName(left.name));
     const expectedName = explicit ?? left.name, key = targetName(expectedName);
     const conflict = !explicit && reservedTargets.has(key);
     const existing = conflict ? undefined : targetColumns.get(key);
@@ -100,10 +111,11 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     let projection: Column['projection'];
     try {
       const converted = postgresMysqlCreateType(oid, column.type, { dialect: mysql });
-      projection = { type: converted.sql, note: converted.note };
+      projection = { type: converted.sql, note: converted.note, addType: converted.sql };
     } catch { /* 不可转换的来源列仍参与结构比较。 */ }
     return { name: column.name, type: column.type, position: index + 1, nullable: column.nullable,
-      comment: column.comment ?? '', generated: !!column.generation, identity: !!column.identity, projection };
+      comment: column.comment ?? '', generated: !!column.generation, identity: !!column.identity, projection,
+      plain: !column.defaultExpression && !column.generation && !column.identity };
   });
   const deferrable = new Set(output.constraints.filter(item => item.deferrable).map(item => item.name));
   const keys = output.indexes.filter(index => index.unique).map((index): Key => {
@@ -113,7 +125,8 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
         parts.every(part => part.column && !part.descending && !part.nullsFirst) && !index.nullsNotDistinct &&
         !deferrable.has(index.constraint ?? '') && !index.parts?.some(part => !part.key) && !/\)\s+(WHERE|WITH)\b/i.test(index.definition) };
   });
-  return { dialect: 'postgresql', columns: fields, keys, comment: output.comment ?? '' };
+  return { dialect: 'postgresql', columns: fields, keys, comment: output.comment ?? '',
+    editable: !!output.editStamp, stamp: [connection.serverIdentity, relation.fingerprint, output] };
 }
 
 async function readMysqlCatalogue(context: TransferContext, endpoint: { connectionId: string; database: string }, name: string):
@@ -131,37 +144,78 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     let projection: Column['projection'];
     try {
       const converted = mysqlPostgresCreateType({ name: column.name, type, typeName, binary: binaryType.test(type) });
-      projection = { type: converted.display, ...(converted.range ? { note: `来源范围 ${converted.range[0]} 至 ${converted.range[1]}` } : {}) };
+      projection = { type: converted.display, ...(converted.range ? { note: `来源范围 ${converted.range[0]} 至 ${converted.range[1]}` } : { addType: converted.sql }) };
     } catch { /* 不可转换的来源列仍参与结构比较。 */ }
     return { name: column.name, type: typeName === 'JSON' ? 'JSON' : type, position: index + 1, nullable, comment: column.comment ?? '',
       generated: column.attributes.some(attribute => attribute.kind === 'generated'),
-      identity: column.attributes.some(attribute => attribute.kind === 'auto-increment'), projection };
+      identity: column.attributes.some(attribute => attribute.kind === 'auto-increment'), projection,
+      plain: ['none', 'null'].includes(column.default.kind) &&
+        column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)) };
   });
   const keys = readSchemaCompareIndexes(document).indexes.flatMap((index): Key[] => index.kind === 'primary' || index.kind === 'unique' ? [{
     kind: index.kind, name: index.name, columns: index.parts.map(part => part.columnName ?? '表达式'),
     portable: (!index.method || index.method.toLowerCase() === 'btree') && !index.opaqueReasons.length && index.parts.length > 0 &&
       index.parts.every(part => part.columnName && !part.prefixLength && part.direction !== 'desc' && !part.opaqueReasons.length),
   }] : []);
-  const metadata = await structureTaskQuery<{ comment: string }[]>(context, `SELECT TABLE_COMMENT AS comment FROM information_schema.TABLES
-    WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ? LIMIT 2`, undefined, [endpoint.database, name]);
-  const comment = metadata.rows[0]?.comment;
-  if (metadata.rows.length !== 1 || typeof comment !== 'string') throw Error('无法核对 MySQL／MariaDB 表备注');
-  return { dialect: read.context.dialect, columns, keys, comment };
+  const metadata = await structureTaskQuery<{ comment: string; engine: string; partitioned: string }[]>(context,
+    `SELECT t.TABLE_COMMENT AS comment,t.ENGINE AS engine, IF(EXISTS(SELECT 1 FROM information_schema.PARTITIONS p
+      WHERE BINARY p.TABLE_SCHEMA=BINARY t.TABLE_SCHEMA AND BINARY p.TABLE_NAME=BINARY t.TABLE_NAME AND p.PARTITION_NAME IS NOT NULL), 'YES', 'NO') AS partitioned
+      FROM information_schema.TABLES t WHERE BINARY t.TABLE_SCHEMA=BINARY ? AND BINARY t.TABLE_NAME=BINARY ? LIMIT 2`,
+    undefined, [endpoint.database, name]);
+  const meta = metadata.rows[0];
+  if (metadata.rows.length !== 1 || typeof meta.comment !== 'string') throw Error('无法核对 MySQL／MariaDB 表备注');
+  // 表选项中的自增计数会随数据写入改变。签名绑定字段和约束定义、实际库表及服务器身份。
+  return { dialect: read.context.dialect, columns, keys, comment: meta.comment, editable: meta.engine === 'InnoDB' && meta.partitioned === 'NO',
+    stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, meta],
+    noBackslashEscapes: read.context.mode.noBackslashEscapes };
+}
+
+/** 只为可无损追加的普通可空列生成 DDL。其它字段差异留在比较结果中。 */
+function additionFor(scope: Scope, pair: Pair, source: Catalogue, target: Catalogue, table: CrossEngineStructureTableComparison,
+  owner: Owner): CrossEngineStructureAddition | undefined {
+  if (!target.editable) return;
+  const pg = target.dialect === 'postgresql';
+  const pgName = pg ? postgresRelationName(pair.target) : undefined;
+  const tableName = pgName ? postgresIdentifier(pgName.schema) + '.' + postgresIdentifier(pgName.name) : qualified(scope.target.database, pair.target);
+  const confirmation = scope.target.database + '.' + (pgName ? pgName.schema + '.' + pgName.name : pair.target);
+  const byName = new Map(source.columns.map(column => [column.name, column]));
+  const fields: CrossEngineStructureAddition['fields'] = [];
+  for (const diff of table.columns) {
+    if (diff.changes.length !== 1 || diff.changes[0] !== 'source-only' || !diff.source || !diff.expectedName) continue;
+    const sourceColumn = byName.get(diff.source.name), addType = sourceColumn?.projection?.addType;
+    if (!sourceColumn?.plain || !sourceColumn.nullable || !addType) continue;
+    const name = diff.expectedName, remark = sourceColumn.comment;
+    if (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(name).success || !postgresDdlText.safeParse(remark).success ||
+        !pg && [...remark].length > 1024) continue;
+    const quoted = pg ? postgresIdentifier(name) : identifier(name);
+    const encoding = !pg && /^(VARCHAR\(|LONGTEXT$)/i.test(addType) ? ' CHARACTER SET utf8mb4' : '';
+    const comment = remark && pg ? 'COMMENT ON COLUMN ' + tableName + '.' + quoted + ' IS ' + postgresDdlLiteral(remark) : undefined;
+    const inline = remark && !pg ? ' COMMENT ' + stringLiteral(remark, target.noBackslashEscapes) : '';
+    fields.push({ name: sourceColumn.name, target: name, clause: 'ADD COLUMN ' + quoted + ' ' + addType + encoding + ' NULL' + inline, comment });
+  }
+  if (!fields.length) return;
+  const plan = { confirmation, tableSql: (pg ? 'ONLY ' : '') + tableName, instant: !pg, fields };
+  const stamp = createHmac('sha256', additionKey)
+    .update(JSON.stringify([owner, scope.source, scope.target, pair, source.stamp, target.stamp, plan])).digest('hex');
+  return { ...plan, stamp };
 }
 
 /** 沿用数据核对的独占只读事务和对象锁。行数据不参与结构核对。 */
 export async function compareCrossEngineStructure(context: TransferContext, input: CrossEngineStructureCompareInput,
-  profile: PostgresConnectionProfile): Promise<CrossEngineStructureComparison> {
+  profile: PostgresConnectionProfile, owner: Owner): Promise<CrossEngineStructureComparison> {
   const reverse = 'direction' in input, pg = reverse ? input.target : input.source, my = reverse ? input.source : input.target;
   await beginMysqlTransferSource(context);
   const tables = await withPostgresMysqlSource(context, pg, profile, async connection => {
+    await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
     const compared: CrossEngineStructureTableComparison[] = [];
     let bytes = 0;
     for (const pair of input.tables) {
       context.checkCancelled();
       const network = await readMysqlCatalogue(context, my, reverse ? pair.source : pair.target);
       const postgres = await readPostgresCatalogue(connection, reverse ? pair.target : pair.source, network.dialect);
-      const table = reverse ? compareCrossEngineStructurePair(pair, network, postgres) : compareCrossEngineStructurePair(pair, postgres, network);
+      const [source, target] = reverse ? [network, postgres] : [postgres, network];
+      const table = compareCrossEngineStructurePair(pair, source, target);
+      table.addition = additionFor(input, pair, source, target, table, owner);
       bytes += Buffer.byteLength(JSON.stringify(table));
       if (bytes > resultBytes) throw Error('跨库结构比较超过结果上限，请分批比较');
       compared.push(table);
@@ -170,4 +224,89 @@ export async function compareCrossEngineStructure(context: TransferContext, inpu
   });
   await structureTaskQuery(context, 'COMMIT');
   return { tables };
+}
+
+function additionStatements(input: CrossEngineStructureApplyInput, source: Catalogue, target: Catalogue, owner: Owner) {
+  const [pair] = input.tables, table = compareCrossEngineStructurePair(pair, source, target);
+  const plan = additionFor(input, pair, source, target, table, owner);
+  if (!plan || input.stamp !== plan.stamp || input.confirmation !== plan.confirmation)
+    throw Error('两端表结构已变化或目标名称有误，请重新比较后确认');
+  return { sql: crossEngineStructureStatements(plan, input.selected),
+    names: plan.fields.filter(field => input.selected.includes(field.name)).map(field => field.target) };
+}
+
+function verifyAddition(pair: Pair, source: Catalogue, before: Catalogue, after: Catalogue, names: string[]) {
+  const result = compareCrossEngineStructurePair(pair, source, after);
+  if (after.columns.length !== before.columns.length + names.length ||
+      JSON.stringify(after.columns.slice(0, before.columns.length)) !== JSON.stringify(before.columns) ||
+      JSON.stringify(after.keys) !== JSON.stringify(before.keys) || after.comment !== before.comment ||
+      names.some((name, index) => {
+        const actual = after.columns[before.columns.length + index];
+        const difference = result.columns.find(column => column.target?.name === name);
+        return actual.name !== name || !actual.plain || !actual.nullable || !difference ||
+          difference.changes.some(change => change !== 'position');
+      })) throw Error('新增字段或原表定义的回读与预览不一致');
+}
+
+/** 锁定目标后重算同一计划。PG 回读通过才提交，InnoDB 只发送单条即时 DDL。 */
+export async function applyCrossEngineStructure(context: TransferContext, input: CrossEngineStructureApplyInput, owner: Owner,
+  profile: PostgresConnectionProfile, useTarget: Target, submitting: () => void) {
+  const [pair] = input.tables;
+  if ('direction' in input) {
+    await beginMysqlTransferSource(context);
+    const source = await readMysqlCatalogue(context, input.source, pair.source);
+    return useTarget(async connection => {
+      if (connection.database !== input.target.database || !connection.serverIdentity) throw Error('无法核对实际 PostgreSQL 目标库');
+      const { schema, name } = postgresRelationName(pair.target);
+      await connection.query('BEGIN ISOLATION LEVEL READ COMMITTED', undefined, noRows);
+      let commit = false;
+      try {
+        await connection.query("SET LOCAL lock_timeout = '5s'", undefined, noRows);
+        await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
+        await connection.query('LOCK TABLE ONLY ' + postgresIdentifier(schema) + '.' + postgresIdentifier(name) + ' IN ACCESS EXCLUSIVE MODE', undefined, noRows);
+        const target = await readPostgresCatalogue(connection, pair.target, source.dialect);
+        const { sql, names } = additionStatements(input, source, target, owner);
+        for (const statement of sql) {
+          context.checkCancelled();
+          await connection.query(statement, undefined, noRows);
+        }
+        verifyAddition(pair, source, target, await readPostgresCatalogue(connection, pair.target, source.dialect), names);
+        context.checkCancelled();
+        submitting();
+        commit = true;
+        const reply = await connection.query('COMMIT', undefined, noRows);
+        const state = connection.state();
+        if (reply.postgresCommand !== 'COMMIT' || !state.transactionKnown || state.transactionOpen) throw Error('未确认提交');
+        return { added: names.length };
+      } catch (reason) {
+        if (commit) throw Error('PostgreSQL 补列提交结果待核对，请重新比较目标表');
+        await connection.query('ROLLBACK', undefined, noRows).catch(() => undefined);
+        throw reason;
+      }
+    });
+  }
+  await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+  await structureTaskQuery(context, 'LOCK TABLES ' + qualified(input.target.database, pair.target) + ' WRITE');
+  let submitted = false;
+  try {
+    return await withPostgresMysqlSource(context, input.source, profile, async connection => {
+      await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
+      const target = await readMysqlCatalogue(context, input.target, pair.target);
+      const source = await readPostgresCatalogue(connection, pair.source, target.dialect);
+      const { sql, names } = additionStatements(input, source, target, owner);
+      await structureTaskQuery(context, sql[0], () => { submitted = true; submitting(); });
+      verifyAddition(pair, source, target, await readMysqlCatalogue(context, input.target, pair.target), names);
+      return { added: names.length };
+    });
+  } catch (reason) {
+    if (submitted) {
+      const code = (reason as { code?: string })?.code;
+      if (typeof code === 'string' && /^ER_[A-Z_0-9]+$/.test(code)) throw Error('服务器返回补列错误（' + code + '），请重新比较实际结构');
+      throw Error('目标补列发送后未能完成核验，请重新比较实际结构');
+    }
+    throw reason;
+  } finally {
+    // 独立会话关闭时也会释放写锁。
+    await structureTaskQuery(context, 'UNLOCK TABLES').catch(() => undefined);
+  }
 }

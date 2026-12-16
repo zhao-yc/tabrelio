@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { crossEngineStructureColumnLimit } from './crossEngineStructureCompare';
 import type { FileImportConflictCounts } from './fileImportConflict';
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferEndpointSchema, mysqlDataTransferLimits as limits } from './mysqlDataTransfer';
@@ -121,11 +122,21 @@ export const crossEngineTransferCompareSchema = z.union([
 ]);
 export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransferCompareSchema>;
 
+const forwardStructurePair = forwardReadTable.omit({ filter: true }).partial({ fields: true });
+const reverseStructurePair = reverseReadTable.omit({ filter: true }).partial({ fields: true });
 export const crossEngineStructureCompareSchema = z.union([
-  endpoints.extend({ ...task, tables: transferTables(forwardReadTable.omit({ filter: true }).partial({ fields: true }), true) }),
-  reverseEndpoints.extend({ ...task, tables: transferTables(reverseReadTable.omit({ filter: true }).partial({ fields: true })) }),
+  endpoints.extend({ ...task, tables: transferTables(forwardStructurePair, true) }),
+  reverseEndpoints.extend({ ...task, tables: transferTables(reverseStructurePair) }),
 ]);
 export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
+const structureApply = { ...task, stamp: z.string().regex(/^[a-f0-9]{64}$/),
+  confirmation: z.string().min(1).max(2048), selected: z.array(column).min(1).max(crossEngineStructureColumnLimit)
+    .refine(names => new Set(names).size === names.length, '所选字段不能重复') };
+export const crossEngineStructureApplySchema = z.union([
+  endpoints.extend({ ...structureApply, tables: z.tuple([forwardStructurePair]) }),
+  reverseEndpoints.extend({ ...structureApply, tables: z.tuple([reverseStructurePair]) }),
+]);
+export type CrossEngineStructureApplyInput = z.infer<typeof crossEngineStructureApplySchema>;
 
 /** 按原来源的标识符规则核对新目标，允许同一来源参与原批次的多个表配对。 */
 export function canReverseCrossEngineCompareBatch(input: CrossEngineTransferCompareInput) {

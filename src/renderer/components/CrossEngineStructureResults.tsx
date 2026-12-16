@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import type { CrossEngineStructureColumn, CrossEngineStructureComparison, CrossEngineStructureKey } from '../../shared/crossEngineStructureCompare';
+import { crossEngineStructureColumnLimit, crossEngineStructureStatements, type CrossEngineStructureAddition,
+  type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureKey } from '../../shared/crossEngineStructureCompare';
 import { crossEngineStructureZh as text } from '../locales/crossEngineStructure.zh-CN';
 
 function ColumnDefinition({ column }: { column?: CrossEngineStructureColumn }) {
@@ -16,8 +17,42 @@ function KeyColumns({ value }: { value?: CrossEngineStructureKey }) {
   return value ? <><div>{value.name}</div><code>{value.columns.join('、') || text.expression}</code></> : text.none;
 }
 
-export function CrossEngineStructureResults({ result, direction, locked, onClose }: {
+function AddMissingColumns({ plan, locked, onApply }: {
+  plan: CrossEngineStructureAddition; locked: boolean; onApply(selected: string[], confirmation: string): void;
+}) {
+  const [selected, setSelected] = useState<string[]>([]);
+  const [review, setReview] = useState(false);
+  const [confirmation, setConfirmation] = useState('');
+  return <details>
+    <summary>{text.addMissing}</summary>
+    <p>{text.additionScope}</p>
+    <fieldset className="cross-compare-record" disabled={locked}>
+      <div className="cross-compare-key-fields">{plan.fields.map(field => <label key={field.name}>
+        <input type="checkbox" checked={selected.includes(field.name)}
+          disabled={!selected.includes(field.name) && selected.length >= crossEngineStructureColumnLimit}
+          onChange={event => {
+            setSelected(event.target.checked ? [...selected, field.name] : selected.filter(name => name !== field.name));
+            setReview(false); setConfirmation('');
+          }}/>
+        {field.name === field.target ? field.target : field.name + ' → ' + field.target}
+      </label>)}</div>
+      <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{text.previewAddition}</button>
+      {review && <>
+        <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
+        <label>{text.confirmTarget} <code>{plan.confirmation}</code>
+          <input aria-label={text.confirmTarget} value={confirmation} autoComplete="off" spellCheck={false}
+            onChange={event => setConfirmation(event.target.value)}/>
+        </label>
+        <button type="button" className="primary" disabled={confirmation !== plan.confirmation}
+          onClick={() => onApply(selected, confirmation)}>{text.applyAddition}</button>
+      </>}
+    </fieldset>
+  </details>;
+}
+
+export function CrossEngineStructureResults({ result, direction, locked, onClose, onApply }: {
   result: CrossEngineStructureComparison; direction: string; locked: boolean; onClose(): void;
+  onApply(index: number, selected: string[], confirmation: string): void;
 }) {
   const [open, setOpen] = useState(0);
   const [differencesOnly, setDifferencesOnly] = useState(true);
@@ -35,7 +70,7 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
     {result.tables.length > 1 && <div className="schema-compare-results">
       <table><thead><tr><th>{text.table}</th><th>{text.columnDifferences}</th><th>{text.keyDifferences}</th><th>{text.tableComment}</th></tr></thead>
         <tbody>{result.tables.map((pair, index) => <tr key={pair.target}>
-          <th scope="row"><button type="button" aria-label={`${text.selectTable} ${pair.target}`} aria-pressed={open === index}
+          <th scope="row"><button type="button" aria-label={`${text.selectTable} ${pair.target}`} aria-pressed={open === index} disabled={locked}
             onClick={() => setOpen(index)}>{pair.source} → {pair.target}</button></th>
           <td>{pair.columns.filter(column => column.changes.length).length}</td>
           <td>{pair.keys.filter(key => key.status !== 'same').length}</td>
@@ -47,6 +82,8 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
       <strong>{table.source} → {table.target}</strong>
       <label><input type="checkbox" checked={differencesOnly} onChange={event => setDifferencesOnly(event.target.checked)}/>{text.onlyDifferences}</label>
     </div>
+    {table.addition && <AddMissingColumns key={table.addition.stamp} plan={table.addition} locked={locked}
+      onApply={(selected, confirmation) => onApply(open, selected, confirmation)}/>}
     {showComment && <div><strong>{text.tableComment}</strong> · {text.source} {table.sourceComment || text.none} · {text.target} {table.targetComment || text.none}</div>}
     {(columns.length || keys.length) ? <div className="schema-compare-results cross-compare-grid">
       {!!columns.length && <table aria-label={text.columnDifferences}>

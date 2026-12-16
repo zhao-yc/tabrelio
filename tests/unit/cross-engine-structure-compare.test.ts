@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStructureCompare';
+import { crossEngineStructureStatements } from '../../src/shared/crossEngineStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
 
 const facts = { position: 1, nullable: false, comment: '', generated: false, identity: false };
@@ -68,5 +69,23 @@ describe('跨库结构比较', () => {
       { ...request, tables: [{ ...pair, filter: { mode: 'all', rules: [] } }] })).toThrow();
     expect(() => validateCommand('mysql.dataTransfer.crossCompareStructure',
       { ...request, tables: [{ ...pair, mode: 'replace' }] })).toThrow();
+  });
+
+  it('补列语句按目录顺序合并，确认请求只接受不同的字段名和原计划签名', () => {
+    const stamp = 'a'.repeat(64);
+    const plan = { stamp, confirmation: 'b.invoice', tableSql: '`b`.`invoice`', instant: true, fields: [
+      { name: 'first', target: 'first', clause: 'ADD COLUMN `first` INT NULL' },
+      { name: 'second', target: 'second', clause: 'ADD COLUMN `second` LONGTEXT NULL' },
+    ] };
+    expect(crossEngineStructureStatements(plan, ['second', 'first'])).toEqual([
+      'ALTER TABLE `b`.`invoice`\n  ADD COLUMN `first` INT NULL,\n  ADD COLUMN `second` LONGTEXT NULL,\n  ALGORITHM=INSTANT',
+    ]);
+    expect(() => crossEngineStructureStatements(plan, ['first', 'first'])).toThrow();
+    expect(() => crossEngineStructureStatements(plan, ['missing'])).toThrow();
+    const input = { ...scope, stamp, confirmation: 'b.invoice',
+      tables: [{ source: '"public"."orders"', target: 'invoice' }], selected: ['first'] };
+    expect(validateCommand('mysql.dataTransfer.crossApplyStructure', input)).toEqual(input);
+    expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['first', 'first'] })).toThrow();
+    expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, sql: 'ALTER TABLE a' })).toThrow();
   });
 });

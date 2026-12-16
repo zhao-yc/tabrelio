@@ -14,4 +14,11 @@ export const crossEngineStructureZh = {
   generated: '生成列', identity: '自增列', key: '键定义', primary: '主键', unique: '唯一索引',
   keyStatus: { same: '键列一致', different: '键列不同', 'source-only': '来源独有键', 'target-only': '目标独有键', manual: '需手工核对' },
   expression: '表达式', noDifferences: '已比较的字段、表备注和键列一致。',
+  addMissing: '同步缺失字段',
+  additionScope: '逐表追加可空、无默认值的字段。已有记录的新增字段为 NULL。',
+  previewAddition: '预览补列 SQL',
+  confirmTarget: '输入完整目标表名',
+  applyAddition: '确认补列',
+  added: (count: number) => `已补齐并回读核对 ${count} 个目标字段。`,
+  refreshFailed: '字段已补齐，传输清单刷新失败。请重新添加表配对再传输数据。',
 } as const;

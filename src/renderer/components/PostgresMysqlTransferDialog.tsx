@@ -10,10 +10,10 @@ import { mysqlDataTransferLimits as limits } from '../../shared/mysqlDataTransfe
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { postgresNewIdentifier } from '../../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
-import { canReverseCrossEngineCompareBatch, crossEngineStructureCompareSchema, crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema,
+import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, crossEngineStructureCompareSchema, crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema,
   crossEngineTransferConfigurationSchema, crossTransferCreatesTable, crossTransferUsesKey, reverseCrossEngineCompareRequest,
   mysqlPostgresTransferTitle, postgresMysqlTransferTitle, type CrossEngineCompareFillResult, type CrossEngineSyncRow,
-  type CrossEngineTransferCompareInput, type CrossEngineTransferCompareResult,
+  type CrossEngineStructureCompareInput, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareResult,
   type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
@@ -140,7 +140,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const [reviewingSelection, setReviewingSelection] = useState(false);
   const [fillResult, setFillResult] = useState<CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side' | 'tableIndex'>>();
   const [comparisonRun, setComparisonRun] = useState<{ request: CrossEngineTransferCompareInput; result: CrossEngineTransferCompareResult }>();
-  const [structureRun, setStructureRun] = useState<{ route: TransferRoute; result: CrossEngineStructureComparison }>();
+  const [structureRun, setStructureRun] = useState<{ request: CrossEngineStructureCompareInput; result: CrossEngineStructureComparison }>();
+  const [structureStatus, setStructureStatus] = useState('');
   const [reverseScope, setReverseScope] = useState('');
   const [reportStatus, setReportStatus] = useState('');
   const [comparisonTable, setComparisonTable] = useState<number>();
@@ -182,7 +183,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
 
   function invalidate() {
     release(); setPreview(undefined); setSyncRoute(undefined); clearComparison(); setStructureRun(undefined);
-    setConfirmation(''); setReceipt(undefined); setError(''); setRouteNotice('');
+    setConfirmation(''); setReceipt(undefined); setError(''); setRouteNotice(''); setStructureStatus('');
   }
   async function run(action: () => Promise<void | false>, taskId?: string) {
     if (active.current) return false;
@@ -417,7 +418,38 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     setStructureRun(undefined);
     startTransferTask(async () => {
       const result = await invoke('mysql.dataTransfer.crossCompareStructure', request.data);
-      if (alive.current) setStructureRun({ route, result });
+      if (alive.current) setStructureRun({ request: request.data, result });
+    }, taskId);
+  }
+
+  function applyStructure(index: number, selected: string[], confirmation: string) {
+    if (active.current || routeDraft || !structureRun) return;
+    const { request, result } = structureRun;
+    const table = request.tables[index], plan = result.tables[index]?.addition;
+    const pair = table && pairs.find(candidate => candidate.source === table.source && candidate.target === table.target);
+    if (!pair || !plan || !table || confirmation !== plan.confirmation) return;
+    const taskId = uid();
+    const apply = crossEngineStructureApplySchema.safeParse({ ...request, taskId, tables: [table], selected, stamp: plan.stamp, confirmation });
+    if (!apply.success) { setError(apply.error.issues[0]?.message || text.invalid); return; }
+    invalidate();
+    startTransferTask(async () => {
+      const outcome = await invoke('mysql.dataTransfer.crossApplyStructure', apply.data);
+      if (!alive.current) return;
+      onCommitted(request.target.connectionId);
+      setStructureStatus(structureText.added(outcome.added));
+      // 目标目录回读后将本次所补字段加入原传输映射，原键、筛选和其余配对沿用。
+      const added = new Map(plan.fields.filter(field => selected.includes(field.name)).map(field => [field.name, field.target]));
+      const fields = pair.fields.map(field => ({ ...field, target: added.get(field.source) ?? field.target }));
+      const refreshTask = uid();
+      setTask(refreshTask);
+      try {
+        const refreshed = await readConfiguredPair('direction' in request, {
+          source: { ...request.source, table: table.source }, target: { ...request.target, table: table.target },
+        }, { ...pair, fields, key: pair.keys.find(key => key.name === pair.selectedKey) }, refreshTask);
+        if (alive.current) setPairs(current => current.map(value => value === pair ? refreshed : value));
+      } catch {
+        if (alive.current) setError(structureText.refreshFailed);
+      }
     }, taskId);
   }
 
@@ -708,8 +740,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       </details>)}
     </fieldset>}
     {structureRun && <CrossEngineStructureResults result={structureRun.result} locked={locked}
-      direction={text.comparisonDirection(describeEndpoint(structureRun.route.source), describeEndpoint(structureRun.route.target))}
-      onClose={() => setStructureRun(undefined)}/>}
+      direction={text.comparisonDirection(describeEndpoint(structureRun.request.source), describeEndpoint(structureRun.request.target))}
+      onClose={() => setStructureRun(undefined)} onApply={applyStructure}/>}
+    {structureStatus && <div role="status">{structureStatus}</div>}
     {comparisonRun && comparison && <section className="schema-compare-results" aria-label={text.comparisonTitle}>
       <p role="status">{comparisonHasDifferences ? text.comparisonDifferent : text.comparisonEqual}</p>
       <p>{text.comparisonDirection(describeEndpoint(comparisonRun.request.source), describeEndpoint(comparisonRun.request.target))}</p>
