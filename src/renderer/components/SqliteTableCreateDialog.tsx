@@ -8,6 +8,7 @@ import { parsePostgresCatalogName } from '../../shared/postgresSql';
 import { acquireWorkspaceBusy, useWorkspace, type WorkspaceBusyLease } from '../store';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteTableCreateZh as text } from '../locales/sqliteTableCreate.zh-CN';
+import { sqliteTableImportZh as importText } from '../locales/sqliteTableImport.zh-CN';
 import { SqliteDatabaseImportSource } from './SqliteDatabaseImportSource';
 import { ErrorBox, Field, Modal, Spinner, UsageHelp } from './ui';
 import '../sqliteTableCreate.css';
@@ -31,7 +32,8 @@ interface Props {
 }
 type Operation = { kind: 'preview' | 'apply'; taskId: string; lifetime: object; draft: SqliteTableCreateDesign; lease?: WorkspaceBusyLease; acquiring: boolean; sent: boolean; cancelled: boolean; cancel?: Promise<void>; promise?: Promise<void> };
 type Column = SqliteTableCreateDesign['columns'][number];
-type NetworkColumn = { source: string; target: string; enabled: boolean; primary: boolean };
+type NetworkColumn = { source: string; target: string; enabled: boolean; primary: boolean; jsonbAvailable: boolean; jsonb?: true };
+const jsonbSourceType = /^(?:jsonb?|(?:tiny|medium|long)?text|char|varchar|character(?: varying)?)(?:\s*\(\d+\))?$/i;
 const emptyDesign = (): SqliteTableCreateDesign => ({ name: '', columns: [{ name: 'id', declaredType: 'INTEGER', nullable: false, default: { kind: 'none' } }], primaryKey: ['id'], autoIncrement: false, indexes: [], foreignKeys: [], strict: false, withoutRowid: false });
 /** 只重排准确原列表，不借新数组里的相同位置重绑旧行。 */
 function moved<T>(items: T[], index: number, delta: -1 | 1): T[] { const next = [...items], to = index + delta; if (to >= 0 && to < next.length) [next[index], next[to]] = [next[to], next[index]]; return next; }
@@ -102,8 +104,8 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
     let current = true;
     revokePreview();
     void invoke('metadata.tableElements', { connectionId: sourceConnectionId, database: sourceDatabase, table: sourceTable }).then(catalogue => {
-      if (current) setNetworkCatalogue({ scope: sourceScope, columns: catalogue.columns.map(({ name }) =>
-        ({ source: name, target: name, enabled: true, primary: false })) });
+      if (current) setNetworkCatalogue({ scope: sourceScope, columns: catalogue.columns.map(({ name, type }) =>
+        ({ source: name, target: name, enabled: true, primary: false, jsonbAvailable: jsonbSourceType.test(type.trim()) })) });
     }).catch(reason => { if (current) report(reason); });
     return () => { current = false; };
   }, [sourceScope]);
@@ -151,7 +153,8 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
       if (!networkSource || !networkColumns) return;
       const { filter, ...endpoint } = networkSource;
       fromDatabase = { name: design.name, mode: networkMode, source: networkMode === 'data' ? networkSource : endpoint,
-        fields: networkColumns.filter(field => field.enabled).map(({ source, target, primary }) => ({ source, target, ...(primary && { primary: true as const }) })) };
+        fields: networkColumns.filter(field => field.enabled).map(({ source, target, primary, jsonb }) =>
+          ({ source, target, ...(primary && { primary: true as const }), ...(jsonb && { jsonb }) })) };
     }
     const intent = fromDatabase ? { fromDatabase } : fixed.staged ? { staged: { name: design.name, columns: design.columns.map(column => column.name), rows: fixed.staged.rows } } :
       fixed.copySource === undefined ? { design } : { copy: { source: fixed.copySource, name: design.name, mode: copyMode,
@@ -264,6 +267,11 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
           <input aria-label={text.databaseColumn(field.source)} value={field.target} disabled={!canEdit || !field.enabled} onChange={event => {
             networkColumnAt(field, { target: event.target.value });
           }}/>
+          {field.jsonbAvailable && <select aria-label={text.databaseStorage(field.source)} disabled={!canEdit || !field.enabled}
+            value={field.jsonb ? 'jsonb' : ''} onChange={event => networkColumnAt(field, { jsonb: event.target.value === 'jsonb' ? true : undefined })}>
+            <option value="">{text.databaseDefaultStorage}</option>
+            <option value="jsonb">{importText.jsonb}</option>
+          </select>}
           <label><input type="checkbox" aria-label={text.databasePrimary(field.source)} checked={field.primary} disabled={!canEdit || !field.enabled} onChange={event => {
             networkColumnAt(field, { primary: event.target.checked });
           }}/>{text.primary}</label>

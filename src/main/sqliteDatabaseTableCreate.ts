@@ -3,20 +3,22 @@ import { readVerifiedImportRecords } from '../engine/importNewTableSource';
 import { addTransferRowDigest } from '../engine/transferRowDigest';
 import type { SqliteTransferSnapshot } from '../engine/sqliteTransferSnapshot';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
+import { SqliteJsonTransferWriter } from '../engine/sqlite/jsonTransfer';
 import type { SqliteValue } from '../engine/sqlite/protocol';
 import { sqliteTableCreateDesignSchema, type SqliteDatabaseTableDraft } from '../shared/sqliteTableCreate';
-import { convertSqliteImportValue, sqliteTableImportLimits } from '../shared/sqliteTableImport';
+import { convertSqliteImportValue, sqliteTableImportIssue, sqliteTableImportLimits, type SqliteTableImportMapping } from '../shared/sqliteTableImport';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import { quoteSqliteIdentifier as quote, sqliteExactTextProjection } from './sqliteTableBrowse';
 import { assertSqliteImportSource, type SqliteTransferFile } from './sqliteTableImport';
 
-type Kind = SqliteTransferSnapshot['kinds'][number];
+type Kind = SqliteTableImportMapping['kind'];
 export interface SqliteDatabaseCreatePlan {
   sourceName: string; fields: { source: string; name: string; kind: Kind }[];
   rows: number | null; insertSql?: string;
 }
 const storage: Record<Kind, 'TEXT' | 'INTEGER' | 'ANY' | 'BLOB'> = {
   text: 'TEXT', integer: 'INTEGER', boolean: 'INTEGER', real: 'ANY', 'blob-hex': 'BLOB', 'blob-base64': 'BLOB',
+  jsonb: 'BLOB',
 };
 const fold = (value: string) => value.replace(/[A-Z]/g, character => character.toLowerCase());
 function insertSql(table: string, names: readonly string[], count: number) {
@@ -26,11 +28,13 @@ function insertSql(table: string, names: readonly string[], count: number) {
 
 /** 保留原生存储类别。STRICT ANY 保留 REAL 的存储类型和浮点位，主键只来自明确选择。 */
 export function planSqliteDatabaseCreate(draft: SqliteDatabaseTableDraft, snapshot: SqliteTransferSnapshot) {
-  const selected = draft.fields ?? snapshot.sourceColumns.map(source => ({ source, target: source, primary: undefined }));
-  const fields = selected.map(({ source, target }) => {
-    const kind = snapshot.kinds[snapshot.sourceColumns.indexOf(source)];
+  const selected: NonNullable<SqliteDatabaseTableDraft['fields']> = draft.fields ?? snapshot.sourceColumns.map(source => ({ source, target: source }));
+  const kinds = new Map(snapshot.sourceColumns.map((source, index) => [source, snapshot.kinds[index]]));
+  const fields = selected.map(({ source, target, jsonb }): SqliteDatabaseCreatePlan['fields'][number] => {
+    const kind = kinds.get(source);
     if (!kind) throw Error('来源字段「' + source + '」已不存在，请重新选择');
-    return { source, name: target, kind };
+    if (jsonb && kind !== 'text') throw Error('来源字段「' + source + '」不能转换为 SQLite JSONB');
+    return { source, name: target, kind: jsonb ? 'jsonb' : kind };
   });
   const design = sqliteTableCreateDesignSchema.parse({
     name: draft.name, strict: true, withoutRowid: false, autoIncrement: false, indexes: [], foreignKeys: [],
@@ -44,15 +48,43 @@ export function planSqliteDatabaseCreate(draft: SqliteDatabaseTableDraft, snapsh
   return { design, transfer };
 }
 
-/** 在建表的同一写事务内耗尽私有来源文件，然后核对目标完整记录及原生存储值。 */
-export async function writeSqliteDatabaseTable(driver: SqliteDriverSession, table: string, plan: SqliteDatabaseCreatePlan,
-  profile: SqliteConnectionProfile, file: SqliteTransferFile | undefined, check: () => void): Promise<number> {
-  if (plan.rows === null) return 0;
+/** 预检与事务共用原字节、字段格式和绑定上限校验，转换结果始终按行释放。 */
+export async function* readSqliteDatabaseCreateRows(plan: SqliteDatabaseCreatePlan,
+  profile: SqliteConnectionProfile, file: SqliteTransferFile | undefined, check: () => void) {
+  if (plan.rows === null) return;
   if (!file) throw Error('缺少已复核的数据库来源快照');
   const control = { check }, identity = await assertSqliteImportSource(file.path, profile, control);
   if (identity.device !== file.device || identity.inode !== file.inode || identity.size !== String(file.source.bytes))
     throw Error('SQLite 新表来源暂存的文件身份已变化');
-  const names = plan.fields.map(field => field.name), sourceColumns = plan.fields.map(field => field.source);
+  const sourceColumns = plan.fields.map(field => field.source);
+  const writer = plan.fields.some(field => field.kind === 'jsonb') ? new SqliteJsonTransferWriter() : undefined;
+  const encodeJsonb = writer && ((value: string) => writer.encode(value));
+  let rows = 0;
+  try {
+    for await (const row of readVerifiedImportRecords({ format: 'json', encoding: 'utf8', strictEncoding: true,
+      filePath: file.path, expectedSource: file.source, requiredColumns: sourceColumns }, check)) {
+      check();
+      if (++rows > plan.rows) throw Error('SQLite 新表来源记录数超过预览');
+      const values = plan.fields.map(field => {
+        const value = convertSqliteImportValue(row[field.source], field.kind, encodeJsonb);
+        if (value !== undefined) return value;
+        const reason = field.kind === 'jsonb' ? sqliteTableImportIssue('invalid-jsonb').message : '超过 SQLite 绑定上限或无法精确保留';
+        throw Error(`第 ${rows} 条来源记录的字段「${field.source}」，${reason}`);
+      });
+      const size = Buffer.byteLength(JSON.stringify(values));
+      if (size > sqliteTableImportLimits.rowBytes) throw Error('转换后的记录超过 SQLite 单行上限');
+      yield { values, size };
+    }
+    await assertSqliteImportSource(file.path, profile, control, identity);
+    if (rows !== plan.rows) throw Error('SQLite 新表来源记录数与预览不一致');
+  } finally { writer?.close(); }
+}
+
+/** 在建表的同一写事务内耗尽私有来源文件，然后核对目标完整记录及原生存储值。 */
+export async function writeSqliteDatabaseTable(driver: SqliteDriverSession, table: string, plan: SqliteDatabaseCreatePlan,
+  profile: SqliteConnectionProfile, file: SqliteTransferFile | undefined, check: () => void): Promise<number> {
+  if (plan.rows === null) return 0;
+  const names = plan.fields.map(field => field.name);
   const key = randomBytes(32);
   let rows = 0, digest = 0n, batchBytes = 0, stage = '写入';
   const pending: SqliteValue[][] = [];
@@ -66,25 +98,14 @@ export async function writeSqliteDatabaseTable(driver: SqliteDriverSession, tabl
     batchBytes = 0;
   }
   try {
-    for await (const row of readVerifiedImportRecords({ format: 'json', encoding: 'utf8', strictEncoding: true,
-      filePath: file.path, expectedSource: file.source, requiredColumns: sourceColumns }, check)) {
-      check();
-      if (++rows > plan.rows) throw Error('SQLite 新表来源记录数超过预览');
-      const values = plan.fields.map(field => {
-        const value = convertSqliteImportValue(row[field.source], field.kind);
-        if (value === undefined) throw Error('来源字段「' + field.source + '」的值超过 SQLite 绑定上限或无法精确保留');
-        return value;
-      });
-      const size = Buffer.byteLength(JSON.stringify(values));
-      if (size > sqliteTableImportLimits.rowBytes) throw Error('转换后的记录超过 SQLite 单行上限');
+    for await (const { values, size } of readSqliteDatabaseCreateRows(plan, profile, file, check)) {
+      rows++;
       if (batchBytes + size > sqliteTableImportLimits.rowBytes || pending.length * names.length + names.length > 1024) await flush();
       pending.push(values);
       batchBytes += size;
       digest = addTransferRowDigest(digest, key, values);
     }
     await flush();
-    await assertSqliteImportSource(file.path, profile, control, identity);
-    if (rows !== plan.rows) throw Error('SQLite 新表来源记录数与预览不一致');
     stage = '回读';
     const rowid = ['rowid', '_rowid_', 'oid'].find(name => !names.some(column => fold(column) === name));
     const data = names.map(name => sqliteExactTextProjection(quote(name)));

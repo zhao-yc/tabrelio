@@ -164,7 +164,7 @@ export const sqliteDatabaseSourceSchema = z.union([postgresSqliteSourceSchema, m
 export type SqliteDatabaseSource = z.infer<typeof sqliteDatabaseSourceSchema>;
 const databaseTableDraft = z.object({
   source: sqliteDatabaseSourceSchema, name: objectName, mode: z.enum(['structure', 'data']),
-  fields: z.array(z.object({ source: identifier, target: identifier, primary: z.literal(true).optional() }).strict())
+  fields: z.array(z.object({ source: identifier, target: identifier, primary: z.literal(true).optional(), jsonb: z.literal(true).optional() }).strict())
     .min(1).max(sqliteTableCreateLimits.columns).optional(),
 }).strict().refine(draft => !draft.fields || new Set(draft.fields.map(field => field.source)).size === draft.fields.length &&
   new Set(draft.fields.map(field => fold(field.target))).size === draft.fields.length, '来源和目标字段不能重复')

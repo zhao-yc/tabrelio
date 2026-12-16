@@ -8,7 +8,7 @@ import { sqliteDriverLimits } from '../engine/sqlite/protocol';
 import { sqliteCreateFactMessage } from '../shared/sqliteTableCreateFact';
 import { sqliteExistingTransferBatchAction, sqliteTableCopyBatchStatements, sqliteTableCopySingleStatements, sqliteTableCopyTriggerLimit, sqliteTableCreateConfirmation, sqliteTableCreateNames } from '../shared/sqliteTableCreate';
 import { bindSqliteDatabase, captureSqliteDatabase, type SqliteDatabaseBinding, type SqliteDatabaseRead, type SqliteDatabaseSpool } from './sqliteDatabaseSource';
-import { planSqliteDatabaseCreate, type SqliteDatabaseCreatePlan } from './sqliteDatabaseTableCreate';
+import { planSqliteDatabaseCreate, readSqliteDatabaseCreateRows, type SqliteDatabaseCreatePlan } from './sqliteDatabaseTableCreate';
 
 interface Ports {
   assert(owner: ColumnsInvocation): void; same(left: ColumnsInvocation, right: ColumnsInvocation): boolean;
@@ -177,11 +177,22 @@ export class SqliteTableCreateMain {
       let request: SqliteTableCreatePreviewInput = input;
       if ('fromDatabase' in input) {
         if (!source.databaseSource || !source.transferReceipt || !this.ports.transferSnapshot) throw Error(text.stale);
-        const { snapshot } = await captureSqliteDatabase(source.databaseSource, operation, this.ports.transferSnapshot, input.taskId, false);
-        const { design, transfer } = planSqliteDatabaseCreate(input.fromDatabase, snapshot), compiled = buildSqliteTableCreate(design);
-        source.databasePlan = transfer;
-        source.expected = { fingerprint: fingerprint(compiled.sql), statements: compiled.sql.length };
-        request = { connectionId: input.connectionId, database: 'main', taskId: input.taskId, design };
+        const draft = input.fromDatabase;
+        const validateJsonb = draft.mode === 'data' && !!draft.fields?.some(field => field.jsonb);
+        const { snapshot, spool, snapshotFile } = await captureSqliteDatabase(source.databaseSource, operation, this.ports.transferSnapshot,
+          input.taskId, validateJsonb);
+        try {
+          const { design, transfer } = planSqliteDatabaseCreate(draft, snapshot), compiled = buildSqliteTableCreate(design);
+          if (validateJsonb) {
+            const profile = this.ports.profile(source.target.connectionId);
+            if (!profile) throw Error(text.stale);
+            // 文本字段可含无效文档。先校验完整快照，通过后才签发可提交的建表预览。
+            for await (const _ of readSqliteDatabaseCreateRows(transfer, profile, snapshotFile, operation.check)) operation.check();
+          }
+          source.databasePlan = transfer;
+          source.expected = { fingerprint: fingerprint(compiled.sql), statements: compiled.sql.length };
+          request = { connectionId: input.connectionId, database: 'main', taskId: input.taskId, design };
+        } finally { await spool?.dispose(); }
       }
       operation.check(); operation.sent = true;
       output = await this.ports.request('sqlite.tableCreate.preview', { ...request, assertCurrent: operation.check,

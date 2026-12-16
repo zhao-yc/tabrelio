@@ -251,8 +251,13 @@ function decimal(value: string): string | undefined {
   if (!digits) return parts[1] === '-' ? '-0' : '0'; const tail = /0+$/.exec(digits)?.[0].length ?? 0; if (tail) { digits = digits.slice(0, -tail); exponent += tail; } return (parts[1] === '-' ? '-' : '') + digits + '@' + exponent;
 }
 function hexBase64(value: string): string { let result = ''; for (let i = 0; i < value.length; i += 6) { const a = parseInt(value.slice(i, i + 2), 16), b = parseInt(value.slice(i + 2, i + 4) || '0', 16), c = parseInt(value.slice(i + 4, i + 6) || '0', 16); result += alphabet[a >> 2] + alphabet[(a & 3) << 4 | b >> 4] + (i + 2 < value.length ? alphabet[(b & 15) << 2 | c >> 6] : '=') + (i + 4 < value.length ? alphabet[c & 63] : '='); } return result; }
-export function convertSqliteImportValue(value: unknown, kind: SqliteTableImportSourceKind): SqliteValue | undefined {
+export function convertSqliteImportValue(value: unknown, kind: SqliteTableImportMapping['kind'],
+  encodeJsonb?: (value: string) => string | undefined): SqliteValue | undefined {
   if (value === null) return null;
+  if (kind === 'jsonb') {
+    const base64 = typeof value === 'string' ? encodeJsonb?.(value) : undefined;
+    return base64 && canonicalBase64(base64) ? { type: 'binary', base64 } : undefined;
+  }
   if (kind === 'boolean') { if (value === true || value === 'true' || value === '1') return { type: 'integer', value: '1' }; if (value === false || value === 'false' || value === '0') return { type: 'integer', value: '0' }; return undefined; }
   if (kind === 'blob-base64') { const binary = ownData(value, 2), raw = typeof value === 'string' ? value.startsWith('base64:') ? value.slice(7) : value : binary && binary.type === 'binary' && typeof binary.base64 === 'string' && Object.keys(binary).length === 2 ? binary.base64 : undefined; return raw !== undefined && canonicalBase64(raw) ? { type: 'binary', base64: raw } : undefined; }
   if (typeof value !== 'string') { if (kind === 'text' && typeof value === 'boolean') return value ? 'true' : 'false'; return undefined; }
@@ -303,13 +308,8 @@ export function buildSqliteTableImportPlan(input: SqliteTableImportPlanInput): S
         const column = available.get(fold(item.target))!; const value = present ? data[item.source] : null;
         if (value === null && matching.has(item)) { add('null-match-key', item); continue; }
         if (value === null && !column.nullable) { add('null-not-allowed', item); continue; }
-        let converted: SqliteValue | undefined;
-        if (item.kind === 'jsonb') {
-          const base64 = typeof value === 'string' ? encodeJsonb?.(value) : undefined;
-          if (value !== null && (base64 === undefined || !canonicalBase64(base64))) { add('invalid-jsonb', item); continue; }
-          converted = base64 === undefined ? null : { type: 'binary', base64 };
-        } else converted = convertSqliteImportValue(value, item.kind);
-        if (converted === undefined) { add('invalid-value', item); continue; }
+        const converted = convertSqliteImportValue(value, item.kind, encodeJsonb);
+        if (converted === undefined) { add(item.kind === 'jsonb' ? 'invalid-jsonb' : 'invalid-value', item); continue; }
         if (converted && typeof converted === 'object' && converted.type === 'integer' && column.affinity === 'real' && BigInt(Number(converted.value)) !== BigInt(converted.value)) { add('unsafe-affinity', item); continue; }
         if (strict && converted && typeof converted === 'object' && converted.type === 'real' && ['INTEGER', 'INT'].includes(column.declaredType.toUpperCase())) { const number = Number(converted.value); if (!Number.isInteger(number) || BigInt(number) < -9223372036854775808n || BigInt(number) > 9223372036854775807n) { add('unsafe-affinity', item); continue; } }
         boundBytes += converted === null ? 0 : typeof converted === 'string' ? encoder.encode(converted).length : converted.type === 'binary' ? converted.base64.length / 4 * 3 - (converted.base64.endsWith('==') ? 2 : converted.base64.endsWith('=') ? 1 : 0) : 16;

@@ -43,15 +43,17 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
   try {
     await postgres?.connect();
     const shape = `(id BIGINT NOT NULL, memo VARCHAR(64), amount DECIMAL(30,12), payload ${pg ? 'BYTEA' : 'VARBINARY(16)'},
-      measure DOUBLE PRECISION,picked INTEGER)${pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'}`;
+      measure DOUBLE PRECISION,picked INTEGER,doc JSON,doc_text VARCHAR(96))${pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'}`;
     await query('CREATE TABLE payloads' + shape);
     await query('CREATE TABLE duplicates' + shape);
     await query('CREATE TABLE empty_source' + shape);
     const seeds = Array.from({ length: 133 }, (_, index) => `(${9007199254740993n + BigInt(index)}, '来源 ${index + 1}',
       ${index === 0 ? '1234567890123456.123456789012' : 'NULL'},
-      ${index === 0 ? pg ? "decode('00ff','hex')" : "X'00ff'" : 'NULL'}, ${(index + 1) / 2}, 1)`);
-    await query('INSERT INTO payloads VALUES ' + seeds.join(', ') + ", (1,'应排除',NULL,NULL,NULL,0)");
-    await query("INSERT INTO duplicates VALUES (1,'第一行',NULL,NULL,1.5,1), (1,'第二行',NULL,NULL,2.5,1)");
+      ${index === 0 ? pg ? "decode('00ff','hex')" : "X'00ff'" : 'NULL'}, ${(index + 1) / 2}, 1,
+      ${index === 0 ? `'{"n":9007199254740993,"s":"😀"}'` : index === 1 ? "'null'" : 'NULL'},
+      ${index === 0 ? "'null'" : 'NULL'})`);
+    await query('INSERT INTO payloads VALUES ' + seeds.join(', ') + ", (1,'应排除',NULL,NULL,NULL,0,NULL,NULL)");
+    await query("INSERT INTO duplicates VALUES (1,'第一行',NULL,NULL,1.5,1,NULL,NULL), (1,'第二行',NULL,NULL,2.5,1,NULL,NULL)");
 
     await application.evaluate(({ dialog }, path) => {
       const original = dialog.showOpenDialog;
@@ -78,7 +80,7 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await connection.locator('.connection-row .tree-label').filter({ hasText: targetName }).click();
     const main = connection.locator('.database-row').filter({ has: page.getByRole('button', { name: 'main', exact: true }) });
     const dialog = page.getByRole('dialog', { name: text.title, exact: true }), sourceText = pg ? postgresSqliteImportZh : mysqlSqliteImportZh;
-    async function preview(name: string, table: string, mode: 'data' | 'structure' = 'data') {
+    async function requestPreview(name: string, table: string, mode: 'data' | 'structure', jsonbColumn: string) {
       await (await sidebarMenuItem(main, { name: zh.sidebar.text017, exact: true })).click();
       await dialog.getByLabel(text.newTableSource, { exact: true }).selectOption(pg ? 'postgresql' : 'mysql');
       await dialog.getByLabel(text.copyMode, { exact: true }).selectOption(mode);
@@ -89,6 +91,9 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       await dialog.getByLabel(text.databaseColumn('memo'), { exact: true }).fill('备注');
       await dialog.getByLabel(text.databasePrimary('id'), { exact: true }).check();
       await dialog.getByRole('checkbox', { name: 'picked', exact: true }).uncheck();
+      await expect(dialog.getByLabel(text.databaseStorage('doc_text'), { exact: true })).toHaveValue('');
+      await dialog.getByLabel(text.databaseStorage(jsonbColumn), { exact: true }).selectOption('jsonb');
+      await expect(dialog.getByLabel(text.databaseStorage('payload'), { exact: true })).toHaveCount(0);
       if (mode === 'data') {
         await dialog.getByText(sourceText.filter, { exact: true }).click();
         await dialog.getByLabel(zh.table.text009, { exact: true }).selectOption('picked');
@@ -97,12 +102,17 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
         await dialog.getByRole('button', { name: zh.table.text013, exact: true }).click();
       }
       await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+    }
+    async function preview(name: string, table: string, mode: 'data' | 'structure' = 'data') {
+      await requestPreview(name, table, mode, 'doc');
       const expected = dialog.getByLabel(text.confirmation, { exact: true });
       const sql = dialog.getByLabel(text.sql, { exact: true }).locator('pre');
       const alert = dialog.getByRole('alert');
       await expect(sql.or(alert).first()).toBeVisible({ timeout: 20000 });
       if (!(await sql.isVisible())) throw Error(await alert.first().innerText());
       await expect(sql).toContainText('STRICT');
+      await expect(sql).toContainText('"doc" "BLOB"');
+      await expect(sql).toContainText('"doc_text" "TEXT"');
       if (mode === 'data') await expect(sql).toContainText('INSERT INTO');
       else await expect(sql).not.toContainText('INSERT INTO');
       await expected.fill('main.' + name);
@@ -123,15 +133,23 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       await expect(dialog).toBeHidden();
     }
 
+    await requestPreview('invalid_json_copy', 'payloads', 'data', 'memo');
+    await expect(dialog.getByRole('alert')).toContainText('字段「memo」，源值须为标准 JSON 文档', { timeout: 20000 });
+    expect(names()).toEqual(['seed']);
+    await close(true);
+
     await preview('complete_copy', 'payloads');
     expect(names()).toEqual(['seed']);
     await apply();
     await expectCreated('complete_copy');
-    const rows = read('SELECT CAST(id AS TEXT) AS id, "备注" AS memo, amount, hex(payload) AS payload, typeof(measure) AS storage, measure FROM complete_copy ORDER BY id');
+    const rows = read(`SELECT CAST(id AS TEXT) AS id, "备注" AS memo, amount, hex(payload) AS payload, typeof(measure) AS storage, measure,
+      typeof(doc) AS doc_storage, json(doc) AS doc, typeof(doc_text) AS text_storage, doc_text FROM complete_copy ORDER BY id`);
     expect(rows).toHaveLength(133);
-    expect(rows[0]).toEqual({ id: '9007199254740993', memo: '来源 1', amount: '1234567890123456.123456789012', payload: '00FF', storage: 'real', measure: 0.5 });
-    expect(rows[1]).toMatchObject({ id: '9007199254740994', storage: 'real', measure: 1 });
-    expect(read("SELECT name FROM pragma_table_info('complete_copy')").map(row => row.name)).toEqual(['id', '备注', 'amount', 'payload', 'measure']);
+    expect(rows[0]).toEqual({ id: '9007199254740993', memo: '来源 1', amount: '1234567890123456.123456789012', payload: '00FF', storage: 'real', measure: 0.5,
+      doc_storage: 'blob', doc: '{"n":9007199254740993,"s":"😀"}', text_storage: 'text', doc_text: 'null' });
+    expect(rows[1]).toMatchObject({ id: '9007199254740994', storage: 'real', measure: 1, doc_storage: 'blob', doc: 'null' });
+    expect(rows[2]).toMatchObject({ doc_storage: 'null', doc: null });
+    expect(read("SELECT name FROM pragma_table_info('complete_copy')").map(row => row.name)).toEqual(['id', '备注', 'amount', 'payload', 'measure', 'doc', 'doc_text']);
     await close();
 
     await preview('structure_copy', 'empty_source', 'structure');
