@@ -20,7 +20,8 @@ import { columnRestateAccess, tableColumnDefaultRisks, type ColumnTypePatch, typ
 import { assertCrossEngineCapacityIndexes, assertCrossEngineCapacityValues, crossEngineCapacityIncrease,
   crossEngineCapacityPlan, crossEngineCapacityType, crossEngineMysqlCapacityType } from './crossEngineStructureCapacity';
 import { applyCrossEnginePostgresRenames } from './crossEnginePostgresColumnRename';
-import { applyCrossEngineMysqlRenames, preflightCrossEngineMysqlRenames, readMysqlRenameLegacyViews } from './crossEngineMysqlColumnRename';
+import { applyCrossEngineMysqlColumns, isMysqlNativeColumnChange, mysqlInstantDropColumnReasons, preflightCrossEngineMysqlColumns,
+  readMysqlNativeColumnLegacyViews } from './crossEngineMysqlNativeColumns';
 import { crossEngineJsonProof } from './crossEngineJson';
 import { mysqlJsonDefaultSql, nativeMysqlJsonDefaults, readMysqlHexJsonDefault, readMysqlJsonDefault, readPostgresJsonDefault } from './crossEngineJsonDefaults';
 import { mysqlCheckText, nativeCrossEngineCheck, planCrossEngineChecks, readPostgresCheckText,
@@ -79,7 +80,8 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   blockedJsonDefaults?: ReadonlySet<string>;
   mysqlKeyRebuilds?: ReadonlySet<string>;
   mysqlIndexDrops?: { names: ReadonlySet<string>; digest: string };
-  mysqlRenameTableId?: string;
+  mysqlNativeColumnTableId?: string;
+  mysqlDropColumns?: ReadonlySet<string>;
   enumAdditions?: ReadonlyMap<string, TransferEnumPlan<PostgresEnumDefinition>>;
   mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; snapshot: Awaited<ReturnType<typeof readSchemaComparisonTarget>>;
     commentBudgets?: CrossEngineCommentBudgets; expressionDefaults: boolean;
@@ -709,10 +711,10 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
     if (remark) fields.push(remark);
   }
   for (const diff of table.columns) {
-    if (!diff.source && diff.target && target.postgresDropColumns?.has(diff.target.name)) {
+    if (!diff.source && diff.target && (pg ? target.postgresDropColumns : target.mysqlDropColumns)?.has(diff.target.name)) {
       const { name, position } = diff.target;
       fields.push({ id: 'drop-column:' + position, kind: 'drop-column', name, target: name,
-        clause: 'DROP COLUMN ' + postgresIdentifier(name) + ' RESTRICT' });
+        clause: 'DROP COLUMN ' + (pg ? postgresIdentifier(name) + ' RESTRICT' : identifier(name)) });
     }
     if (!diff.source || !diff.expectedName) continue;
     const sourceColumn = byName.get(diff.source.name);
@@ -725,7 +727,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
         const name = sourceColumn.name;
         const blocked = occupiedNames.has(targetName(name)) || plannedNames.has(targetName(name)) ? '来源字段名已被目标字段或其它配对使用' :
           pg && !target.postgresColumnRename ? '目标表有自定义触发器，改名前需核对触发器函数中的字段引用' :
-          !pg && (existing.generated || !target.mysqlRenameTableId) ? '当前目标字段或表身份尚未通过原位改名核验' :
+          !pg && (existing.generated || !target.mysqlNativeColumnTableId) ? '当前目标字段或表身份尚未通过原位改名核验' :
           !(pg ? postgresStagedColumnName : mysqlBackupTableName).safeParse(name).success ? '来源字段名不适用于目标数据库' : undefined;
         if (blocked) diff.note = diff.note ? diff.note + '。' + blocked : blocked;
         else fields.push({ kind: 'rename-column', id: 'rename-column:' + sourceColumn.position, name, target: name,
@@ -838,7 +840,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
     ...(foreign.references.length ? { references: foreign.references.map(parent => parent.pair) } : {}) };
   const stamp = createHmac('sha256', planKey)
     .update(JSON.stringify([owner, scope.source, scope.target, pair, source.stamp, target.stamp, plan,
-      target.mysqlIndexDrops?.digest, target.mysqlRenameTableId, foreign.references.map(parent => [parent.source.stamp, parent.target.stamp])])).digest('hex');
+      target.mysqlIndexDrops?.digest, target.mysqlNativeColumnTableId, foreign.references.map(parent => [parent.source.stamp, parent.target.stamp])])).digest('hex');
   return { ...plan, stamp };
 }
 
@@ -1082,9 +1084,27 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
   }
   if (!reverse) {
     await readMysqlCrossEngineIndexPlans(context, mysql, network, table);
-    if (network.editable && network.mysql && table.columns.some(field => field.changes.includes('name')) && schemaCanRenameColumns(network.mysql.snapshot)) {
-      try { network.mysqlRenameTableId = await readTransferTableId(context, mysql, pair.target); }
-      catch { context.checkCancelled(); }
+    if (network.editable && network.mysql) {
+      const plain = new Set(network.columns.filter(column => column.plain).map(column => column.name));
+      const unmatched = table.columns.filter(diff => !diff.source && diff.target);
+      const candidates = unmatched.flatMap(diff => plain.has(diff.target!.name) ? [diff.target!.name] : []);
+      const snapshot = network.mysql.snapshot;
+      let blocked: Map<string, string>;
+      try { blocked = mysqlInstantDropColumnReasons(snapshot, candidates); }
+      catch {
+        context.checkCancelled();
+        blocked = new Map(candidates.map(name => [name, '无法完整核对即时删列所需的目录']));
+      }
+      const allowed = candidates.filter(name => !blocked.has(name));
+      if (allowed.length || table.columns.some(field => field.changes.includes('name')) && schemaCanRenameColumns(snapshot)) {
+        try { network.mysqlNativeColumnTableId = await readTransferTableId(context, mysql, pair.target); }
+        catch { context.checkCancelled(); }
+      }
+      network.mysqlDropColumns = new Set(network.mysqlNativeColumnTableId ? allowed : []);
+      for (const diff of unmatched) {
+        const name = diff.target!.name;
+        if (!network.mysqlDropColumns.has(name)) diff.note = blocked.get(name) ?? '仅可即时删除无依赖且表身份可核验的普通目标字段';
+      }
     }
   }
   return { pair, source, target, table };
@@ -1200,7 +1220,7 @@ function selectedStructurePlan(scope: Scope, selection: StructureSelection, boun
   assertMissingParents(plan, selection.selected, creating);
   const changes = plan.fields.filter(field => selection.selected.includes(field.id));
   return { ...child, sql: crossEngineStructureStatements(plan, selection.selected, { deferColumnRenames: true }),
-    renames: crossEngineStructureRenameStatements(plan, selection.selected), changes };
+    renames: crossEngineStructureRenameStatements(plan, selection.selected), changes, mysqlColumns: plan.mysql ? changes.filter(isMysqlNativeColumnChange) : [] };
 }
 
 /** 提交前按目标原生类型回读默认常量，核对字符编码及 MariaDB 实际接受的 UUID。 */
@@ -1610,9 +1630,9 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
     await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
     await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
     const existing = needed.filter(pair => !pair.create);
-    const legacyRename = context.managed.status.dialect === 'mariadb' ?
-      selections.find(selection => selection.selected.some(id => id.startsWith('rename-column:'))) : undefined;
-    const legacyViews = legacyRename ? await readMysqlRenameLegacyViews(context, { ...scope.target, table: legacyRename.pair.target }) : undefined;
+    const legacyColumns = context.managed.status.dialect === 'mariadb' ?
+      selections.find(selection => selection.selected.some(id => /^(?:rename-column|drop-column):/.test(id))) : undefined;
+    const legacyViews = legacyColumns ? await readMysqlNativeColumnLegacyViews(context, { ...scope.target, table: legacyColumns.pair.target }) : undefined;
     await lockMysql(existing);
     await withPostgresMysqlSource(context, scope.source, profile, async connection => {
       await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
@@ -1626,12 +1646,11 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           if (plan.mysqlCreation) continue;
           current = index;
           const { changes, target, pair } = plan;
-          const renames = changes.filter(change => change.kind === 'rename-column');
-          if (renames.length) {
-            if (!target.mysql || !target.mysqlRenameTableId ||
-                await readTransferTableId(context, scope.target, pair.target) !== target.mysqlRenameTableId)
-              throw Error('目标表的改名身份已变化，请重新比较');
-            await preflightCrossEngineMysqlRenames(context, target.mysql.snapshot, renames, legacyViews);
+          if (plan.mysqlColumns.length) {
+            if (!target.mysql || !target.mysqlNativeColumnTableId ||
+                await readTransferTableId(context, scope.target, pair.target) !== target.mysqlNativeColumnTableId)
+              throw Error('目标表的原生身份已变化，请重新比较');
+            await preflightCrossEngineMysqlColumns(context, target.mysql.snapshot, plan.mysqlColumns, legacyViews);
             continue;
           }
           await verifyMysqlDefaultEncoding(context, target, changes);
@@ -1723,11 +1742,24 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
         current = index;
         currentPlan = plan;
         const { tableIndex } = rows[index];
-        const { rows: reply } = await structureTaskQuery<ResultSetHeader>(context, plan.sql[0], () => {
+        const execute = () => structureTaskQuery<ResultSetHeader>(context, plan.sql[0], () => {
           submitting();
           rows[index] = { tableIndex, stage: 'submitted', warnings: null };
           progress?.(rows, false);
         });
+        if (plan.mysqlColumns.length) {
+          const tableId = plan.target.mysqlNativeColumnTableId;
+          if (!tableId || plan.sql.length !== 1) throw Error('无法确认目标表的即时删列计划');
+          await applyCrossEngineMysqlColumns(context, { ...scope.target, table: plan.pair.target }, tableId, plan.mysqlColumns, async () => {
+            const { rows: reply } = await execute();
+            rows[index].warnings = reply.warningStatus;
+            if (reply.warningStatus !== 0) throw new CrossEngineStructureReadbackError('目标字段删除返回未核对的警告');
+          });
+          rows[index] = { tableIndex, changes: { ...emptyResult, droppedColumns: plan.mysqlColumns.length }, stage: 'verified', warnings: 0 };
+          progress?.(rows, false);
+          continue;
+        }
+        const { rows: reply } = await execute();
         rows[index].warnings = reply.warningStatus;
         if (rebuilds.has(index) && reply.warningStatus !== 0) {
           const warnings = await structureTaskQuery<{ Code: number }[]>(context, 'SHOW WARNINGS LIMIT 10');
@@ -1745,10 +1777,9 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
         if (!plan.renames.length) continue;
         current = index;
         currentPlan = plan;
-        const { tableIndex } = rows[index], tableId = plan.target.mysqlRenameTableId;
+        const { tableIndex } = rows[index], tableId = plan.target.mysqlNativeColumnTableId;
         if (!tableId || plan.renames.length !== 1) throw Error('无法确认目标表的原生改名计划');
-        const renames = plan.changes.filter(change => change.kind === 'rename-column');
-        await applyCrossEngineMysqlRenames(context, { ...scope.target, table: plan.pair.target }, tableId, renames, async () => {
+        await applyCrossEngineMysqlColumns(context, { ...scope.target, table: plan.pair.target }, tableId, plan.mysqlColumns, async () => {
           const { rows: reply } = await structureTaskQuery<ResultSetHeader>(context, plan.renames[0], () => {
             submitting();
             rows[index] = { tableIndex, stage: 'submitted', warnings: null };
@@ -1757,7 +1788,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           rows[index].warnings = reply.warningStatus;
           if (reply.warningStatus !== 0) throw new CrossEngineStructureReadbackError('目标字段改名返回未核对的警告');
         });
-        rows[index] = { tableIndex, changes: { ...emptyResult, renamedColumns: renames.length },
+        rows[index] = { tableIndex, changes: { ...emptyResult, renamedColumns: plan.mysqlColumns.length },
           stage: 'verified', warnings: 0 };
         progress?.(rows, false);
       }

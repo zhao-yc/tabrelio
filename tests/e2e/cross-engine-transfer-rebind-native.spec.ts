@@ -158,6 +158,106 @@ test('跨库同步删除 PostgreSQL 独有字段前复核整批依赖', async ({
   await confirmOwnedDesktopExit(info);
 });
 
+test('跨库即时删除 InnoDB 独有字段前复核整批依赖', async ({}, info) => {
+  test.skip(process.env.DBARK_CROSS_TRANSFER_RENAME_NATIVE !== '1', '需要独占目标实例及完整视图目录权限');
+  test.setTimeout(150000);
+  const { name, mysqlDb, mysqlAlt, pg, network, open } = fixture(info);
+  const postgres = pg(name), tables = ['instant_drop_a', 'instant_drop_b'];
+  const maria = process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb';
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    await mysql.query('CREATE TABLE instant_drop_parent (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await mysql.query('INSERT INTO instant_drop_parent VALUES (7)');
+    for (const table of tables) {
+      await postgres.query(`CREATE TABLE public.${table} (id INT PRIMARY KEY, keep_value INT NOT NULL)`);
+      await mysql.query(`CREATE TABLE ${table} (
+        id INT PRIMARY KEY, \`old value\` VARCHAR(20) NOT NULL DEFAULT '待清理', old_extra INT DEFAULT 5,
+        keep_value INT NOT NULL, parent_id INT NOT NULL, indexed_value INT, checked_value INT, base_value INT,
+        generated_value INT GENERATED ALWAYS AS (base_value + 1) STORED,
+        KEY retained_index (indexed_value),
+        CONSTRAINT ${table}_fk FOREIGN KEY (parent_id) REFERENCES instant_drop_parent(id),
+        CONSTRAINT ${table}_check CHECK (checked_value > 0)
+      ) ENGINE=InnoDB`);
+      await mysql.query(`INSERT INTO ${table} (id,keep_value,parent_id,indexed_value,checked_value,base_value) VALUES (1,9,7,11,13,15)`);
+    }
+    const identity = async () => (await mysql!.query(`SELECT NAME, CAST(TABLE_ID AS CHAR) AS id
+      FROM information_schema.${maria ? 'INNODB_SYS_TABLES' : 'INNODB_TABLES'}
+      WHERE NAME IN (?,?) ORDER BY NAME`, tables.map(table => mysqlDb + '/' + table)))[0];
+    const before = await identity();
+    const dialog = await open();
+    for (const table of tables) {
+      await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(`"public"."${table}"`);
+      await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(table);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    }
+    const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+    const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+    const operations = result.locator('summary').filter({ hasText: new RegExp(`^(?:${structureText.syncFields}|${structureText.dropExtra})$`) });
+    const preview = async () => {
+      await compare.click();
+      await operations.click();
+      await expect(result.getByRole('checkbox', { name: structureText.dropColumn('old value'), exact: true })).not.toBeChecked();
+      for (const field of ['parent_id', 'indexed_value', 'checked_value', 'base_value', 'generated_value'])
+        await expect(result.getByRole('checkbox', { name: structureText.dropColumn(field), exact: true })).toHaveCount(0);
+      await result.getByLabel(structureText.differenceCategory).selectOption('drop-column');
+      await result.getByRole('button', { name: structureText.selectMatchedChanges, exact: true }).click();
+      await result.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+      const review = result.getByRole('region', { name: structureText.batchSqlTitle, exact: true });
+      const sql = review.locator('pre');
+      await expect(sql).toHaveCount(2);
+      for (const statement of await sql.allTextContents())
+        expect(statement).toContain('DROP COLUMN `old value`,\n  DROP COLUMN `old_extra`,\n  ALGORITHM=INSTANT');
+      await review.getByLabel(structureText.confirmBatchDatabase).fill(mysqlDb);
+      const apply = review.getByRole('button', { name: structureText.applyBatch, exact: true });
+      await expect(apply).toBeDisabled();
+      await review.getByRole('checkbox', { name: structureText.confirmDropColumns, exact: true }).check();
+      return { review, apply };
+    };
+    const initial = await preview();
+    const script = info.outputPath('InnoDB 即时删列审阅.sql');
+    await stubCrossEngineSqlSave(info, script);
+    await initial.review.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+    await expect(dialog.getByText(structureText.exportedReview('InnoDB 即时删列审阅.sql'), { exact: true })).toBeVisible();
+    const exported = await readFile(script, 'utf8');
+    expect(exported).toContain('DROP COLUMN `old value`');
+    expect(exported.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+    await mysql.query(`CREATE VIEW \`${mysqlAlt}\`.instant_drop_guard AS SELECT \`old value\` FROM \`${mysqlDb}\`.${tables[1]}`);
+    await initial.apply.click();
+    const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+    await expect(receipt.getByRole('alert')).toContainText('目标表被视图引用');
+    for (const table of tables) expect((await mysql.query(`SELECT \`old value\`,old_extra FROM ${table}`))[0])
+      .toEqual([{ 'old value': '待清理', old_extra: 5 }]);
+    await mysql.query(`DROP VIEW \`${mysqlAlt}\`.instant_drop_guard`);
+    await (await preview()).apply.click();
+    await expect(receipt.getByRole('status')).toContainText(structureText.batchVerified(2));
+    await expect(receipt.getByText(structureText.droppedColumns(2), { exact: true })).toHaveCount(2);
+    expect(await identity()).toEqual(before);
+    for (const table of tables) {
+      expect((await mysql.query(`SELECT * FROM ${table}`))[0]).toEqual([
+        { id: 1, keep_value: 9, parent_id: 7, indexed_value: 11, checked_value: 13, base_value: 15, generated_value: 16 },
+      ]);
+      await expect(mysql.query(`UPDATE ${table} SET parent_id = 99`)).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+      await expect(mysql.query(`UPDATE ${table} SET checked_value = 0`)).rejects.toBeDefined();
+    }
+    await mysql.query(`ALTER TABLE ${tables[0]} ADD COLUMN \`old value\` INT DEFAULT 17, ALGORITHM=INSTANT`);
+    await compare.click();
+    await operations.click();
+    await result.getByRole('checkbox', { name: structureText.dropColumn('old value'), exact: true }).check();
+    await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+    const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+    await result.getByLabel(structureText.confirmTarget).fill(mysqlDb + '.' + tables[0]);
+    await expect(apply).toBeDisabled();
+    await result.getByRole('checkbox', { name: structureText.confirmDropColumns, exact: true }).check();
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: structureText.droppedColumns(1) })).toBeVisible();
+    await expect(mysql.query(`SELECT \`old value\` FROM ${tables[0]}`)).rejects.toMatchObject({ code: 'ER_BAD_FIELD_ERROR' });
+    expect(await identity()).toEqual(before);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
 for (const postgresTarget of [false, true]) {
   test(`跨库删除目标独有普通索引并保留原表依赖 ${postgresTarget ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
     test.setTimeout(150000);

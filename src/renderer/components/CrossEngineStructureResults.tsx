@@ -101,6 +101,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
     {hasRename && plan.mysql && <p>{text.mysqlRenameScope}</p>}
+    {hasDrop && plan.mysql && <p>{text.mysqlDropColumnScope}</p>}
     {hasDefault && <p>{text.defaultScope}</p>}
     {hasTimeDefault && <p>{text.timestampDefaultScope}</p>}
     {hasNullability && <p>{plan.mysql ? text.mysqlNullabilityScope + ' ' : ''}{text.nullabilityScope}</p>}

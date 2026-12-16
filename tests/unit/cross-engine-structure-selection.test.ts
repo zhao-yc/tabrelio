@@ -110,6 +110,15 @@ it('InnoDB 合并同表原位改名，拦截同表其它结构修改', () => {
   expect(() => crossEngineStructureStatements(plan, [first.id, add.id])).toThrow('字段改名需与其它结构变更分次确认');
 });
 
+it('InnoDB 合并同表即时删列并阻止回退到其他算法', () => {
+  const first: CrossEngineStructureOperation = { kind: 'drop-column', id: 'drop-column:2', name: 'old_ref', target: 'old_ref', clause: 'DROP COLUMN `old_ref`' };
+  const second: CrossEngineStructureOperation = { kind: 'drop-column', id: 'drop-column:3', name: 'old_note', target: 'old_note', clause: 'DROP COLUMN `old_note`' };
+  const table = pair('target', [first, second, add]), plan = table.plan!;
+  expect(crossEngineStructureStatements(plan, [first.id, second.id]))
+    .toEqual(['ALTER TABLE target\n  DROP COLUMN `old_ref`,\n  DROP COLUMN `old_note`,\n  ALGORITHM=INSTANT']);
+  expect(() => crossEngineStructureStatements(plan, [first.id, add.id])).toThrow('即时删列需与其它结构变更分次确认');
+});
+
 it('删除约束只在专用类别勾选，InnoDB 同表分开删除和新增外键', () => {
   const old: CrossEngineStructureOperation = { kind: 'drop-constraint', constraint: 'foreign', id: 'drop-foreign:1',
     name: 'obsolete', target: 'obsolete', columns: ['old_ref'], parent: 'archive', clause: 'DROP FOREIGN KEY obsolete' };

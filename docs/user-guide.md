@@ -892,6 +892,8 @@ PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` �
 
 以 MySQL／MariaDB 为来源、PostgreSQL 为目标比较已有表时，可勾选「删除目标字段」，也可在批量勾选中选择「删除目标独有字段」类别。可删除的普通字段没有索引、外键、CHECK、视图、生成列或所属序列等依赖。预览 SQL 后，输入目标表名或批量目标库名，再确认删除所选字段及其存量值。同步后的表至少要有一个字段。应用在目标表锁内复核整批依赖，核对成功后才提交。另存的删除 SQL 是注释版审阅稿。
 
+从 PostgreSQL 向 MySQL／MariaDB 同步结构时，也可删除目标独有且无依赖的普通字段。同一张 InnoDB 表的选中字段使用一条 `ALGORITHM=INSTANT` 语句删除，其他结构变更分次确认。应用在发送批次第一条 DDL 前复核已有目标表的依赖，回读表的原生编号、保留字段、索引和出入向外键。视图和触发器目录需要全局 `SELECT`、`SHOW VIEW` 和 `TRIGGER` 权限。支持可即时删列的 MySQL 8.0.29 及更新的 8.0、MySQL 8.4、MariaDB 10.11／11.4。另存 SQL 生成注释版审阅稿。[MySQL 即时删列](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html#online-ddl-column-operations) · [MariaDB 即时删列](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-instant-alter-algorithm#alter-table-drop-column)
+
 双向比较已有表时，可单独勾选「删除目标索引」，或按「删除目标独有索引」类别批选。可删除的索引须为无依赖的普通 B-tree 索引。预览 SQL 后，输入完整目标表名或批量目标库名，并确认删除所选目标索引。应用会在持锁状态下核对删除条件，执行后回读其余键和外键。另存的删除 SQL 是注释版审阅稿。
 
 双向比较已有表时，也可单独勾选删除目标独有的出向外键和表级 CHECK，或选「删除目标独有约束」批选。若来源父表或表达式尚未配对，可能对应的目标约束会留在差异中供核对。预览 SQL 后，输入完整目标表名或批量目标库名，并确认删除所选约束。单独删除约束会保留现有记录和索引，原先由所删约束限制的后续写入可以通过。同一张 InnoDB 表的删除外键与新增外键须分次确认。另存的删除 SQL 是注释版审阅稿。

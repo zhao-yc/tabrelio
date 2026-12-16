@@ -176,7 +176,7 @@ export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, tar
 
 /** 仅将已核实的字段位置映射到新名称，比较目标原有属性、索引和外键。 */
 function renameSignature(snapshot: SchemaComparisonSnapshot, mapping: ReadonlyMap<string, string>, restated: ReadonlyMap<string, TableColumnDefinition>,
-  retyped: ReadonlySet<string>) {
+  retyped: ReadonlySet<string>, dropped: ReadonlySet<string> = new Set()) {
   const document = structureDocumentOf(snapshot);
   const rename = (name: string) => mapping.get(name.toLowerCase()) ?? name;
   const tokens = (raw: string) => tableDefinitionTokens(raw, document.context).map(token => [token.kind, token.value]);
@@ -184,7 +184,7 @@ function renameSignature(snapshot: SchemaComparisonSnapshot, mapping: ReadonlyMa
   const keys = readSchemaCompareForeignKeys(snapshot, document);
   const tracked = new Set([...indexes, ...keys.foreignKeys].map(item => item.range.start));
   return JSON.stringify({
-    columns: document.columns.map(column => {
+    columns: document.columns.filter(column => !dropped.has(column.name)).map(column => {
       const name = rename(column.name), revised = restated.get(name);
       if (!revised) return [name, tokens(column.raw.slice(column.nameRange.end - column.range.start))];
       // MySQL 重述列时可补写等价的 CHARACTER SET。编码由实际目录核对，其余属性仍逐词核对。
@@ -193,8 +193,9 @@ function renameSignature(snapshot: SchemaComparisonSnapshot, mapping: ReadonlyMa
       return [name, retyped.has(name) ? editableColumnType(revised, document.context) : tokens(column.type.raw), other.map(attribute => tokens(attribute.raw)),
         portableTransferDefault(revised, typeName), revised.comment ?? ''];
     }),
-    nullability: snapshot.nullability.map(([name, nullable]) => [rename(name), restated.get(rename(name))?.nullable ?? nullable]),
-    encodings: snapshot.encodings.map(({ name, charset, collation }) => [rename(name), charset, collation]),
+    nullability: snapshot.nullability.filter(([name]) => !dropped.has(name))
+      .map(([name, nullable]) => [rename(name), restated.get(rename(name))?.nullable ?? nullable]),
+    encodings: snapshot.encodings.filter(({ name }) => !dropped.has(name)).map(({ name, charset, collation }) => [rename(name), charset, collation]),
     tableEncoding: snapshot.tableEncoding,
     indexes: indexes.map(index => {
       const parts = new Map(index.parts.flatMap(part => part.columnName ? [[part.range.start, rename(part.columnName)]] : []));
@@ -229,4 +230,10 @@ export function verifySchemaColumnRenames(before: SchemaComparisonSnapshot, afte
     actual.set(name, column);
   }
   return renameSignature(before, names, expected, retyped) === renameSignature(after, new Map(), actual, retyped);
+}
+
+/** 确认服务器只移除了明确选中的字段，剩余定义沿用改名时的原生回读规则。 */
+export function verifySchemaColumnDrops(before: SchemaComparisonSnapshot, after: SchemaComparisonSnapshot, dropped: ReadonlySet<string>) {
+  return readSchemaCompareForeignKeys(after).complete &&
+    renameSignature(before, new Map(), new Map(), new Set(), dropped) === renameSignature(after, new Map(), new Map(), new Set());
 }

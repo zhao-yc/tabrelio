@@ -215,6 +215,8 @@ export function crossEngineStructureChangeConflict(plan: CrossEngineStructurePla
   const changes = plan.fields.filter(field => ids.includes(field.id));
   if (changes.some(field => field.kind === 'rename-column') && changes.some(field => field.kind !== 'rename-column'))
     return '同一张 InnoDB 表的字段改名需与其它结构变更分次确认';
+  if (changes.some(field => field.kind === 'drop-column') && changes.some(field => field.kind !== 'drop-column'))
+    return '同一张 InnoDB 表的即时删列需与其它结构变更分次确认';
   if (changes.some(field => field.kind === 'drop-constraint' && field.constraint === 'foreign') &&
       changes.some(field => field.kind === 'foreign'))
     return '同一张 InnoDB 表的删除外键与新增外键请分次确认';
