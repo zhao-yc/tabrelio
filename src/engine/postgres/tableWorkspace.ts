@@ -686,13 +686,14 @@ export class PostgresTableWorkspace {
     snapshot.preview = undefined;
     this.active.add(scope);
     try {
-      const { conflictColumns, ...key } = await connect(async connection => {
+      const { conflictColumns, id, name, columns: keyColumns } = await connect(async connection => {
         await begin(connection, 'page');
         const relation = await this.recordMatchRelation(connection, input.table, snapshot.relation);
         const key = await this.recordMatchKey(connection, relation, input.conflict);
         if ((await connection.query('COMMIT', undefined, small())).postgresCommand !== 'COMMIT') throw Error('暂存记录预检未完成');
         return key;
       });
+      const key = { id, name, columns: keyColumns };
       if (this.snapshot(request) !== snapshot) throw Error('原表页已变化，请重新预览');
       const relation = snapshot.relation, available = new Map(relation.columns.map(column => [column.key, column]));
       const columns = input.columns.map(key => {

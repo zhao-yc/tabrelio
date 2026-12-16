@@ -13,7 +13,7 @@ interface ImportRelation {
 
 const budget = () => ({ rows: 257, bytes: 2 * 1024 * 1024 });
 const keyTypes = ['16', '17', '20', '21', '23', '25', '26', '1042', '1043', '1082', '1083', '1114', '1184', '1186', '1266', '1700', '2950'];
-interface PostgresImportKeyDetails extends PostgresImportKey { conflictColumns: string[]; }
+interface PostgresImportKeyDetails extends PostgresImportKey { conflictColumns: string[]; collations: ReadonlyMap<string, string>; }
 type KeyPrivilege = 'UPDATE' | 'INSERT' | 'DELETE';
 
 /** 只公布非空、立即生效的完整唯一索引，确保临时键的比较规则与目标键一致。 */
@@ -64,9 +64,13 @@ export async function readPostgresImportKeyDetails(connection: PostgresConnectio
         typeof part[0] !== 'string' || !columns.has(part[0]) || typeof part[1] !== 'string' ||
         !(part[2] === null && part[3] === null || typeof part[2] === 'string' && typeof part[3] === 'string'))) return [];
     const id = createHash('sha256').update(JSON.stringify([relation.fingerprint, row.c0, row.c1, row.c2])).digest('hex');
-    return [{ id, name: String(row.c1), columns: parts.map(([name]) => columns.get(name)!),
-      conflictColumns: parts.map(([name, opclass, schema, collation]) => quote(name) +
-        (schema === null ? '' : ` COLLATE ${quote(schema)}.${quote(collation)}`) + ' pg_catalog.' + quote(opclass)) }];
+    const collations = new Map<string, string>(parts.flatMap(([name, , schema, collation]) =>
+      schema === null ? [] : [[name, `${quote(schema)}.${quote(collation)}`]]));
+    return [{ id, name: String(row.c1), columns: parts.map(([name]) => columns.get(name)!), collations,
+      conflictColumns: parts.map(([name, opclass]) => {
+        const collation = collations.get(name);
+        return quote(name) + (collation ? ' COLLATE ' + collation : '') + ' pg_catalog.' + quote(opclass);
+      }) }];
   });
 }
 

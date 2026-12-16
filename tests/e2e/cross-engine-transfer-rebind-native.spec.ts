@@ -1,6 +1,8 @@
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { Client } from 'pg';
 import mysql from 'mysql2/promise';
+import { postgresSyncDeletePredicate } from '../../src/engine/mysqlPostgresTransferKeyed';
+import { mysqlPostgresColumn } from '../../src/engine/mysqlPostgresTransferRows';
 import type { Locator, TestInfo } from '@playwright/test';
 import type { ConnectionProfile } from '../../src/shared/contracts';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh as reportText, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
@@ -2537,7 +2539,8 @@ for (const reverse of [false, true]) {
     let mysql: Awaited<ReturnType<typeof network>> | undefined;
     try {
       await postgres.connect(); mysql = await network(mysqlDb);
-      await postgres.query(`CREATE TABLE ${qualified} (account text, id bigint, amount numeric(24,3), payload bytea,
+      if (reverse) await postgres.query(`CREATE COLLATION public.sync_folded_key (provider=icu, locale='und-u-ks-level2', deterministic=false)`);
+      await postgres.query(`CREATE TABLE ${qualified} (account text${reverse ? ' COLLATE public.sync_folded_key' : ''}, id bigint, amount numeric(24,3), payload bytea,
         note text, local_note text NOT NULL DEFAULT '新记录默认值', PRIMARY KEY (account,id))`);
       await mysql.query(`CREATE TABLE ${table} (account VARCHAR(24), id BIGINT, amount DECIMAL(24,3), payload VARBINARY(24),
         note VARCHAR(64), local_note VARCHAR(64) NOT NULL DEFAULT '新记录默认值', PRIMARY KEY (account,id)) ENGINE=InnoDB`);
@@ -2640,7 +2643,7 @@ for (const reverse of [false, true]) {
       ]);
 
       const child = table + '_child';
-      await targetSql(`CREATE TABLE ${child} (account ${reverse ? 'text' : 'VARCHAR(24)'}, id BIGINT,
+      await targetSql(`CREATE TABLE ${child} (account ${reverse ? 'text COLLATE public.sync_folded_key' : 'VARCHAR(24)'}, id BIGINT,
         FOREIGN KEY (account,id) REFERENCES ${target}(account,id) ON DELETE CASCADE)${reverse ? '' : ' ENGINE=InnoDB'}`);
       await targetSql(`INSERT INTO ${child} VALUES ('E',10)`);
       await openDifferences();
@@ -2648,6 +2651,18 @@ for (const reverse of [false, true]) {
       await review.click();
       await expect(dialog.getByRole('alert')).toContainText(/可能级联删除/);
       await targetSql(`DROP TABLE ${child}`);
+      if (reverse) {
+        const field = (type: string, name: string, oid: string) => mysqlPostgresColumn({ name, type, typeName: type, binary: false,
+          expression: '', typeSignature: '', allowsOmission: false }, { name }, oid);
+        const predicate = postgresSyncDeletePredicate([field('VARCHAR', 'account', '25'), field('BIGINT', 'id', '20')],
+          new Map([['account', '"public"."sync_folded_key"']]));
+        const native = await postgres.query(`SELECT count(*)::int AS matched FROM ${qualified} WHERE account='e' AND id=10`);
+        expect(native.rows).toEqual([{ matched: 1 }]);
+        const original = JSON.stringify([[Buffer.from('e').toString('hex'), Buffer.from('10').toString('hex')]]);
+        const exact = await postgres.query(`SELECT count(*)::int AS matched FROM ONLY ${qualified} AS destination
+          JOIN pg_catalog.jsonb_array_elements($1::pg_catalog.jsonb) AS selected(encoded) ON ${predicate}`, [original]);
+        expect(exact.rows).toEqual([{ matched: 0 }]);
+      }
       await openDifferences();
       await chooseTarget('E');
       await review.click();
@@ -2834,6 +2849,23 @@ for (const reverse of [false, true]) {
       await targetSql(`INSERT INTO ${target} VALUES
         (9007199254740993,'范围内',99,1,${binary(reverse, '01')}),(3,'范围外',99,3,NULL),
         (4,'范围内',99,4,NULL),(5,'范围内',99,5,NULL),(6,'范围内',99,6,NULL),(7,'范围外',99,7,NULL)`);
+      if (reverse) {
+        await postgres.query(`ANALYZE ${qualified}`);
+        const key = mysqlPostgresColumn({ name: 'id', type: 'BIGINT', typeName: 'BIGINT', binary: false,
+          expression: '', typeSignature: '', allowsOmission: false }, { name: 'id' }, '20');
+        const predicate = postgresSyncDeletePredicate([key]);
+        const selected = 'pg_catalog.jsonb_array_elements($1::pg_catalog.jsonb) AS selected(encoded)';
+        const from = `ONLY ${qualified} AS destination`;
+        for (const statement of [`SELECT pg_catalog.count(*) FROM ${from} JOIN ${selected} ON ${predicate}`,
+          `DELETE FROM ${from} USING ${selected} WHERE ${predicate}`]) {
+          const explained = await postgres.query(`EXPLAIN (FORMAT JSON) ${statement}`, [JSON.stringify([['36']])]);
+          const plan = JSON.stringify(explained.rows[0]['QUERY PLAN']);
+          await info.attach(statement.startsWith('DELETE') ? 'PostgreSQL 删除计划' : 'PostgreSQL 删除预检计划',
+            { body: plan, contentType: 'application/json' });
+          expect(plan).toContain(`"Index Name":"${table}_pkey"`);
+          expect(plan).toContain('"Index Cond"');
+        }
+      }
       const columns = reverse ? "id::text AS id, zone, active, amount::text AS amount, encode(payload,'hex') AS payload" :
         'CAST(id AS CHAR) AS id, zone, active, CAST(amount AS CHAR) AS amount, LOWER(HEX(payload)) AS payload';
       const fixtureScope = 'WHERE id < 10 OR id = 9007199254740993';

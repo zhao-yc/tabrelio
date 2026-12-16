@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceKeyWhere } from '../../src/engine/mysqlPostgresTransferRows';
+import { postgresSyncDeletePredicate } from '../../src/engine/mysqlPostgresTransferKeyed';
 import { crossSyncKeyCandidates } from '../../src/engine/crossEngineCompareSync';
 import type { TransferRowTable } from '../../src/engine/mysqlDataTransfer';
 import type { PostgresTableColumn } from '../../src/shared/postgresTable';
@@ -41,6 +42,22 @@ const pg: PostgresTableColumn = { name: '目标值', type: 'text', key: 'c0', nu
 const hex = (value: string) => Buffer.from(value).toString('hex');
 
 describe('MySQL／MariaDB 到 PostgreSQL 的原值投影', () => {
+  it('目标删除键同时保留可走索引的原生比较和原始字节校验', () => {
+    const fields = [
+      mysqlPostgresColumn(mysql('BIGINT'), { name: '原"编号' }, '1700'),
+      mysqlPostgresColumn(mysql('VARBINARY', true), { name: 'payload' }, '17'),
+      mysqlPostgresColumn(mysql('DOUBLE'), { name: 'floating' }, '701'),
+      mysqlPostgresColumn(mysql('VARCHAR'), { name: 'account' }, '25'),
+    ];
+    const predicate = postgresSyncDeletePredicate(fields, new Map([['account', '"public"."case_insensitive"']]));
+    expect(predicate).toContain(`destination."原""编号" OPERATOR(pg_catalog.=) (pg_catalog.convert_from(pg_catalog.decode(selected.encoded ->> 0, 'hex'), 'UTF8')::pg_catalog.numeric)`);
+    expect(predicate).toContain(`destination."payload" OPERATOR(pg_catalog.=) (pg_catalog.convert_from(pg_catalog.decode(selected.encoded ->> 1, 'hex'), 'UTF8')::pg_catalog.bytea)`);
+    expect(predicate).toContain(`pg_catalog.convert_to((destination."payload"::pg_catalog.text), 'UTF8') = pg_catalog.decode(selected.encoded ->> 1, 'hex')`);
+    expect(predicate).toContain(`pg_catalog.decode(selected.encoded ->> 2, 'hex')`);
+    expect(predicate).not.toContain(`destination."floating" OPERATOR`);
+    expect(predicate).toContain(`destination."account" OPERATOR(pg_catalog.=) (pg_catalog.convert_from(pg_catalog.decode(selected.encoded ->> 3, 'hex'), 'UTF8')::pg_catalog.text COLLATE "public"."case_insensitive")`);
+  });
+
   it('删除复查为大整数、字节及文本保留精确候选，无法限定的键沿用原读取', () => {
     const cols = [{ ...mysql('BIGINT'), name: 'id' }, { ...mysql('VARBINARY', true), name: 'payload' },
       { ...mysql('VARCHAR'), name: 'tag', typeSignature: JSON.stringify(['varchar(30)', 'utf8mb4', 'utf8mb4_bin']) }];

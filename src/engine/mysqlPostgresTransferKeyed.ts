@@ -5,14 +5,16 @@ import { postgresIdentifier as quote } from '../shared/postgresSql';
 import type { TransferValues } from './mysqlDataTransfer';
 import { mysqlPostgresProof, stageMysqlPostgresInput, verifyMysqlPostgresRows, type MysqlPostgresField } from './mysqlPostgresTransferRows';
 import type { PostgresConnection } from './postgres/connection';
-import { createPostgresImportStage, indexPostgresImportStage, readPostgresImportKeys } from './postgres/importConflict';
+import { createPostgresImportStage, indexPostgresImportStage, readPostgresImportKeyDetails } from './postgres/importConflict';
 import type { readPostgresTransferRelation } from './postgres/tableTransfer';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
+const nativeDeleteKeyCasts = new Set(['pg_catalog.text', 'pg_catalog.bytea', 'pg_catalog.int2', 'pg_catalog.int4', 'pg_catalog.int8',
+  'pg_catalog.numeric', 'pg_catalog.bool', 'pg_catalog.date', 'pg_catalog.timestamp', 'pg_catalog.timestamptz']);
 
 export interface MysqlPostgresKeyPlan {
   id: string; name: string; keys: string[]; mode: MysqlPostgresKeyMode; range: string;
-  columns: PostgresTableColumn[]; updates: string[]; required?: string;
+  columns: PostgresTableColumn[]; updates: string[]; required?: string; collations: ReadonlyMap<string, string>;
 }
 
 export interface MysqlPostgresKeyEvidence {
@@ -29,22 +31,36 @@ export async function prepareMysqlPostgresKey(connection: PostgresConnection,
   if (!keys.length || keys.some(name => !columns.some(column => column.name === name)))
     throw Error('请选择目标的完整匹配键，并映射键的全部字段');
   const selected = new Set(columns.filter(column => keys.includes(column.name)).map(column => column.key));
-  const allowed = await readPostgresImportKeys(connection, relation, deleteOnly ? 'DELETE' : mode === 'skip-existing' ? 'INSERT' : 'UPDATE');
+  const allowed = await readPostgresImportKeyDetails(connection, relation, deleteOnly ? 'DELETE' : mode === 'skip-existing' ? 'INSERT' : 'UPDATE');
   const key = allowed.find(candidate => (!selection || candidate.name === selection.name) &&
     candidate.columns.length === selected.size && candidate.columns.every(column => selected.has(column)));
   if (!key) throw Error('按键传输需要当前写入方式允许的完整、非空、立即生效的唯一键');
   const updates = mode === 'skip-existing' ? [] : columns.filter(column => isPostgresImportUpdateColumn(column, key)).map(column => column.name);
   if (mode === 'update-existing' && !updates.length) throw Error('仅更新需要至少一个可更新的已映射非键字段');
-  return { id: key.id, name: key.name, keys, columns, mode, updates, required, range: (relation.kind === 'p' ? '' : 'ONLY ') + relation.sql };
+  return { id: key.id, name: key.name, keys, columns, mode, updates, required, collations: key.collations,
+    range: (relation.kind === 'p' ? '' : 'ONLY ') + relation.sql };
 }
 
 /** 匹配目标比较流中的原值。以字节相等核对键，避免目标排序规则合并不同的待删除键。 */
+export function postgresSyncDeletePredicate(fields: readonly MysqlPostgresField[], collations?: ReadonlyMap<string, string>) {
+  return fields.flatMap((field, slot) => {
+    const raw = `pg_catalog.decode(selected.encoded ->> ${slot}, 'hex')`;
+    const proof = `pg_catalog.convert_to((${field.actual('destination')}), 'UTF8') = ${raw}`;
+    // 原生等值条件允许规划器使用目标唯一索引。原字节条件仍负责最终认定记录身份。
+    // 只为能从比较输出无损读回的类型添加原生候选条件。
+    if (!nativeDeleteKeyCasts.has(field.cast)) return [proof];
+    const collation = collations?.get(field.target);
+    const typed = `pg_catalog.convert_from(${raw}, 'UTF8')::${field.cast}` + (collation ? ' COLLATE ' + collation : '');
+    return [`destination.${quote(field.target)} OPERATOR(pg_catalog.=) (${typed})`, proof];
+  }).join(' AND ');
+}
+
+/** 预检和删除使用相同的键条件及原始字节参数。 */
 export async function prepareMysqlPostgresSyncDelete(connection: PostgresConnection, plan: MysqlPostgresKeyPlan,
   fields: MysqlPostgresField[], rows: TransferValues[], check: () => void) {
   const indexes = plan.keys.map(name => fields.findIndex(field => field.target === name));
   const keys = rows.map(row => indexes.map(index => row[index]));
-  const predicate = indexes.map((index, slot) => `pg_catalog.convert_to((${fields[index].actual('destination')}), 'UTF8') =
-    pg_catalog.decode(selected.encoded ->> ${slot}, 'hex')`).join(' AND ');
+  const predicate = postgresSyncDeletePredicate(indexes.map(index => fields[index]), plan.collations);
   const params = [JSON.stringify(keys)];
   const target = plan.range + ' AS destination', selected = 'pg_catalog.jsonb_array_elements($1::pg_catalog.jsonb) AS selected(encoded)';
   check();
