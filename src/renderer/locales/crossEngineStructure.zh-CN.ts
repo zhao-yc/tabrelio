@@ -62,6 +62,12 @@ export const crossEngineStructureZh = {
   mysqlCommentScope: 'InnoDB 同步备注时会锁定目标表。',
   previewAddition: '预览补列 SQL',
   previewSync: '预览结构同步 SQL',
+  selectedChanges: '已选变更',
+  previewBatchSql: '预览所选表的同步 SQL',
+  batchSqlTitle: '所选表的同步 SQL',
+  batchSqlScope: (tables: number, mysql: boolean) => `已选 ${tables} 张表。` +
+    (mysql ? '脚本按清单顺序执行，遇错应停止，已成功的 DDL 会保留。' : '脚本按清单顺序在一个目标事务中执行。'),
+  exportBatchSql: '另存所选表的同步 SQL',
   confirmTarget: '输入完整目标表名',
   applyAddition: '确认补列',
   applySync: '确认结构同步',

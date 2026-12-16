@@ -76,6 +76,19 @@ describe('跨库结构比较', () => {
       { ...request, tables: [{ ...pair, mode: 'replace' }] })).toThrow();
   });
 
+  it('跨库另存 SQL 只接受当前清单内的表位置、签名和不同操作', () => {
+    const compare = { ...scope, tables: [{ source: '"public"."orders"', target: 'invoice' }] };
+    const selection = { tableIndex: 0, stamp: 'a'.repeat(64), selected: ['add:1', 'foreign:1'] };
+    const request = { compare, selections: [selection] };
+    const command = 'mysql.dataTransfer.crossExportStructureSql';
+    expect(validateCommand(command, request)).toEqual(request);
+    expect(() => validateCommand(command, { ...request, path: '同步.sql' })).toThrow();
+    expect(() => validateCommand(command, { ...request, selections: [{ ...selection, sql: 'SELECT 1' }] })).toThrow();
+    expect(() => validateCommand(command, { ...request, selections: [selection, selection] })).toThrow();
+    expect(() => validateCommand(command, { ...request, selections: [{ ...selection, tableIndex: 1 }] })).toThrow();
+    expect(() => validateCommand(command, { ...request, selections: [{ ...selection, selected: ['add:1', 'add:1'] }] })).toThrow();
+  });
+
   it('补列语句按目录顺序合并，确认请求只接受不同的字段名和原计划签名', () => {
     const stamp = 'a'.repeat(64);
     const plan: CrossEngineStructurePlan = { stamp, confirmation: 'b.invoice', tableSql: '`b`.`invoice`', mysql: true,

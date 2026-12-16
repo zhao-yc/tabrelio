@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { parse } from 'libpg-query';
 import { describe, expect, it, vi } from 'vitest';
-import { PostgresStructureScripts, postgresStructureScript } from '../../src/main/postgresStructureScripts';
+import { PostgresStructureScripts } from '../../src/main/postgresStructureScripts';
+import { postgresStructureScript } from '../../src/shared/postgresStructureScript';
 import { postgresDdlLiteral } from '../../src/shared/postgresCreateTable';
 import { postgresTableTransferLimits } from '../../src/shared/postgresTableTransfer';
 import { validateCommand } from '../../src/shared/validation';

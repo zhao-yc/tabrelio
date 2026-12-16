@@ -13,10 +13,11 @@ import { postgresIdentifier, postgresRelationName } from '../../shared/postgresS
 import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, crossEngineStructureCompareSchema, crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema,
   crossEngineTransferConfigurationSchema, crossTransferCreatesTable, crossTransferUsesKey, reverseCrossEngineCompareRequest,
   mysqlPostgresTransferTitle, postgresMysqlTransferTitle, type CrossEngineCompareFillResult, type CrossEngineSyncRow,
-  type CrossEngineStructureCompareInput, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareResult,
+  type CrossEngineStructureCompareInput, type CrossEngineStructureTableSelection, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareResult,
   type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
+import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
 import { suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
 import { errorMessage, invoke, uid } from '../lib';
 import { dataCompareResultZh as reviewText } from '../locales/dataCompareResult.zh-CN';
@@ -465,6 +466,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     }, taskId);
   }
 
+  function exportStructureSql(selections: CrossEngineStructureTableSelection[]) {
+    if (active.current || routeDraft || !structureRun) return;
+    const compare = { ...structureRun.request, taskId: uid() };
+    setStructureStatus('');
+    void run(async () => {
+      const saved = await invoke('mysql.dataTransfer.crossExportStructureSql', { compare, selections });
+      if (alive.current && saved.status === 'saved') setStructureStatus(scriptText.exportedSql(saved.name));
+    }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
+  }
+
   function reverseComparison() {
     if (active.current || routeDraft || !comparisonRun) return;
     try {
@@ -753,7 +764,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     </fieldset>}
     {structureRun && <CrossEngineStructureResults result={structureRun.result} locked={locked}
       direction={text.comparisonDirection(describeEndpoint(structureRun.request.source), describeEndpoint(structureRun.request.target))}
-      onClose={() => setStructureRun(undefined)} onApply={applyStructure}/>}
+      onClose={() => setStructureRun(undefined)} onSave={exportStructureSql} onApply={applyStructure}/>}
     {structureStatus && <div role="status">{structureStatus}</div>}
     {comparisonRun && comparison && <section className="schema-compare-results" aria-label={text.comparisonTitle}>
       <p role="status">{comparisonHasDifferences ? text.comparisonDifferent : text.comparisonEqual}</p>

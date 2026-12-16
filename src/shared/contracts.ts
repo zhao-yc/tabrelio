@@ -94,7 +94,8 @@ export type ConnectionStatus = NetworkConnectionStatus | { version: string; dial
 /** 内部命令仅由主进程调用，不加入渲染进程可访问的 CommandMap/参数白名单。 */
 export type EngineCommand = Command | '__connections.prepareSave' | 'postgres.table.draft.capture' | 'postgres.table.draft.restoreVerified' |
   'postgres.table.importKeys' | 'postgres.table.sqliteTransferSnapshot' | 'mysql.table.sqliteTransferSnapshot' |
-  'schema.compareScript' | 'mysql.compareData.reviewSql' | 'postgres.compareData.reviewSql' | 'mysql.dataTransfer.crossCompareReport';
+  'schema.compareScript' | 'mysql.compareData.reviewSql' | 'postgres.compareData.reviewSql' | 'mysql.dataTransfer.crossCompareReport' |
+  'mysql.dataTransfer.crossStructureScript';
 export interface DatabaseObjectDetails {
   storage?: string;
   schema?: string;
@@ -541,6 +542,7 @@ export interface CommandMap {
   'mysql.dataTransfer.crossPreview': { input: import('./postgresMysqlTransfer').CrossEngineTransferPreviewInput; output: import('./postgresMysqlTransfer').PostgresMysqlTransferPreview };
   'mysql.dataTransfer.crossCompare': { input: import('./postgresMysqlTransfer').CrossEngineTransferCompareInput; output: import('./postgresMysqlTransfer').CrossEngineTransferCompareResult };
   'mysql.dataTransfer.crossCompareStructure': { input: import('./postgresMysqlTransfer').CrossEngineStructureCompareInput; output: import('./crossEngineStructureCompare').CrossEngineStructureComparison };
+  'mysql.dataTransfer.crossExportStructureSql': { input: import('./postgresMysqlTransfer').CrossEngineStructureExportInput; output: import('./structureScriptExport').StructureScriptExportResult };
   'mysql.dataTransfer.crossApplyStructure': { input: import('./postgresMysqlTransfer').CrossEngineStructureApplyInput; output: import('./crossEngineStructureCompare').CrossEngineStructureApplyResult };
   'mysql.dataTransfer.crossComparePage': { input: import('./postgresMysqlTransfer').CrossEngineComparePageInput; output: import('./postgresMysqlTransfer').CrossEngineComparePage };
   'mysql.dataTransfer.crossCompareRecord': { input: import('./postgresMysqlTransfer').CrossEngineCompareRecordInput; output: import('./postgresMysqlTransfer').CrossEngineCompareRecord };

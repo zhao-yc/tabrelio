@@ -1,4 +1,4 @@
-import { access, mkdir, readFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { Client } from 'pg';
 import mysql from 'mysql2/promise';
 import type { Locator, TestInfo } from '@playwright/test';
@@ -7,6 +7,7 @@ import { crossEngineCompareReportFormat, crossEngineCompareReportZh as reportTex
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
+import { structureScriptExportZh as scriptText } from '../../src/shared/structureScriptExport';
 import { postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { crossEngineStructureZh as structureText } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
@@ -29,7 +30,7 @@ function fixture(info: TestInfo) {
   const { page } = ownedDesktopResources(info);
   const login = { host: '127.0.0.1', user: name, password };
   const pg = (database: string) => new Client({ ...login, port: pgPort, database });
-  const network = (database: string) => mysql.createConnection({ ...login, port: mysqlPort, database, charset: 'utf8mb4_bin' });
+  const network = (database: string, multipleStatements = false) => mysql.createConnection({ ...login, port: mysqlPort, database, charset: 'utf8mb4_bin', multipleStatements });
   const open = async (reverse = false) => {
     const profiles: ConnectionProfile[] = [
       { ...login, database: name, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
@@ -948,6 +949,113 @@ for (const reverse of [false, true]) {
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
   });
+
+  test(`另存跨库同步 SQL ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留多表选择并拒绝陈旧预览`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), suffix = reverse ? 'reverse' : 'forward';
+    const parent = `script_parent_${suffix}`, child = `script_child_${suffix}`, fk = `script_owner_${suffix}`;
+    const pgParent = `"public"."${parent}"`, pgChild = `"public"."${child}"`;
+    const field = (name: string) => `, ${name} varchar(24) DEFAULT '待处理'`;
+    const foreign = (parentName: string) => `, CONSTRAINT ${fk} FOREIGN KEY (parent_id) REFERENCES ${parentName}(id)`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb, true);
+      await postgres.query(`CREATE TABLE ${pgParent}(id int PRIMARY KEY${reverse ? '' : field('parent_note')})`);
+      await mysql.query(`CREATE TABLE ${parent}(id int PRIMARY KEY${reverse ? field('parent_note') : ''}) ENGINE=InnoDB`);
+      await postgres.query(`CREATE TABLE ${pgChild}(id int PRIMARY KEY, parent_id int${reverse ? '' : field('child_note') + foreign(pgParent)})`);
+      await mysql.query(`CREATE TABLE ${child}(id int PRIMARY KEY, parent_id int${reverse ? field('child_note') + foreign(parent) : ''}) ENGINE=InnoDB`);
+      if (reverse) await postgres.query(`INSERT INTO ${pgParent}(id) VALUES (1); INSERT INTO ${pgChild}(id,parent_id) VALUES (1,1)`);
+      else await mysql.query(`INSERT INTO ${parent}(id) VALUES (1); INSERT INTO ${child}(id,parent_id) VALUES (1,1)`);
+
+      const dialog = await open(reverse);
+      for (const [my, pg] of [[parent, pgParent], [child, pgChild]]) {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? my : pg);
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(reverse ? pg : my);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      }
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      await expect(result).toBeVisible();
+      await result.getByText(structureText.addMissing, { exact: true }).click();
+      await result.getByRole('checkbox', { name: 'parent_note', exact: true }).check();
+      await result.getByRole('button', { name: structureText.previewAddition, exact: true }).click();
+      const saveSingle = result.getByRole('button', { name: scriptText.exportSql, exact: true });
+      const singleFile = info.outputPath('single.sql');
+      await stubCrossEngineSqlSave(info, singleFile, true);
+      await saveSingle.click();
+      await expect(saveSingle).toBeEnabled();
+      await expect(access(singleFile)).rejects.toMatchObject({ code: 'ENOENT' });
+      await stubCrossEngineSqlSave(info, singleFile);
+      await saveSingle.click();
+      await expect(dialog.getByRole('status')).toContainText(scriptText.exportedSql('single.sql'));
+      const single = await readFile(singleFile, 'utf8');
+      expect(single).toContain('parent_note');
+      expect(single).not.toContain('child_note');
+
+      await result.getByRole('button', { name: `${structureText.selectTable} ${reverse ? pgChild : child}`, exact: true }).click();
+      await result.getByText(structureText.syncFields, { exact: true }).click();
+      await result.getByRole('checkbox', { name: 'child_note', exact: true }).check();
+      await result.getByRole('checkbox', { name: new RegExp(`^${fk}.*${structureText.addForeignKey}`) }).check();
+      await result.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+      const batch = result.getByRole('region', { name: structureText.batchSqlTitle, exact: true });
+      const previews = await batch.locator('pre').allTextContents();
+      expect(previews).toHaveLength(2);
+      expect(previews[0]).toContain('parent_note');
+      expect(previews[1]).toContain('child_note');
+      expect(previews[1]).toContain('FOREIGN KEY');
+      const saveBatch = batch.getByRole('button', { name: structureText.exportBatchSql, exact: true });
+      const batchFile = info.outputPath('batch.sql');
+      await stubCrossEngineSqlSave(info, batchFile);
+      await saveBatch.click();
+      await expect(dialog.getByRole('status')).toContainText(scriptText.exportedSql('batch.sql'));
+      const script = await readFile(batchFile, 'utf8');
+      expect(script).toContain(previews[0]);
+      expect(script).toContain(previews[1]);
+      expect(script.indexOf(previews[0])).toBeLessThan(script.indexOf(previews[1]));
+      if (reverse) await expect(postgres.query(`SELECT child_note FROM ${pgChild}`)).rejects.toMatchObject({ code: '42703' });
+      else await expect(mysql.query(`SELECT child_note FROM ${child}`)).rejects.toMatchObject({ code: 'ER_BAD_FIELD_ERROR' });
+
+      // 只改父表目录。子表外键的导出能力必须携带这条父表配对，旧预览不能覆盖文件。
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      const staleFile = info.outputPath('stale.sql'), original = '-- 原来的审阅文件\n';
+      await writeFile(staleFile, original, 'utf8');
+      if (reverse) await mysql.query(`ALTER TABLE ${parent} COMMENT='预览后修改'`);
+      else await postgres.query(`COMMENT ON TABLE ${pgParent} IS '预览后修改'`);
+      await stubCrossEngineSqlSave(info, staleFile);
+      await saveSingle.click();
+      await expect(dialog.getByRole('alert')).toContainText('两端表结构已变化');
+      expect(await readFile(staleFile, 'utf8')).toBe(original);
+
+      if (reverse) {
+        await postgres.query(script);
+        expect((await postgres.query(`SELECT child_note FROM ${pgChild}`)).rows).toEqual([{ child_note: '待处理' }]);
+        await expect(postgres.query(`INSERT INTO ${pgChild}(id,parent_id) VALUES (2,9)`)).rejects.toMatchObject({ code: '23503', constraint: fk });
+      } else {
+        await mysql.query(script);
+        expect((await mysql.query(`SELECT child_note FROM ${child}`))[0]).toEqual([{ child_note: '待处理' }]);
+        await expect(mysql.query(`INSERT INTO ${child}(id,parent_id) VALUES (2,9)`)).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+      }
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
+/** 仅指定原生另存对话框的结果，目录复核和脚本写入沿用正式 IPC。 */
+async function stubCrossEngineSqlSave(info: TestInfo, filePath: string, canceled = false) {
+  await mkdir(info.outputDir, { recursive: true });
+  await ownedDesktopResources(info).application.evaluate(({ dialog, BrowserWindow }, input) => {
+    const original = dialog.showSaveDialog;
+    dialog.showSaveDialog = (async (...args: unknown[]) => {
+      const options = args.at(-1) as Electron.SaveDialogOptions;
+      if (!(args[0] instanceof BrowserWindow) || options.title !== '另存跨库结构同步 SQL' ||
+          options.defaultPath !== '结构同步.sql' || !options.filters?.some(filter => filter.extensions.includes('sql')))
+        throw Error('非本例跨库 SQL 保存对话框');
+      dialog.showSaveDialog = original;
+      return input.canceled ? { canceled: true, filePath: '' } : { canceled: false, filePath: input.filePath };
+    }) as typeof original;
+  }, { filePath, canceled });
 }
 
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */

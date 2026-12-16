@@ -38,7 +38,7 @@ import { sqlitePostgresCreateConfirmation, type SqlitePostgresCreateApply, type 
 import type { SqliteMysqlCreateApply, SqliteMysqlCreateInput, SqliteMysqlCreateOutcome } from '../shared/sqliteMysqlTableCreate';
 import type { PostgresCreateTableApply, PostgresCreateTableOutcome, PostgresCreateTablePreview } from '../shared/postgresCreateTable';
 import type { SqliteMysqlSnapshot } from '../engine/sqliteMysqlTransferRows';
-import type { SqliteMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
+import type { CrossEngineStructureExportInput, SqliteMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import { inspectPostgresCopySource, preflightPostgresCopySource } from '../engine/postgres/copyImportFile';
 import { inspectPostgresRestoreSql, inspectPostgresSqlFile, type PostgresSqlFileSource } from '../engine/postgres/sqlFile';
 import { postgresSqlFileTitle, type PostgresSqlFileChooseInput, type PostgresSqlFileResult } from '../shared/postgresSqlFile';
@@ -161,7 +161,8 @@ import { connectionReplacementText } from '../shared/connectionTransferMessages'
 import { ExportReservations } from './exportReservations';
 import { persistedQueryError, persistedTaskMessage } from './taskPrivacy';
 import { decodeQueryFile, encodeQueryFile, importedQueryName, readQueryFile, writeQueryFile, writeQueryFileBytes } from './queryFiles';
-import { PostgresStructureScripts, postgresStructureScript } from './postgresStructureScripts';
+import { postgresStructureScript } from '../shared/postgresStructureScript';
+import { PostgresStructureScripts } from './postgresStructureScripts';
 import { SqliteStructureScripts, sqliteStructurePreviewKinds, sqliteStructureScript } from './sqliteStructureScripts';
 import { SqliteStructureSyncPlans, type SqliteStructurePublishedPreview } from './sqliteStructureSync';
 import { advanceSqliteStructureReceipt } from '../shared/sqliteStructureSyncFact';
@@ -1550,6 +1551,26 @@ async function exportPostgresStructureSql(token: string, owner: MainInvocation |
     connectionConfig.assertAvailable(preview.sourceConnectionId);
     connectionConfig.assertAvailable(preview.targetConnectionId);
   }, () => postgresStructureScript(preview.database, preview.statements));
+}
+
+/** 文件选定后复核双端计划，文档或连接失效时原子写入保留原文件。 */
+async function exportCrossEngineStructureSql(input: CrossEngineStructureExportInput, owner: MainInvocation | undefined) {
+  const revision = store.connectionRevision(), { source, target } = input.compare;
+  const assertCurrent = () => {
+    columnsMain.assertCapturedOwner(owner);
+    if (shuttingDown || store.connectionRevision() !== revision) throw Error('结构同步预览的连接已变化，请重新比较');
+    connectionConfig.assertAvailable(source.connectionId);
+    connectionConfig.assertAvailable(target.connectionId);
+  };
+  assertCurrent();
+  return saveStructureScript(owner!, '另存跨库结构同步 SQL', assertCurrent, async () => {
+    const sourceProfile = store.resolveConnection(source.connectionId), targetProfile = store.resolveConnection(target.connectionId);
+    const sql = await broker.request('mysql.dataTransfer.crossStructureScript', {
+      ...input, sourceProfile, targetProfile, owner: networkCompareOwner(owner!), connectionRevision: revision,
+    }) as string;
+    assertCurrent();
+    return sql;
+  }, path => assertSqliteExportDestination(path, store.connections()));
 }
 
 /** 两次从引擎取得可执行计划，文件选择期间的释放或重新预览不能发布旧脚本。 */
@@ -3173,6 +3194,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'schema.compareApply') connectionConfig.assertAvailable(input.target.connectionId);
   switch (command) {
     case 'schema.compareExportSql': return exportMysqlStructureSql(input, columns);
+    case 'mysql.dataTransfer.crossExportStructureSql': return exportCrossEngineStructureSql(input, columns);
     case 'joinDesigns.list':
     case 'joinDesigns.read':
     case 'joinDesigns.save':

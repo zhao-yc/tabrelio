@@ -9,7 +9,8 @@ import type { CrossEngineStructureColumn, CrossEngineStructureColumnChange, Cros
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
-import type { CrossEngineStructureApplyInput, CrossEngineStructureCompareInput } from '../shared/postgresMysqlTransfer';
+import { postgresStructureScript } from '../shared/postgresStructureScript';
+import type { CrossEngineStructureApplyInput, CrossEngineStructureCompareInput, CrossEngineStructureExportInput } from '../shared/postgresMysqlTransfer';
 import { columnRestateAccess, tableColumnDefaultRisks, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { assertCrossEngineCapacityIndexes, crossEngineCapacityIncrease, crossEngineCapacityType } from './crossEngineStructureCapacity';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment, readCrossEngineCommentBudgets, type CrossEngineCommentBudgets } from './crossEngineStructureComments';
@@ -26,6 +27,7 @@ import { postgresMysqlCreateType } from './postgresMysqlTransferCreate';
 import { readLockedPostgresTransferRelation, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { readSchemaCompareForeignKeys, readSchemaComparisonTarget } from './schemaCompare';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
+import { mysqlStructureScript } from './schemaCompareScript';
 import { identifier, qualified, stringLiteral } from './sql';
 import { structureDocumentOf, structureTaskQuery } from './structureDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
@@ -492,10 +494,25 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
 /** 沿用数据核对的独占只读事务和对象锁。行数据不参与结构核对。 */
 export async function compareCrossEngineStructure(context: TransferContext, input: CrossEngineStructureCompareInput,
   profile: PostgresConnectionProfile, owner: Owner): Promise<CrossEngineStructureComparison> {
+  return readCrossEngineStructure(context, input, profile, pairs => {
+    let bytes = 0;
+    const tables = pairs.map(compared => {
+      const { table } = compared;
+      table.plan = structurePlan(input, compared, owner, pairs);
+      bytes += Buffer.byteLength(JSON.stringify(table));
+      if (bytes > resultBytes) throw Error('跨库结构比较超过结果上限，请分批比较');
+      return table;
+    });
+    return { tables };
+  });
+}
+
+async function readCrossEngineStructure<T>(context: TransferContext, input: CrossEngineStructureCompareInput,
+  profile: PostgresConnectionProfile, complete: (pairs: ComparedPair[]) => T | Promise<T>): Promise<T> {
   const reverse = 'direction' in input, pg = reverse ? input.target : input.source, my = reverse ? input.source : input.target;
   await beginMysqlTransferSource(context);
   const commentBudgets = reverse ? undefined : await readCrossEngineCommentBudgets(context);
-  const tables = await withPostgresMysqlSource(context, pg, profile, async connection => {
+  const result = await withPostgresMysqlSource(context, pg, profile, async connection => {
     await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
     const pairs: ComparedPair[] = [];
     let bytes = 0;
@@ -506,17 +523,45 @@ export async function compareCrossEngineStructure(context: TransferContext, inpu
       if (bytes > 4 * resultBytes) throw Error('跨库结构快照超过预算，请分批比较');
       pairs.push(bound);
     }
-    bytes = 0;
-    return pairs.map(compared => {
-      const { table } = compared;
-      table.plan = structurePlan(input, compared, owner, pairs);
-      bytes += Buffer.byteLength(JSON.stringify(table));
-      if (bytes > resultBytes) throw Error('跨库结构比较超过结果上限，请分批比较');
-      return table;
-    });
+    const result = await complete(pairs);
+    context.checkCancelled();
+    return result;
   });
   await structureTaskQuery(context, 'COMMIT');
-  return { tables };
+  return result;
+}
+
+/** 按清单顺序生成所选表的脚本。只有两端目录及外键父表仍匹配原预览时才返回 SQL。 */
+export async function exportCrossEngineStructureScript(context: TransferContext, input: CrossEngineStructureExportInput,
+  profile: PostgresConnectionProfile, owner: Owner): Promise<string> {
+  const { compare } = input;
+  const selections = [...input.selections].sort((a, b) => a.tableIndex - b.tableIndex);
+  return readCrossEngineStructure(context, compare, profile, async pairs => {
+    const statements: string[] = [];
+    let strict = false, bytes = 0;
+    for (const selection of selections) {
+      context.checkCancelled();
+      const compared = pairs[selection.tableIndex], plan = structurePlan(compare, compared, owner, pairs);
+      if (!plan || selection.stamp !== plan.stamp) throw Error('两端表结构已变化，请重新比较后另存');
+      const sql = crossEngineStructureStatements(plan, selection.selected);
+      bytes += Buffer.byteLength(sql.join('\n'));
+      if (bytes > resultBytes) throw Error('结构同步 SQL 超过结果上限，请分批另存');
+      statements.push(...sql);
+      if (plan.mysql) {
+        const selected = new Set(selection.selected);
+        const changes = plan.fields.filter(operation => selected.has(operation.id));
+        await verifyMysqlDefaultEncoding(context, compared.target, changes);
+        strict ||= changes.some(change => ['widen', 'key', 'foreign', 'nullability', 'column-comment', 'table-comment'].includes(change.kind));
+      }
+    }
+    const { database } = compare.target;
+    if ('direction' in compare) return postgresStructureScript(database, statements);
+    const { dialect, mysql } = pairs[0].target;
+    if (dialect === 'postgresql' || !mysql || pairs.some(pair => pair.target.mysql?.mode !== mysql.mode))
+      throw Error('无法确认目标 SQL 模式，请重新比较');
+    return mysqlStructureScript({ target: { database }, context: { dialect }, normalizedMode: mysql.mode },
+      statements.map(sql => sql + ';'), strict);
+  });
 }
 
 async function readCrossEnginePair(context: TransferContext, connection: PostgresConnection,

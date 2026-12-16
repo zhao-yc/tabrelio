@@ -1,8 +1,13 @@
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { identifier, stringLiteral } from './sql';
 
+type MysqlScriptTarget = Pick<SchemaComparisonSnapshot, 'normalizedMode'> & {
+  target: Pick<SchemaComparisonSnapshot['target'], 'database'>;
+  context: Pick<SchemaComparisonSnapshot['context'], 'dialect'>;
+};
+
 /** 用目标方言的解析模式回放原计划，保留约束检查及自增列已有的零值。 */
-export function mysqlStructureScript(target: SchemaComparisonSnapshot, statements: readonly string[], requireStrictMode: boolean): string {
+export function mysqlStructureScript(target: MysqlScriptTarget, statements: readonly string[], requireStrictMode: boolean): string {
   if (!/^[A-Z0-9_,]*$/i.test(target.normalizedMode)) throw Error('目标 SQL 模式无效，请重新比较');
   const mode = [...new Set([...target.normalizedMode.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
   return [

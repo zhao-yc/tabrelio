@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureStatements, type CrossEngineStructurePlan,
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureIndexOrder,
   type CrossEngineStructureKey, type CrossEngineStructureForeignKey } from '../../shared/crossEngineStructureCompare';
+import type { CrossEngineStructureTableSelection } from '../../shared/postgresMysqlTransfer';
+import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
 import { crossEngineStructureZh as text } from '../locales/crossEngineStructure.zh-CN';
 
 function ColumnDefinition({ column }: { column?: CrossEngineStructureColumn }) {
@@ -30,10 +32,10 @@ function ForeignColumns({ value, projected = false }: { value?: CrossEngineStruc
     <div>{text.foreignActions(value.onDelete, value.onUpdate)}</div></> : text.none;
 }
 
-function SyncColumns({ plan, locked, onApply }: {
-  plan: CrossEngineStructurePlan; locked: boolean; onApply(selected: string[], confirmation: string): void;
+function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
+  plan: CrossEngineStructurePlan; locked: boolean; selected: string[];
+  onSelect(selected: string[]): void; onSave(): void; onApply(selected: string[], confirmation: string): void;
 }) {
-  const [selected, setSelected] = useState<string[]>([]);
   const [review, setReview] = useState(false);
   const [confirmation, setConfirmation] = useState('');
   const hasAddition = plan.fields.some(field => field.kind === 'add');
@@ -66,10 +68,10 @@ function SyncColumns({ plan, locked, onApply }: {
           <input type="checkbox" checked={selected.includes(field.id)}
             disabled={!selected.includes(field.id) && next.size > crossEngineStructureChangeLimit}
             onChange={event => {
-              if (event.target.checked) setSelected([...next]);
+              if (event.target.checked) onSelect([...next]);
               else {
                 const deselect = new Set([field.id, ...plan.fields.filter(operation => crossEngineStructureDependencies(operation).includes(field.id)).map(operation => operation.id)]);
-                setSelected(selected.filter(id => !deselect.has(id)));
+                onSelect(selected.filter(id => !deselect.has(id)));
               }
               setReview(false); setConfirmation('');
             }}/>
@@ -87,6 +89,7 @@ function SyncColumns({ plan, locked, onApply }: {
       <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
+        <button type="button" onClick={onSave}>{scriptText.exportSql}</button>
         <label>{text.confirmTarget} <code>{plan.confirmation}</code>
           <input aria-label={text.confirmTarget} value={confirmation} autoComplete="off" spellCheck={false}
             onChange={event => setConfirmation(event.target.value)}/>
@@ -98,13 +101,22 @@ function SyncColumns({ plan, locked, onApply }: {
   </details>;
 }
 
-export function CrossEngineStructureResults({ result, direction, locked, onClose, onApply }: {
+export function CrossEngineStructureResults({ result, direction, locked, onClose, onSave, onApply }: {
   result: CrossEngineStructureComparison; direction: string; locked: boolean; onClose(): void;
+  onSave(selections: CrossEngineStructureTableSelection[]): void;
   onApply(index: number, selected: string[], confirmation: string): void;
 }) {
   const [open, setOpen] = useState(0);
   const [differencesOnly, setDifferencesOnly] = useState(true);
+  const [chosen, setChosen] = useState<ReadonlyMap<string, string[]>>(new Map());
+  const [batchReview, setBatchReview] = useState(false);
+  const reviewed = result.tables.flatMap(({ plan }, tableIndex) => {
+    const selected = plan && chosen.get(plan.stamp);
+    return plan && selected?.length ? [{ plan, selection: { tableIndex, stamp: plan.stamp, selected } }] : [];
+  });
   const table = result.tables[open];
+  const plan = table.plan;
+  const selected = plan && chosen.get(plan.stamp) || [];
   const columns = table.columns.filter(column => !differencesOnly || column.changes.length);
   const keys = table.keys.filter(key => !differencesOnly || key.status !== 'same');
   const foreign = (table.foreignKeys ?? []).filter(key => !differencesOnly || key.status !== 'same');
@@ -117,21 +129,37 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
     <p>{direction}</p>
     <p>{text.scope}</p>
     {result.tables.length > 1 && <div className="schema-compare-results">
-      <table><thead><tr><th>{text.table}</th><th>{text.columnDifferences}</th><th>{text.keyDifferences}</th><th>{text.tableComment}</th></tr></thead>
+      <table><thead><tr><th>{text.table}</th><th>{text.columnDifferences}</th><th>{text.keyDifferences}</th><th>{text.tableComment}</th><th>{text.selectedChanges}</th></tr></thead>
         <tbody>{result.tables.map((pair, index) => <tr key={pair.target}>
           <th scope="row"><button type="button" aria-label={`${text.selectTable} ${pair.target}`} aria-pressed={open === index} disabled={locked}
             onClick={() => setOpen(index)}>{pair.source} → {pair.target}</button></th>
           <td>{pair.columns.filter(column => column.changes.length).length}</td>
           <td>{pair.keys.filter(key => key.status !== 'same').length + (pair.foreignKeys?.filter(key => key.status !== 'same').length ?? 0)}</td>
           <td>{pair.sourceComment === pair.targetComment ? text.same : text.different}</td>
+          <td>{pair.plan && chosen.get(pair.plan.stamp)?.length || text.none}</td>
         </tr>)}</tbody>
       </table>
     </div>}
+    {reviewed.length > 1 && <>
+      <button type="button" disabled={locked} aria-expanded={batchReview} onClick={() => setBatchReview(value => !value)}>{text.previewBatchSql}</button>
+      {batchReview && <section aria-label={text.batchSqlTitle}>
+        <p>{text.batchSqlScope(reviewed.length, reviewed[0].plan.mysql)}</p>
+        {reviewed.map(({ plan, selection }) => <div key={plan.stamp}>
+          <strong>{plan.confirmation}</strong>
+          <pre>{crossEngineStructureStatements(plan, selection.selected).join(';\n\n') + ';'}</pre>
+        </div>)}
+        <button type="button" disabled={locked} onClick={() => onSave(reviewed.map(item => item.selection))}>{text.exportBatchSql}</button>
+      </section>}
+    </>}
     <div className="schema-compare-pair-actions">
       <strong>{table.source} → {table.target}</strong>
       <label><input type="checkbox" checked={differencesOnly} onChange={event => setDifferencesOnly(event.target.checked)}/>{text.onlyDifferences}</label>
     </div>
-    {table.plan && <SyncColumns key={table.plan.stamp} plan={table.plan} locked={locked}
+    {plan && <SyncColumns key={plan.stamp} plan={plan} locked={locked} selected={selected}
+      onSelect={ids => {
+        setChosen(current => new Map(current).set(plan.stamp, ids));
+        setBatchReview(false);
+      }} onSave={() => onSave([{ tableIndex: open, stamp: plan.stamp, selected }])}
       onApply={(selected, confirmation) => onApply(open, selected, confirmation)}/>}
     {showComment && <div><strong>{text.tableComment}</strong> · {text.source} {table.sourceComment || text.none} · {text.target} {table.targetComment || text.none}</div>}
     {(columns.length || keys.length || foreign.length) ? <div className="schema-compare-results cross-compare-grid">
