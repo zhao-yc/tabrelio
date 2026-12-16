@@ -34,19 +34,20 @@ test('MySQL／MariaDB 向 SQLite 直传筛选的整批记录并核对实际存�
     const db = new DatabaseSync(filePath, { readOnly: true });
     try {
       return db.prepare(`SELECT CAST(id AS TEXT) AS id, memo, note, amount, CASE WHEN payload IS NULL THEN NULL ELSE hex(payload) END AS payload,
-        measure, flag, tags, exact_unsigned FROM target_rows ORDER BY target_rows.id`).all();
+        measure, flag, tags, exact_unsigned, typeof(doc) AS doc_type, json(doc) AS doc FROM target_rows ORDER BY target_rows.id`).all();
     } finally { db.close(); }
   }
-  targetSql(`CREATE TABLE target_rows(id INTEGER PRIMARY KEY,memo TEXT NOT NULL,note TEXT,amount TEXT,payload BLOB,measure REAL,flag TEXT,tags TEXT,exact_unsigned TEXT) STRICT;
+  targetSql(`CREATE TABLE target_rows(id INTEGER PRIMARY KEY,memo TEXT NOT NULL,note TEXT,amount TEXT,payload BLOB,measure REAL,flag TEXT,tags TEXT,exact_unsigned TEXT,doc BLOB) STRICT;
     CREATE UNIQUE INDEX target_memo ON target_rows(memo COLLATE NOCASE);
     INSERT INTO target_rows(id,memo) VALUES (-1,'原目标');`);
   try {
     await mysql.query(`CREATE TABLE payloads(id BIGINT NOT NULL,memo VARCHAR(64) NOT NULL,note VARCHAR(32),amount DECIMAL(30,12),
-      payload VARBINARY(16),measure DOUBLE,flag ENUM('蓝','绿'),tags SET('甲','乙'),exact_unsigned BIGINT UNSIGNED,picked INT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+      payload VARBINARY(16),measure DOUBLE,flag ENUM('蓝','绿'),tags SET('甲','乙'),exact_unsigned BIGINT UNSIGNED,picked INT,doc JSON) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
     const seeds = Array.from({ length: 133 }, (_, index) => [(9007199254740993n + BigInt(index)).toString(), '来源 ' + (index + 1),
       index === 0 ? '' : null, index === 0 ? '1234567890123456.123456789012' : null,
       index === 0 ? Buffer.from('00ff', 'hex') : index === 1 ? Buffer.alloc(0) : null, (index + 1) / 2,
-      index === 0 ? '蓝' : '绿', index === 0 ? '甲,乙' : '', index === 0 ? '18446744073709551615' : null, 1]);
+      index === 0 ? '蓝' : '绿', index === 0 ? '甲,乙' : '', index === 0 ? '18446744073709551615' : null, 1,
+      index === 0 ? '{"n":9007199254740993,"s":"😀"}' : index === 1 ? 'null' : null]);
     await mysql.query('INSERT INTO payloads VALUES ?', [seeds]);
     await mysql.query("INSERT INTO payloads(id,memo,picked) VALUES(1,'应排除',0)");
     // 每次测试只让原生选择器返回本轮创建的 SQLite 文件。
@@ -91,6 +92,10 @@ test('MySQL／MariaDB 向 SQLite 直传筛选的整批记录并核对实际存�
       const alert = dialog.getByRole('alert');
       await expect(mapping.or(alert).first()).toBeVisible({ timeout: 15000 });
       if (!(await mapping.isVisible())) throw Error(await alert.first().innerText());
+      const jsonKind = dialog.getByLabel(text.kind('doc'), { exact: true });
+      await expect(jsonKind).toHaveValue('text');
+      await expect(dialog.getByLabel(text.kind('payload'), { exact: true })).toBeDisabled();
+      await jsonKind.selectOption('jsonb');
       if (mode) {
         await dialog.getByLabel(conflict.mode, { exact: true }).selectOption(mode);
         const key = dialog.getByLabel(conflict.key, { exact: true });
@@ -120,17 +125,19 @@ test('MySQL／MariaDB 向 SQLite 直传筛选的整批记录并核对实际存�
     await expect(dialog.getByText(text.committed(133), { exact: true })).toBeVisible({ timeout: 25000 });
     const first = readTarget();
     expect(first).toHaveLength(134);
-    expect(first[1]).toEqual({ id: '9007199254740993', memo: '来源 1', note: '', amount: '1234567890123456.123456789012', payload: '00FF', measure: 0.5, flag: '蓝', tags: '甲,乙', exact_unsigned: '18446744073709551615' });
-    expect(first[2]).toEqual({ id: '9007199254740994', memo: '来源 2', note: null, amount: null, payload: '', measure: 1, flag: '绿', tags: '', exact_unsigned: null });
+    expect(first[1]).toEqual({ id: '9007199254740993', memo: '来源 1', note: '', amount: '1234567890123456.123456789012', payload: '00FF', measure: 0.5, flag: '蓝', tags: '甲,乙', exact_unsigned: '18446744073709551615',
+      doc_type: 'blob', doc: '{"n":9007199254740993,"s":"😀"}' });
+    expect(first[2]).toEqual({ id: '9007199254740994', memo: '来源 2', note: null, amount: null, payload: '', measure: 1, flag: '绿', tags: '', exact_unsigned: null, doc_type: 'blob', doc: 'null' });
+    expect(first[3]).toMatchObject({ doc_type: 'null', doc: null });
     await close();
 
-    await mysql.query("UPDATE payloads SET memo='按键更新' WHERE id=9007199254740993");
+    await mysql.query("UPDATE payloads SET memo='按键更新', doc='[9007199254740993]' WHERE id=9007199254740993");
     await mysql.query("INSERT INTO payloads(id,memo,picked) VALUES(9007199254741126,'缺失目标',1)");
     await configure(134, 'payloads', 'update-existing');
     await submit();
     await expect(dialog.getByText(/新增 0 行，匹配更新 133 行，跳过已有 0 行，跳过未匹配 1 行/)).toBeVisible({ timeout: 25000 });
     expect(readTarget()).toHaveLength(134);
-    expect(readTarget()[1]?.memo).toBe('按键更新');
+    expect(readTarget()[1]).toMatchObject({ memo: '按键更新', doc_type: 'blob', doc: '[9007199254740993]' });
     await close();
 
     await mysql.query("UPDATE payloads SET memo='补入时保留原目标' WHERE id=9007199254740993");

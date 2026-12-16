@@ -33,20 +33,22 @@ test('PostgreSQL 向 SQLite 直传筛选的整批记录并核对实际存储值'
     const db = new DatabaseSync(filePath, { readOnly: true });
     try {
       return db.prepare(`SELECT CAST(id AS TEXT) AS id, memo, note, amount, CASE WHEN payload IS NULL THEN NULL ELSE hex(payload) END AS payload,
-        measure, flag FROM target_rows ORDER BY target_rows.id`).all();
+        measure, flag, typeof(doc) AS doc_type, json(doc) AS doc, typeof(docb) AS docb_type, json(docb) AS docb FROM target_rows ORDER BY target_rows.id`).all();
     } finally { db.close(); }
   }
-  targetSql(`CREATE TABLE target_rows(id INTEGER PRIMARY KEY,memo TEXT NOT NULL,note TEXT,amount TEXT,payload BLOB,measure REAL,flag INTEGER) STRICT;
+  targetSql(`CREATE TABLE target_rows(id INTEGER PRIMARY KEY,memo TEXT NOT NULL,note TEXT,amount TEXT,payload BLOB,measure REAL,flag INTEGER,doc BLOB,docb ANY) STRICT;
     CREATE UNIQUE INDEX target_memo ON target_rows(memo COLLATE NOCASE);
     INSERT INTO target_rows(id,memo) VALUES (-1,'原目标');`);
   try {
     await pg.connect();
     await pg.query(`
       CREATE TABLE public.payloads(id bigint PRIMARY KEY,memo text NOT NULL,note text,amount numeric(30,12),
-        payload bytea,measure double precision,flag boolean,picked integer);
+        payload bytea,measure double precision,flag boolean,picked integer,doc json,docb jsonb);
       INSERT INTO public.payloads SELECT 9007199254740992+i,'来源 '||i,CASE WHEN i=1 THEN '' END,
         CASE WHEN i=1 THEN 1234567890123456.123456789012 END,
-        CASE WHEN i=1 THEN decode('00ff','hex') WHEN i=2 THEN decode('','hex') END,i/2.0,i%2=1,1
+        CASE WHEN i=1 THEN decode('00ff','hex') WHEN i=2 THEN decode('','hex') END,i/2.0,i%2=1,1,
+        CASE i WHEN 1 THEN '{"n":1,"n":9007199254740993,"s":"😀"}'::json WHEN 2 THEN 'null'::json END,
+        CASE WHEN i=1 THEN '{"n":9007199254740993}'::jsonb END
         FROM generate_series(1,133) AS series(i);
       INSERT INTO public.payloads(id,memo,picked) VALUES (1,'应排除',0);
     `);
@@ -92,6 +94,26 @@ test('PostgreSQL 向 SQLite 直传筛选的整批记录并核对实际存储值'
       const alert = dialog.getByRole('alert');
       await expect(mapping.or(alert).first()).toBeVisible({ timeout: 15000 });
       if (!(await mapping.isVisible())) throw Error(await alert.first().innerText());
+      const jsonKind = dialog.getByLabel(text.kind('doc'), { exact: true });
+      await expect(jsonKind).toHaveValue('text');
+      await expect(dialog.getByLabel(text.kind('payload'), { exact: true })).toBeDisabled();
+      if (sourceTable === 'payloads' && rows === 133) {
+        // 将非法 JSON 文本映射到同一个 BLOB 字段，确认预检报错且没有写入目标。
+        await dialog.getByLabel(text.target('doc'), { exact: true }).selectOption('');
+        await dialog.getByLabel(text.target('note'), { exact: true }).selectOption('doc');
+        await dialog.getByLabel(text.kind('note'), { exact: true }).selectOption('jsonb');
+        await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+        const report = dialog.getByRole('region', { name: text.report, exact: true });
+        await expect(report.getByText(text.reportSummary(rows, rows, 1, 1), { exact: true })).toBeVisible({ timeout: 20000 });
+        await expect(report.getByRole('row', { name: /^1 note → doc invalid-jsonb · / })).toBeVisible();
+        await expect(dialog.getByRole('button', { name: text.apply, exact: true })).toBeDisabled();
+        expect(readTarget()).toHaveLength(1);
+        await dialog.getByLabel(text.target('note'), { exact: true }).selectOption('note');
+        await expect(dialog.getByLabel(text.kind('note'), { exact: true })).toHaveValue('text');
+        await dialog.getByLabel(text.target('doc'), { exact: true }).selectOption('doc');
+      }
+      await dialog.getByLabel(text.kind('docb'), { exact: true }).selectOption('jsonb');
+      await jsonKind.selectOption('jsonb');
       if (mode) {
         await dialog.getByLabel(conflict.mode, { exact: true }).selectOption(mode);
         const key = dialog.getByLabel(conflict.key, { exact: true });
@@ -118,17 +140,19 @@ test('PostgreSQL 向 SQLite 直传筛选的整批记录并核对实际存储值'
     await expect(dialog.getByText(text.committed(133), { exact: true })).toBeVisible({ timeout: 25000 });
     const first = readTarget();
     expect(first).toHaveLength(134);
-    expect(first[1]).toEqual({ id: '9007199254740993', memo: '来源 1', note: '', amount: '1234567890123456.123456789012', payload: '00FF', measure: 0.5, flag: 1 });
-    expect(first[2]).toEqual({ id: '9007199254740994', memo: '来源 2', note: null, amount: null, payload: '', measure: 1, flag: 0 });
+    expect(first[1]).toEqual({ id: '9007199254740993', memo: '来源 1', note: '', amount: '1234567890123456.123456789012', payload: '00FF', measure: 0.5, flag: 1,
+      doc_type: 'blob', doc: '{"n":1,"n":9007199254740993,"s":"😀"}', docb_type: 'blob', docb: '{"n":9007199254740993}' });
+    expect(first[2]).toEqual({ id: '9007199254740994', memo: '来源 2', note: null, amount: null, payload: '', measure: 1, flag: 0, doc_type: 'blob', doc: 'null', docb_type: 'null', docb: null });
+    expect(first[3]).toMatchObject({ doc_type: 'null', doc: null });
     await close();
 
-    await pg.query(`UPDATE public.payloads SET memo='按键更新' WHERE id=9007199254740993;
+    await pg.query(`UPDATE public.payloads SET memo='按键更新', doc='[9007199254740993]'::json WHERE id=9007199254740993;
       INSERT INTO public.payloads(id,memo,picked) VALUES(9007199254741126,'缺失目标',1)`);
     await configure(134, 'payloads', 'update-existing');
     await submit();
     await expect(dialog.getByText(/新增 0 行，匹配更新 133 行，跳过已有 0 行，跳过未匹配 1 行/)).toBeVisible({ timeout: 25000 });
     expect(readTarget()).toHaveLength(134);
-    expect(readTarget()[1]?.memo).toBe('按键更新');
+    expect(readTarget()[1]).toMatchObject({ memo: '按键更新', doc_type: 'blob', doc: '[9007199254740993]' });
     await close();
 
     await pg.query("UPDATE public.payloads SET memo='补入时保留原目标' WHERE id=9007199254740993");

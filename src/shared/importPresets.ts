@@ -94,7 +94,7 @@ function configuration(input: unknown): StoredImportPresetConfiguration {
   if (sqlite) {
     // SQLite 可将同一源字段写入多列，每一对都保留自己的转换类型。
     const sqliteMapping = sqliteTableImportMappingSchema.parse(source.sqliteMapping);
-    if (sqliteMapping.some(item => !names.has(item.source))) return invalid();
+    if (sqliteMapping.some(item => !names.has(item.source) || item.kind === 'jsonb')) return invalid();
     output = { ...options, sqliteMapping };
   } else {
     const rawMapping = record(source.mapping, columns), mapping: Record<string, string> = Object.create(null), targets = new Set<string>();

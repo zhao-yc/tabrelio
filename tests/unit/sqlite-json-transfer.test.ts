@@ -1,8 +1,27 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { SqliteJsonTransferReader } from '../../src/engine/sqlite/jsonTransfer';
+import { SqliteJsonTransferReader, SqliteJsonTransferWriter } from '../../src/engine/sqlite/jsonTransfer';
 
 describe('SQLite JSONB 传输', () => {
+  it('将标准 JSON 编码为原生 BLOB，保留数字原文及重复对象成员', () => {
+    const db = new DatabaseSync(':memory:'), writer = new SqliteJsonTransferWriter();
+    try {
+      const read = db.prepare('SELECT typeof(value) AS storage, json_valid(value, 8) AS valid, json(value) AS text FROM (SELECT ? AS value)');
+      for (const [document, expected] of [
+        [' { "n": 1.23000e+30, "n": 9007199254740993, "s": "😀" } ', '{"n":1.23000e+30,"n":9007199254740993,"s":"😀"}'],
+        ['null', 'null'],
+        ['"null"', '"null"'],
+        ['456', '456'],
+      ]) {
+        const encoded = writer.encode(document);
+        expect(encoded).toBeDefined();
+        expect(read.get(Buffer.from(encoded!, 'base64'))).toEqual({ storage: 'blob', valid: 1, text: expected });
+      }
+      for (const invalid of ['{', "{a:1}", '[0,]', '{}\0suffix', '"' + 'a'.repeat(65536) + '"'])
+        expect(writer.encode(invalid)).toBeUndefined();
+    } finally { writer.close(); db.close(); }
+  });
+
   it('借助 SQLite 解码大整数和重复对象成员，区分 JSON null', () => {
     const db = new DatabaseSync(':memory:'), reader = new SqliteJsonTransferReader();
     try {

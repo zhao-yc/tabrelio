@@ -7,6 +7,7 @@ import type { DataRow, SqliteConnectionProfile } from '../shared/contracts';
 import type { ImportFileInspectInput } from '../shared/importNewTable';
 import { inspectImportFile, readVerifiedImportRecords } from '../engine/importNewTableSource';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
+import { SqliteJsonTransferWriter } from '../engine/sqlite/jsonTransfer';
 import type { SqliteFileIdentity, SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier as quote, readSqliteBrowseKeys, readSqliteTableCatalogue, sqliteExactTextProjection, type SqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import type { SqliteTransferDestination, SqliteTransferSnapshot } from '../engine/sqliteTransferSnapshot';
@@ -229,6 +230,22 @@ async function* readInspectedRows(inspection: FileImportData | DatabaseImportDat
   }
 }
 
+/** 预检和事务使用同一转换规则，扫描退出或取消时释放私有 SQLite 编码连接。 */
+async function* readConvertedImportRows(inspection: FileImportData | DatabaseImportData, plan: FileImportPlan | undefined,
+  control: SqliteTableImportControl, member?: SqliteImportMember): AsyncGenerator<SqliteTableImportConvertedRow> {
+  const writer = plan?.mapping.some(item => item.kind === 'jsonb') ? new SqliteJsonTransferWriter() : undefined;
+  const encodeJsonb = writer && ((value: string) => writer.encode(value));
+  let record = 0;
+  try {
+    for await (const row of readInspectedRows(inspection, control, member)) {
+      if (!plan) throw new SourceChanged();
+      yield plan.convertRow(row, ++record, encodeJsonb);
+    }
+  } finally {
+    writer?.close();
+  }
+}
+
 export async function previewSqliteImport(inspection: SqliteImportInspection, input: SqliteTableImportPreviewRequest, control: SqliteTableImportControl): Promise<ImportPreview> {
   if (inspection.typed) throw Error(text.stale);
   const checked = report(); let plan: FileImportPlan | undefined;
@@ -237,7 +254,11 @@ export async function previewSqliteImport(inspection: SqliteImportInspection, in
     await assertInspectionFiles(inspection, control, member); await assertDatabase(inspection, control);
     const key = input.conflict && !inspection.file?.sourceId ? inspection.matchKeys?.find(key => key.id === input.conflict!.keyId) : undefined;
     if (input.conflict && !key) { issue(checked, sqliteTableImportIssue('invalid-match-key')); return { report: checked }; }
-    if (inspection.transferKinds && input.mapping.some(item => inspection.transferKinds![inspection.sourceColumns.indexOf(item.source)] !== item.kind)) {
+    const { transferKinds } = inspection;
+    if (input.mapping.some(item => {
+      const kind = transferKinds?.[inspection.sourceColumns.indexOf(item.source)];
+      return item.kind === 'jsonb' ? kind !== 'text' : !!transferKinds && kind !== item.kind;
+    })) {
       issue(checked, sqliteTableImportIssue('invalid-mapping')); return { report: checked };
     }
     if (inspection.records) try { plan = buildSqliteTableImportPlan({ target: inspection.target, columns: inspection.columns, sourceColumns: inspection.sourceColumns, mapping: input.mapping, strict: inspection.strict, ...(inspection.file?.format === 'xml' ? { missingAsNull: true } : {}),
@@ -245,9 +266,9 @@ export async function previewSqliteImport(inspection: SqliteImportInspection, in
       if (inspection.transferKinds && key) plan = { ...plan, transferMatchKey: key };
     }
     catch (reason) { if (reason instanceof SqliteTableImportMappingError) { for (const error of reason.issues) issue(checked, error); checked.issueCount += reason.issueCount - reason.issues.length; checked.truncated = checked.issueCount > checked.issues.length; } else issue(checked, sqliteTableImportIssue('invalid-mapping')); return { report: checked }; }
-    for await (const row of readInspectedRows(inspection, control, member)) {
+    for await (const converted of readConvertedImportRows(inspection, plan, control, member)) {
       control.check(); if (checked.checkedRecords >= limits.records) { issue(checked, sqliteTableImportIssue('record-limit')); return { report: checked }; }
-      const converted = plan!.convertRow(row, checked.checkedRecords + 1); checked.checkedRecords++;
+      checked.checkedRecords++;
       if (converted.ok) checked.validRecords++; else { checked.invalidRecords++; for (const error of converted.issues) issue(checked, error); checked.issueCount += converted.issueCount - converted.issues.length; checked.truncated = checked.issueCount > checked.issues.length; }
       if (checked.checkedRecords % 128 === 0) control.progress(checked.checkedRecords);
     }
@@ -315,8 +336,7 @@ async function* readImportParameters(inspection: SqliteImportInspection, plan: I
     return;
   }
   if (inspection.typed) throw Error(text.stale);
-  let record = 0;
-  for await (const row of readInspectedRows(inspection, control, member)) yield plan.convertRow(row, ++record);
+  yield* readConvertedImportRows(inspection, plan, control, member);
 }
 
 /** 来源和预检能力独立TTL，已claim任务只持准确强引用，不再因TTL中断其原事务。 */

@@ -1,4 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { sqliteTableImportLimits } from '../../shared/sqliteTableImport';
 
 const sqliteJsonConversionBytes = 4 * 1024 * 1024;
 
@@ -37,5 +38,30 @@ export class SqliteJsonTransferReader {
     this.db = undefined;
     this.statement = undefined;
     db?.close();
+  }
+}
+
+/** 在独立内存库中编码传输文档。绑定前完成校验，预检与提交回读可比较同一份原生字节。 */
+export class SqliteJsonTransferWriter {
+  private db?: DatabaseSync;
+  private statement?: StatementSync;
+
+  encode(value: string): string | undefined {
+    if (value.includes('\0') || Buffer.byteLength(value) > sqliteTableImportLimits.sourceValueBytes) return undefined;
+    if (!this.statement) {
+      this.db = new DatabaseSync(':memory:', { allowExtension: false, defensive: true });
+      this.db.limits.length = Math.min(this.db.limits.length, sqliteJsonConversionBytes);
+      // 只接受标准 JSON。让 SQLite 编码原文，避免 JavaScript 数字舍入和重复成员被合并。
+      this.statement = this.db.prepare('SELECT CASE WHEN json_valid(value, 1) THEN jsonb(value) END AS document FROM (SELECT ? AS value)');
+    }
+    const document = this.statement.get(value)?.document;
+    return document instanceof Uint8Array && document.length <= sqliteTableImportLimits.valueBytes
+      ? Buffer.from(document).toString('base64') : undefined;
+  }
+
+  close(): void {
+    this.statement = undefined;
+    this.db?.close();
+    this.db = undefined;
   }
 }

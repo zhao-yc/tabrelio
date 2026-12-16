@@ -822,6 +822,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 在可写的 SQLite 普通表打开「从 MySQL／MariaDB 表传输数据」，可选择保存过的连接和 InnoDB 表，按需筛选并映射字段。可追加，或按目标的主键或唯一键合并、仅更新、仅补入。二进制值保存为 BLOB，DECIMAL 和无符号 BIGINT 保存为精确 TEXT，TIMESTAMP 按 UTC 保存为 TEXT。提交前重新读取来源，并在 SQLite 事务内回读被写入的记录。单次最多 10 万行和 256 MiB 编码数据，来源单行最多 1 MiB。
 
+从 PostgreSQL、MySQL 或 MariaDB 传入已有 SQLite 表时，可将原生 JSON 或包含 JSON 文档的文本映射到 BLOB、STRICT 表的 ANY 或声明为 JSONB 的目标字段，再选择「JSONB（SQLite 原生 BLOB）」。预检逐行校验标准 JSON，转换后每个文档最多 64 KiB。SQL `NULL` 保持空值，JSON `null` 保存为可用 SQLite JSON 函数读取的文档。普通二进制字段继续按原字节传输。[SQLite JSONB](https://sqlite.org/json1.html#jsonb)
+
 在 SQLite 连接的 main 数据库打开「新建表」，将「新表来源」选为 PostgreSQL 或 MySQL／MariaDB。选择源表后，可以仅建结构，也可以把整表或筛选出的记录复制到新表。可选择源字段、修改目标名称并指定主键。预览展示 SQLite 严格表定义和参数化写入模板。确认后复核来源，在一个事务内完成建表、写入和整表回读。定点数及来源允许超出 SQLite 有符号整数范围的无符号 BIGINT 按精确文本保留，二进制保留为 BLOB。来源默认值、索引、外键和触发器可在目标库单独设置。
 
 预检和提交前都会重新读取 PostgreSQL 来源，比较表结构、字段类型、记录数和数据摘要。预览过期或来源变化时需要重新检查。SQLite 写入和回读共用一个事务。按目标排序规则出现重复匹配键、约束失败或触发器改写了已映射的值时，整批回滚。
