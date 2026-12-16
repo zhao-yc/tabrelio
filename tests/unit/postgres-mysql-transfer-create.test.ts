@@ -26,4 +26,13 @@ describe('PostgreSQL 批量新建 InnoDB 表', () => {
     });
     expect(result.success).toBe(true);
   });
+
+  it('按定义顺序生成原生枚举，并拒绝目标会改写的标签', () => {
+    const labels = ['待办', '1', '', "O'Reilly", '😀', 'a\\b'];
+    expect(postgresMysqlCreateType('20100', 'public.state', mysql, labels)).toMatchObject({
+      sql: "ENUM('待办', '1', '', 'O''Reilly', '😀', 'a\\\\b')", width: 1, enumLabels: labels,
+    });
+    expect(() => postgresMysqlCreateType('20100', 'public.state', mysql, ['有尾空格 '])).toThrow('无法在目标 ENUM 中完整保留');
+    expect(() => postgresMysqlCreateType('20100', 'public.state', { ...mysql, emptyStringIsNull: true }, [''])).toThrow('无法在目标 ENUM 中完整保留');
+  });
 });

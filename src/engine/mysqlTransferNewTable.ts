@@ -19,11 +19,13 @@ import { tableCheckConstraintSql } from './tableCheckPlan';
 
 type WireColumn = TransferRowTable['columns'][number];
 type Field = { source: string; column: WireColumn; nullable: boolean; sql: string; identity?: string; width: number;
+  enumDefault?: string;
   timestampDefault?: Extract<CrossEngineStructureDefault, { kind: 'timestamp' }> };
 type Index = { kind: 'primary' | 'unique' | 'ordinary'; name: string; columns: string[]; sql: string; descending?: boolean[] };
 const charset = ' ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin';
 
-export interface CreateTargetFacts { dialect: 'mysql' | 'mariadb'; noBackslashEscapes: boolean; oracleText?: boolean; pageSize: number; }
+export interface CreateTargetFacts { dialect: 'mysql' | 'mariadb'; noBackslashEscapes: boolean; oracleText?: boolean;
+  emptyStringIsNull?: boolean; pageSize: number; }
 export interface MysqlTransferCreation {
   target: string; write: TransferRowTable; fields: Field[]; indexes: Index[];
   comment?: string; checks?: { name: string; expression: string }[];
@@ -71,7 +73,7 @@ export async function targetFacts(context: TransferContext, target: MysqlDataTra
     throw Error('无法核对目标数据库及 InnoDB 配置');
   const modes = current.mode.split(',');
   const facts: CreateTargetFacts = { dialect, pageSize, noBackslashEscapes: modes.includes('NO_BACKSLASH_ESCAPES'),
-    oracleText: modes.includes('ORACLE') };
+    oracleText: modes.includes('ORACLE'), emptyStringIsNull: modes.includes('EMPTY_STRING_IS_NULL') };
   return { facts, mode: current.mode, identityStep: Number(current.step) === 1 && Number(current.offset) === 1,
     stamp: JSON.stringify([dialect, version, current]), fold: Number(current.identifierCase) !== 0,
     storesLowercase: Number(current.identifierCase) === 1 };
@@ -101,14 +103,60 @@ async function configureWrites(context: TransferContext, mode: string) {
   if (context.managed.status.dialect === 'mariadb') await query(context, 'SET SESSION check_constraint_checks=1');
 }
 
+/** 在连接私有的临时列上核对无法完整反编译的枚举成员，并实际读取服务器应用的默认值。 */
+async function verifyEnumValues(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: string, column: WireColumn,
+  labels: readonly string[], readLabels: boolean, defaultLabel?: string) {
+  const temporary = qualified(endpoint.database, 'tabrelio_enum_' + randomUUID().replaceAll('-', ''));
+  const target = qualified(endpoint.database, table);
+  // MariaDB 在空 SELECT 上仍要求额外列声明默认值。序号 0 专用于读取实际默认成员。
+  await query(context, `CREATE TEMPORARY TABLE ${temporary} (seq INT PRIMARY KEY DEFAULT 0) ENGINE=InnoDB
+    AS SELECT ${identifier(column.name)} AS label_value FROM ${target} WHERE FALSE`);
+  try {
+    if (defaultLabel !== undefined) {
+      const { rows: inserted } = await query<ResultSetHeader>(context, `INSERT INTO ${temporary} (seq) VALUES (0)`);
+      const { rows } = await query<{ ordinal: number; value: string }[]>(context,
+        `SELECT label_value + 0 AS ordinal, HEX(CONVERT(label_value USING utf8mb4)) AS value FROM ${temporary} WHERE seq = 0`);
+      if (inserted.warningStatus !== 0 || inserted.affectedRows !== 1 || rows.length !== 1 ||
+          Number(rows[0].ordinal) !== labels.indexOf(defaultLabel) + 1 ||
+          rows[0].value !== Buffer.from(defaultLabel).toString('hex').toUpperCase())
+        throw Error('目标 ENUM「' + column.name + '」的默认值与建表预览不一致');
+    }
+    for (let start = 0; readLabels && start < labels.length; start += 256) {
+      const group = labels.slice(start, start + 256);
+      const values = group.map((_, index) => {
+        const position = start + index + 1;
+        return `(${position}, ${position})`;
+      }).join(', ');
+      const { rows: inserted } = await query<ResultSetHeader>(context, `INSERT INTO ${temporary} (seq, label_value) VALUES ${values}`);
+      const { rows } = await query<{ ordinal: number; value: string }[]>(context,
+        `SELECT label_value + 0 AS ordinal, HEX(CONVERT(label_value USING utf8mb4)) AS value FROM ${temporary}
+        WHERE seq BETWEEN ${start + 1} AND ${start + group.length} ORDER BY seq`);
+      if (inserted.warningStatus !== 0 || inserted.affectedRows !== group.length || rows.length !== group.length ||
+          group.some((label, index) => Number(rows[index].ordinal) !== start + index + 1 ||
+            rows[index].value !== Buffer.from(label).toString('hex').toUpperCase()))
+        throw Error('目标 ENUM「' + column.name + '」的成员或顺序与建表预览不一致');
+    }
+  } finally { await query(context, 'DROP TEMPORARY TABLE ' + temporary); }
+}
+
 /** 同一物理表号、列、索引和约束都须与本次建表计划吻合。 */
 async function verifyTable(context: TransferContext, endpoint: MysqlDataTransferEndpoint, staged: Staged,
   name: string, grants: string[], names: ReadonlyMap<string, string>, foreignInstalled: boolean, lock = false) {
   const { table, id } = await readTransferWriteTarget(context, endpoint, name, '迁移', grants, lock, true);
   const expected = staged.plan;
-  if (id !== staged.id || table.columns.length !== expected.fields.length || table.columns.some((column, index) =>
-    column.name !== expected.fields[index].column.name || normalizeType(column.type) !== normalizeType(expected.fields[index].column.type) || column.generated))
+  if (id !== staged.id || table.columns.length !== expected.fields.length || table.columns.some((column, index) => {
+    const planned = expected.fields[index].column;
+    const sameType = planned.enumLabels ? column.typeName === 'ENUM' && column.enumLabelCount === planned.enumLabels.length &&
+      (!column.enumLabels || JSON.stringify(column.enumLabels) === JSON.stringify(planned.enumLabels)) :
+      normalizeType(column.type) === normalizeType(planned.type);
+    return column.name !== planned.name || !sameType || column.generated;
+  }))
     throw Error('目标表「' + name + '」的物理身份或字段定义不一致');
+  for (const [index, { column, enumDefault }] of expected.fields.entries()) {
+    const readLabels = !table.columns[index].enumLabels;
+    if (column.enumLabels && (readLabels || enumDefault !== undefined))
+      await verifyEnumValues(context, endpoint, name, column, column.enumLabels, readLabels, enumDefault);
+  }
   if (await tableComment(context, endpoint, name) !== (foreignInstalled ? expected.comment ?? '' : staged.marker))
     throw Error('目标表「' + name + '」的注释与建表计划不一致');
   const full = await query<{ Field: string; Null: string; Extra: string; Collation: string | null; Default: string | null }[]>(context,
@@ -116,7 +164,7 @@ async function verifyTable(context: TransferContext, endpoint: MysqlDataTransfer
   if (full.rows.length !== expected.fields.length || full.rows.some((row, index) => {
     const field = expected.fields[index];
     return row.Field !== field.column.name || (row.Null === 'YES') !== field.nullable || /\bauto_increment\b/i.test(row.Extra) !== !!field.identity ||
-      (['VARCHAR', 'LONGTEXT'].includes(field.column.typeName) && row.Collation !== 'utf8mb4_bin');
+      (['VARCHAR', 'LONGTEXT', 'ENUM'].includes(field.column.typeName) && row.Collation !== 'utf8mb4_bin');
   })) throw Error('目标表「' + name + '」的可空性、自增列或编码不一致');
   if (expected.fields.some((field, index) => {
     if (!field.timestampDefault) return false;

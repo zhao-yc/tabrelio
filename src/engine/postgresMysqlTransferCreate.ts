@@ -10,6 +10,7 @@ import { transferColumnExpression, type TransferTable } from './mysqlDataTransfe
 import type { PostgresConnection } from './postgres/connection';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
 import { readPostgresTransferRelation } from './postgres/tableTransfer';
+import { readPostgresScalarTransferEnums } from './postgres/tableTransferEnums';
 import { readPostgresOwnedSequences } from './postgres/tableBackup';
 import { identifier, stringLiteral } from './sql';
 import type { CreateTargetFacts, MysqlTransferCreation } from './mysqlTransferNewTable';
@@ -42,7 +43,18 @@ export function postgresMysqlExistingParent(entry: Entry, table: TransferTable):
 }
 
 /** 类型与长度参数来自限定的 PostgreSQL 内置类型和 typmod，不把源端类型定义直接送给目标。 */
-export function postgresMysqlCreateType(oid: string, type: string, facts: Pick<CreateTargetFacts, 'dialect'>): { sql: string; kind: string; width: number; binary?: true; note?: string } {
+export function postgresMysqlCreateType(oid: string, type: string,
+  facts: Pick<CreateTargetFacts, 'dialect'> & Partial<Pick<CreateTargetFacts, 'noBackslashEscapes' | 'emptyStringIsNull'>>,
+  enumLabels?: readonly string[]): { sql: string; kind: string; width: number; binary?: true; note?: string; enumLabels?: readonly string[] } {
+  if (enumLabels) {
+    // InnoDB 会裁掉 ENUM 标签末尾的空格。新表须按来源成员的原始顺序完整回读。
+    if (!enumLabels.length || enumLabels.length > 65535 || enumLabels.some(label =>
+      label.endsWith(' ') || [...label].length > 255 || label.includes('\0') ||
+      facts.emptyStringIsNull && label === ''))
+      throw Error('来源枚举类型「' + type + '」的成员无法在目标 ENUM 中完整保留');
+    return { sql: 'ENUM(' + enumLabels.map(label => stringLiteral(label, facts.noBackslashEscapes)).join(', ') + ')',
+      kind: 'ENUM', width: enumLabels.length > 255 ? 2 : 1, enumLabels };
+  }
   const integer = intTypes.get(oid);
   if (integer) return { sql: integer[0], kind: integer[0], width: integer[1] };
   if (oid === '16') return { sql: 'TINYINT UNSIGNED', kind: 'TINYINT', width: 1 };
@@ -96,6 +108,14 @@ function portableDefault(column: Column, type: ReturnType<typeof postgresMysqlCr
   }
 }
 
+/** 只迁移目录反编译的同类型枚举常量。默认函数仍由用户重新配置。 */
+function enumDefaultLabel(column: Column, labels: readonly string[]): string | undefined {
+  const expression = column.defaultExpression, cast = '::' + column.type;
+  if (!expression?.endsWith(cast)) return;
+  const value = readPostgresStructureDefault(expression.slice(0, -cast.length) + '::text', 'text');
+  if (value?.kind === 'text' && labels.includes(value.value)) return value.value;
+}
+
 /** 源端结构、主键顺序、索引和外键都从原生目录读取，DDL 只从验证后的模型生成。 */
 export async function preparePostgresMysqlCreations(connection: PostgresConnection, input: Pick<PostgresMysqlTransferPreviewInput, 'tables'>,
   facts: CreateTargetFacts, planForeign = true, existingParents: readonly Parent[] = []) {
@@ -108,6 +128,7 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
     if (oid !== relation.oid) throw Error('来源表目录已变化，请重新预览');
     const native = new Map(structure.columns.map(column => [column.name, column]));
     const checkText = structure.constraints.some(constraint => constraint.check) ? await readPostgresCheckText(connection, oid) : undefined;
+    const enums = await readPostgresScalarTransferEnums(connection, oid);
     const sourceTypes = new Map(relation.columns.map((column, index) => [column.name, relation.typeOids[index]]));
     const names = new Map(entry.fields.map(field => [field.source, field.target]));
     const notes: string[] = [];
@@ -115,17 +136,21 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
     const fields: Field[] = entry.fields.map(field => {
       const column = native.get(field.source), oid = sourceTypes.get(field.source), name = mysqlBackupTableName.parse(field.target);
       if (!column || !oid) throw Error('来源字段「' + field.source + '」已不存在');
-      const type = postgresMysqlCreateType(oid, column.type, facts);
+      const type = postgresMysqlCreateType(oid, column.type, facts, enums.get(field.source)?.type.labels);
       if (type.note) notes.push('字段「' + column.name + '」' + type.note);
       if (column.generation) notes.push('生成字段「' + column.name + '」' + (entry.mode === 'create-structure'
         ? '转换为普通字段，生成公式需要在目标重新配置' : '按普通字段复制已有计算结果'));
       const parts = [identifier(name), type.sql, column.nullable ? 'NULL' : 'NOT NULL'];
       const clock = readPostgresStructureDefault(column.defaultExpression, column.type);
       const projected = projectStructureDefault(clock, false);
-      const defaultSql = projected?.kind === 'timestamp' ? timestampStructureDefaultSql(projected, type.sql, false) :
+      const enumDefault = type.enumLabels && enumDefaultLabel(column, type.enumLabels);
+      const defaultSql = enumDefault !== undefined ? stringLiteral(enumDefault, facts.noBackslashEscapes) :
+        projected?.kind === 'timestamp' ? timestampStructureDefaultSql(projected, type.sql, false) :
         portableDefault(column, type, facts);
       if (defaultSql) parts.push('DEFAULT ' + defaultSql);
       else if (column.defaultExpression && !column.identity) notes.push('字段「' + column.name + '」的默认表达式需要在目标重新配置');
+      else if (type.enumLabels && !column.nullable && !column.defaultExpression)
+        notes.push('目标 ENUM「' + name + '」省略字段时可使用首个成员作为隐式默认值');
       if (defaultSql && clock?.kind === 'timestamp' && clock.clock === 'transaction')
         notes.push('字段「' + column.name + '」的时间默认值采用目标语句开始时间');
       if (column.comment !== null && !column.comment.includes('\0') && [...column.comment].length <= 1024)
@@ -133,9 +158,11 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
       if (oid === '16') parts.push('CHECK (' + identifier(name) + ' IN (0,1))');
       return { source: field.source, nullable: column.nullable, width: type.width, sql: parts.join(' '),
         ...(projected?.kind === 'timestamp' && defaultSql ? { timestampDefault: projected } : {}),
+        ...(enumDefault !== undefined ? { enumDefault } : {}),
         column: { name, type: type.sql, typeName: type.kind, binary: !!type.binary, allowsOmission: column.nullable || !!defaultSql,
           expression: transferColumnExpression(identifier(name), type.kind, !!type.binary), typeSignature: type.sql,
-          ...(['VARCHAR', 'LONGTEXT'].includes(type.kind) ? { characterEncoding: { charset: 'utf8mb4', collation: 'utf8mb4_bin' } } : {}) } };
+          ...(type.enumLabels ? { enumLabels: type.enumLabels } : {}),
+          ...(['VARCHAR', 'LONGTEXT', 'ENUM'].includes(type.kind) ? { characterEncoding: { charset: 'utf8mb4', collation: 'utf8mb4_bin' } } : {}) } };
     });
     const mapped = new Map(fields.map(field => [field.column.name, field]));
     const constraints = new Map(structure.constraints.map(item => [item.name, item]));
@@ -213,7 +240,7 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
       comment: structure.comment && !structure.comment.includes('\0') && [...structure.comment].length <= 2048 ? structure.comment : undefined,
       write: { name: entry.target, dialect: facts.dialect, columns: fields.map(field => field.column) },
       sourceStamp: hash([relation.stamp, structure.columns, structure.constraints, structure.indexes, structure.comment,
-        fields.map(field => field.identity), checkText && [...checkText]]) });
+        fields.map(field => field.identity), checkText && [...checkText], fields.map(field => field.column.enumLabels)]) });
   }
   // 结构比较按完整配对清单另行解析父表，包含已经存在的目标。
   if (!planForeign) return output;
@@ -237,6 +264,7 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
         local.some((column, position) => {
           const target = remote[position];
           return mysqlForeignColumnFamily(column.type) !== mysqlForeignColumnFamily(target.type) ||
+            JSON.stringify(column.enumLabels) !== JSON.stringify(target.enumLabels) ||
             column.characterEncoding?.charset !== target.characterEncoding?.charset ||
             column.characterEncoding?.collation !== target.characterEncoding?.collation;
         })) {

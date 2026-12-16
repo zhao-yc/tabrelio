@@ -19,6 +19,17 @@ describe('PostgreSQL 到 MySQL／MariaDB 的精确字段转换', () => {
     expect(() => postgresMysqlColumn('25', '来源', column('UUID'))).toThrow('不支持无损追加');
   });
 
+  it('按目标定义的成员顺序写入枚举，区分空串和含数字的标签', () => {
+    const target = { ...column('ENUM'), enumLabels: ['完成', '1', '', '待办'] };
+    const source = ['待办', '完成', '', '1', '仅来源'];
+    const field = postgresMysqlColumn('20100', '状态', target, false, source);
+    for (const [label, expected] of [['待办', '4'], ['完成', '1'], ['', '3'], ['1', '2']])
+      expect(decoded(field.convert(encoded(label)))).toBe(expected);
+    expect(() => field.convert(encoded('仅来源'))).toThrow('未声明的成员');
+    expect(() => postgresMysqlColumn('20100', '状态', column('ENUM'), false, source)).toThrow('无法从目标目录完整核对');
+    expect(decoded(postgresMysqlColumn('20100', '状态', column('TEXT'), false, source).convert(encoded('完成')))).toBe('完成');
+  });
+
   it('保留大整数及定点数，拦截越界值和舍入', () => {
     const integer = postgresMysqlColumn('20', '来源', column('BIGINT')).convert;
     expect(decoded(integer(encoded('9223372036854775807')))).toBe('9223372036854775807');

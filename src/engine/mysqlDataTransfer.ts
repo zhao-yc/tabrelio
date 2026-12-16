@@ -48,7 +48,7 @@ export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
   columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string;
     crossFamilyType?: string; allowsOmission: boolean; generated?: true; onUpdate?: true; autoIncrement?: true;
-    characterEncoding?: TableEncodingPair }[];
+    characterEncoding?: TableEncodingPair; enumLabels?: readonly string[]; enumLabelCount?: number }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
   storage?: SchemaRowStorage; indexColumns?: [string, InnoDbIndexColumn][]; usesDefaultRowFormat?: true;
   requiredEncodings?: TableEncodingPair[];
@@ -250,8 +250,13 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
       encoding.charset, encoding.collation, typeName]);
     const computed = generated.has(column.name);
     const onUpdate = column.attributes.some(attribute => attribute.kind === 'on-update');
+    const enumeration = typeName === 'ENUM' ? editableColumnType(column, doc.context, encoding) : undefined;
+    // 只用可完整解码且成员唯一的定义建立标签和存储序号的映射。
+    const labels = enumeration?.kind === 'enumeration' && enumeration.type === 'ENUM' ? enumeration.values : undefined;
+    const enumLabels = labels && new Set(labels).size === labels.length && labels.every(label => !/[?\x00\uFFFD]/u.test(label)) ? labels : undefined;
     return { name: column.name, type: column.type.raw, typeName, binary, typeSignature,
       ...(encoding.charset && encoding.collation ? { characterEncoding: { charset: encoding.charset, collation: encoding.collation } } : {}),
+      ...(labels ? { enumLabelCount: labels.length, ...(enumLabels ? { enumLabels } : {}) } : {}),
       crossFamilyType: portableTransferType(column.type.raw, typeName, tokens, encoding.charset), ...(computed ? { generated: true as const } : {}),
       ...(onUpdate ? { onUpdate: true as const } : {}),
       ...(column.attributes.some(attribute => attribute.kind === 'auto-increment') ? { autoIncrement: true as const } : {}),

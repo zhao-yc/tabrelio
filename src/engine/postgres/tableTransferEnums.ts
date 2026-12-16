@@ -51,6 +51,12 @@ export async function readPostgresTransferEnumColumns(connection: PostgresConnec
   return fields;
 }
 
+/** 跨引擎原生 ENUM 只接收标量。枚举数组没有可保留同一类型的 InnoDB 对应字段。 */
+export async function readPostgresScalarTransferEnums(connection: PostgresConnection, tableOid: string) {
+  const columns = await readPostgresTransferEnumColumns(connection, tableOid);
+  return new Map([...columns].filter(([, field]) => !isArray(field)));
+}
+
 /** 复用同名且成员顺序一致的目标类型。缺失的独立枚举随新表事务建立。 */
 export async function preparePostgresTransferEnums(connection: PostgresConnection, fields: ReadonlyMap<string, TransferEnumColumn>) {
   const types = [...new Map([...fields.values()].map(({ type }) => [type.oid, type])).values()];

@@ -828,6 +828,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也可作为数据核对和同步的匹配键。按 PostgreSQL 的 UUID 输入规则校验后，大小写、连字符和成对花括号的写法会统一成标准格式。MariaDB 原生 `UUID` 可与 PostgreSQL `uuid` 双向传输，从 MariaDB 新建 PostgreSQL 表时保留原生类型。通过 `DEFAULT UUID()` 生成的已有值随数据迁移，新表的生成规则需在 PostgreSQL 配置。[PostgreSQL UUID 格式](https://www.postgresql.org/docs/18/datatype-uuid.html) · [MariaDB UUID 类型](https://mariadb.com/docs/server/reference/data-types/string-data-types/uuid-data-type)
 
+从 PostgreSQL 传输标量枚举到 MySQL／MariaDB 时，新表使用原生 `ENUM`，保留来源成员顺序和可识别的常量默认值。已有表可按标签写入目标字符列或 `ENUM` 列。两端枚举顺序不同时使用目标序号写入，核对和差异报告显示实际标签。已有目标的成员须能从目录完整核对，新建表会逐一验证目录无法准确显示的成员。带尾部空格且会被目标改写的标签会在预览时指出。[PostgreSQL 枚举](https://www.postgresql.org/docs/18/datatype-enum.html) · [MySQL 枚举](https://dev.mysql.com/doc/refman/8.4/en/enum.html) · [MariaDB 枚举](https://mariadb.com/docs/server/reference/data-types/string-data-types/enum)
+
 在 PostgreSQL 与 MySQL／MariaDB 双向新建表时，已启用且可等价转换的 CHECK 会随建表迁移，沿用字段配对和目标名称。建表 SQL 会展示迁移的约束，确认后回读目标定义。缺少引用字段、未验证或涉及复杂表达式的 CHECK 会在预览中提示手工配置。涉及级联外键子键的来源 CHECK 迁往 InnoDB 时也会提示手工配置。[MySQL CHECK 与外键限制](https://dev.mysql.com/doc/refman/8.4/en/create-table-check-constraints.html)
 
 在「按同名批量配对」的「配对范围」中，可以选择同时加入已有表和缺表，并为缺表选择仅建结构或同时复制数据。已有表沿用当前的写入方式，当前为新建方式时则追加到已有表。PostgreSQL 作为目标时，两类候选均在选定的目标 schema 内配对。候选逐表显示实际写入方式，勾选后可一次加入清单。如果待建名称已被占用，刷新候选后再添加。

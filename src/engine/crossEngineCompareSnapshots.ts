@@ -11,7 +11,8 @@ import { crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLi
 import type { CrossSyncProof, CrossSyncSelection, CrossSyncTable } from './crossEngineCompareSync';
 import type { TransferValues } from './mysqlDataTransfer';
 
-export type CompareValueFormat = 'text' | 'mysql-binary' | 'mysql-float' | 'postgres-float';
+export type CompareValueFormat = 'text' | 'mysql-binary' | 'mysql-float' | 'postgres-float' |
+  { enumLabels: readonly string[] };
 export interface PackedCompareRow { bytes: Buffer; copies: number; }
 export interface CompareSideSnapshot { rows: PackedCompareRow[]; formats: CompareValueFormat[]; }
 export interface PackedChangedRow { source: PackedCompareRow; target: PackedCompareRow; fieldIndexes: Uint8Array; }
@@ -63,6 +64,10 @@ export function unpackCompareHex(row: PackedCompareRow, width: number): Transfer
 }
 
 function decodeValue(value: Buffer, format: CompareValueFormat): string {
+  if (typeof format === 'object') {
+    const ordinal = value.toString('ascii');
+    return format.enumLabels[Number(ordinal) - 1] ?? '无效枚举值（序号 ' + ordinal + '）';
+  }
   if (format === 'mysql-binary') return '0x' + value.toString('hex');
   if (format === 'mysql-float' || format === 'postgres-float') {
     const bytes = format === 'mysql-float' ? value : Buffer.from(value.toString('ascii'), 'hex');

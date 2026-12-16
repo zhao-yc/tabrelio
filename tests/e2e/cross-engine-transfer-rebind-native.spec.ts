@@ -256,6 +256,61 @@ for (const mode of ['native-forward', 'native-reverse', 'text-forward'] as const
   });
 }
 
+test('跨库 ENUM 匹配键按目标成员序号同步，按标签核对和复查删除', async ({}, info) => {
+  test.setTimeout(120000);
+  const { name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name), table = 'enum_forward_sync', pgTable = `"public"."${table}"`;
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    await postgres.query(`CREATE TYPE public.enum_forward_state AS ENUM ('待办', '1', '完成', '');
+      CREATE TABLE ${pgTable} (state public.enum_forward_state PRIMARY KEY, note varchar(40));
+      INSERT INTO ${pgTable} VALUES ('待办','更新'),('1','新增')`);
+    await mysql.query(`CREATE TABLE ${table} (state ENUM('完成','','1','待办') PRIMARY KEY, note VARCHAR(40))
+      ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+    await mysql.query(`INSERT INTO ${table} VALUES ('待办','旧值'),('完成','仅目标有')`);
+    const readTarget = async () => (await mysql!.query(`SELECT state, state+0 AS ordinal, note FROM ${table} ORDER BY state`))[0];
+    const before = await readTarget();
+    const dialog = await open();
+    await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(pgTable);
+    await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(table);
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await dialog.getByText(text.compareKey, { exact: true }).click();
+    await dialog.getByRole('checkbox', { name: 'state → state', exact: true }).check();
+    const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+    const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+    const rows = details.getByRole('table', { name: text.differenceRows, exact: true }).locator('tbody tr');
+    const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+    const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+    const previewSync = async () => {
+      await dialog.getByRole('button', { name: text.compareTarget, exact: true }).click();
+      await comparison.getByRole('button', { name: text.openDifferences, exact: true }).click({ timeout: 15000 });
+      for (const [side, label] of [['changed', '待办'], ['source', '1'], ['target', '完成']]) {
+        await details.getByLabel(text.differenceSide).selectOption(side);
+        await expect(rows).toHaveCount(1);
+        await expect(rows.getByRole('cell').nth(2)).toHaveText(label);
+        await rows.getByRole('checkbox').check();
+      }
+      await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+      await expect(preview).toContainText(text.keyCounts({ inserted: 1, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }), { timeout: 15000 });
+      await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(mysqlDb);
+    };
+    await previewSync();
+    await postgres.query(`INSERT INTO ${pgTable} VALUES ('完成','来源新记录')`);
+    await apply.click();
+    await expect(dialog.getByRole('alert')).toContainText('待删除记录的匹配键已出现在来源', { timeout: 15000 });
+    expect(await readTarget()).toEqual(before);
+    await postgres.query(`DELETE FROM ${pgTable} WHERE state='完成'`);
+    await previewSync();
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(2, 1), { timeout: 15000 });
+    expect(await readTarget()).toEqual([{ state: '1', ordinal: 3, note: '新增' }, { state: '待办', ordinal: 4, note: '更新' }]);
+    expect(pageErrors).toEqual([]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
 for (const reverse of [false, true]) {
   test(`只读比较${reverse ? ' MySQL／MariaDB → PostgreSQL' : ' PostgreSQL → MySQL／MariaDB'} 的配对表结构和键列`, async ({}, info) => {
     test.setTimeout(120000);

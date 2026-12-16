@@ -10,6 +10,7 @@ import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import { addTransferRowDigest, type TransferContext, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
 import { PostgresConnection } from './postgres/connection';
 import { inPostgresCompareSnapshot } from './postgres/dataCompare';
+import { readPostgresScalarTransferEnums } from './postgres/tableTransferEnums';
 import { readRelation } from './postgres/tableWorkspace';
 
 type Column = TransferRowTable['columns'][number];
@@ -22,7 +23,8 @@ const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex').toUppe
 const noRows = () => ({ rows: 0, bytes: 0 });
 
 /** 只把精确可表示的值转换为目标原生读出的形态。范围溢出、舍入及特殊值在写入前拦截。 */
-export function postgresMysqlColumn(oid: string, name: string, target: Column, creating = false): { sql: string; convert(raw: string): string } {
+export function postgresMysqlColumn(oid: string, name: string, target: Column, creating = false,
+  sourceEnum?: readonly string[]): { sql: string; convert(raw: string): string } {
   const field = quote(name), kind = target.typeName, unsigned = /\bunsigned\b/i.test(target.type);
   const asText = 'pg_catalog.convert_to(' + field + '::pg_catalog.text, \'UTF8\')';
   const output = (expression: string, convert: (raw: string) => string) => ({
@@ -31,6 +33,17 @@ export function postgresMysqlColumn(oid: string, name: string, target: Column, c
   const exact = (raw: string) => raw.toUpperCase();
   const incompatible = () => Error('来源字段「' + name + '」的值无法完整写入目标字段「' + target.name + '」');
   const text = (convert: (value: string) => string) => output(asText, raw => hex(convert(Buffer.from(raw, 'hex').toString('utf8'))));
+  if (sourceEnum && kind === 'ENUM') {
+    if (!target.enumLabels) throw Error('无法从目标目录完整核对 ENUM「' + target.name + '」的成员');
+    // 目标可能改过成员顺序。每个标签按目标目录找序号，始终用数字参数写入原生 ENUM。
+    const positions = new Map(target.enumLabels.map((label, index) => [label, String(index + 1)]));
+    return text(value => {
+      const position = positions.get(value);
+      if (position === undefined) throw Error('来源字段「' + name + '」含目标 ENUM「' + target.name + '」未声明的成员');
+      return position;
+    });
+  }
+  if (sourceEnum && textTypes.has(kind)) return output(asText, exact);
   if (textOids.has(oid) && textTypes.has(kind) || oid === '17' && binaryTypes.has(kind) || creating && oid === '1700' && kind === 'LONGTEXT')
     return output(oid === '17' ? field : asText, exact);
   if (oid === '2950' && kind === 'UUID') return output(asText, exact);
@@ -118,11 +131,12 @@ export async function readLockedPostgresTransferRelation(connection: PostgresCon
 export async function openPostgresMysqlRows(connection: PostgresConnection, entry: Pick<PostgresMysqlTransferTable, 'source' | 'fields' | 'filter'>,
   target: TransferRowTable, check: () => void, creating = false, deletionKeys?: readonly TransferValues[]) {
   const relation = await readLockedPostgresTransferRelation(connection, entry.source);
+  const enumerations = await readPostgresScalarTransferEnums(connection, relation.oid);
   const columnIndexes = new Map(relation.columns.map((column, index) => [column.name, index]));
   const fields = entry.fields.map(({ source }, index) => {
     const position = columnIndexes.get(source);
     if (position === undefined) throw Error('来源字段「' + source + '」已不存在');
-    return postgresMysqlColumn(relation.typeOids[position], source, target.columns[index], creating);
+    return postgresMysqlColumn(relation.typeOids[position], source, target.columns[index], creating, enumerations.get(source)?.type.labels);
   });
   const filter = postgresTableCondition(entry.filter, name => {
     if (!columnIndexes.has(name)) throw Error('来源筛选字段「' + name + '」已不存在');
@@ -132,6 +146,13 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
     const name = entry.fields[index].source, position = columnIndexes.get(name)!;
     const oid = relation.typeOids[position], column = quote(name), decoded = Buffer.from(raw, 'hex').toString('utf8');
     const binary = `pg_catalog.decode('${raw}', 'hex')`;
+    const enumeration = enumerations.get(name);
+    if (enumeration) {
+      const destination = target.columns[index];
+      const label = destination.typeName === 'ENUM' ? destination.enumLabels?.[Number(decoded) - 1] : decoded;
+      // 已知源类型中不存在的成员（包括目标枚举的错误序号 0）不会在来源重新出现。
+      return label !== undefined && enumeration.type.labels.includes(label) ? column + ' = ' + postgresDdlLiteral(label) : 'FALSE';
+    }
     if (oid === '17') return column + ' = ' + binary;
     if (oid === '2950' && canonicalTransferUuid(decoded) === decoded)
       return column + ' = ' + postgresDdlLiteral(decoded) + '::pg_catalog.uuid';
@@ -165,7 +186,8 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
   });
   const where = [filter, candidate].filter(Boolean).map(value => '(' + value + ')').join(' AND ');
   const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
-  const stamp = JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint]);
+  const stamp = JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint,
+    ...(enumerations.size ? [[...enumerations].map(([name, { type }]) => [name, type.oid, type.labels])] : [])]);
   return { stamp, read: streamPostgresTransferRows(connection, fields, from, check) };
 }
 

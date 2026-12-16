@@ -56,7 +56,8 @@ function mysqlReader(context: TransferContext, endpoint: MysqlDataTransferEndpoi
   const where = filter && transferRowsWhere(table, { table: table.name, filterMode: filter.mode, filters: filter.rules });
   const read: Reader = (budget, key, accept) => readTransferRows(context, endpoint, projection, budget, key, { where, accept });
   const formats = projection.columns.map<CompareValueFormat>(column =>
-    column.binary ? 'mysql-binary' : column.typeName === 'FLOAT' || column.typeName === 'DOUBLE' ? 'mysql-float' : 'text');
+    column.enumLabels ? { enumLabels: column.enumLabels } :
+      column.binary ? 'mysql-binary' : column.typeName === 'FLOAT' || column.typeName === 'DOUBLE' ? 'mysql-float' : 'text');
   return { read, formats };
 }
 
