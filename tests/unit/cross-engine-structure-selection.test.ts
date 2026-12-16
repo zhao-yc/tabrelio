@@ -82,6 +82,19 @@ it('只勾选指定类别及其传递依赖，父表互相引用时不会重复�
   expect(original).toEqual(new Map([['other', [comment.id]]]));
 });
 
+it('删除约束只在专用类别勾选，InnoDB 同表分开删除和新增外键', () => {
+  const old: CrossEngineStructureOperation = { kind: 'drop-constraint', constraint: 'foreign', id: 'drop-foreign:1',
+    name: 'obsolete', target: 'obsolete', columns: ['old_ref'], parent: 'archive', clause: 'DROP FOREIGN KEY obsolete' };
+  const table = pair('target', [add, foreign, old]), plan = table.plan!, scope = new Set([0]);
+  expect(chooseCrossEngineStructureDifferences([table], new Map(), scope, 'all', true))
+    .toEqual({ selection: new Map([[plan.stamp, [add.id, foreign.id]]]), changed: 2, dependencies: 0 });
+  expect(chooseCrossEngineStructureDifferences([table], new Map(), scope, 'drop-constraint', true, 'archive'))
+    .toEqual({ selection: new Map([[plan.stamp, [old.id]]]), changed: 1, dependencies: 0 });
+  expect(crossEngineStructureReviewOnly([old.id])).toBe(true);
+  expect(crossEngineStructureStatements(plan, [old.id])).toEqual(['ALTER TABLE target\n  DROP FOREIGN KEY obsolete,\n  ALGORITHM=INPLACE']);
+  expect(() => crossEngineStructureStatements(plan, [old.id, add.id, foreign.id])).toThrow('同一张 InnoDB 表的删除外键与新增外键请分次确认');
+});
+
 it('取消勾选时保留其它类别仍需要的列与范围外仍需要的父表', () => {
   const selection = new Map([['child', [add.id, check.id, foreign.id, comment.id]], ['parent', ['create:0']], ['root', ['create:0']]]);
   expect(chooseCrossEngineStructureDifferences(tables, selection, new Set([0]), 'columns', false))

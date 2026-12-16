@@ -177,10 +177,10 @@ export function reverseCrossEngineStructureRequest(input: CrossEngineStructureCo
 }
 
 const structureSelection = { stamp: z.string().regex(/^[a-f0-9]{64}$/),
-  selected: z.array(z.string().regex(/^(?:(?:add|drop-column|drop-index|default|nullability|widen|narrow|column-comment|key|foreign|check):[1-9]\d{0,4}|(?:table-comment|create):0)$/)).min(1).max(crossEngineStructureChangeLimit)
+  selected: z.array(z.string().regex(/^(?:(?:add|drop-(?:column|index|foreign|check)|default|nullability|widen|narrow|column-comment|key|foreign|check):[1-9]\d{0,4}|(?:table-comment|create):0)$/)).min(1).max(crossEngineStructureChangeLimit)
     .refine(ids => new Set(ids).size === ids.length, '所选字段变更不能重复') };
 const structureConfirmation = z.object({ confirmation: z.string().min(1).max(2048), dropColumnsConfirmed: z.literal(true).optional(),
-  dropIndexesConfirmed: z.literal(true).optional() });
+  dropIndexesConfirmed: z.literal(true).optional(), dropConstraintsConfirmed: z.literal(true).optional() });
 export type CrossEngineStructureConfirmation = z.infer<typeof structureConfirmation>;
 const structureApply = { ...task, ...structureSelection, ...structureConfirmation.shape };
 export const crossEngineStructureApplySchema = z.union([

@@ -263,7 +263,7 @@ for (const postgresTarget of [false, true]) {
       if (postgresTarget) await postgres.query(`CREATE INDEX ${oldIndex(table)} ON ${qualified(table)} (candidate_value)`);
       else await mysql.query(`ALTER TABLE ${table} ADD INDEX ${oldIndex(table)} (candidate_value)`);
       await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
-      await result.locator('summary').filter({ hasText: structureText.dropExtraIndexes }).click();
+      await result.locator('summary').filter({ hasText: new RegExp(structureText.dropExtraIndexes + '|' + structureText.syncFields) }).click();
       await result.getByRole('checkbox', { name: new RegExp('^' + structureText.dropIndex(oldIndex(table))) }).check();
       await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
       await result.getByLabel(structureText.confirmTarget).fill(postgresTarget ? name + '.public.' + table : mysqlDb + '.' + table);
@@ -273,6 +273,129 @@ for (const postgresTarget of [false, true]) {
       await apply.click();
       await expect(dialog.getByRole('status').filter({ hasText: structureText.droppedIndexes(1) })).toBeVisible();
       expect(await indexes(table)).not.toContain(oldIndex(table));
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
+for (const postgresTarget of [false, true]) {
+  test(`跨库删除目标独有外键及 CHECK 保留现有键和原值 ${postgresTarget ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const prefix = postgresTarget ? 'check_cleanup_pg' : 'check_cleanup_net';
+    const parent = prefix + '_parent', tables = [prefix + '_a', prefix + '_b'];
+    const postgres = pg(name);
+    const qualified = (table: string) => '"public"."' + table + '"';
+    const targetSql = (table: string) => postgresTarget ? qualified(table) : table;
+    const oldCheck = (table: string) => table + '_old_chk';
+    const oldForeign = (table: string) => table + '_old_fk';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    const change = (sql: string) => postgresTarget ? postgres.query(sql) : mysql!.query(sql);
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified(parent)} (id INT PRIMARY KEY)`);
+      await mysql.query(`CREATE TABLE ${parent} (id INT PRIMARY KEY) ENGINE=InnoDB`);
+      await change(`INSERT INTO ${targetSql(parent)} VALUES (7), (9)`);
+      for (const table of tables) {
+        const fields = 'id INT PRIMARY KEY, keep_parent INT NOT NULL, old_parent INT NOT NULL, score INT NOT NULL, legacy_score INT NOT NULL';
+        const kept = (parentSql: string) => `CONSTRAINT ${table}_keep_fk FOREIGN KEY (keep_parent) REFERENCES ${parentSql}(id),
+          CONSTRAINT ${table}_keep_chk CHECK (score > 0)`;
+        const extra = (parentSql: string) => `, CONSTRAINT ${oldForeign(table)} FOREIGN KEY (old_parent) REFERENCES ${parentSql}(id) ON UPDATE CASCADE,
+          CONSTRAINT ${oldCheck(table)} CHECK (legacy_score > 0)`;
+        await postgres.query(`CREATE TABLE ${qualified(table)} (${fields}, ${kept(qualified(parent))}${postgresTarget ? extra(qualified(parent)) : ''})`);
+        await postgres.query(`CREATE INDEX ${table}_keep_idx ON ${qualified(table)}(keep_parent)`);
+        await postgres.query(`CREATE INDEX ${table}_old_idx ON ${qualified(table)}(old_parent)`);
+        await mysql.query(`CREATE TABLE ${table} (${fields}, INDEX ${table}_keep_idx(keep_parent), INDEX ${table}_old_idx(old_parent),
+          ${kept(parent)}${postgresTarget ? '' : extra(parent)}) ENGINE=InnoDB`);
+        await change(`INSERT INTO ${targetSql(table)} VALUES (1, 7, 9, 3, 5)`);
+      }
+
+      const indexes = async (table: string) => postgresTarget ?
+        (await postgres.query('SELECT indexname AS name FROM pg_catalog.pg_indexes WHERE schemaname=$1 AND tablename=$2 ORDER BY indexname', ['public', table])).rows :
+        (await mysql!.query('SELECT DISTINCT INDEX_NAME AS name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME', [mysqlDb, table]))[0];
+      const constraints = async (table: string) => {
+        const rows = postgresTarget ? (await postgres.query(`SELECT c.conname AS name FROM pg_catalog.pg_constraint c
+          WHERE c.conrelid=$1::regclass AND c.contype IN ('c','f') ORDER BY c.conname`, [qualified(table)])).rows :
+          (await mysql!.query(`SELECT CONSTRAINT_NAME AS name FROM information_schema.TABLE_CONSTRAINTS
+            WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY') ORDER BY CONSTRAINT_NAME`, [mysqlDb, table]))[0];
+        return (rows as { name: string }[]).map(row => row.name);
+      };
+      const before = await Promise.all(tables.map(indexes));
+      const dialog = await open(postgresTarget);
+      for (const table of tables) {
+        await dialog.getByLabel((postgresTarget ? text.mysqlSource : text.source) + endpoint.table, { exact: true })
+          .selectOption(postgresTarget ? table : qualified(table));
+        await dialog.getByLabel((postgresTarget ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetSql(table));
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      }
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+      const preview = async () => {
+        await compare.click();
+        await expect(result).toBeVisible();
+        const select = result.getByRole('button', { name: structureText.selectMatchedChanges, exact: true });
+        await expect(select).toBeDisabled();
+        await result.getByLabel(structureText.differenceCategory).selectOption('drop-constraint');
+        await select.click();
+        await result.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+        const review = result.getByRole('region', { name: structureText.batchSqlTitle, exact: true });
+        await expect(review.locator('pre')).toHaveCount(2);
+        await expect(review.locator('pre').first()).toContainText(oldForeign(tables[0]));
+        await expect(review.locator('pre').first()).toContainText(oldCheck(tables[0]));
+        await expect(review.locator('pre').first()).not.toContainText(tables[0] + '_keep');
+        await review.getByLabel(structureText.confirmBatchDatabase).fill(postgresTarget ? name : mysqlDb);
+        const apply = review.getByRole('button', { name: structureText.applyBatch, exact: true });
+        await expect(apply).toBeDisabled();
+        await review.getByRole('checkbox', { name: structureText.confirmDropConstraints, exact: true }).check();
+        return { apply, review };
+      };
+      const initial = await preview();
+      const path = info.outputPath('删除约束审阅.sql');
+      await stubCrossEngineSqlSave(info, path);
+      await initial.review.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+      await expect(dialog.getByText(structureText.exportedReview('删除约束审阅.sql'), { exact: true })).toBeVisible();
+      const script = await readFile(path, 'utf8');
+      expect(script).toContain('删除约束须在应用内锁定目标表');
+      expect(script.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+
+      const dropCheck = postgresTarget || process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb' ? 'DROP CONSTRAINT' : 'DROP CHECK';
+      await change(`ALTER TABLE ${targetSql(tables[1])} ${dropCheck} ${oldCheck(tables[1])}`);
+      await change(`ALTER TABLE ${targetSql(tables[1])} ADD CONSTRAINT ${oldCheck(tables[1])} CHECK (legacy_score > 1)`);
+      await initial.apply.click();
+      const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+      await expect(receipt.getByRole('alert')).toContainText('两端表结构已变化');
+      for (const table of tables) expect(await constraints(table)).toContain(oldForeign(table));
+
+      await (await preview()).apply.click();
+      await expect(receipt.getByRole('status')).toContainText(structureText.batchVerified(2));
+      await expect(receipt.getByText(structureText.droppedForeignKeys(1), { exact: true })).toHaveCount(2);
+      await expect(receipt.getByText(structureText.droppedChecks(1), { exact: true })).toHaveCount(2);
+      expect(await Promise.all(tables.map(indexes))).toEqual(before);
+      for (const table of tables) {
+        expect(await constraints(table)).toEqual([table + '_keep_chk', table + '_keep_fk']);
+        const sql = `SELECT * FROM ${targetSql(table)}`;
+        expect(postgresTarget ? (await postgres.query(sql)).rows : (await mysql.query(sql))[0]).toEqual([
+          { id: 1, keep_parent: 7, old_parent: 9, score: 3, legacy_score: 5 },
+        ]);
+        await change(`UPDATE ${targetSql(table)} SET old_parent=99, legacy_score=-1`);
+        await expect(change(`UPDATE ${targetSql(table)} SET keep_parent=99`)).rejects.toBeDefined();
+        await expect(change(`UPDATE ${targetSql(table)} SET score=0`)).rejects.toBeDefined();
+      }
+
+      const table = tables[0];
+      await change(`ALTER TABLE ${targetSql(table)} ADD CONSTRAINT ${oldCheck(table)} CHECK (legacy_score > -10)`);
+      await compare.click();
+      await result.locator('summary').filter({ hasText: structureText.dropExtraConstraints }).click();
+      await result.getByRole('checkbox', { name: new RegExp('^' + structureText.dropCheck(oldCheck(table))) }).check();
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      await result.getByLabel(structureText.confirmTarget).fill(postgresTarget ? name + '.public.' + table : mysqlDb + '.' + table);
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      await expect(apply).toBeDisabled();
+      await result.getByRole('checkbox', { name: structureText.confirmDropConstraints, exact: true }).check();
+      await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: structureText.droppedChecks(1) })).toBeVisible();
+      expect(await constraints(table)).toEqual([table + '_keep_chk', table + '_keep_fk']);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);

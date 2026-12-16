@@ -266,6 +266,22 @@ describe('跨库结构比较', () => {
       expect(projectCrossEngineCheck('qty > 19', mysql, 'postgresql', () => ({ name: 'qty', sourceType, type }))).toBeUndefined();
   });
 
+  it('只删除能证明独有的表级 CHECK，来源表达式未知或 MariaDB 名称冲突时保留', () => {
+    const column = { ...facts, name: 'qty', type: 'integer' };
+    const check = { name: 'target_only', expression: 'qty > 0', enforced: true, portable: true, range: 100 };
+    const columns = [{ source: column, target: column, expectedName: 'qty', expectedType: 'integer', changes: [] }];
+    const source = { columns: [column], checkDialect: 'postgresql' as const, checksComplete: true, checks: [] as typeof check[] };
+    const target = { columns: [column], checkDialect: mysql, checks: [check], canAddChecks: true, constraintNames: [] as string[] };
+    const plan = (left = source, right: Omit<typeof target, 'checkDialect'> & { checkDialect: typeof mysql |
+      { dialect: 'mariadb'; mode: typeof mysql.mode } } = target) =>
+      planCrossEngineChecks(left, right, name => name, columns, [], { canRebuild: true });
+    expect(plan().drops).toMatchObject([{ target: check.name, clause: 'DROP CHECK `target_only`' }]);
+    expect(plan({ ...source, checksComplete: false }).drops).toEqual([]);
+    expect(plan({ ...source, checks: [{ ...check, name: 'opaque', expression: 'qty > abs(0)' }] }).drops).toEqual([]);
+    expect(plan(source, { ...target, checkDialect: { ...mysql, dialect: 'mariadb' },
+      constraintNames: [check.name] }).drops).toEqual([]);
+  });
+
   it('显式配对优先，保留来源名冲突、未配对列及键列映射', () => {
     const pair = { source: '"public"."orders"', target: 'invoice', fields: [{ source: 'record_id', target: 'id' }] };
     const result = compareCrossEngineStructurePair(pair, {
@@ -560,6 +576,12 @@ describe('跨库结构比较', () => {
         columns: [{ source: origin, target: destination, expectedName: 'cloud_id', changes: [] }] },
     };
     expect(planCrossEngineForeignKeys(scope, child, [], []).diffs).toMatchObject([{ reason: 'parent' }]);
+    const old = { ...child.source.foreignKeys![0], database: scope.target.database, name: 'old_fk',
+      parent: 'possibly_mapped_parent', columns: ['cloud_id'] };
+    const unresolved = { ...child, target: { ...child.target, foreignKeys: [old, { ...old, name: 'retired_fk', columns: ['another_id'] }] } };
+    expect(planCrossEngineForeignKeys(scope, unresolved, [], []).drops).toMatchObject([
+      { target: 'retired_fk', clause: 'DROP FOREIGN KEY `retired_fk`' },
+    ]);
     expect(planCrossEngineForeignKeys(scope, child, [parent, { ...parent, pair: { ...parent.pair, target: 'another' } }], []).selected).toEqual([]);
     const result = planCrossEngineForeignKeys(scope, child, [parent], []);
     expect(result.references.map(reference => reference.pair)).toEqual([parent.pair]);

@@ -14,12 +14,14 @@ export type CheckDialect = 'postgresql' | (TableDefinitionContext & { oracleText
 export type CheckText = 'exact' | 'pad-space' | 'unknown';
 export type CrossEngineCheckFact = CrossEngineStructureCheck & { portable: boolean; range?: number; comment?: string; oid?: string };
 type CheckOperation = Extract<CrossEngineStructureOperation, { kind: 'check' }>;
+type CheckDrop = Extract<CrossEngineStructureOperation, { kind: 'drop-constraint'; constraint: 'check' }>;
 type CheckCatalogue = {
   columns: (CrossEngineStructureColumn & { checkText?: CheckText })[];
   utf8CheckText?: boolean;
   checks?: CrossEngineCheckFact[];
   checkDialect?: CheckDialect;
   canAddChecks?: boolean;
+  checksComplete?: boolean;
   keyNames?: string[];
   constraintNames?: string[];
 };
@@ -435,8 +437,9 @@ export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatal
   { canRebuild = false, tableSql }: { canRebuild?: boolean; tableSql?: string }) {
   const diffs: CrossEngineStructureCheckDifference[] = [];
   const operations: CheckOperation[] = [];
+  const drops: CheckDrop[] = [];
   const sourceDialect = source.checkDialect, targetDialect = target.checkDialect;
-  if (!sourceDialect || !targetDialect) return { diffs, operations };
+  if (!sourceDialect || !targetDialect) return { diffs, operations, drops };
   const key = (name: string) => columnKey(targetDialect, name);
   const targetChecks = new Map(target.checks?.map(check => [key(check.name), { check, sql: checkExpression(target, check) }]));
   const available = new Set(targetChecks.keys());
@@ -447,6 +450,8 @@ export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatal
   const targetText = new Map(target.columns.map(column => [column.name, column.checkText]));
   const sourceChecks = (source.checks ?? []).map(left => ({ left, name: constraintName(left.name) }));
   const reserved = new Set(sourceChecks.flatMap(({ left, name }) => [key(left.name), key(name)]));
+  const projected = new Set<string>();
+  let unpairedSource = !source.checksComplete;
   for (const [index, { left, name }] of sourceChecks.entries()) {
     const original = nativeCrossEngineCheck(source, left);
     const requires = new Set<string>();
@@ -467,6 +472,8 @@ export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatal
     });
     const names = [...new Set([key(name), key(left.name)])].filter(value => available.has(value));
     const named = names[0];
+    if (!named && (!expression || requires.size)) unpairedSource = true;
+    if (expression) projected.add(expression);
     const matched = named ?? (expression && !requires.size ? [...available].find(value =>
       !reserved.has(value) && targetChecks.get(value)?.sql === expression) : undefined);
     const right = matched === undefined ? undefined : targetChecks.get(matched);
@@ -507,9 +514,19 @@ export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatal
       requires: [...requires], ...checkClauses(targetDialect, action, targetName, expression, comment, tableSql) });
     taken.add(key(targetName));
   }
-  for (const name of available) {
+  for (const [index, name] of [...available].entries()) {
     const { check, sql } = targetChecks.get(name)!;
-    diffs.push({ target: check, status: sql ? 'target-only' : 'manual', reason: sql ? undefined : 'definition' });
+    const pg = targetDialect === 'postgresql';
+    const ambiguousName = !pg && targetDialect.dialect === 'mariadb' &&
+      (!target.constraintNames || [...target.constraintNames, ...(target.keyNames ?? [])].some(candidate => key(candidate) === name));
+    const droppable = !!sql && !unpairedSource && !reserved.has(name) && !projected.has(sql) && target.canAddChecks &&
+      canRebuild && (pg ? !!check.oid : check.range !== undefined && !ambiguousName);
+    const reason = !sql || !droppable ? 'definition' as const : undefined;
+    diffs.push({ target: check, status: sql ? 'target-only' : 'manual', reason });
+    if (!droppable) continue;
+    drops.push({ kind: 'drop-constraint', constraint: 'check', id: 'drop-check:' + (index + 1), name: check.name, target: check.name,
+      expression: check.expression, clause: pg ? 'DROP CONSTRAINT ' + postgresIdentifier(check.name) + ' RESTRICT' :
+        tableCheckDropClause(targetDialect.dialect, check.name) });
   }
-  return { diffs, operations };
+  return { diffs, operations, drops };
 }

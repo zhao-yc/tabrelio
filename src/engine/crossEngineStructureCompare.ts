@@ -50,6 +50,7 @@ import { mysqlStructureScript } from './schemaCompareScript';
 import { identifier, qualified, stringLiteral } from './sql';
 import { structureDocumentOf, structureTaskQuery } from './structureDefinition';
 import { readTableCheckDefinition, tableCheckVersionCapabilities } from './tableCheckDefinition';
+import { readProvenOutgoingForeignKeys } from './tableForeignKeyRead';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { readTableCommentTail } from './tableCommentSql';
 import { planIndexDependencies } from './tableIndexDependencies';
@@ -65,7 +66,7 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   postgresForeignIds?: Awaited<ReturnType<typeof readPostgresStructureFacts>>['foreignIds'];
   postgresRelationOid?: string;
   postgresDropColumns?: ReadonlySet<string>;
-  checks?: CrossEngineCheckFact[]; checkDialect?: CheckDialect; utf8CheckText?: boolean; canAddChecks?: boolean; constraintNames?: string[];
+  checks?: CrossEngineCheckFact[]; checkDialect?: CheckDialect; utf8CheckText?: boolean; canAddChecks?: boolean; checksComplete?: boolean; constraintNames?: string[];
   stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean; emptyStringIsNull?: boolean; constantAddition?: boolean;
   keyNames?: string[]; namespace?: string[]; mysqlChildKeys?: string[][]; descendingIndexes?: boolean;
   blockedJsonDefaults?: ReadonlySet<string>;
@@ -300,7 +301,8 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
   const checks = output.constraints.flatMap(({ name, validated, inherited, check }): CrossEngineCheckFact[] => check ?
     [{ name, expression: check.expression, enforced: check.enforced, validated, portable: !inherited && !check.noInherit,
       comment: check.comment ?? undefined, oid: checkIds.get(name) }] : []);
-  return { dialect: 'postgresql', columns: fields, keys, foreignKeys, postgresForeignIds: foreignIds, checks, checkDialect: 'postgresql', utf8CheckText, canAddChecks: !!output.editStamp,
+  return { dialect: 'postgresql', columns: fields, keys, foreignKeys, postgresForeignIds: foreignIds, checks, checkDialect: 'postgresql', utf8CheckText,
+    canAddChecks: !!output.editStamp, checksComplete: true,
     comment: output.comment ?? '', namespace, postgresRelationOid: oid,
     keyNames: [...output.indexes.map(index => index.name), ...output.constraints.map(constraint => constraint.name)],
     editable: !!output.editStamp, constantAddition: (output.serverVersion ?? 0) >= 110000,
@@ -433,7 +435,7 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
   if (metadata.rows.length !== 1 || typeof meta.comment !== 'string') throw Error('无法核对 MySQL／MariaDB 表备注');
   // 表选项中的自增计数会随数据写入改变。签名绑定字段和约束定义、实际库表及服务器身份。
   return { dialect: read.context.dialect, columns, keys, foreignKeys, comment: meta.comment, editable: meta.engine === 'InnoDB' && meta.partitioned === 'NO', descendingIndexes,
-    checks, canAddChecks, checkDialect: { ...document.context, oracleText: read.normalizedMode.split(',').includes('ORACLE') },
+    checks, canAddChecks, checksComplete: canAddChecks, checkDialect: { ...document.context, oracleText: read.normalizedMode.split(',').includes('ORACLE') },
     keyNames: indexes.map(index => index.name),
     constraintNames: outgoing.complete ? outgoing.foreignKeys.flatMap(key => key.name ? [key.name] : []) : undefined,
     mysqlChildKeys: outgoing.complete ? outgoing.foreignKeys.map(key => key.childColumnNames) : undefined,
@@ -796,11 +798,11 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
   fields.push(...structureKeyChanges(target, table, tableName, fields));
   const foreign = planCrossEngineForeignKeys(scope, child, related, fields);
   table.foreignKeys = foreign.diffs;
-  fields.push(...foreign.selected);
+  fields.push(...foreign.selected, ...foreign.drops);
   const checks = planCrossEngineChecks(source, target, checkName, table.columns, fields,
     { canRebuild: pg || canRebuild && canRestate, tableSql: tableName });
   table.checks = checks.diffs;
-  fields.push(...checks.operations);
+  fields.push(...checks.operations, ...checks.drops);
   if (!fields.length) return;
   const plan = { confirmation, tableSql: (pg ? 'ONLY ' : '') + tableName, mysql: !pg, fields,
     ...(combinations.length ? { combined: Object.fromEntries(combinations) } : {}),
@@ -858,7 +860,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
     const createStatements: string[] = [], foreignStatements: string[] = [];
     const pgCreations: MysqlPostgresCreation[] = [];
     const enumAdditions: TransferEnumPlan<PostgresEnumDefinition>[] = [];
-    let strict = false, narrows = false, drops = false, dropsIndexes = false, bytes = 0;
+    let strict = false, narrows = false, drops = false, dropsIndexes = false, dropsConstraints = false, bytes = 0;
     for (const selection of selections) {
       context.checkCancelled();
       const compared = pairs[selection.tableIndex], plan = structurePlan(compare, compared, owner, pairs);
@@ -882,6 +884,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       narrows ||= changes.some(change => change.kind === 'narrow');
       drops ||= changes.some(change => change.kind === 'drop-column');
       dropsIndexes ||= changes.some(change => change.kind === 'drop-index');
+      dropsConstraints ||= changes.some(change => change.kind === 'drop-constraint');
       if (plan.mysql) {
         await verifyMysqlDefaultEncoding(context, compared.target, changes, probeEnums);
       strict ||= changes.some(change => ['create', 'widen', 'key', 'foreign', 'check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
@@ -890,7 +893,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
     }
     const { database } = compare.target;
     const enumSql = structureEnumSql(pgCreations, enumAdditions);
-    if (narrows || drops || dropsIndexes) {
+    if (narrows || drops || dropsIndexes || dropsConstraints) {
       // 另存的审阅稿脱离原目标表锁，不能替代实时值域与字段依赖检查。逐行注释后才写盘。
       const ordered = 'direction' in compare ? [...enumSql, ...createStatements, ...statements, ...foreignStatements] :
         [...createStatements, ...foreignStatements, ...statements];
@@ -899,6 +902,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
         ...(narrows ? ['-- 缩容须在应用内锁定目标表并实时核对原值。'] : []),
         ...(drops ? ['-- 删除字段须在应用内锁定目标表并重新核对字段依赖。'] : []),
         ...(dropsIndexes ? ['-- 删除索引须在应用内锁定目标表并重新核对索引依赖。'] : []),
+        ...(dropsConstraints ? ['-- 删除约束须在应用内锁定目标表并重新核对约束定义。'] : []),
         '', ...ordered.map(sql => comment(sql + ';')), ''].join('\n');
     }
     if ('direction' in compare) return postgresStructureScript(database, [...enumSql, ...createStatements, ...statements, ...foreignStatements]);
@@ -1199,11 +1203,24 @@ async function verifyMysqlDefaultEncoding(context: TransferContext, target: Cata
   if (failed) throw Error('目标字段「' + failed.name + '」' + failed.reason);
 }
 
+/** InnoDB 删除外键前后都核对出向原定义和原生目录，保留支持索引的检查由结构回读完成。 */
+async function verifyMysqlForeignDrops(context: TransferContext, target: TableCheckTarget, catalogue: Catalogue,
+  changes: readonly CrossEngineStructureOperation[]) {
+  if (!changes.some(change => change.kind === 'drop-constraint' && change.constraint === 'foreign')) return;
+  if (!catalogue.mysql || !catalogue.foreignKeys) throw Error('无法核对目标原生外键定义');
+  const proof = await readProvenOutgoingForeignKeys(context, target, catalogue.mysql.document);
+  const names = new Set(proof.foreignKeys.map(key => key.name));
+  if (!proof.complete || names.size !== catalogue.foreignKeys.length || catalogue.foreignKeys.some(key => !names.has(key.name)))
+    throw Error('目标出向外键目录与原定义不一致');
+}
+
 /** 每个所选属性回读核对，其余字段属性仍按原目录逐项核对。 */
 function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue, after: Catalogue, changes: CrossEngineStructureOperation[]) {
   const additions = changes.filter(change => change.kind === 'add');
   const drops = new Set(changes.filter(change => change.kind === 'drop-column').map(change => change.target));
   const droppedIndexes = new Set(changes.filter(change => change.kind === 'drop-index').map(change => change.target));
+  const droppedForeignKeys = new Set(changes.filter(change => change.kind === 'drop-constraint' && change.constraint === 'foreign').map(change => change.target));
+  const droppedChecks = new Set(changes.filter(change => change.kind === 'drop-constraint' && change.constraint === 'check').map(change => change.target));
   const defaults = new Map(changes.flatMap(change => {
     const edit = change.kind === 'default' ? change :
       change.kind === 'widen' || change.kind === 'narrow' ? change.replacementDefault : undefined;
@@ -1232,7 +1249,8 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     return value?.kind === 'json' && sameStructureDefault(value, column.defaultValue) ? { ...projected, defaultValue: value } : projected;
   });
   const result = compareCrossEngineStructurePair(pair, source, after);
-  const preserveMysql = resizing.size || remarks.size || tableRemark || keys.size || droppedIndexes.size || foreignKeys.size || checks.size;
+  const preserveMysql = resizing.size || remarks.size || tableRemark || keys.size || droppedIndexes.size ||
+    foreignKeys.size || checks.size || droppedForeignKeys.size || droppedChecks.size;
   const retainedMysqlConstraints = (catalogue: Catalogue, beforeAlter: boolean) => {
     const document = catalogue.mysql?.document;
     if (!document) return;
@@ -1242,9 +1260,14 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
       const range = catalogue.mysql?.foreignRanges.get(name);
       if (range !== undefined) changed.add(range);
     }
+    if (beforeAlter) for (const name of droppedForeignKeys) {
+      const range = catalogue.mysql?.foreignRanges.get(name);
+      if (range !== undefined) changed.add(range);
+    }
     for (const check of catalogue.checks ?? []) {
       const change = checks.get(check.name);
-      if (change && (!beforeAlter || change.action !== 'add') && check.range !== undefined) changed.add(check.range);
+      if ((change && (!beforeAlter || change.action !== 'add') || beforeAlter && droppedChecks.has(check.name)) &&
+          check.range !== undefined) changed.add(check.range);
     }
     // 新索引可占据原最后一项的位置；去掉分隔逗号前后的外层空白，保留定义内部原文。
     return document.items.filter(item => item.kind !== 'column' && !changed.has(item.range.start)).map(item => item.raw.trim());
@@ -1290,7 +1313,8 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     throw new CrossEngineStructureReadbackError('目标索引定义的回读与预览不一致');
   const pg = after.dialect === 'postgresql';
   if (JSON.stringify(after.foreignKeys?.filter(key => !foreignKeys.has(key.name))) !==
-      JSON.stringify(before.foreignKeys?.filter(key => !foreignKeys.has(key.name) || foreignKeys.get(key.name)?.action === 'add')) ||
+      JSON.stringify(before.foreignKeys?.filter(key => !droppedForeignKeys.has(key.name) &&
+        (!foreignKeys.has(key.name) || foreignKeys.get(key.name)?.action === 'add'))) ||
       [...foreignKeys.values()].some(change => {
         const read = after.foreignKeys?.find(key => key.name === change.target);
         if (!read?.portable || read.database !== (pg ? undefined : before.mysql?.database) ||
@@ -1305,10 +1329,11 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
       }))
     throw new CrossEngineStructureReadbackError('目标外键定义的回读与预览不一致');
   // SHOW 偏移和字段扩容造成的 OID 变化不改写约束语义，原位验证则必须保留身份。
-  const retainedChecks = (catalogue: Catalogue) => catalogue.checks?.filter(check => !checks.has(check.name))
+  const retainedChecks = (catalogue: Catalogue, beforeAlter: boolean) => catalogue.checks?.filter(check =>
+    !checks.has(check.name) && (!beforeAlter || !droppedChecks.has(check.name)))
     .map(({ range: _range, oid: _oid, ...check }) => check);
-  if ((checks.size || drops.size) && (!after.canAddChecks ||
-      JSON.stringify(retainedChecks(before)) !== JSON.stringify(retainedChecks(after)) ||
+  if ((checks.size || drops.size || droppedChecks.size) && (!after.canAddChecks ||
+      JSON.stringify(retainedChecks(before, true)) !== JSON.stringify(retainedChecks(after, false)) ||
       [...checks.values()].some(change => {
         const check = after.checks?.find(check => check.name === change.target);
         const previous = before.checks?.find(check => check.name === change.target);
@@ -1326,6 +1351,8 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: resizing.size - narrowed,
     ...(drops.size ? { droppedColumns: drops.size } : {}),
     ...(droppedIndexes.size ? { droppedIndexes: droppedIndexes.size } : {}),
+    ...(droppedForeignKeys.size ? { droppedForeignKeys: droppedForeignKeys.size } : {}),
+    ...(droppedChecks.size ? { droppedChecks: droppedChecks.size } : {}),
     ...(narrowed ? { narrowed } : {}),
     changedColumnComments: remarks.size, changedTableComment: !!tableRemark,
     addedKeys: [...keys.values()].filter(key => key.key !== 'index' && !key.replace).length,
@@ -1419,6 +1446,8 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
     }
     if (plan.changes.some(change => change.kind === 'drop-index') && scope.dropIndexesConfirmed !== true)
       throw Error('请确认删除所选目标索引');
+    if (plan.changes.some(change => change.kind === 'drop-constraint') && scope.dropConstraintsConfirmed !== true)
+      throw Error('请确认删除所选目标约束');
     return plan;
   });
 
@@ -1543,8 +1572,9 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           current = index;
           const { changes, target, pair } = plan;
           await verifyMysqlDefaultEncoding(context, target, changes);
+          await verifyMysqlForeignDrops(context, { ...scope.target, table: pair.target }, target, changes);
           const checkIndexes = changes.some(change => ['widen', 'narrow', 'key', 'drop-index', 'foreign'].includes(change.kind));
-          if (!checkIndexes && !changes.some(change => ['check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
+          if (!checkIndexes && !changes.some(change => ['check', 'drop-constraint', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
             change.kind === 'default' && change.value?.kind === 'timestamp' || change.copyTable)) continue;
           if (!target.mysql) throw Error('无法核对目标原生表定义');
           rebuilds.add(index);
@@ -1642,6 +1672,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           throw new CrossEngineStructureReadbackError('目标表重建返回未核对的警告' + (codes.length ? '（' + codes.join('、') + '）' : ''));
         }
         const after = await readMysqlCatalogue(context, scope.target, plan.pair.target, undefined, true);
+        await verifyMysqlForeignDrops(context, { ...scope.target, table: plan.pair.target }, after, plan.changes);
         const changes = verifyStructureChanges(plan.pair, plan.source, plan.target, after, plan.changes);
         rows[index] = { tableIndex, changes, stage: 'verified', warnings: reply.warningStatus };
         progress?.(rows, false);

@@ -14,6 +14,7 @@ type Side = { dialect: 'postgresql' | 'mysql' | 'mariadb'; editable?: boolean; c
   foreignKeys?: CrossEngineForeignFact[]; mysqlChildKeys?: string[][]; keyNames?: string[]; stamp?: unknown };
 export type CrossEngineForeignPair = { pair: CrossEngineStructureReferencePair; source: Side; target: Side; table: CrossEngineStructureTableComparison };
 type Operation = Extract<CrossEngineStructureOperation, { kind: 'foreign' }>;
+type Drop = Extract<CrossEngineStructureOperation, { kind: 'drop-constraint'; constraint: 'foreign' }>;
 
 export const postgresCrossForeignAction = {
   a: 'NO ACTION', r: 'RESTRICT', c: 'CASCADE', n: 'SET NULL', d: 'SET DEFAULT',
@@ -42,11 +43,13 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
   const pg = child.target.dialect === 'postgresql';
   const diffs: CrossEngineStructureForeignDifference[] = [];
   const selected: Operation[] = [];
+  const drops: Drop[] = [];
   const references = new Set<CrossEngineForeignPair>();
   const targetForeign = child.target.foreignKeys ?? [];
   const names = new Set([...targetForeign.map(key => key.name), ...(pg ? child.target.keyNames ?? [] : [])].map(name => folded(name, pg)));
   const indexNames = new Set([...(child.target.keyNames ?? []), ...fields.filter(field => field.kind === 'key').map(field => field.target)].map(name => name.toLowerCase()));
   const matched = new Set<CrossEngineForeignFact>();
+  const unproven = new Set<CrossEngineForeignFact>();
   const supports = new Map<string, NonNullable<Operation['support']>>();
   const newColumns = new Map(fields.filter(field => field.kind === 'add' || field.kind === 'widen' || field.kind === 'narrow')
     .map(field => [field.target, field]));
@@ -57,6 +60,14 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
   const covers = (index: Key, columns: string[]) => index.portable && columns.every((name, position) =>
     folded(index.columns[position] ?? '', pg) === folded(name, pg) && index.order?.[position]?.direction !== 'desc');
   const compatibleNames = (left: string[], right: string[]) => left.length === right.length && left.every((name, index) => name === right[index]);
+  // 未配对父表时，源外键仍可能对应同一组目标子列上的异名外键。
+  const protectUnresolved = (source: CrossEngineForeignFact) => {
+    const names = source.columns.map(name => bySource(child, name)?.target?.name);
+    for (const candidate of targetForeign) {
+      if (!names.length || names.length === candidate.columns.length && names.every((name, position) =>
+        name === undefined || candidate.columns.some(column => folded(name, pg) === folded(column, pg)))) unproven.add(candidate);
+    }
+  };
 
   for (const [index, source] of (child.source.foreignKeys ?? []).entries()) {
     const diff: CrossEngineStructureForeignDifference = { source, status: 'manual' };
@@ -64,12 +75,14 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
     const named = targetForeign.find(key => folded(key.name, pg) === folded(source.name, pg));
     if (named) { diff.target = named; matched.add(named); }
     if (!source.portable || !source.columns.length || source.columns.length !== source.parentColumns.length ||
-        !pg && [source.onDelete, source.onUpdate].includes('SET DEFAULT')) { diff.reason = 'definition'; continue; }
+        !pg && [source.onDelete, source.onUpdate].includes('SET DEFAULT')) {
+      protectUnresolved(source); diff.reason = 'definition'; continue;
+    }
 
     const candidates = source.database !== undefined && source.database !== scope.source.database ? [] :
       sourceParent(child) === source.parent ? [child] : pairs.filter(pair => sourceParent(pair) === source.parent);
     const [parent] = candidates;
-    if (candidates.length !== 1 || !pg && !parent.target.editable) { diff.reason = 'parent'; continue; }
+    if (candidates.length !== 1 || !pg && !parent.target.editable) { protectUnresolved(source); diff.reason = 'parent'; continue; }
     const self = parent === child;
     const local = source.columns.map(name => bySource(child, name)?.expectedName);
     const remote = source.parentColumns.map(name => {
@@ -78,11 +91,17 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       return mapping?.target?.name ?? (self ? mapping?.expectedName : undefined);
     });
     if (!local.every((name): name is string => !!name) || !remote.every((name): name is string => !!name)) {
-      diff.reason = 'fields'; continue;
+      protectUnresolved(source); diff.reason = 'fields'; continue;
     }
     const expected = { ...source, parent: crossEngineForeignParent(parent.pair.target, pg), columns: local, parentColumns: remote,
       ...(pg ? { database: undefined } : { database: scope.target.database }) };
     diff.expected = expected;
+    const expectedPairs = new Map(local.map((name, position) => [folded(name, pg), folded(remote[position], pg)]));
+    for (const key of targetForeign) {
+      if (folded(key.parent, pg) === folded(expected.parent, pg) && folded(key.database ?? '', pg) === folded(expected.database ?? '', pg) &&
+          key.columns.length === local.length && key.parentColumns.length === remote.length && key.columns.every((name, position) =>
+            expectedPairs.get(folded(name, pg)) === folded(key.parentColumns[position], pg))) unproven.add(key);
+    }
     // 同名异定义可能额外限制目标数据。即使另有等价外键，也要保留同名冲突。
     const equivalent = (named ? [named] : targetForeign).filter(key => crossEngineForeignIdentity(key, pg) === crossEngineForeignIdentity(expected, pg) &&
       (pg || key.database === expected.database));
@@ -196,6 +215,16 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
     names.add(folded(target, pg));
     if (!self) references.add(parent);
   }
-  for (const target of targetForeign) if (!matched.has(target)) diffs.push({ target, status: target.portable ? 'target-only' : 'manual' });
-  return { diffs, selected, references: [...references].sort((a, b) => a.pair.target.localeCompare(b.pair.target)) };
+  for (const [index, target] of targetForeign.entries()) {
+    if (matched.has(target)) continue;
+    const portable = target.portable || pg && target.replaceable;
+    const droppable = child.target.editable && !unproven.has(target) &&
+      (pg ? !!target.replaceable && child.source.mysqlChildKeys !== undefined : target.portable && child.target.mysqlChildKeys !== undefined);
+    diffs.push({ target, status: portable ? 'target-only' : 'manual', ...(portable && !droppable ? { reason: 'definition' as const } : {}) });
+    if (!droppable) continue;
+    const { name, columns, parent } = target;
+    drops.push({ kind: 'drop-constraint', constraint: 'foreign', id: 'drop-foreign:' + (index + 1), name, target: name,
+      columns, parent, clause: pg ? 'DROP CONSTRAINT ' + postgresIdentifier(name) + ' RESTRICT' : 'DROP FOREIGN KEY ' + identifier(name) });
+  }
+  return { diffs, selected, drops, references: [...references].sort((a, b) => a.pair.target.localeCompare(b.pair.target)) };
 }
