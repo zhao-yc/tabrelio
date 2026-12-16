@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { crossEngineStructureChangeLimit, crossEngineStructureStatements, type CrossEngineStructurePlan,
-  type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureKey } from '../../shared/crossEngineStructureCompare';
+  type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureIndexOrder,
+  type CrossEngineStructureKey } from '../../shared/crossEngineStructureCompare';
 import { crossEngineStructureZh as text } from '../locales/crossEngineStructure.zh-CN';
 
 function ColumnDefinition({ column }: { column?: CrossEngineStructureColumn }) {
@@ -15,8 +16,12 @@ function ColumnDefinition({ column }: { column?: CrossEngineStructureColumn }) {
   </>;
 }
 
+function orderedColumns(columns: string[], order?: CrossEngineStructureIndexOrder[]) {
+  return columns.map((name, index) => order?.[index] ? name + ' ' + order[index].direction.toUpperCase() : name).join('、');
+}
+
 function KeyColumns({ value }: { value?: CrossEngineStructureKey }) {
-  return value ? <><div>{value.name}</div><code>{value.columns.join('、') || text.expression}</code></> : text.none;
+  return value ? <><div>{value.name}</div><code>{orderedColumns(value.columns, value.order) || text.expression}</code></> : text.none;
 }
 
 function SyncColumns({ plan, locked, onApply }: {
@@ -30,11 +35,13 @@ function SyncColumns({ plan, locked, onApply }: {
   const hasNullability = plan.fields.some(field => field.kind === 'nullability');
   const hasWidening = plan.fields.some(field => field.kind === 'widen');
   const hasComments = plan.fields.some(field => field.kind === 'column-comment' || field.kind === 'table-comment');
-  const hasKeys = plan.fields.some(field => field.kind === 'key');
+  const hasKeys = plan.fields.some(field => field.kind === 'key' && field.key !== 'index');
+  const hasIndexes = plan.fields.some(field => field.kind === 'key' && field.key === 'index');
   const headings = [hasAddition && text.addMissing, hasDefault && text.syncDefaults,
-    hasNullability && text.syncNullability, hasWidening && text.syncCapacity, hasComments && text.syncComments, hasKeys && text.syncKeys].filter(Boolean);
+    hasNullability && text.syncNullability, hasWidening && text.syncCapacity, hasComments && text.syncComments,
+    hasKeys && text.syncKeys, hasIndexes && text.syncIndexes].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasDefault || hasNullability || hasWidening || hasComments || hasKeys;
+  const sync = hasDefault || hasNullability || hasWidening || hasComments || hasKeys || hasIndexes;
   return <details>
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
@@ -43,6 +50,7 @@ function SyncColumns({ plan, locked, onApply }: {
     {hasWidening && <p>{plan.mysql ? text.mysqlCapacityScope : text.postgresCapacityScope}</p>}
     {hasComments && plan.mysql && <p>{text.mysqlCommentScope}</p>}
     {hasKeys && <p>{text.keyScope}</p>}
+    {hasIndexes && <p>{text.indexScope}</p>}
     <fieldset className="cross-compare-record" disabled={locked}>
       <div className="cross-compare-key-fields">{plan.fields.map(field => {
         const next = new Set([...selected, field.id, ...(field.kind === 'key' ? field.requires : [])]);
@@ -63,7 +71,8 @@ function SyncColumns({ plan, locked, onApply }: {
           {field.kind === 'widen' && <span>· {text.widenTo} <code>{field.type}</code></span>}
           {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
-          {field.kind === 'key' && <span>· {field.key === 'primary' ? text.addPrimary : text.addUnique} <code>{field.columns.join('、')}</code></span>}
+          {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
+            field.key === 'primary' ? text.addPrimary : text.addUnique} <code>{orderedColumns(field.columns, field.order)}</code></span>}
         </label>;
       })}</div>
       <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{sync ? text.previewSync : text.previewAddition}</button>
@@ -129,7 +138,8 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
         <thead><tr><th>{text.key}</th><th>{text.source}</th><th>{text.expected}</th><th>{text.target}</th><th>{text.differences}</th></tr></thead>
         <tbody>{keys.map(key => <tr key={key.source ? 'source/' + key.source.name : 'target/' + key.target?.name}>
           <td>{text[key.kind]}</td><td><KeyColumns value={key.source}/></td>
-          <td><code>{key.expectedColumns?.join('、') ?? text.none}</code></td>
+          <td><code>{key.expectedColumns ? orderedColumns(key.expectedColumns, key.expectedOrder) : text.none}</code>
+            {key.nativeNullOrder && <div>{text.nativeNullOrder}</div>}</td>
           <td><KeyColumns value={key.target}/></td><td>{text.keyStatus[key.status]}{key.syncUnavailable && <div>{text.keyUnavailable[key.syncUnavailable]}</div>}</td>
         </tr>)}</tbody>
       </table>}

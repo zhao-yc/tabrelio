@@ -165,6 +165,35 @@ describe('跨库结构比较', () => {
     expect(fallback).toEqual([expect.stringMatching(/^tabrelio_[a-f0-9]{24}$/)]);
   });
 
+  it('按异名列比较普通索引方向与目标 NULL 排序，同名定义不同也保留在差异中', () => {
+    const pair = { source: '"public"."orders"', target: 'invoice', fields: [{ source: 'priority', target: 'weight' }] };
+    const result = compareCrossEngineStructurePair(pair, {
+      dialect: 'postgresql', comment: '', columns: [{ ...facts, nullable: true, name: 'priority', type: 'integer', projection: { type: 'INT' } }],
+      keys: [{ kind: 'index', name: 'priority_idx', columns: ['priority'], portable: true, order: [{ direction: 'desc', nullsFirst: true }] }],
+    }, {
+      dialect: 'mysql', comment: '', columns: [{ ...facts, nullable: true, name: 'weight', type: 'int' }],
+      keys: [{ kind: 'index', name: 'priority_idx', columns: ['weight'], portable: true, order: [{ direction: 'asc', nullsFirst: true }] },
+        { kind: 'index', name: 'another_idx', columns: ['weight'], portable: true, order: [{ direction: 'desc', nullsFirst: false }] }],
+    });
+    expect(result.keys).toMatchObject([
+      { kind: 'index', status: 'different', target: { name: 'priority_idx' }, expectedColumns: ['weight'],
+        expectedOrder: [{ direction: 'desc', nullsFirst: false }], nativeNullOrder: true },
+      { kind: 'index', status: 'target-only', target: { name: 'another_idx' } },
+    ]);
+  });
+
+  it('PostgreSQL 按删除旧索引、变更依赖列、创建新索引的顺序生成同批 SQL', () => {
+    const plan: CrossEngineStructurePlan = { stamp: 'a'.repeat(64), confirmation: 'b.public.invoice', tableSql: 'ONLY "public"."invoice"', mysql: false,
+      fields: [{ kind: 'add', id: 'add:2', name: 'priority', target: 'priority', clause: 'ADD COLUMN "priority" int NULL' },
+        { kind: 'key', id: 'key:1', key: 'index', name: 'old', target: 'old', columns: ['priority'], requires: ['add:2'], checkNotNull: [], replace: true,
+          dropIndex: 'DROP INDEX "public"."old" RESTRICT', createIndex: 'CREATE INDEX "old" ON "public"."invoice" USING btree ("priority" DESC NULLS LAST)' }] };
+    expect(crossEngineStructureStatements(plan, ['key:1', 'add:2'])).toEqual([
+      'DROP INDEX "public"."old" RESTRICT',
+      'ALTER TABLE ONLY "public"."invoice"\n  ADD COLUMN "priority" int NULL',
+      'CREATE INDEX "old" ON "public"."invoice" USING btree ("priority" DESC NULLS LAST)',
+    ]);
+  });
+
   it('按目标类型核对常量默认值，保留精确数值和文字量边界', () => {
     const minimum = readPostgresStructureDefault("'-9223372036854775808'::bigint", 'bigint')!;
     expect(structureDefaultSql(minimum, 'BIGINT', false)).toBe('-9223372036854775808');

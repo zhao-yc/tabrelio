@@ -6,18 +6,23 @@ import type { PostgresConnection } from './postgres/connection';
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind'] };
 const catalogueBudget = { rows: 4000, bytes: 1024 * 1024 };
 
-/** 只迁移使用字段自身排序规则及默认操作符类别的原生键。 */
-export async function readPostgresStandardStructureKeys(connection: PostgresConnection, oid: string): Promise<Set<string>> {
-  const { rows, truncated } = await connection.query(`SELECT idx.relname::text AS name FROM pg_catalog.pg_index i
+/** 默认操作符类别和列原排序规则可移植。含注释、存储选项或聚簇标记的目标索引保留原定义。 */
+export async function readPostgresStandardStructureKeys(connection: PostgresConnection, oid: string): Promise<Map<string, boolean>> {
+  const { rows, truncated } = await connection.query(`SELECT idx.relname::text AS name,
+      NOT i.indisclustered AND NOT i.indisreplident AND idx.reltablespace=0 AND idx.reloptions IS NULL
+        AND pg_catalog.obj_description(idx.oid,'pg_class') IS NULL AS replaceable
+    FROM pg_catalog.pg_index i
     JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid
-    WHERE i.indrelid=$1::oid AND i.indisunique AND i.indpred IS NULL AND i.indexprs IS NULL
+    JOIN pg_catalog.pg_am am ON am.oid=idx.relam AND am.amname='btree'
+    WHERE i.indrelid=$1::oid AND i.indpred IS NULL AND i.indexprs IS NULL
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(0,i.indnkeyatts::int-1) AS k(pos)
         LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[k.pos]
         LEFT JOIN pg_catalog.pg_opclass op ON op.oid=i.indclass[k.pos]
         WHERE a.attnum IS NULL OR op.opcdefault IS DISTINCT FROM true OR i.indcollation[k.pos] IS DISTINCT FROM a.attcollation)
     ORDER BY idx.relname`, [oid], catalogueBudget);
-  if (truncated || rows.some(row => typeof row.c0 !== 'string')) throw Error('无法完整确认 PostgreSQL 键列定义');
-  return new Set(rows.map(row => String(row.c0)));
+  if (truncated || rows.some(row => typeof row.c0 !== 'string' || row.c1 !== 't' && row.c1 !== 'f'))
+    throw Error('无法完整确认 PostgreSQL 键列定义');
+  return new Map(rows.map(row => [String(row.c0), row.c1 === 't']));
 }
 
 /** PostgreSQL 主键按目标表命名，唯一键优先保留来源名。跨表名称冲突使用稳定的目标名。 */

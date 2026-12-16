@@ -689,6 +689,126 @@ for (const reverse of [false, true]) {
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
   });
+
+  test(`跨库普通索引 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 按键列顺序补建并重建`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'idx_reverse' : 'idx_forward', pgTable = `"public"."${table}"`;
+    const extra = table + '_extra_idx', sort = table + '_sort_idx', guard = table + '_guard_idx', special = table + '_special_idx';
+    const source = 'source_id int PRIMARY KEY, title varchar(24), priority int, fresh int, guarded int';
+    const target = 'local_id int PRIMARY KEY, label varchar(12), priority int, guarded int';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${pgTable} (${reverse ? target : source})`);
+      await mysql.query(`CREATE TABLE ${table} (${reverse ? source : target}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+      const defineExtra = async (desc: boolean, replace: boolean) => {
+        const order = desc ? 'DESC' : 'ASC';
+        if (reverse) await mysql!.query(`ALTER TABLE ${table} ${replace ? `DROP INDEX ${extra}, ` : ''}ADD INDEX ${extra} (priority ${order},fresh ASC)`);
+        else {
+          if (replace) await postgres.query(`DROP INDEX public.${extra}`);
+          await postgres.query(`CREATE INDEX ${extra} ON ${pgTable} (priority ${order} NULLS FIRST,fresh ASC NULLS LAST)`);
+        }
+      };
+      await defineExtra(true, false);
+      if (reverse) {
+        await mysql.query(`ALTER TABLE ${table} ADD INDEX ${sort}(title DESC,source_id ASC), ADD INDEX ${guard}(guarded DESC), ADD INDEX ${special}(title(3))`);
+        await postgres.query(`CREATE INDEX ${sort} ON ${pgTable}(label ASC,local_id ASC)`);
+        await postgres.query(`CREATE INDEX ${guard} ON ${pgTable}(guarded ASC)`);
+        await postgres.query(`COMMENT ON INDEX public.${guard} IS '保留旧索引注释'`);
+        await postgres.query(`INSERT INTO ${pgTable} VALUES (1,'甲',NULL,7),(2,'乙',3,8)`);
+      } else {
+        await postgres.query(`CREATE INDEX ${sort} ON ${pgTable}(title DESC,source_id ASC)`);
+        await postgres.query(`CREATE INDEX ${guard} ON ${pgTable}(guarded DESC)`);
+        await postgres.query(`CREATE INDEX ${special} ON ${pgTable}(title varchar_pattern_ops)`);
+        await mysql.query(`ALTER TABLE ${table} ADD INDEX ${sort}(label ASC,local_id ASC), ADD INDEX ${guard}(guarded ASC) COMMENT '保留旧索引注释'`);
+        await mysql.query(`INSERT INTO ${table} VALUES (1,'甲',NULL,7),(2,'乙',3,8)`);
+      }
+
+      const readIndexes = async () => reverse ? (await postgres.query(`SELECT indexname, indexdef FROM pg_indexes
+        WHERE schemaname='public' AND tablename=$1 ORDER BY indexname`, [table])).rows :
+        (await mysql!.query(`SELECT INDEX_NAME AS name, SEQ_IN_INDEX AS position, COLUMN_NAME AS column_name, COLLATION AS direction, INDEX_COMMENT AS remark
+          FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX`, [mysqlDb, table]))[0];
+      const before = await readIndexes();
+      const dialog = await open(reverse), targetName = reverse ? pgTable : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${targetName} source_id ${text.targetField}`, { exact: true }).selectOption('local_id');
+      await dialog.getByLabel(`${targetName} title ${text.targetField}`, { exact: true }).selectOption('label');
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const differences = result.getByRole('table', { name: structureText.keyDifferences });
+      const goCompare = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
+        expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+      };
+      const sql = result.locator('pre');
+      const preview = async () => {
+        await goCompare();
+        if (!reverse) await expect(differences.getByRole('row').filter({ hasText: extra })).toContainText(structureText.nativeNullOrder);
+        await expect(differences.getByRole('row').filter({ hasText: guard })).toContainText(structureText.keyUnavailable.definition);
+        await expect(differences.getByRole('row').filter({ hasText: special })).toContainText(structureText.keyStatus.manual);
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await expect(result.getByRole('checkbox', { name: new RegExp(`^(${guard}|${special})`) })).toHaveCount(0);
+        await result.getByRole('checkbox', { name: new RegExp(`^${extra}.*新增索引.*priority DESC、fresh ASC`) }).check();
+        await result.getByRole('checkbox', { name: new RegExp(`^${sort}.*重建索引.*label DESC、local_id ASC`) }).check();
+        await expect(result.getByRole('checkbox', { name: 'fresh', exact: true })).toBeChecked();
+        await expect(result.getByRole('checkbox', { name: /^title → label.*扩容至/ })).toBeChecked();
+        await result.getByRole('button', { name: structureText.previewSync }).click();
+        if (reverse) {
+          await expect(sql).toContainText(/DROP INDEX "public"\."idx_reverse_sort_idx" RESTRICT[\s\S]+ALTER TABLE ONLY[\s\S]+CREATE INDEX/);
+          await expect(sql).toContainText('"priority" DESC NULLS LAST, "fresh" ASC NULLS FIRST');
+        } else {
+          await expect(sql).toContainText(/DROP INDEX `idx_forward_sort_idx`[\s\S]+ADD INDEX `idx_forward_sort_idx` \(`label` DESC, `local_id` ASC\)/);
+          await expect(sql).toContainText('ALGORITHM=COPY');
+        }
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const confirm = result.getByRole('button', { name: structureText.applySync, exact: true });
+      await preview();
+      await defineExtra(false, true);
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText('两端表结构已变化');
+      expect(await readIndexes()).toEqual(before);
+
+      await defineExtra(true, true);
+      await preview();
+      await confirm.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.addedIndexes(1) });
+      const alert = dialog.getByRole('alert');
+      await expect(status.or(alert).first()).toBeVisible();
+      if (await alert.count()) await info.attach('索引回读', { body: JSON.stringify({ before, after: await readIndexes() }), contentType: 'application/json' });
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(status).toContainText(structureText.replacedIndexes(1));
+      await expect(status).toContainText(structureText.added(1));
+      await expect(status).toContainText(structureText.widened(1));
+      const cols = 'local_id,label,priority,guarded,fresh';
+      const rows = reverse ? (await postgres.query(`SELECT ${cols} FROM ${pgTable} ORDER BY local_id`)).rows :
+        (await mysql.query(`SELECT ${cols} FROM ${table} ORDER BY local_id`))[0];
+      expect(rows).toEqual([{ local_id: 1, label: '甲', priority: null, guarded: 7, fresh: null },
+        { local_id: 2, label: '乙', priority: 3, guarded: 8, fresh: null }]);
+      const indexes = await readIndexes();
+      if (reverse) expect(indexes).toEqual(expect.arrayContaining([
+        expect.objectContaining({ indexname: extra, indexdef: expect.stringMatching(/priority DESC NULLS LAST, fresh NULLS FIRST/) }),
+        expect.objectContaining({ indexname: sort, indexdef: expect.stringMatching(/label DESC NULLS LAST, local_id NULLS FIRST/) }),
+        expect.objectContaining({ indexname: guard, indexdef: expect.stringMatching(/\(guarded\)$/) }),
+      ]));
+      else expect(indexes).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: extra, column_name: 'priority', direction: 'D' }),
+        expect.objectContaining({ name: extra, column_name: 'fresh', direction: 'A' }),
+        expect.objectContaining({ name: sort, column_name: 'label', direction: 'D' }),
+        expect.objectContaining({ name: sort, column_name: 'local_id', direction: 'A' }),
+        expect.objectContaining({ name: guard, column_name: 'guarded', direction: 'A', remark: '保留旧索引注释' }),
+      ]));
+      await goCompare();
+      await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+      await expect(differences.getByRole('row').filter({ hasText: extra })).toContainText(structureText.keyStatus.same);
+      await expect(differences.getByRole('row').filter({ hasText: sort })).toContainText(structureText.keyStatus.same);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */

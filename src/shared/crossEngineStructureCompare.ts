@@ -30,15 +30,20 @@ export interface CrossEngineStructureKey {
   name: string;
   columns: string[];
   portable: boolean;
+  order?: CrossEngineStructureIndexOrder[];
 }
 
+export type CrossEngineStructureIndexOrder = { direction: 'asc' | 'desc'; nullsFirst: boolean };
+
 export interface CrossEngineStructureKeyDifference {
-  kind: 'primary' | 'unique';
+  kind: 'primary' | 'unique' | 'index';
   source?: CrossEngineStructureKey;
   target?: CrossEngineStructureKey;
   expectedColumns?: string[];
+  expectedOrder?: CrossEngineStructureIndexOrder[];
+  nativeNullOrder?: boolean;
   status: 'same' | 'different' | 'source-only' | 'target-only' | 'manual';
-  syncUnavailable?: 'name' | 'fields' | 'foreign-key' | 'limit';
+  syncUnavailable?: 'name' | 'fields' | 'foreign-key' | 'limit' | 'descending' | 'definition';
 }
 
 export interface CrossEngineStructureTableComparison {
@@ -66,7 +71,9 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'widen'; clause: string; type: string; comment?: never }
   | ({ kind: 'column-comment' } & StructureCommentOperation)
   | ({ kind: 'table-comment' } & StructureCommentOperation)
-  | { kind: 'key'; key: 'primary' | 'unique'; columns: string[]; requires: string[]; checkNotNull: string[]; clause: string; comment?: never }
+  | ({ kind: 'key'; key: CrossEngineStructureKeyDifference['kind']; columns: string[]; requires: string[]; checkNotNull: string[];
+    order?: CrossEngineStructureIndexOrder[]; replace?: boolean; comment?: never } &
+    ({ clause: string; createIndex?: never; dropIndex?: never } | { clause?: never; createIndex: string; dropIndex?: string }))
 );
 export type CrossEngineStructureKeyOperation = Extract<CrossEngineStructureOperation, { kind: 'key' }>;
 
@@ -87,12 +94,14 @@ export interface CrossEngineStructureApplyResult {
   changedColumnComments: number;
   changedTableComment: boolean;
   addedKeys: number;
+  addedIndexes: number;
+  replacedIndexes: number;
 }
 
 export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineStructureOperation[]) =>
   fields.map(field => field.id).sort().join('+');
 
-/** 预览和执行共用目录生成的片段，并按来源字段顺序合并为一条 ALTER。 */
+/** 预览和执行共用目录生成的 SQL。PostgreSQL 在列变更完成后创建索引。 */
 export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, ids: readonly string[]) {
   const selected = new Set(ids);
   const changes = plan.fields.filter(field => selected.has(field.id));
@@ -119,6 +128,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
       changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key'].includes(field.kind)) ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
   }
-  return [...(clauses.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  ')] : []),
-    ...changes.flatMap(field => field.comment ? [field.comment] : [])];
+  return [...changes.flatMap(field => field.kind === 'key' && field.dropIndex ? [field.dropIndex] : []),
+    ...(clauses.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  ')] : []),
+    ...changes.flatMap(field => field.comment ? [field.comment] : field.kind === 'key' && field.createIndex ? [field.createIndex] : [])];
 }
