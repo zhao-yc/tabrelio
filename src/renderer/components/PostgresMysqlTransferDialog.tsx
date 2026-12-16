@@ -414,8 +414,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     if (active.current || routeDraft) return;
     const route: TransferRoute = { source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}) };
     const taskId = uid();
-    const request = crossEngineStructureCompareSchema.safeParse({ ...route, taskId, tables: existingPairs.map(pair => ({
+    const request = crossEngineStructureCompareSchema.safeParse({ ...route, taskId, tables: structurePairs.map(pair => ({
       source: pair.source, target: pair.target, fields: pair.fields.some(field => field.target) ? pair.fields.filter(field => field.target) : undefined,
+      ...(pair.destination === 'create-structure' ? { create: true } : {}),
     })) });
     if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
     setStructureRun(undefined);
@@ -441,6 +442,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       if (!alive.current) return;
       onCommitted(request.target.connectionId);
       setStructureStatus([
+        outcome.created ? structureText.created : '',
         outcome.added ? structureText.added(outcome.added) : '',
         outcome.changedDefaults ? structureText.defaultsChanged(outcome.changedDefaults) : '',
         outcome.changedNullability ? structureText.nullabilityChanged(outcome.changedNullability) : '',
@@ -460,7 +462,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       try {
         const refreshed = await readConfiguredPair('direction' in request, {
           source: { ...request.source, table: table.source }, target: { ...request.target, table: table.target },
-        }, { ...pair, fields, key: pair.keys.find(key => key.name === pair.selectedKey) }, refreshTask);
+        }, { ...pair, fields, destination: outcome.created ? 'append' : pair.destination,
+          key: outcome.created ? undefined : pair.keys.find(key => key.name === pair.selectedKey) }, refreshTask);
         if (alive.current) setPairs(current => current.map(value => value === pair ? refreshed : value));
       } catch {
         if (alive.current) setError(structureText.refreshFailed);
@@ -509,7 +512,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         try {
           const refreshed = await readConfiguredPair('direction' in request, {
             source: { ...request.source, table: table.source }, target: { ...request.target, table: table.target },
-          }, { ...original, fields, key: original.keys.find(key => key.name === original.selectedKey) }, uid());
+          }, { ...original, fields, destination: row.changes.created ? 'append' : original.destination,
+            key: row.changes.created ? undefined : original.keys.find(key => key.name === original.selectedKey) }, uid());
           if (alive.current) setPairs(current => current.map(pair => pair === original ? refreshed : pair));
         } catch { refreshFailed = true; }
       }
@@ -653,6 +657,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     mysqlBackupTableName.safeParse(freshName).success ? freshName : '';
   const hasCreations = pairs.some(pair => crossTransferCreatesTable(pair.destination));
   const existingPairs = pairs.filter(pair => !crossTransferCreatesTable(pair.destination));
+  const structurePairs = pairs.filter(pair => !crossTransferCreatesTable(pair.destination) || reverse && pair.destination === 'create-structure');
   const hasKeyed = pairs.some(pair => crossTransferUsesKey(pair.destination));
   const hasReplacement = pairs.some(pair => pair.destination === 'replace');
   const comparison = comparisonRun?.result, syncPreview = !!syncRoute;
@@ -895,7 +900,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   </div><footer className="modal-footer">
     <button type="button" disabled={busy} onClick={close}>{text.close}</button>
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
-    {!!existingPairs.length && <button type="button" disabled={locked} onClick={compareStructure}>{structureText.compare}</button>}
+    {!!structurePairs.length && <button type="button" disabled={locked} onClick={compareStructure}>{structureText.compare}</button>}
     {!!existingPairs.length && <button type="button" disabled={locked} onClick={compare}>{text.compareTarget}</button>}
     <button type="button" disabled={locked || !pairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>
     {preview && <button type="button" className="primary" disabled={locked || !!preview.confirmation && confirmation !== preview.confirmation ||

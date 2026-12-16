@@ -1,3 +1,5 @@
+import { postgresIdentifier, postgresRelationName } from './postgresSql';
+
 export type CrossEngineStructureDefault =
   | { kind: 'number' | 'text' | 'boolean'; value: string }
   | { kind: 'manual' };
@@ -67,6 +69,7 @@ export interface CrossEngineStructureReferencePair {
   source: string;
   target: string;
   fields?: { source: string; target: string }[];
+  create?: true;
 }
 
 export interface CrossEngineStructureTableComparison {
@@ -77,6 +80,7 @@ export interface CrossEngineStructureTableComparison {
   columns: CrossEngineStructureColumnDifference[];
   keys: CrossEngineStructureKeyDifference[];
   foreignKeys?: CrossEngineStructureForeignDifference[];
+  creation?: { notes: string[] };
   plan?: CrossEngineStructurePlan;
 }
 
@@ -89,6 +93,7 @@ export const crossEngineStructureChangeLimit = 32;
 type StructureFieldOperation = { id: string; name: string; target: string };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
 export type CrossEngineStructureOperation = StructureFieldOperation & (
+  | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string }
   | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
@@ -114,6 +119,7 @@ export interface CrossEngineStructurePlan {
 }
 
 export interface CrossEngineStructureApplyResult {
+  created?: true;
   added: number;
   changedDefaults: number;
   changedNullability: number;
@@ -143,6 +149,19 @@ export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineS
 export const crossEngineStructureDependencies = (field: CrossEngineStructureOperation): readonly string[] =>
   field.kind === 'key' || field.kind === 'foreign' ? field.requires : [];
 
+/** 待补建的父表必须一同选中。已存在的父表沿用原引用配对即可。 */
+export function crossEngineMissingParents(plan: CrossEngineStructurePlan, ids: readonly string[], creating: ReadonlySet<string>): string[] {
+  const selected = new Set(ids);
+  const parents = plan.fields.filter(field => selected.has(field.id)).flatMap(field =>
+    field.kind === 'create' ? field.parents : field.kind === 'foreign' ? [field.definition.parent] : []);
+  const canonical = (table: string) => {
+    const { schema, name } = postgresRelationName(table);
+    return postgresIdentifier(schema) + '.' + postgresIdentifier(name);
+  };
+  return (plan.references ?? []).filter(reference => reference.create && !creating.has(reference.target) &&
+    parents.some(parent => canonical(parent) === canonical(reference.target))).map(reference => reference.target);
+}
+
 /** 预览和执行共用目录生成的 SQL。PostgreSQL 在列变更完成后创建索引。 */
 export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, ids: readonly string[]) {
   const selected = new Set(ids);
@@ -151,6 +170,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     throw Error('请选择仍可同步的字段');
   if (changes.some(field => crossEngineStructureDependencies(field).some(id => !selected.has(id))))
     throw Error('请一并选择依赖的字段或键变更');
+  if (changes[0].kind === 'create') return [...changes[0].statements, ...changes[0].foreign];
   let clauses = changes.flatMap(field => field.clause ? [field.clause] : []);
   if (plan.mysql) {
     const groups = new Map<string, CrossEngineStructureOperation[]>();

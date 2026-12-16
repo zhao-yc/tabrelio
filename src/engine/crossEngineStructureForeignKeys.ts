@@ -71,6 +71,7 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
     const local = source.columns.map(name => bySource(child, name)?.expectedName);
     const remote = source.parentColumns.map(name => {
       const mapping = bySource(parent, name);
+      if (parent.pair.create) return parent.pair.fields?.find(field => field.source === name)?.target;
       return mapping?.target?.name ?? (self ? mapping?.expectedName : undefined);
     });
     if (!local.every((name): name is string => !!name) || !remote.every((name): name is string => !!name)) {

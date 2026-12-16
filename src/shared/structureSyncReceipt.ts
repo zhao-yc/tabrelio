@@ -61,7 +61,7 @@ export const structureSyncReceiptSchema = z.object({
   if (single ? receipt.planned !== 1 || !receipt.target.table || receipt.tables.some(table => table.table !== receipt.target.table) : receipt.target.table)
     return false;
   if (receipt.crossEngine && (single || receipt.planned < 2 || receipt.planned > batchPairLimit || receipt.viewSync || receipt.target.dialect === 'sqlite' ||
-      receipt.tables.length !== receipt.planned || receipt.tables.some(table => table.kind || table.create))) return false;
+      receipt.tables.length !== receipt.planned || receipt.tables.some(table => table.kind || table.create && receipt.target.dialect !== 'postgresql'))) return false;
   if (receipt.target.dialect === 'sqlite') {
     const expected = atomicStages[receipt.outcome];
     const keys = receipt.tables.map(({ kind, table }) => (kind === 'trigger' ? 'trigger' : 'relation') + '\0' +
@@ -125,7 +125,8 @@ export function createCrossEngineStructureReceipt(input: CrossEngineStructureBat
   const tables = [...input.selections].sort((a, b) => a.tableIndex - b.tableIndex).map(selection => {
     const pair = input.tables[selection.tableIndex];
     return { table: pair.target, source: { connection: sourceName, database: input.source.database, table: pair.source },
-      stage: target.dialect === 'postgresql' ? 'pending' : 'not-sent', selected: selection.selected.length, verified: 0, warnings: null };
+      stage: target.dialect === 'postgresql' ? 'pending' : 'not-sent', selected: selection.selected.length, verified: 0, warnings: null,
+      ...('create' in pair && pair.create ? { create: true } : {}) };
   });
   return structureSyncReceiptSchema.parse({ outcome: 'pending', mode: 'batch', crossEngine: true, planned: tables.length, target, tables });
 }

@@ -1153,6 +1153,124 @@ async function stubCrossEngineSqlSave(info: TestInfo, filePath: string, canceled
   }, { filePath, canceled });
 }
 
+test('跨库同批补建 PostgreSQL 表及同步已有表，回滚后按异名父表重试', async ({}, info) => {
+  test.setTimeout(140000);
+  const { page, name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name), schema = 'rebuild_scope';
+  const sourceParent = 'rebuild_parent_source', sourceChild = 'rebuild_child_source', sourceExisting = 'rebuild_existing_source';
+  const parent = 'restored_parent', child = 'restored_child', existing = 'public_existing';
+  const pgParent = `"${schema}"."${parent}"`, pgChild = `"${schema}"."${child}"`, pgExisting = `"public"."${existing}"`;
+  const existingFk = 'existing_rebuild_reference';
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    await postgres.query(`CREATE SCHEMA "${schema}"; CREATE TABLE ${pgExisting}(id int PRIMARY KEY,parent_id int);
+      INSERT INTO ${pgExisting}(id,parent_id) VALUES (1,9)`);
+    await mysql.query(`CREATE TABLE ${sourceParent}(source_id int PRIMARY KEY) ENGINE=InnoDB`);
+    await mysql.query(`CREATE TABLE ${sourceChild}(id int PRIMARY KEY,source_ref int,
+      FOREIGN KEY(source_ref) REFERENCES ${sourceParent}(source_id)) ENGINE=InnoDB`);
+    await mysql.query(`CREATE TABLE ${sourceExisting}(id int PRIMARY KEY,parent_id int,extra int DEFAULT 11,
+      CONSTRAINT ${existingFk} FOREIGN KEY(parent_id) REFERENCES ${sourceParent}(source_id)) ENGINE=InnoDB`);
+    await mysql.query(`INSERT INTO ${sourceParent}(source_id) VALUES (9)`);
+    await mysql.query(`INSERT INTO ${sourceChild}(id,source_ref) VALUES (2,9)`);
+
+    const dialog = await open(true);
+    const sourcePicker = dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true });
+    const add = dialog.getByRole('button', { name: text.add, exact: true });
+    await sourcePicker.selectOption(sourceExisting);
+    await dialog.getByLabel(text.postgresTarget + endpoint.table, { exact: true }).selectOption(pgExisting);
+    await add.click();
+    // 先把新子表放进清单，验证执行并不依赖用户先录入新父表。
+    await dialog.getByLabel(text.targetMode, { exact: true }).selectOption('create-structure');
+    for (const [source, target, qualified, original, mapped] of [
+      [sourceChild, child, pgChild, 'source_ref', 'owner_id'], [sourceParent, parent, pgParent, 'source_id', 'account_id'],
+    ]) {
+      await sourcePicker.selectOption(source);
+      await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption(schema);
+      await dialog.getByLabel(text.targetTableName, { exact: true }).fill(target);
+      await add.click();
+      await dialog.getByLabel(`${qualified} ${original} ${text.targetField}`, { exact: true }).fill(mapped);
+    }
+    const comparison = dialog.getByRole('region', { name: structureText.title, exact: true });
+    const batch = comparison.getByRole('region', { name: structureText.batchSqlTitle, exact: true });
+    const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+    const openPair = (target: string) => comparison.getByRole('button', { name: `${structureText.selectTable} ${target}`, exact: true }).click();
+    const chooseCreate = async (target: string, name: string) => {
+      await openPair(target);
+      await comparison.getByText(structureText.createMissing, { exact: true }).click();
+      await comparison.getByRole('checkbox', { name: structureText.createTable(name), exact: true }).check();
+    };
+    const openBatch = () => comparison.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+    const confirm = batch.getByRole('button', { name: structureText.applyBatch, exact: true });
+    const preview = async (checkParent = false) => {
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      await expect(comparison).toBeVisible();
+      await comparison.getByText(structureText.syncFields, { exact: true }).click();
+      await comparison.getByRole('checkbox', { name: 'extra', exact: true }).check();
+      await comparison.getByRole('checkbox', { name: new RegExp(`^${existingFk}.*${structureText.addForeignKey}`) }).check();
+      await chooseCreate(pgChild, child);
+      if (checkParent) {
+        await openBatch();
+        await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase, exact: true }).fill(name);
+        await expect(confirm).toBeDisabled();
+        await expect(batch).toContainText(structureText.missingParents([pgParent]));
+      }
+      await chooseCreate(pgParent, parent);
+      await openBatch();
+      await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase, exact: true }).fill(name);
+      await expect(confirm).toBeEnabled();
+    };
+    const relations = () => postgres.query('SELECT to_regclass($1) AS parent, to_regclass($2) AS child', [pgParent, pgChild]).then(result => result.rows[0]);
+    const tasks = () => page.evaluate(() => window.dbark.invoke('tasks.list', {}).then(tasks => tasks
+      .filter(task => task.kind === 'mysql.dataTransfer.crossApplyStructureBatch').map(task => task.structureSyncReceipt)));
+
+    await preview(true);
+    const sqlPath = info.outputPath('mixed-structure.sql');
+    await stubCrossEngineSqlSave(info, sqlPath);
+    await batch.getByRole('button', { name: structureText.exportBatchSql, exact: true }).click();
+    await expect(dialog.getByRole('status')).toContainText(scriptText.exportedSql('mixed-structure.sql'));
+    const script = await readFile(sqlPath, 'utf8');
+    expect(script).toContain(`CREATE TABLE ${pgParent}`);
+    expect(script).toContain(`CREATE TABLE ${pgChild}`);
+    expect(script).toContain(`REFERENCES ${pgParent} ("account_id")`);
+    expect(script.indexOf(`CREATE TABLE ${pgParent}`)).toBeLessThan(script.indexOf(`ALTER TABLE ONLY ${pgExisting}`));
+    expect(script.indexOf(`CREATE TABLE ${pgChild}`)).toBeLessThan(script.indexOf(`ALTER TABLE ${pgChild}`));
+    expect(await relations()).toEqual({ parent: null, child: null });
+
+    // 另一会话占用预览中的名称时，已有表和该名称都必须原样保留。
+    await postgres.query(`CREATE TABLE ${pgParent}(occupied int PRIMARY KEY); INSERT INTO ${pgParent} VALUES (17)`);
+    await confirm.click();
+    await expect(receipt.getByRole('status')).toHaveText(receiptText['not-sent']);
+    expect((await postgres.query(`SELECT * FROM ${pgParent}`)).rows).toEqual([{ occupied: 17 }]);
+    expect((await postgres.query(`SELECT * FROM ${pgExisting}`)).rows).toEqual([{ id: 1, parent_id: 9 }]);
+    expect((await relations()).child).toBeNull();
+    await postgres.query(`DROP TABLE ${pgParent}`);
+    await preview();
+    await confirm.click();
+    await expect(receipt.getByRole('status')).toHaveText(receiptText['rolled-back']);
+    await expect(receipt.getByRole('alert')).toContainText('目标表存在找不到父记录的外键值');
+    expect(await relations()).toEqual({ parent: null, child: null });
+    expect((await postgres.query(`SELECT * FROM ${pgExisting}`)).rows).toEqual([{ id: 1, parent_id: 9 }]);
+    await expect.poll(async () => (await tasks()).find(item => item?.outcome === 'rolled-back')?.tables.map(table => [table.table, !!table.create, table.stage]))
+      .toEqual([[pgExisting, false, 'rolled-back'], [pgChild, true, 'rolled-back'], [pgParent, true, 'rolled-back']]);
+
+    await postgres.query(`UPDATE ${pgExisting} SET parent_id=NULL WHERE id=1`);
+    await preview();
+    await confirm.click();
+    await expect(receipt.getByRole('status')).toHaveText(structureText.batchVerified(3));
+    expect((await postgres.query(`SELECT * FROM ${pgExisting}`)).rows).toEqual([{ id: 1, parent_id: null, extra: 11 }]);
+    expect((await postgres.query(`SELECT * FROM ${pgParent}`)).rows).toEqual([]);
+    expect((await postgres.query(`SELECT * FROM ${pgChild}`)).rows).toEqual([]);
+    await expect(postgres.query(`INSERT INTO ${pgChild}(id,owner_id) VALUES (2,9)`)).rejects.toMatchObject({ code: '23503' });
+    await expect(postgres.query(`INSERT INTO ${pgExisting}(id,parent_id) VALUES (2,9)`)).rejects.toMatchObject({ code: '23503', constraint: existingFk });
+    await postgres.query(`INSERT INTO ${pgParent}(account_id) VALUES (9); INSERT INTO ${pgChild}(id,owner_id) VALUES (2,9)`);
+    await expect.poll(async () => (await tasks()).find(item => item?.outcome === 'verified')?.tables.map(table => [table.table, !!table.create, table.stage]))
+      .toEqual([[pgExisting, false, 'verified'], [pgChild, true, 'verified'], [pgParent, true, 'verified']]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */
 async function saveCrossEngineReport(dialog: Locator, action: Locator, info: TestInfo, name: string, cancelFirst = false) {
   const filePath = info.outputPath(name + '.json');

@@ -5,7 +5,7 @@ import { canSyncMysqlColumnComment, canSyncMysqlTableComment } from '../../src/e
 import { postgresCrossEngineKeyNames } from '../../src/engine/crossEngineStructureKeys';
 import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../src/engine/crossEngineStructureForeignKeys';
 import { readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
-import { crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
+import { crossEngineMissingParents, crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
 
 const facts = { position: 1, nullable: false, comment: '', generated: false, identity: false };
@@ -101,6 +101,22 @@ describe('跨库结构比较', () => {
     for (const references of [[0], [1,1], [2]]) {
       expect(() => validateCommand(command, { ...request, selections: [{ ...selections[0], references }, selections[1]] })).toThrow();
     }
+  });
+
+  it('PostgreSQL 缺表计划验证映射及所选父表，保留同名不同 schema 的绑定', () => {
+    const parent = { source: 'account', target: '"archive"."Account"', fields: [{ source: 'origin', target: 'account_id' }], create: true as const };
+    const child = { source: 'invoice', target: '"archive"."Invoice"', fields: [{ source: 'ref', target: 'owner_id' }], create: true as const };
+    const reverse = { ...scope, direction: 'mysql-to-postgres', tables: [parent, child] };
+    expect(validateCommand('mysql.dataTransfer.crossCompareStructure', reverse)).toEqual(reverse);
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareStructure', { ...reverse, tables: [{ ...parent, fields: undefined }] })).toThrow();
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareStructure', { ...scope, tables: [{ ...parent, source: '"public"."orders"', target: 'invoice' }] })).toThrow();
+    const plan: CrossEngineStructurePlan = { stamp: 'a'.repeat(64), confirmation: 'b.archive.Invoice', tableSql: child.target, mysql: false,
+      fields: [{ kind: 'create', id: 'create:0', name: 'Invoice', target: 'Invoice',
+        statements: ['CREATE TABLE "archive"."Invoice" ("owner_id" integer)'], foreign: ['ALTER TABLE "archive"."Invoice" ADD FOREIGN KEY ("owner_id") REFERENCES "archive"."Account" ("account_id")'],
+        parents: ['"archive"."Account"'] }], references: [parent] };
+    expect(crossEngineMissingParents(plan, ['create:0'], new Set(['"public"."Account"']))).toEqual([parent.target]);
+    expect(crossEngineMissingParents(plan, ['create:0'], new Set([parent.target]))).toEqual([]);
+    expect(crossEngineStructureStatements(plan, ['create:0'])).toHaveLength(2);
   });
 
   it('补列语句按目录顺序合并，确认请求只接受不同的字段名和原计划签名', () => {

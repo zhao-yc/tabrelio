@@ -81,10 +81,12 @@ export interface MysqlPostgresCreation {
   schemaOid: string; sql: string; statements: string[]; foreign: string[]; notes: string[];
   reserved: string[]; parents: string[]; verify(): Promise<void>;
   mapped: { column: { name: string }; oid: string }[];
+  targetColumns: { name: string; type: string; nullable: boolean }[];
+  parentKeys: { kind: 'primary' | 'unique'; name: string; columns: string[]; portable: true }[];
 }
 
 /** 在只读预览或执行事务中构造同一份建表计划，外键只重绑到本批明确配对的父表。 */
-export async function prepareMysqlPostgresCreate(connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput,
+export async function prepareMysqlPostgresCreate(connection: PostgresConnection, input: Pick<MysqlPostgresTransferPreviewInput, 'source' | 'target' | 'tables'>,
   entry: Entry, table: TransferTable): Promise<MysqlPostgresCreation> {
   const origin = table.creationSource;
   if (!origin) throw Error('新表的来源字段目录不完整');
@@ -131,6 +133,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
   for (const check of table.checks) notes.push('来源 CHECK「' + check.name + '」需要在目标重新配置');
   if (origin.comment && postgresDdlText.safeParse(origin.comment).success) comments.unshift('COMMENT ON TABLE ' + sql + ' IS ' + postgresDdlLiteral(origin.comment));
   const indexes: string[] = [], primary: string[] = [];
+  const parentKeys: MysqlPostgresCreation['parentKeys'] = [];
   for (const index of table.indexes) {
     const columns = index.parts.map(part => part.columnName && names.get(part.columnName));
     if (index.method !== 'BTREE' || index.parts.some(part => part.prefixLength !== undefined || part.expressionSql) || columns.some(column => !column)) {
@@ -140,6 +143,8 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     const allocated = objectName(sql, 'index:' + index.name);
     children.push(allocated);
     const parts = columns.map((column, i) => quote(column!) + (index.parts[i].direction === 'desc' ? ' DESC' : ''));
+    if (index.kind === 'primary' || index.kind === 'unique')
+      parentKeys.push({ kind: index.kind, name: allocated, columns: columns as string[], portable: true });
     if (index.kind === 'primary') {
       primary.push(...columns as string[]);
       continue;
@@ -174,7 +179,9 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     [schemaOid, name], { rows: 1, bytes: 256 });
   if (types.rows.length) throw Error('目标 schema 已存在同名类型 ' + quote(name));
   const statements = ['CREATE TABLE ' + sql + ' (\n  ' + definitions.join(',\n  ') + '\n)', ...indexes, ...comments];
-  return { schemaOid, sql, statements, foreign, notes, mapped: fields.map(field => ({ column: { name: field.name }, oid: field.type.oid })),
+  return { schemaOid, sql, statements, foreign, notes, parentKeys,
+    targetColumns: fields.map(field => ({ name: field.name, type: field.type.display, nullable: field.nullable })),
+    mapped: fields.map(field => ({ column: { name: field.name }, oid: field.type.oid })),
     reserved: [name, ...children].map(relation => quote(schema) + '.' + quote(relation)),
     parents: expectedKeys.map(key => key.target.target), async verify() {
       const relation = await readPostgresTransferRelation(connection, entry.target, { insert: true, update: false, delete: false });

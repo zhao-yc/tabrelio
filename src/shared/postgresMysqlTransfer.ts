@@ -123,13 +123,14 @@ export const crossEngineTransferCompareSchema = z.union([
 export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransferCompareSchema>;
 
 const forwardStructurePair = forwardReadTable.omit({ filter: true }).partial({ fields: true });
-const reverseStructurePair = reverseReadTable.omit({ filter: true }).partial({ fields: true });
+const reverseStructurePair = reverseReadTable.omit({ filter: true }).partial({ fields: true }).extend({ create: z.literal(true).optional() })
+  .refine(pair => !pair.create || !!pair.fields?.length, '补建目标表需要选择字段映射');
 const forwardStructure = endpoints.extend({ ...task, tables: transferTables(forwardStructurePair, true) });
 const reverseStructure = reverseEndpoints.extend({ ...task, tables: transferTables(reverseStructurePair) });
 export const crossEngineStructureCompareSchema = z.union([forwardStructure, reverseStructure]);
 export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
 const structureSelection = { stamp: z.string().regex(/^[a-f0-9]{64}$/),
-  selected: z.array(z.string().regex(/^(?:(?:add|default|nullability|widen|column-comment|key|foreign):[1-9]\d{0,4}|table-comment:0)$/)).min(1).max(crossEngineStructureChangeLimit)
+  selected: z.array(z.string().regex(/^(?:(?:add|default|nullability|widen|column-comment|key|foreign):[1-9]\d{0,4}|(?:table-comment|create):0)$/)).min(1).max(crossEngineStructureChangeLimit)
     .refine(ids => new Set(ids).size === ids.length, '所选字段变更不能重复') };
 const structureApply = { ...task, ...structureSelection, confirmation: z.string().min(1).max(2048) };
 export const crossEngineStructureApplySchema = z.union([
