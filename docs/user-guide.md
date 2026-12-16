@@ -800,7 +800,7 @@ MySQL 和 MariaDB 的收集区还提供「复制已收集记录到已有表」�
 
 在已有 PostgreSQL 表打开「从 SQLite 表传输数据」，选择已保存的 SQLite 连接和普通表，也可以按 SQLite 存储类型设置来源筛选。预览显示匹配行数和原值样本。核对字段映射后，可追加，或按目标表可用的非空主键或唯一键选择「跳过已有」「新增或更新」「仅更新已有」。回读需要目标表的整表 SELECT 权限。单次最多扫描 10 万行、256 MiB，单行最多 4 MiB。
 
-SQLite 中以 `TEXT` 存储的 JSON 文档可映射到 PostgreSQL 的 `json` 或 `jsonb` 列。确认映射后，应用先在暂存中核对文档和 PostgreSQL 值域，通过后才写入目标表。`json` 保留原文，`jsonb` 会拦截重复成员丢失。SQL `NULL` 与文本 `null` 写入后分别是 SQL `NULL` 和 JSON `null`。[SQLite 存储类型](https://sqlite.org/datatype3.html) · [PostgreSQL JSON 类型](https://www.postgresql.org/docs/18/datatype-json.html)
+SQLite 的 JSON 文本和原生 JSONB 可映射到 PostgreSQL 的 `json` 或 `jsonb` 列。确认映射后，应用先在暂存中核对文档和 PostgreSQL 值域，通过后才写入目标表。`json` 保留文本原文，SQLite JSONB 通过 SQLite 自身解码，`jsonb` 会拦截重复成员丢失。SQL `NULL` 与文档 `null` 写入后分别是 SQL `NULL` 和 JSON `null`。[SQLite JSONB](https://sqlite.org/json1.html#jsonb) · [PostgreSQL JSON 类型](https://www.postgresql.org/docs/18/datatype-json.html)
 
 在 PostgreSQL 数据库打开「新建表」，点击「从 SQLite 表创建」。选择已保存的 SQLite 连接与普通表、目标 schema 及表名。可仅建结构，也可复制整表或筛选出的记录。支持选择或重命名字段，并可显式设置主键及其列顺序。预览列出建表 SQL 和记录数，键入显示的目标表名确认。确认后复核 SQLite 来源，PostgreSQL 在同一事务内创建新表、写入并核对字段、主键和实际记录。写入失败时回滚整个新表。复制非空数据时，目标账号还需具备数据库的 TEMP 权限。
 
@@ -808,7 +808,7 @@ SQLite 整数、实数、文本和字节分别映射为 PostgreSQL 的 bigint、
 
 在已有 MySQL 或 MariaDB 的 InnoDB 表打开「从 SQLite 表传输数据」。选择已保存的 SQLite 连接和普通表，设置来源筛选并核对字段映射。可选择追加、按键合并、仅更新匹配记录或仅补入缺失记录。按键写入须映射完整主键或唯一键。确认时重新读取 SQLite 来源，按实际存储类型转换，并在目标事务内回读验证。目标表不能有触发器，连接须具备读取目标目录、回读及所选写入方式的权限。来源记录与目标回读共用 10 万行和 256 MiB 的校验预算，转换后的单行最多 1 MiB。
 
-SQLite 的 JSON 文本可映射到目标 `JSON` 列。预览会在目标库检查文档。写入 MySQL 原生 `JSON` 时，重复成员丢失或数值精度变化会使预览失败。MariaDB 的 `JSON` 别名保留通过校验的文本原文。[MySQL JSON](https://dev.mysql.com/doc/refman/8.4/en/json.html) · [MariaDB JSON](https://mariadb.com/docs/server/reference/data-types/string-data-types/json)
+SQLite 的 JSON 文本和原生 JSONB 可映射到目标 `JSON` 列。预览会在目标库检查文档。写入 MySQL 原生 `JSON` 时，重复成员丢失或数值精度变化会使预览失败。MariaDB 的 `JSON` 别名保留通过校验的文本原文。映射到原生 JSON 列时，普通 BLOB 和同时可解释为 JSONB 与文本 JSON 的 BLOB 会被拦截。映射到二进制列时保留 BLOB 原字节。[SQLite BLOB 兼容规则](https://sqlite.org/json1.html#the_json_blob_input_bug) · [MySQL JSON](https://dev.mysql.com/doc/refman/8.4/en/json.html) · [MariaDB JSON](https://mariadb.com/docs/server/reference/data-types/string-data-types/json)
 
 Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合并及数据替换按服务器的小写规则匹配 ASCII 库表名，核对入向外键。结构同步也使用同一规则核对外键名称占用、字段及索引依赖。若在预览后新增相关跨库外键，提交时会重新核对并阻止影响引用的操作。[MySQL 标识符大小写规则](https://dev.mysql.com/doc/refman/8.4/en/identifier-case-sensitivity.html)
 

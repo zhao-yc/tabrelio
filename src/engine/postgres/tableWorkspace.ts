@@ -818,7 +818,8 @@ export class PostgresTableWorkspace {
           const projection = sqliteSource ? mappings.map(({ name }, index) => sqlitePostgresField(name, columns[index].name,
             relation.typeOids[relation.columns.findIndex(column => column.key === columns[index].key)])) : undefined;
           if (sqliteSource && projection) {
-            const batches = readSqlitePostgresSnapshot(sqliteSource, mappings.map(mapping => mapping.index), check);
+            const batches = readSqlitePostgresSnapshot(sqliteSource, mappings.map(mapping => mapping.index), check,
+              projection.map(field => field.jsonInput !== undefined));
             sent = true;
             if (stage) {
               const write = await stageMysqlPostgresRows(connection, 0, stage, projection, batches, sqliteSource.records, check);

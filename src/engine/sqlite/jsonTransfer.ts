@@ -1,0 +1,41 @@
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+
+const sqliteJsonConversionBytes = 4 * 1024 * 1024;
+
+/** 只在首次遇到映射到 JSON 的 BLOB 时打开内存连接，由读取本批快照的调用方负责释放。 */
+export class SqliteJsonTransferReader {
+  private db?: DatabaseSync;
+  private statement?: StatementSync;
+  private readonly utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+  read(base64: string): string {
+    const bytes = Buffer.from(base64, 'base64');
+    if (bytes.length > sqliteJsonConversionBytes || bytes.toString('base64') !== base64) throw Error('BLOB 字节无效或超出 JSONB 转换上限');
+    const result = this.converter().get(bytes);
+    if (result?.native !== 1) throw Error('BLOB 不是有效的 SQLite JSONB');
+    if (result.legacy === 1) throw Error('BLOB 可解释为 SQLite JSONB 和文本 JSON，无法确认来源格式');
+    if (!(result.document instanceof Uint8Array)) throw Error('SQLite 未返回已核验的 JSONB 文本');
+    try { return this.utf8.decode(result.document); }
+    catch { throw Error('SQLite JSONB 转换结果包含无效的 UTF-8'); }
+  }
+
+  private converter(): StatementSync {
+    if (this.statement) return this.statement;
+    const db = new DatabaseSync(':memory:', { allowExtension: false, defensive: true });
+    this.db = db;
+    db.limits.length = Math.min(db.limits.length, sqliteJsonConversionBytes);
+    // SQLite 对遗留 BLOB 可回退到文本解析，须严格检查 JSONB 格式并排除存在两种解释的原始字节。
+    this.statement = db.prepare(`WITH source(value) AS (VALUES (?)), validity AS MATERIALIZED (
+      SELECT value, json_valid(value, 8) AS native, json_valid(CAST(value AS TEXT), 2) AS legacy FROM source
+    ) SELECT native, legacy,
+      CASE WHEN native = 1 AND legacy = 0 THEN CAST(json(value) AS BLOB) END AS document FROM validity`);
+    return this.statement;
+  }
+
+  close(): void {
+    const db = this.db;
+    this.db = undefined;
+    this.statement = undefined;
+    db?.close();
+  }
+}

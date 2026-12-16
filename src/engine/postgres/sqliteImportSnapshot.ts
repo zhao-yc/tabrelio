@@ -4,6 +4,7 @@ import { isPostgresImportUpdateColumn, type PostgresImportConflict, type Postgre
 import { crossEngineJsonProof, readCrossEngineJsonText } from '../crossEngineJson';
 import { mysqlPostgresProof, stageMysqlPostgresInput, verifyMysqlPostgresRows, type MysqlPostgresField } from '../mysqlPostgresTransferRows';
 import { readVerifiedImportRecords } from '../importNewTableSource';
+import { SqliteJsonTransferReader } from '../sqlite/jsonTransfer';
 import type { PostgresRecordImportSource } from './recordImportFile';
 import type { PostgresConnection } from './connection';
 
@@ -92,20 +93,28 @@ export function sqlitePostgresField(source: string, target: string, oid: string)
   throw invalid();
 }
 
-/** 跟随 COPY 背压读取，并在最后一行之后完成源文件的完整字节验证。 */
-export async function* readSqlitePostgresSnapshot(source: PostgresSqliteImportSource, indices: readonly number[], check: () => void) {
+/** 跟随 COPY 背压并复核原字节。只解释明确映射到目标 JSON 类型的 BLOB。 */
+export async function* readSqlitePostgresSnapshot(source: PostgresSqliteImportSource, indices: readonly number[], check: () => void,
+  jsonColumns?: readonly boolean[]) {
   const fields = indices.map(sqlitePostgresSnapshotColumn);
+  let jsonReader: SqliteJsonTransferReader | undefined;
   let count = 0;
-  for await (const row of readVerifiedImportRecords({ ...source.options, filePath: source.path, strictEncoding: true,
-    expectedSource: { sha256: source.sha256, bytes: source.bytes }, requiredColumns: fields }, check)) {
-    if (++count > source.records) throw Error('SQLite 快照行数已变化');
-    yield [fields.map(name => {
-      const value = row[name];
-      if (value !== null && typeof value !== 'string') throw Error('SQLite 快照值或字段已变化');
-      return value;
-    })];
-  }
-  if (count !== source.records) throw Error('SQLite 快照行数已变化');
+  try {
+    for await (const row of readVerifiedImportRecords({ ...source.options, filePath: source.path, strictEncoding: true,
+      expectedSource: { sha256: source.sha256, bytes: source.bytes }, requiredColumns: fields }, check)) {
+      if (++count > source.records) throw Error('SQLite 快照行数已变化');
+      yield [fields.map((name, index) => {
+        const value = row[name];
+        if (value !== null && typeof value !== 'string') throw Error('SQLite 快照值或字段已变化');
+        if (!jsonColumns?.[index] || value?.[0] !== 'b') return value;
+        check();
+        jsonReader ??= new SqliteJsonTransferReader();
+        try { return 't' + jsonReader.read(value.slice(1)); }
+        catch (reason) { throw Error(`SQLite 字段「${source.header[indices[index]]}」无法转换为 JSON。${(reason as Error).message}`); }
+      })];
+    }
+    if (count !== source.records) throw Error('SQLite 快照行数已变化');
+  } finally { jsonReader?.close(); }
 }
 
 /** 用本次 INSERT 生成的表和元组身份，在语句触发器结束后回读。整个过程仍在同一目标事务内。 */

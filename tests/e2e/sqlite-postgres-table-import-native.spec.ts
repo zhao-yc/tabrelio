@@ -32,12 +32,13 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
     try { db.exec(sql); } finally { db.close(); }
   }
   sourceSql(`
-    CREATE TABLE payloads(id INTEGER PRIMARY KEY,memo TEXT NOT NULL,note TEXT,payload BLOB,measure REAL,picked INTEGER,doc TEXT,raw_doc TEXT) STRICT;
+    CREATE TABLE payloads(id INTEGER PRIMARY KEY,memo TEXT NOT NULL,note TEXT,payload BLOB,measure REAL,picked INTEGER,doc ANY,raw_doc ANY) STRICT;
     WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<133)
     INSERT INTO payloads SELECT 9007199254740992+i, '来源 '||i, CASE WHEN i=1 THEN '' END,
       CASE WHEN i=1 THEN X'00ff' WHEN i=2 THEN X'' END, i/2.0, 1,
-      CASE i WHEN 1 THEN '${firstJson}' WHEN 2 THEN NULL WHEN 3 THEN 'null' ELSE '{}' END,
-      CASE i WHEN 1 THEN '${exactText}' WHEN 3 THEN 'null' END FROM rows;
+      CASE i WHEN 1 THEN '${firstJson}' WHEN 2 THEN NULL WHEN 3 THEN 'null'
+        WHEN 4 THEN jsonb('{"n":9007199254740995,"s":"😀"}') WHEN 5 THEN jsonb('null') ELSE '{}' END,
+      CASE i WHEN 1 THEN '${exactText}' WHEN 3 THEN 'null' WHEN 4 THEN jsonb('${exactText}') END FROM rows;
     INSERT INTO payloads VALUES(1,'应排除','不可见',X'01',3.5,0,'无效 JSON',NULL);
   `);
 
@@ -98,17 +99,18 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
     const readTarget = async () => (await reader.query(`SELECT id::text,memo,note,encode(payload,'hex') AS payload,measure
       FROM public.sqlite_import_rows ORDER BY id`)).rows;
     const readJson = async () => (await reader.query(`SELECT doc::text, raw_doc::text FROM public.sqlite_import_rows
-      WHERE id>0 ORDER BY id LIMIT 3`)).rows;
-    const rejectJson = async (document: string, message: RegExp) => {
-      sourceSql(`UPDATE payloads SET doc='${document}' WHERE id=9007199254740993`);
+      WHERE id>0 ORDER BY id LIMIT 5`)).rows;
+    const rejectJson = async (expression: string, message: RegExp) => {
+      sourceSql(`UPDATE payloads SET doc=${expression} WHERE id=9007199254740993`);
       const invalid = await preview();
       await invalid.getByRole('button', { name: importText.confirm, exact: true }).click();
       await expect(table.getByText(message)).toBeVisible({ timeout: 25000 });
       expect(await readTarget()).toHaveLength(1);
       await table.getByRole('button', { name: postgresTableZh.refresh, exact: true }).click();
     };
-    await rejectJson('{"x":1,"x":2}', /重复/);
-    await rejectJson('{"n":1e200000}', /22003|numeric|数值/);
+    await rejectJson("jsonb('{\"x\":1,\"x\":2}')", /重复/);
+    await rejectJson("X'33343536'", /无法确认来源格式/);
+    await rejectJson("'{\"n\":1e200000}'", /22003|numeric|数值/);
     sourceSql(`UPDATE payloads SET doc='${firstJson}' WHERE id=9007199254740993`);
     const afterAppend = await preview();
     expect(await readTarget()).toHaveLength(1);
@@ -123,9 +125,13 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
     expect(documents[0].doc).toContain('9007199254740993');
     expect(documents[0].doc).toContain('😀');
     expect(documents[0].raw_doc).toBe(exactText);
-    expect(documents.slice(1)).toEqual([{ doc: null, raw_doc: null }, { doc: 'null', raw_doc: 'null' }]);
+    expect(documents.slice(1, 3)).toEqual([{ doc: null, raw_doc: null }, { doc: 'null', raw_doc: 'null' }]);
+    expect(documents[3].doc).toContain('9007199254740995');
+    expect(documents[3].doc).toContain('😀');
+    expect(documents[3].raw_doc).toBe('{"n":1,"n":9007199254740993}');
+    expect(documents[4]).toEqual({ doc: 'null', raw_doc: null });
 
-    sourceSql(`UPDATE payloads SET memo='按键更新', doc='{"n":18446744073709551615}' WHERE id=9007199254740993;
+    sourceSql(`UPDATE payloads SET memo='按键更新', doc=jsonb('{"n":18446744073709551615}') WHERE id=9007199254740993;
       INSERT INTO payloads VALUES(9007199254741126,'后续补入',NULL,NULL,67.0,1,NULL,NULL)`);
     await confirmKeyed(await preview(134), 'update-existing');
     const updated = await readTarget();

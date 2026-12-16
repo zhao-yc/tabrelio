@@ -29,11 +29,12 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
     try { db.exec(sql); } finally { db.close(); }
   }
   sourceSql(`
-    CREATE TABLE payloads(id INTEGER PRIMARY KEY, source_label TEXT, note TEXT, payload BLOB, measure REAL, picked INTEGER, doc TEXT) STRICT;
+    CREATE TABLE payloads(id INTEGER PRIMARY KEY, source_label TEXT, note TEXT, payload BLOB, measure REAL, picked INTEGER, doc ANY) STRICT;
     WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<133)
     INSERT INTO payloads SELECT 9007199254740992+i, '来源 '||i, CASE WHEN i=1 THEN '' END,
       CASE WHEN i=1 THEN X'00ff' WHEN i=2 THEN X'' END, i/2.0, 1,
-      CASE i WHEN 1 THEN '${firstJson}' WHEN 2 THEN NULL WHEN 3 THEN 'null' WHEN 4 THEN '${fourthJson}' ELSE '{}' END FROM rows;
+      CASE i WHEN 1 THEN '${firstJson}' WHEN 2 THEN NULL WHEN 3 THEN 'null' WHEN 4 THEN '${fourthJson}'
+        WHEN 5 THEN jsonb('{"n":9007199254740995,"s":"😀"}') WHEN 6 THEN jsonb('null') ELSE '{}' END FROM rows;
     INSERT INTO payloads VALUES(1,'应排除',NULL,NULL,3.5,0,'这不是 JSON');
   `);
   const profile = { host, port, database, user: database, password };
@@ -80,7 +81,7 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
     const read = async () => (await reader.query<RowDataPacket[]>(
       'SELECT id,memo,note,LOWER(HEX(payload)) AS payload,measure,marker FROM sqlite_import_rows ORDER BY id'))[0];
     const readJson = async () => (await reader.query<RowDataPacket[]>(`SELECT id,CAST(doc AS CHAR) AS doc FROM sqlite_import_rows
-      WHERE id > 0 ORDER BY id LIMIT 4`))[0];
+      WHERE id > 0 ORDER BY id LIMIT 6`))[0];
     async function preview(mode: string, count: number, error?: string) {
       const direct = toolbar.getByRole('button', { name: text.entry, exact: true });
       const overflow = toolbar.getByRole('button', { name: '更多', exact: true });
@@ -117,6 +118,10 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
 
     sourceSql("UPDATE payloads SET doc='{\"invalid\":' WHERE id=9007199254740993");
     await preview('append', 133, 'JSON');
+    sourceSql("UPDATE payloads SET doc=X'7b7d' WHERE id=9007199254740993");
+    await preview('append', 133, '不是有效的 SQLite JSONB');
+    sourceSql("UPDATE payloads SET doc=X'33343536' WHERE id=9007199254740993");
+    await preview('append', 133, '无法确认来源格式');
     if (dialect === 'mysql') {
       sourceSql("UPDATE payloads SET doc='{\"n\":0.123456789012345678901}' WHERE id=9007199254740993");
       await preview('append', 133, '丢失精度或改变');
@@ -132,9 +137,12 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
     const documents = await readJson();
     expect(documents[0].doc).toContain('9007199254740993');
     expect(documents[0].doc).toContain('😀');
-    expect(documents.slice(1).map(row => row.doc)).toEqual([null, 'null', fourthJson]);
+    expect(documents.slice(1, 4).map(row => row.doc)).toEqual([null, 'null', fourthJson]);
+    expect(documents[4].doc).toContain('9007199254740995');
+    expect(documents[4].doc).toContain('😀');
+    expect(documents[5].doc).toBe('null');
     if (dialect === 'mariadb') expect(documents[0].doc).toBe(firstJson);
-    sourceSql(`UPDATE payloads SET source_label='更新', doc='{"n":18446744073709551615}' WHERE id=9007199254740993;
+    sourceSql(`UPDATE payloads SET source_label='更新', doc=jsonb('{"n":18446744073709551615}') WHERE id=9007199254740993;
       INSERT INTO payloads VALUES(9007199254741126,'补入',NULL,NULL,67.0,1,NULL)`);
     await preview('update-existing', 134);
     await apply(133);

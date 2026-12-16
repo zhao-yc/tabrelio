@@ -13,7 +13,7 @@ export interface SqliteMysqlSnapshot extends PostgresSqliteImportSource {
 export function sqliteMysqlValue(raw: string, name: string, target: TransferRowTable['columns'][number]): string {
   const value = raw.slice(1);
   if (target.typeName === 'JSON' && raw[0] !== 't')
-    throw Error(`SQLite 字段「${name}」须使用 TEXT 存储 JSON 文档，才能写入目标字段「${target.name}」`);
+    throw Error(`SQLite 字段「${name}」须为 JSON 文本或有效的 SQLite JSONB，才能写入目标字段「${target.name}」`);
   switch (raw[0]) {
     case 'i': return postgresMysqlColumn('20', name, target).convert(Buffer.from(value).toString('hex'));
     case 't': {
@@ -53,7 +53,8 @@ export async function readSqliteMysqlRows(snapshot: SqliteMysqlSnapshot, names: 
     sum = addTransferRowDigest(sum, key, values);
     if (accept) await accept(values, size);
   });
-  for await (const [row] of readSqlitePostgresSnapshot(snapshot, indices, check)) {
+  const jsonColumns = target.columns.map((column, index) => column.typeName === 'JSON' && !typedJson?.[index]);
+  for await (const [row] of readSqlitePostgresSnapshot(snapshot, indices, check, jsonColumns)) {
     check();
     if (++records > limits.rows) throw Error('SQLite 转换后的记录超过传输上限');
     const values = row.map((raw, index) => raw === null ? null : typedJson?.[index]
