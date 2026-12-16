@@ -164,7 +164,7 @@ export function reverseCrossEngineStructureRequest(input: CrossEngineStructureCo
 }
 
 const structureSelection = { stamp: z.string().regex(/^[a-f0-9]{64}$/),
-  selected: z.array(z.string().regex(/^(?:(?:add|default|nullability|widen|column-comment|key|foreign|check):[1-9]\d{0,4}|(?:table-comment|create):0)$/)).min(1).max(crossEngineStructureChangeLimit)
+  selected: z.array(z.string().regex(/^(?:(?:add|default|nullability|widen|narrow|column-comment|key|foreign|check):[1-9]\d{0,4}|(?:table-comment|create):0)$/)).min(1).max(crossEngineStructureChangeLimit)
     .refine(ids => new Set(ids).size === ids.length, '所选字段变更不能重复') };
 const structureApply = { ...task, ...structureSelection, confirmation: z.string().min(1).max(2048) };
 export const crossEngineStructureApplySchema = z.union([

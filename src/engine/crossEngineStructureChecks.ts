@@ -218,8 +218,9 @@ export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatal
       const diff = mapped.get(columnKey(sourceDialect, name));
       if (!diff?.source || !diff.expectedType || !diff.expectedName || diff.changes.includes('name-conflict')) return;
       if (diff.target && usable(diff.target) && !diff.changes.includes('type')) return diff.target;
-      const change = fields.find(field => field.kind === (diff.target ? 'widen' : 'add') && field.name === diff.source?.name);
-      if (!change || change.kind !== 'add' && change.kind !== 'widen' || !change.type) return;
+      const change = fields.find(field => (diff.target ? field.kind === 'widen' || field.kind === 'narrow' : field.kind === 'add') &&
+        field.name === diff.source?.name);
+      if (!change || change.kind !== 'add' && change.kind !== 'widen' && change.kind !== 'narrow' || !change.type) return;
       requires.add(change.id);
       return { name: change.target, type: change.type };
     });

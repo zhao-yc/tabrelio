@@ -555,6 +555,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         outcome.changedDefaults ? structureText.defaultsChanged(outcome.changedDefaults) : '',
         outcome.changedNullability ? structureText.nullabilityChanged(outcome.changedNullability) : '',
         outcome.widened ? structureText.widened(outcome.widened) : '',
+        outcome.narrowed ? structureText.narrowed(outcome.narrowed) : '',
         outcome.changedColumnComments ? structureText.changedColumnComments(outcome.changedColumnComments) : '',
         outcome.changedTableComment ? structureText.changedTableComment : '',
         outcome.addedKeys ? structureText.addedKeys(outcome.addedKeys) : '',
@@ -581,10 +582,11 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   function exportStructureSql(selections: CrossEngineStructureTableSelection[]) {
     if (active.current || routeDraft || !structureRun) return;
     const compare = { ...structureRun.request, taskId: uid() };
+    const reviewOnly = selections.some(selection => selection.selected.some(id => id.startsWith('narrow:')));
     setStructureStatus('');
     void run(async () => {
       const saved = await invoke('mysql.dataTransfer.crossExportStructureSql', { compare, selections });
-      if (alive.current && saved.status === 'saved') setStructureStatus(scriptText.exportedSql(saved.name));
+      if (alive.current && saved.status === 'saved') setStructureStatus((reviewOnly ? structureText.exportedNarrowReview : scriptText.exportedSql)(saved.name));
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 

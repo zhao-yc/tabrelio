@@ -115,6 +115,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
   | { kind: 'widen'; clause: string; type: string; comment?: never }
+  | { kind: 'narrow'; clause: string; type: string; comment?: never }
   | ({ kind: 'column-comment' } & StructureCommentOperation)
   | ({ kind: 'table-comment' } & StructureCommentOperation)
   | ({ kind: 'key'; key: CrossEngineStructureKeyDifference['kind']; columns: string[]; requires: string[]; checkNotNull: string[];
@@ -143,6 +144,7 @@ export interface CrossEngineStructureApplyResult {
   changedDefaults: number;
   changedNullability: number;
   widened: number;
+  narrowed?: number;
   changedColumnComments: number;
   changedTableComment: boolean;
   addedKeys: number;
@@ -220,7 +222,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     const foreignKeys = changes.filter(field => field.kind === 'foreign');
     const supports = new Set(foreignKeys.flatMap(field => field.support ? [field.support.clause] : []));
     clauses.push(...supports, ...foreignKeys.map(field => field.clause));
-    const algorithm = changes.some(field => field.kind === 'widen' || field.kind === 'foreign' || field.kind === 'check') ? 'COPY' :
+    const algorithm = changes.some(field => ['widen', 'narrow', 'foreign', 'check'].includes(field.kind)) ? 'COPY' :
       changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key'].includes(field.kind) ||
         field.kind === 'default' && field.value?.kind === 'timestamp') ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);

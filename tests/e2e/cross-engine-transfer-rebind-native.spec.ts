@@ -583,7 +583,7 @@ for (const reverse of [false, true]) {
         await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
         expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
         await result.getByText(structureText.syncFields, { exact: true }).click();
-        await expect(result.getByRole('checkbox', { name: /^(narrow|rounding)/ })).toHaveCount(0);
+        await expect(result.getByRole('checkbox', { name: /^(narrow|rounding).*缩容至/ })).toHaveCount(2);
         for (const field of fields) await result.getByRole('checkbox', { name: field }).check();
         await result.getByRole('button', { name: structureText.previewSync }).click();
         await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
@@ -633,6 +633,119 @@ for (const reverse of [false, true]) {
         (await mysql.query(`SELECT COLLATION_NAME AS collation,COLUMN_COMMENT AS remark FROM information_schema.COLUMNS
           WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='local_code'`, [mysqlDb, table]))[0];
       expect(metadata).toEqual([{ collation: reverse ? 'C' : 'utf8mb4_bin', remark: 'keep' }]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
+  test(`跨库字段缩容 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 在目标锁内验证字符、整数和小数`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'narrow_reverse' : 'narrow_forward', pgTable = `"public"."${table}"`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const source = 'source_code varchar(3), quantity smallint, amount decimal(7,2), guarded varchar(2)';
+      const target = "quantity bigint DEFAULT 11, amount decimal(10,4) DEFAULT -12.5000, guarded varchar(8) DEFAULT 'long'";
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${reverse ? `local_code varchar(14) COLLATE "C" DEFAULT '雪🍀', ${target}` : source})`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${reverse ? source : `local_code varchar(14) COLLATE utf8mb4_bin DEFAULT '雪🍀', ${target}`})
+        ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+      const targetSql = reverse ? pgTable : table;
+      const change = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      if (!reverse) {
+        const [probe] = await mysql.query(`SELECT HEX(DEFAULT(\`${table}\`.\`local_code\`)) AS hex_value
+          FROM (SELECT 1 AS probe) tabrelio_default_probe LEFT JOIN \`${table}\` ON 0`);
+        expect(probe).toEqual([{ hex_value: 'E99BAAF09F8D80' }]);
+        await mysql.query(`INSERT INTO ${table}(id) VALUES (99)`);
+        const [defaults] = await mysql.query(`SELECT HEX(local_code) AS hex_value FROM ${table} WHERE id=99`);
+        await info.attach('缩容前原生默认值', { body: JSON.stringify({ defaults, definition: (await mysql.query(`SHOW CREATE TABLE ${table}`))[0] }),
+          contentType: 'application/json' });
+        expect(defaults).toEqual([{ hex_value: 'E99BAAF09F8D80' }]);
+        await mysql.query(`DELETE FROM ${table} WHERE id=99`);
+      }
+      await change(`INSERT INTO ${targetSql}(id,local_code,quantity,amount) VALUES (1,'雪🍀x ',32768,99999.0001)`);
+      if (reverse) await postgres.query(`INSERT INTO ${pgTable}(id,local_code,amount) VALUES (3,'甲','NaN')`);
+      const inspect = async () => reverse ? (await postgres.query(`SELECT column_name, character_maximum_length AS length, numeric_precision AS capacity_precision,
+        numeric_scale AS capacity_scale, collation_name AS collation FROM information_schema.columns WHERE table_schema='public' AND table_name=$1
+        ORDER BY ordinal_position`, [table])).rows : (await mysql!.query(`SELECT COLUMN_NAME AS column_name, CHARACTER_MAXIMUM_LENGTH AS length,
+        NUMERIC_PRECISION AS capacity_precision, NUMERIC_SCALE AS capacity_scale, COLLATION_NAME AS collation FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION`, [mysqlDb, table]))[0];
+      const original = await inspect();
+      const dialog = await open(reverse), targetName = reverse ? pgTable : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${targetName} source_code ${text.targetField}`, { exact: true }).selectOption('local_code');
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const compare = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
+        expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+      };
+      const preview = async () => {
+        await compare();
+        await result.getByText(structureText.syncCapacity, { exact: true }).click();
+        await expect(result.getByRole('checkbox', { name: /^guarded/ })).toHaveCount(0);
+        for (const field of [/^source_code → local_code.*缩容至/, /^quantity.*缩容至/, /^amount.*缩容至/]) {
+          const option = result.getByRole('checkbox', { name: field });
+          if (!await option.count()) {
+            await info.attach('缩容候选', { body: await result.ariaSnapshot(), contentType: 'text/plain' });
+            if (!reverse) await info.attach('目标原生定义', { body: JSON.stringify((await mysql!.query(`SHOW CREATE TABLE ${table}`))[0]), contentType: 'application/json' });
+          }
+          await expect(option).toBeVisible();
+          await option.check();
+        }
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const confirm = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const reject = async (column: string) => {
+        await confirm.click();
+        await expect(dialog.getByRole('alert')).toContainText(`目标字段「${column}」存在无法无损存入新类型的值`);
+        expect(await inspect()).toEqual(original);
+      };
+      await preview();
+      if (!reverse && process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb')
+        await expect(result.locator('pre')).toContainText(/DEFAULT X'e99baaf09f8d80'/i);
+      const script = info.outputPath('缩容审阅.sql');
+      await stubCrossEngineSqlSave(info, script);
+      await result.getByRole('button', { name: structureText.exportNarrowReview, exact: true }).click();
+      await expect(dialog.getByText(structureText.exportedNarrowReview('缩容审阅.sql'), { exact: true })).toBeVisible();
+      const review = await readFile(script, 'utf8');
+      expect(review).toContain('缩容须在应用内锁定目标表并实时核对原值');
+      expect(review).toContain('ALTER TABLE');
+      expect(review.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+      await reject('local_code');
+      await change(`UPDATE ${targetSql} SET local_code='雪🍀x' WHERE id=1`);
+      await preview();
+      await reject('quantity');
+      await change(`UPDATE ${targetSql} SET quantity=-32768 WHERE id=1`);
+      await preview();
+      await reject('amount');
+      await change(`UPDATE ${targetSql} SET amount=-100000 WHERE id=1`);
+      await preview();
+      await reject('amount');
+      await change(`UPDATE ${targetSql} SET amount=-99999.9900 WHERE id=1`);
+      await preview();
+      await confirm.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.narrowed(3) });
+      const alert = dialog.getByRole('alert');
+      await expect(status.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await change(`INSERT INTO ${targetSql}(id) VALUES (2)`);
+      const cast = reverse ? 'amount::text' : 'CAST(amount AS CHAR)';
+      const read = await change(`SELECT id,local_code,quantity,${cast} AS amount,guarded FROM ${targetSql} ORDER BY id`);
+      const rows = Array.isArray(read) ? read[0] : read.rows;
+      expect(rows).toEqual([
+        { id: 1, local_code: '雪🍀x', quantity: -32768, amount: '-99999.99', guarded: 'long' },
+        { id: 2, local_code: '雪🍀', quantity: 11, amount: '-12.50', guarded: 'long' },
+        ...(reverse ? [{ id: 3, local_code: '甲', quantity: 11, amount: 'NaN', guarded: 'long' }] : []),
+      ]);
+      expect(await inspect()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ column_name: 'local_code', length: 3, collation: reverse ? 'C' : 'utf8mb4_bin' }),
+        expect.objectContaining({ column_name: 'amount', capacity_precision: 7, capacity_scale: 2 }),
+        expect.objectContaining({ column_name: 'guarded', length: 8 }),
+      ]));
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);

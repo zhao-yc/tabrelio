@@ -1,4 +1,4 @@
-import type { CrossEngineStructureOperation } from '../shared/crossEngineStructureCompare';
+import type { CrossEngineStructureDefault, CrossEngineStructureOperation } from '../shared/crossEngineStructureCompare';
 import type { TableEncodingPair } from '../shared/tableDefaultEncoding';
 import type { ColumnDefaultPatch, ColumnTypePatch, TableColumnDefinition, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { requireInnoDbStrictMode } from './schemaCompareRowFormat';
@@ -10,9 +10,9 @@ import { modifiedColumnDefinitionSql } from './tableColumnPatchSql';
 /** 只替换所选目标属性。TEXT 编码和未选的默认值、备注等沿用原生列定义。 */
 export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocument, column: TableColumnDefinition,
   changes: { nullable?: boolean; currentNullable?: boolean; defaultChange?: Extract<CrossEngineStructureOperation, { kind: 'default' }>;
-    type?: ColumnTypePatch; comment?: string },
+    retainedDefault?: CrossEngineStructureDefault; type?: ColumnTypePatch; comment?: string },
   encoding?: TableEncodingPair): string {
-  const { nullable, defaultChange, type, comment } = changes;
+  const { nullable, defaultChange, retainedDefault, type, comment } = changes;
   const timestampDefault = defaultChange?.value?.kind === 'timestamp' ? defaultChange.value : undefined;
   let nextDefault: ColumnDefaultPatch | undefined;
   if (defaultChange && !timestampDefault) {
@@ -20,6 +20,10 @@ export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocu
     if (value && value.kind !== 'text' && value.kind !== 'number') throw Error('无法同步目标字段的默认值');
     nextDefault = value ? { kind: 'literal', valueType: value.kind, value: value.value } :
       { kind: (nullable ?? changes.currentNullable) ? 'null' : 'none' };
+  } else if (document.context.dialect === 'mariadb' && retainedDefault?.kind === 'text' && column.default.kind === 'literal' &&
+      column.default.valueType === 'text' && column.default.value !== retainedDefault.value) {
+    // MariaDB 的结构显示可能损失字符。用已从 DEFAULT 核实的字节重述该文字量。
+    nextDefault = { kind: 'literal', valueType: 'binary', value: Buffer.from(retainedDefault.value, 'utf8').toString('hex') };
   } else if (nullable !== undefined && (nullable && column.default.kind === 'none' || !nullable && column.default.kind === 'null')) {
     // 转换可空性时，默认 NULL 与省略默认值需要按目标可空性重新表达。
     nextDefault = { kind: nullable ? 'null' : 'none' };

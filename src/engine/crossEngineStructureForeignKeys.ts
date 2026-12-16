@@ -48,7 +48,8 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
   const indexNames = new Set([...(child.target.keyNames ?? []), ...fields.filter(field => field.kind === 'key').map(field => field.target)].map(name => name.toLowerCase()));
   const matched = new Set<CrossEngineForeignFact>();
   const supports = new Map<string, NonNullable<Operation['support']>>();
-  const newColumns = new Map(fields.filter(field => field.kind === 'add' || field.kind === 'widen').map(field => [field.target, field]));
+  const newColumns = new Map(fields.filter(field => field.kind === 'add' || field.kind === 'widen' || field.kind === 'narrow')
+    .map(field => [field.target, field]));
   const replaced = new Set(fields.filter(field => field.kind === 'key' && field.replace).map(field => field.target.toLowerCase()));
   const sourceParent = (pair: CrossEngineForeignPair) => crossEngineForeignParent(pair.pair.source, !pg);
   const bySource = (pair: CrossEngineForeignPair, name: string) => pair.table.columns.find(column =>
@@ -145,7 +146,7 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       if (mysqlForeignColumnFamily(left.type) === mysqlForeignColumnFamily(right.type)) return true;
       const leftType = left.change?.type ?? left.type, rightType = right.change?.type ?? right.type;
       if (mysqlForeignColumnFamily(leftType) !== mysqlForeignColumnFamily(rightType)) return false;
-      for (const column of [left, right]) if (column.change?.kind === 'widen') requires.add(column.change.id);
+      for (const column of [left, right]) if (column.change?.kind === 'widen' || column.change?.kind === 'narrow') requires.add(column.change.id);
       return true;
     });
     if (!columnsCompatible) { diff.reason = 'fields'; continue; }

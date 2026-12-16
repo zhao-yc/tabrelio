@@ -24,7 +24,8 @@ export function schemaCapacityValueBlocks(target: SchemaComparisonSnapshot, stat
 }
 
 /** 用定点字面量比较有符号值和无符号值，避免浮点舍入及不同整数符号的运算转换。 */
-function numericCapacityPredicate(column: string, before: ExactSchemaNumericType, after: ExactSchemaNumericType, usesSignedCopy: boolean): string {
+export function numericCapacityPredicate(column: string, before: ExactSchemaNumericType, after: ExactSchemaNumericType, usesSignedCopy: boolean,
+  truncate: 'TRUNCATE' | 'pg_catalog.trunc' = 'TRUNCATE'): string {
   const scale = after.kind === 'decimal' ? after.scale : 0;
   let minimum: string, maximum: string;
   if (after.kind === 'integer') {
@@ -38,7 +39,7 @@ function numericCapacityPredicate(column: string, before: ExactSchemaNumericType
   }
   const limits = column + ' < ' + minimum + ' OR ' + column + ' > ' + maximum;
   return before.kind === 'decimal' && before.scale > scale
-    ? limits + ' OR ' + column + ' <> TRUNCATE(' + column + ', ' + scale + ')'
+    ? limits + ' OR ' + column + ' <> ' + truncate + '(' + column + ', ' + scale + ')'
     : limits;
 }
 

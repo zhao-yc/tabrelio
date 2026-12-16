@@ -454,6 +454,14 @@ describe('跨库结构比较', () => {
   });
 
   it('按目标类型核对常量默认值，保留精确数值和文字量边界', () => {
+    expect(readMysqlStructureDefault({ kind: 'literal', valueType: 'text', value: '雪🍀', introducer: '_utf8mb4' }, 'varchar(14)'))
+      .toEqual({ kind: 'text', value: '雪🍀' });
+    expect(readMysqlStructureDefault({ kind: 'literal', valueType: 'text', value: '雪🍀', introducer: '_binary' }, 'varchar(14)'))
+      .toEqual({ kind: 'manual' });
+    const hexText = { kind: 'literal', valueType: 'binary', value: 'E99BAAF09F8D80', introducer: '0x', encoding: 'hex' } as const;
+    expect(readMysqlStructureDefault(hexText, 'varchar(14)', 'utf8mb4')).toEqual({ kind: 'text', value: '雪🍀' });
+    expect(readMysqlStructureDefault(hexText, 'varchar(14)', 'latin1')).toEqual({ kind: 'manual' });
+    expect(readMysqlStructureDefault({ ...hexText, value: 'F09F' }, 'varchar(14)', 'utf8mb4')).toEqual({ kind: 'manual' });
     const minimum = readPostgresStructureDefault("'-9223372036854775808'::bigint", 'bigint')!;
     expect(structureDefaultSql(minimum, 'BIGINT', false)).toBe('-9223372036854775808');
     expect(structureDefaultSql(minimum, 'integer', true)).toBeUndefined();

@@ -62,7 +62,7 @@ export function readPostgresStructureDefault(expression: string | null | undefin
 }
 
 /** MySQL 可把数值 DEFAULT 放在引号中，仍按目录报告的列类型解析。 */
-export function readMysqlStructureDefault(value: ReadColumnDefault, type: string): Default {
+export function readMysqlStructureDefault(value: ReadColumnDefault, type: string, charset?: string | null): Default {
   if (value.kind === 'none' || value.kind === 'null') return;
   if (value.kind === 'expression') {
     const temporal = mysqlTimeType.exec(type);
@@ -73,7 +73,13 @@ export function readMysqlStructureDefault(value: ReadColumnDefault, type: string
     const utc = readControlledUtcTimestampDefault(value.sql, type);
     if (utc) return { kind: 'timestamp', value: 'utc', clock: 'statement', precision: utc.precision };
   }
-  if (value.kind !== 'literal' || value.introducer) return manual;
+  if (value.kind !== 'literal') return manual;
+  // SHOW CREATE 可将文本默认值写成十六进制。只有目标列字符集和逐字节往返都已确认时才解释为文本。
+  if (textType.test(type) && charset === 'utf8mb4' && value.valueType === 'binary' && value.encoding === 'hex') {
+    const decoded = Buffer.from(value.value, 'hex').toString('utf8');
+    return Buffer.from(decoded, 'utf8').toString('hex') === value.value.toLowerCase() ? text(decoded) : manual;
+  }
+  if (value.introducer && (!textType.test(type) || value.valueType !== 'text' || value.introducer.toLowerCase() !== '_utf8mb4')) return manual;
   if (numberType.test(type) && (value.valueType === 'number' || value.valueType === 'text')) return numeric(value.value);
   if (numberType.test(type) && value.valueType === 'boolean') return numeric(value.value === 'true' ? '1' : '0');
   if (textType.test(type) && value.valueType === 'text') return text(value.value);

@@ -4,7 +4,7 @@ import type { PostgresConnectionProfile } from '../shared/contracts';
 import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey, crossEngineStructureStatements, type CrossEngineStructureKeyOperation,
   type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureApplyResult, CrossEngineStructureBatchResult, CrossEngineStructureBatchRow, CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
-  CrossEngineStructureComparison, CrossEngineStructureIndexOrder, CrossEngineStructureKey, CrossEngineStructureKeyDifference,
+  CrossEngineStructureComparison, CrossEngineStructureDefault, CrossEngineStructureIndexOrder, CrossEngineStructureKey, CrossEngineStructureKeyDifference,
   CrossEngineStructureTableComparison } from '../shared/crossEngineStructureCompare';
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
@@ -13,7 +13,8 @@ import { postgresStructureScript } from '../shared/postgresStructureScript';
 import type { CrossEngineStructureApplyInput, CrossEngineStructureBatchApplyInput, CrossEngineStructureCompareInput, CrossEngineStructureExportInput } from '../shared/postgresMysqlTransfer';
 import type { TableCheckTarget } from '../shared/tableChecks';
 import { columnRestateAccess, tableColumnDefaultRisks, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
-import { assertCrossEngineCapacityIndexes, crossEngineCapacityIncrease, crossEngineCapacityType } from './crossEngineStructureCapacity';
+import { assertCrossEngineCapacityIndexes, assertCrossEngineCapacityValues, crossEngineCapacityIncrease,
+  crossEngineCapacityPlan, crossEngineCapacityType } from './crossEngineStructureCapacity';
 import { nativeCrossEngineCheck, planCrossEngineChecks, type CheckDialect, type CrossEngineCheckFact } from './crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment, readCrossEngineCommentBudgets, type CrossEngineCommentBudgets } from './crossEngineStructureComments';
 import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault,
@@ -56,7 +57,7 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   keyNames?: string[]; namespace?: string[]; mysqlChildKeys?: string[][]; descendingIndexes?: boolean;
   mysqlKeyRebuilds?: ReadonlySet<string>;
   mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; commentBudgets?: CrossEngineCommentBudgets; utcDefaults: boolean;
-    foreignRanges: Map<string, number> } };
+    foreignRanges: Map<string, number>; provenTextDefaults?: ReadonlySet<string> } };
 type MysqlCreation = { blueprint: MysqlTransferCreation; target: Awaited<ReturnType<typeof targetFacts>>; notes: string[] };
 type ComparedPair = { pair: Pair; source: Catalogue; target: Catalogue; table: CrossEngineStructureTableComparison;
   creation?: MysqlPostgresCreation; mysqlCreation?: MysqlCreation };
@@ -239,6 +240,27 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
   await structureTaskQuery(context, 'SELECT 1 FROM ' + table + ' LIMIT 0');
   const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name });
   const document = structureDocumentOf(read), nullability = new Map(read.nullability), encodings = new Map(read.encodings.map(column => [column.name, column]));
+  const verifiedDefaults = new Map<string, CrossEngineStructureDefault>();
+  if (read.context.dialect === 'mariadb') {
+    // SHOW CREATE 可能把补充平面字符显示成问号。只对有转码迹象的已知文字量读取 DEFAULT 的实际字节，空表也要核对。
+    const suspect = document.columns.filter(column => encodings.get(column.name)?.charset === 'utf8mb4' &&
+      column.default.kind === 'literal' && column.default.valueType === 'text' && /[?\uFFFD]/u.test(column.default.value) &&
+      readMysqlStructureDefault(column.default, column.type.raw)?.kind === 'text');
+    const alias = name.toLowerCase() === 'tabrelio_default_probe' ? 'tabrelio_default_probe_row' : 'tabrelio_default_probe';
+    for (let index = 0; index < suspect.length; index += 32) {
+      const group = suspect.slice(index, index + 32);
+      const expressions = group.map((column, offset) => `HEX(DEFAULT(${identifier(name)}.${identifier(column.name)})) AS c${offset}`);
+      const { rows } = await structureTaskQuery<Record<string, unknown>[]>(context, 'SELECT ' + expressions.join(', ') +
+        ' FROM (SELECT 1 AS probe) ' + alias + ' LEFT JOIN ' + table + ' ON 0');
+      group.forEach((column, offset) => {
+        const hex = rows[0]?.['c' + offset];
+        const value = typeof hex === 'string' && /^([0-9a-f]{2})*$/i.test(hex) ? readMysqlStructureDefault(
+          { kind: 'literal', valueType: 'binary', value: hex, introducer: '0x', encoding: 'hex' }, column.type.raw, 'utf8mb4') : undefined;
+        if (rows.length !== 1 || value?.kind !== 'text') throw Error('无法确认目标字段「' + column.name + '」的默认值原始字节');
+        verifiedDefaults.set(column.name, value);
+      });
+    }
+  }
   const columns = document.columns.map((column, index) => {
     const type = column.type.raw, token = tableDefinitionTokens(type, read.context)[0];
     const typeName = read.context.dialect === 'mariadb' && editableColumnType(column, read.context, encodings.get(column.name))?.kind === 'json'
@@ -253,7 +275,8 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     return { name: column.name, type: typeName === 'JSON' ? 'JSON' : type, position: index + 1, nullable, comment: column.comment ?? '',
       generated: column.attributes.some(attribute => attribute.kind === 'generated'),
       identity: column.attributes.some(attribute => attribute.kind === 'auto-increment'), projection,
-      defaultValue: readMysqlStructureDefault(column.default, typeName === 'JSON' ? 'JSON' : type),
+      defaultValue: verifiedDefaults.get(column.name) ?? readMysqlStructureDefault(column.default,
+        typeName === 'JSON' ? 'JSON' : type, encodings.get(column.name)?.charset),
       charset: encodings.get(column.name)?.charset, collation: encodings.get(column.name)?.collation,
       plain: column.attributes.every(attribute => ['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)) };
   });
@@ -293,31 +316,38 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     constraintNames: outgoing.complete ? outgoing.foreignKeys.flatMap(key => key.name ? [key.name] : []) : undefined,
     mysqlChildKeys: outgoing.complete ? outgoing.foreignKeys.map(key => key.childColumnNames) : undefined,
     constantAddition: true, emptyStringIsNull: read.normalizedMode.split(',').includes('EMPTY_STRING_IS_NULL'),
-    stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, commentBudgets, meta, checks, canAddChecks],
+    stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, [...verifiedDefaults], commentBudgets, meta, checks, canAddChecks],
     noBackslashEscapes: read.context.mode.noBackslashEscapes,
-    mysql: { mode: read.normalizedMode, database: endpoint.database, document, commentBudgets, foreignRanges, utcDefaults } };
+    mysql: { mode: read.normalizedMode, database: endpoint.database, document, commentBudgets, foreignRanges, utcDefaults,
+      provenTextDefaults: new Set(verifiedDefaults.keys()) } };
 }
 
-/** 扩容只更新目标类型。类型一致后，可在下次比较中同步原有默认值和可空性差异。 */
-function structureWidening(target: Catalogue, existing: Column, source: Column, quoted: string,
-  canCopy: boolean): CrossEngineStructureOperation | undefined {
+/** 类型同步保留目标默认值和编码。缩容须先证明原默认值可精确存入新定义。 */
+function structureCapacityChange(target: Catalogue, existing: Column, source: Column, quoted: string,
+  difference: CrossEngineStructureColumnDifference, canCopy: boolean): CrossEngineStructureOperation | undefined {
   const type = source.projection?.type;
-  if (!type || source.projection?.note || !source.projection?.addType || !crossEngineCapacityType(source.type) ||
-      existing.defaultValue?.kind === 'manual') return;
-  const next = crossEngineCapacityIncrease(existing.type, type);
-  if (!next) return;
+  if (!type || source.projection?.note || !source.projection?.addType || !crossEngineCapacityType(source.type)) return;
+  const plan = crossEngineCapacityPlan(existing.type, type);
+  if (!plan) return;
+  const pg = target.dialect === 'postgresql';
+  if (plan.kind === 'narrow' && existing.defaultValue &&
+      !structureDefaultSql(existing.defaultValue, type, pg, target.noBackslashEscapes, target.emptyStringIsNull)) {
+    difference.note = '目标字段的原默认值无法无损保留，请先核对默认值';
+    return;
+  }
+  if (existing.defaultValue?.kind === 'manual') return;
   let clause: string;
-  if (target.dialect === 'postgresql') {
+  if (pg) {
     clause = 'ALTER COLUMN ' + quoted + ' TYPE ' + source.projection.addType + (existing.collation ? ' COLLATE ' + existing.collation : '');
   } else {
     const document = target.mysql?.document;
     const column = document?.columnsByName.get(existing.name);
     if (!canCopy || !document || !column?.access.type.editable) return;
     const encoding = existing.charset && existing.collation ? { charset: existing.charset, collation: existing.collation } : undefined;
-    if (next.kind === 'string' && !encoding) return;
-    clause = mysqlStructureModifiedColumn(document, column, { type: next }, encoding);
+    if (plan.type.kind === 'string' && !encoding) return;
+    clause = mysqlStructureModifiedColumn(document, column, { type: plan.type, retainedDefault: existing.defaultValue }, encoding);
   }
-  return { kind: 'widen', id: 'widen:' + source.position, name: source.name, target: existing.name, type, clause };
+  return { kind: plan.kind, id: plan.kind + ':' + source.position, name: source.name, target: existing.name, type, clause };
 }
 
 /** 备注沿用异名配对，字段类型差异不影响单独更新备注。 */
@@ -344,7 +374,7 @@ function structureComment(target: Catalogue, value: string, tableName: string, c
       canSyncMysqlColumnComment(value, commentBudgets?.column)) {
     const { charset, collation } = field.target;
     const encoding = charset && collation ? { charset, collation } : undefined;
-    return { ...item, clause: mysqlStructureModifiedColumn(document, column, { comment: value }, encoding) };
+    return { ...item, clause: mysqlStructureModifiedColumn(document, column, { comment: value, retainedDefault: field.target.defaultValue }, encoding) };
   }
 }
 
@@ -356,12 +386,13 @@ function structureCombinations(document: TableColumnDefinitionDocument, existing
   const encoding = charset && collation ? { charset, collation } : undefined;
   const subsets = fields.reduce<CrossEngineStructureOperation[][]>((sets, field) => [...sets, ...sets.map(set => [...set, field])], [[]]);
   return subsets.filter(set => set.length > 1).map(set => {
-    const widening = set.find(change => change.kind === 'widen');
+    const resizing = set.find(change => change.kind === 'widen' || change.kind === 'narrow');
     const clause = mysqlStructureModifiedColumn(document, column, {
       nullable: set.find(change => change.kind === 'nullability')?.nullable,
       currentNullable: existing.nullable,
       defaultChange: set.find(change => change.kind === 'default'),
-      type: widening && crossEngineCapacityType(widening.type),
+      retainedDefault: existing.defaultValue,
+      type: resizing && crossEngineCapacityType(resizing.type),
       comment: set.find(change => change.kind === 'column-comment')?.value,
     }, encoding);
     return [crossEngineStructureCombinationKey(set), clause] as const;
@@ -378,7 +409,7 @@ function structureKeyChanges(target: Catalogue, table: CrossEngineStructureTable
   const localNames = new Set(target.keyNames?.map(targetName));
   const schemaNames = new Set(target.namespace?.map(targetName));
   const paired = new Map(table.columns.flatMap(diff => diff.source ? [[sourceName(diff.source.name), diff] as const] : []));
-  const changedColumns = new Map(fields.filter(field => field.kind === 'add' || field.kind === 'widen').map(field => [field.target, field]));
+  const changedColumns = new Map(fields.filter(field => ['add', 'widen', 'narrow'].includes(field.kind)).map(field => [field.target, field]));
   const keySignature = (kind: Key['kind'], columns: string[], order?: CrossEngineStructureIndexOrder[]) =>
     JSON.stringify([kind, columns.map(targetName), order]);
   const keys = new Set(target.keys.filter(key => key.portable).map(key => keySignature(key.kind, key.columns, key.order)));
@@ -404,7 +435,7 @@ function structureKeyChanges(target: Catalogue, table: CrossEngineStructureTable
       }
       if (!field.target) prerequisites.add(pending!.id);
       else if (field.changes.includes('type') && !crossEngineCapacityIncrease(field.expectedType, field.target.type)) {
-        if (pending?.kind !== 'widen') { diff.syncUnavailable = 'fields'; return; }
+        if (pending?.kind !== 'widen' && pending?.kind !== 'narrow') { diff.syncUnavailable = 'fields'; return; }
         prerequisites.add(pending.id);
       }
       if (kind === 'primary' && field.target?.nullable) checkNotNull.push(name);
@@ -512,8 +543,8 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
       }
       if (sourceColumn.plain && projection && existing.plain) {
         if (diff.changes.includes('type')) {
-          const widening = structureWidening(target, existing, sourceColumn, quoted, canRebuild && canRestate);
-          if (widening) selected.push(widening);
+          const resizing = structureCapacityChange(target, existing, sourceColumn, quoted, diff, canRebuild && canRestate);
+          if (resizing) selected.push(resizing);
         } else {
           if (diff.changes.includes('default')) {
             const timestamp = value?.kind === 'timestamp' ? value : undefined;
@@ -543,7 +574,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
               if (canRebuild && my && column?.access.nullable.editable) {
                 const { charset, collation } = existing;
                 const encoding = charset && collation ? { charset, collation } : undefined;
-                selected.push({ ...change, clause: mysqlStructureModifiedColumn(my.document, column, { nullable }, encoding) });
+                selected.push({ ...change, clause: mysqlStructureModifiedColumn(my.document, column, { nullable, retainedDefault: existing.defaultValue }, encoding) });
               }
             }
           }
@@ -635,7 +666,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
   return readCrossEngineStructure(context, compare, profile, async pairs => {
     const statements: string[] = [];
     const createStatements: string[] = [], foreignStatements: string[] = [];
-    let strict = false, bytes = 0;
+    let strict = false, reviewOnly = false, bytes = 0;
     for (const selection of selections) {
       context.checkCancelled();
       const compared = pairs[selection.tableIndex], plan = structurePlan(compare, compared, owner, pairs);
@@ -649,15 +680,24 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
         createStatements.push(...creation.statements);
         foreignStatements.push(...creation.foreign);
       } else statements.push(...sql);
+      const selected = new Set(selection.selected);
+      const changes = plan.fields.filter(operation => selected.has(operation.id));
+      reviewOnly ||= changes.some(change => change.kind === 'narrow');
       if (plan.mysql) {
-        const selected = new Set(selection.selected);
-        const changes = plan.fields.filter(operation => selected.has(operation.id));
         await verifyMysqlDefaultEncoding(context, compared.target, changes);
         strict ||= changes.some(change => ['create', 'widen', 'key', 'foreign', 'check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
           change.kind === 'default' && change.value?.kind === 'timestamp');
       }
     }
     const { database } = compare.target;
+    if (reviewOnly) {
+      // 另存的审阅稿脱离原目标表锁，不能替代实时值域检查。逐行注释后才写盘。
+      const ordered = 'direction' in compare ? [...createStatements, ...statements, ...foreignStatements] :
+        [...createStatements, ...foreignStatements, ...statements];
+      const comment = (value: string) => value.split(/\r\n|[\r\n\u0085\u2028\u2029]/u).map(line => '-- ' + line).join('\n');
+      return ['-- Tabrelio 跨库结构同步 SQL 审阅稿', comment('目标数据库 ' + database),
+        '-- 缩容须在应用内锁定目标表并实时核对原值。', '', ...ordered.map(sql => comment(sql + ';')), ''].join('\n');
+    }
     if ('direction' in compare) return postgresStructureScript(database, [...createStatements, ...statements, ...foreignStatements]);
     const { dialect } = pairs[0].target;
     const modes = new Set(pairs.map(pair => pair.target.mysql?.mode).filter(mode => mode !== undefined));
@@ -829,7 +869,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   const additions = changes.filter(change => change.kind === 'add');
   const defaults = new Map(changes.filter(change => change.kind === 'default').map(change => [change.target, change.value]));
   const nullability = new Map(changes.filter(change => change.kind === 'nullability').map(change => [change.target, change.nullable]));
-  const widening = new Map(changes.filter(change => change.kind === 'widen').map(change => [change.target, change.type]));
+  const resizing = new Map(changes.filter(change => change.kind === 'widen' || change.kind === 'narrow').map(change => [change.target, change.type]));
   const remarks = new Map(changes.filter(change => change.kind === 'column-comment').map(change => [change.target, change.value]));
   const tableRemark = changes.find(change => change.kind === 'table-comment');
   const keys = new Map(changes.filter(change => change.kind === 'key').map(change => [change.target, change]));
@@ -837,18 +877,18 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   const checks = new Map(changes.filter(change => change.kind === 'check').map(change => [change.target, change]));
   const supports = new Map([...foreignKeys.values()].flatMap(change => change.support ? [[change.support.name, change.support]] : []));
   for (const key of keys.values()) for (const name of key.checkNotNull) nullability.set(name, false);
-  // 反向建表投影随扩容改变。对所选字段核对等价原生类型，其余属性按原值比较。
+  // 反向建表投影随容量变化。对所选字段核对等价原生类型，其余属性按原值比较。
   const decoded = (column: Column, type: string): Column => ({ ...column, type: portableTypeKey(type, after.dialect), projection: undefined });
   const expected = before.columns.map(column => {
-    const type = widening.get(column.name);
+    const type = resizing.get(column.name);
     return { ...(type ? decoded(column, type) : column), nullable: nullability.get(column.name) ?? column.nullable,
       comment: remarks.get(column.name) ?? column.comment,
       defaultValue: defaults.has(column.name) ? defaults.get(column.name) : column.defaultValue };
   });
   const original = after.columns.slice(0, before.columns.length).map(column =>
-    widening.has(column.name) ? decoded(column, column.type) : column);
+    resizing.has(column.name) ? decoded(column, column.type) : column);
   const result = compareCrossEngineStructurePair(pair, source, after);
-  const preserveMysql = widening.size || remarks.size || tableRemark || keys.size || foreignKeys.size || checks.size;
+  const preserveMysql = resizing.size || remarks.size || tableRemark || keys.size || foreignKeys.size || checks.size;
   const retainedMysqlConstraints = (catalogue: Catalogue, beforeAlter: boolean) => {
     const document = catalogue.mysql?.document;
     if (!document) return;
@@ -874,7 +914,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     return column?.attributes.filter(attribute =>
       !['comment', 'charset', 'collation'].includes(attribute.kind) &&
       !(attribute.kind === 'nullable' && nullability.has(name)) &&
-      !(attribute.kind === 'default' && (defaults.has(name) || nullability.has(name))))
+      !(attribute.kind === 'default' && (defaults.has(name) || nullability.has(name) || before.mysql?.provenTextDefaults?.has(name))))
       .map(attribute => [attribute.kind, attribute.raw]);
   };
   if (after.columns.length !== before.columns.length + additions.length || JSON.stringify(original) !== JSON.stringify(expected) ||
@@ -934,7 +974,9 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   const replacedForeignKeys = [...foreignKeys.values()].filter(change => change.action === 'replace').length;
   const replacedUniqueKeys = [...keys.values()].filter(change => change.key === 'unique' && change.replace).length;
   const replacedPrimaryKey = [...keys.values()].some(change => change.key === 'primary' && change.replace);
-  return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: widening.size,
+  const narrowed = changes.filter(change => change.kind === 'narrow').length;
+  return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: resizing.size - narrowed,
+    ...(narrowed ? { narrowed } : {}),
     changedColumnComments: remarks.size, changedTableComment: !!tableRemark,
     addedKeys: [...keys.values()].filter(key => key.key !== 'index' && !key.replace).length,
     addedIndexes: [...keys.values()].filter(key => key.key === 'index' && !key.replace).length,
@@ -1032,11 +1074,14 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
               (changesNeeded.has(pair) ? 'ACCESS EXCLUSIVE' : 'SHARE ROW EXCLUSIVE') + ' MODE', undefined, noRows);
           }
           const plans = resolve(await readBound(connection));
-          if (plans.some(({ changes }) => changes.some(change => change.kind === 'nullability' && !change.nullable || change.kind === 'key' && change.checkNotNull.length))) {
+          if (plans.some(({ changes }) => changes.some(change => change.kind === 'narrow' ||
+              change.kind === 'nullability' && !change.nullable || change.kind === 'key' && change.checkNotNull.length))) {
             await connection.query('SET LOCAL row_security = off', undefined, noRows);
-            for (const [index, { changes, pair }] of plans.entries()) {
+            for (const [index, { changes, pair, target }] of plans.entries()) {
               current = index;
               await assertNoNullForStructure(changes, 'ONLY ' + relationSql(pair), postgresIdentifier,
+                async statement => (await connection.query(statement, undefined, { rows: 1, bytes: 4096 })).rows);
+              await assertCrossEngineCapacityValues(changes, target.columns, 'ONLY ' + relationSql(pair), true,
                 async statement => (await connection.query(statement, undefined, { rows: 1, bytes: 4096 })).rows);
             }
           }
@@ -1122,12 +1167,14 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           current = index;
           const { changes, target, pair } = plan;
           await verifyMysqlDefaultEncoding(context, target, changes);
-          const checkIndexes = changes.some(change => change.kind === 'widen' || change.kind === 'key' || change.kind === 'foreign');
+          const checkIndexes = changes.some(change => ['widen', 'narrow', 'key', 'foreign'].includes(change.kind));
           if (!checkIndexes && !changes.some(change => ['check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
             change.kind === 'default' && change.value?.kind === 'timestamp')) continue;
           if (!target.mysql) throw Error('无法核对目标原生表定义');
           rebuilds.add(index);
           await assertNoNullForStructure(changes, relationSql(pair), identifier,
+            async statement => (await structureTaskQuery<Record<string, unknown>[]>(context, statement)).rows);
+          await assertCrossEngineCapacityValues(changes, target.columns, relationSql(pair), false,
             async statement => (await structureTaskQuery<Record<string, unknown>[]>(context, statement)).rows);
           if (checkIndexes) await assertCrossEngineCapacityIndexes(context, target.mysql.document, scope.target.database, pair.target,
             changes, new Map(target.columns.map(column => [column.name, column.charset])));

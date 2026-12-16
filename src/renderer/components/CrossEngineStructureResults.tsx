@@ -56,17 +56,19 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
   const hasDefault = plan.fields.some(field => field.kind === 'default');
   const hasTimeDefault = plan.fields.some(field => field.kind === 'default' && field.value?.kind === 'timestamp');
   const hasNullability = plan.fields.some(field => field.kind === 'nullability');
-  const hasWidening = plan.fields.some(field => field.kind === 'widen');
+  const hasNarrowing = plan.fields.some(field => field.kind === 'narrow');
+  const hasCapacity = hasNarrowing || plan.fields.some(field => field.kind === 'widen');
+  const reviewOnly = selected.some(id => id.startsWith('narrow:'));
   const hasComments = plan.fields.some(field => field.kind === 'column-comment' || field.kind === 'table-comment');
   const hasKeys = plan.fields.some(field => field.kind === 'key' && field.key !== 'index');
   const hasIndexes = plan.fields.some(field => field.kind === 'key' && field.key === 'index');
   const hasForeign = plan.fields.some(field => field.kind === 'foreign');
   const hasChecks = plan.fields.some(field => field.kind === 'check');
   const headings = [hasCreation && text.createMissing, hasAddition && text.addMissing, hasDefault && text.syncDefaults,
-    hasNullability && text.syncNullability, hasWidening && text.syncCapacity, hasComments && text.syncComments,
+    hasNullability && text.syncNullability, hasCapacity && text.syncCapacity, hasComments && text.syncComments,
     hasKeys && text.syncKeys, hasIndexes && text.syncIndexes, hasForeign && text.syncForeignKeys, hasChecks && text.syncChecks].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasDefault || hasNullability || hasWidening || hasComments || hasKeys || hasIndexes || hasForeign || hasChecks;
+  const sync = hasDefault || hasNullability || hasCapacity || hasComments || hasKeys || hasIndexes || hasForeign || hasChecks;
   const missingParents = crossEngineMissingParents(plan, selected, new Set());
   return <details>
     <summary>{heading}</summary>
@@ -74,7 +76,8 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
     {hasDefault && <p>{text.defaultScope}</p>}
     {hasTimeDefault && <p>{text.timestampDefaultScope}</p>}
     {hasNullability && <p>{plan.mysql ? text.mysqlNullabilityScope + ' ' : ''}{text.nullabilityScope}</p>}
-    {hasWidening && <p>{plan.mysql ? text.mysqlCapacityScope : text.postgresCapacityScope}</p>}
+    {hasCapacity && <p>{plan.mysql ? text.mysqlCapacityScope : text.postgresCapacityScope}</p>}
+    {hasNarrowing && <p>{text.narrowScope}</p>}
     {hasComments && plan.mysql && <p>{text.mysqlCommentScope}</p>}
     {hasKeys && <p>{text.keyScope}</p>}
     {hasIndexes && <p>{text.indexScope}</p>}
@@ -97,7 +100,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
           {field.kind === 'create' ? text.createTable(field.target) : field.name === field.target ? field.target : field.name + ' → ' + field.target}
           {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}</span>}
           {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
-          {field.kind === 'widen' && <span>· {text.widenTo} <code>{field.type}</code></span>}
+          {(field.kind === 'widen' || field.kind === 'narrow') && <span>· {field.kind === 'widen' ? text.widenTo : text.narrowTo} <code>{field.type}</code></span>}
           {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
@@ -112,7 +115,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
       {review && <>
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
         {!!missingParents.length && <p>{text.missingParents(missingParents)}</p>}
-        <button type="button" disabled={!!missingParents.length} onClick={onSave}>{scriptText.exportSql}</button>
+        <button type="button" disabled={!!missingParents.length} onClick={onSave}>{reviewOnly ? text.exportNarrowReview : scriptText.exportSql}</button>
         <label>{text.confirmTarget} <code>{plan.confirmation}</code>
           <input aria-label={text.confirmTarget} value={confirmation} autoComplete="off" spellCheck={false}
             onChange={event => setConfirmation(event.target.value)}/>
@@ -171,6 +174,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     const selected = plan && chosen.get(plan.stamp);
     return plan && selected?.length ? [{ plan, selection: { tableIndex, stamp: plan.stamp, selected } }] : [];
   });
+  const batchReviewOnly = reviewed.some(({ selection }) => selection.selected.some(id => id.startsWith('narrow:')));
   const creating = new Set(reviewed.filter(({ plan }) => plan.fields[0]?.kind === 'create').map(({ selection }) => result.tables[selection.tableIndex].target));
   const missingParents = [...new Set(reviewed.flatMap(({ plan, selection }) => crossEngineMissingParents(plan, selection.selected, creating)))];
   const table = result.tables[open];
@@ -248,7 +252,8 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
           </div>;
         })}
         {!!missingParents.length && <p>{text.missingParents(missingParents)}</p>}
-        <button type="button" disabled={locked || !!missingParents.length} onClick={() => onSave(reviewed.map(item => item.selection))}>{text.exportBatchSql}</button>
+        <button type="button" disabled={locked || !!missingParents.length}
+          onClick={() => onSave(reviewed.map(item => item.selection))}>{batchReviewOnly ? text.exportNarrowReview : text.exportBatchSql}</button>
         <label>{text.confirmBatchDatabase} <code>{targetDatabase}</code>
           <input aria-label={text.confirmBatchDatabase} value={batchConfirmation} disabled={locked} autoComplete="off" spellCheck={false}
             onChange={event => setBatchConfirmation(event.target.value)}/>

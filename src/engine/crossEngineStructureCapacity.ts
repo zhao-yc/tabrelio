@@ -1,10 +1,13 @@
-import { schemaColumnCapacityChange } from '../shared/schemaCompare';
-import type { CrossEngineStructureOperation } from '../shared/crossEngineStructureCompare';
+import { isExactSchemaNumericType, schemaColumnCapacityChange } from '../shared/schemaCompare';
+import type { CrossEngineStructureColumn, CrossEngineStructureOperation } from '../shared/crossEngineStructureCompare';
 import type { ColumnTypePatch, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { assertInnoDbIndexCapacity, readInnoDbIndexCharsetWidths } from './innodbIndexCapacity';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { editableColumnType } from './tableColumnDefinition';
+import { numericCapacityPredicate } from './schemaCompareCapacity';
+import { postgresIdentifier } from '../shared/postgresSql';
+import { identifier } from './sql';
 
 /** 两端统一到已有容量模型，只接受可原样保留业务值和符号属性的普通类型。 */
 export function crossEngineCapacityType(type: string): ColumnTypePatch | undefined {
@@ -19,14 +22,51 @@ export function crossEngineCapacityType(type: string): ColumnTypePatch | undefin
 }
 
 export function crossEngineCapacityIncrease(before: string, after: string): ColumnTypePatch | undefined {
-  const next = crossEngineCapacityType(after);
-  return schemaColumnCapacityChange(crossEngineCapacityType(before), next) === 'increase' ? next : undefined;
+  const plan = crossEngineCapacityPlan(before, after);
+  return plan?.kind === 'widen' ? plan.type : undefined;
 }
 
-/** 检查扩容影响的旧键和本批新增的键，字节预算按目标最终列定义计算。 */
+export function crossEngineCapacityPlan(before: string, after: string) {
+  const type = crossEngineCapacityType(after);
+  const direction = schemaColumnCapacityChange(crossEngineCapacityType(before), type);
+  if (type && (direction === 'increase' || direction === 'reduce'))
+    return { kind: direction === 'increase' ? 'widen' as const : 'narrow' as const, type };
+}
+
+/** 在原目标表锁内扫描存量值，仅回传第一项超界字段的序号。 */
+export async function assertCrossEngineCapacityValues(changes: readonly CrossEngineStructureOperation[],
+  columns: readonly CrossEngineStructureColumn[], table: string, pg: boolean,
+  read: (sql: string) => Promise<readonly Record<string, unknown>[]>): Promise<void> {
+  const edits = changes.filter(field => field.kind === 'narrow');
+  if (!edits.length) return;
+  const types = new Map(columns.map(column => [column.name, column.type]));
+  const predicates = edits.map(field => {
+    const oldType = types.get(field.target);
+    const before = oldType && crossEngineCapacityType(oldType), after = crossEngineCapacityType(field.type);
+    if (!before || !after || schemaColumnCapacityChange(before, after) !== 'reduce') throw Error('目标字段容量已变化，请重新比较');
+    const column = (pg ? postgresIdentifier : identifier)(field.target);
+    if (after.kind === 'string') return 'CHAR_LENGTH(' + column + ') > ' + after.length;
+    if (isExactSchemaNumericType(before) && isExactSchemaNumericType(after)) {
+      const outside = numericCapacityPredicate(column, before, after, false, pg ? 'pg_catalog.trunc' : 'TRUNCATE');
+      // PostgreSQL 的定点数缩容可以原样保留 NaN，只有有限数值受声明的精度限制。
+      return pg && before.kind === 'decimal' ? '(' + outside + ') AND ' + column + " <> 'NaN'::pg_catalog.numeric" : outside;
+    }
+    throw Error('无法核对目标字段的缩容值域');
+  });
+  const cases = predicates.map((predicate, index) => `WHEN (${predicate}) THEN ${index + 1}`);
+  const rows = await read('SELECT CASE ' + cases.join(' ') + ' END AS c0 FROM ' + table +
+    ' WHERE ' + predicates.map(predicate => '(' + predicate + ')').join(' OR ') + ' LIMIT 1');
+  if (!rows.length) return;
+  const raw = rows[0].c0;
+  const matched = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
+  if (rows.length !== 1 || !Number.isInteger(matched) || matched < 1 || matched > edits.length) throw Error('无法核对字段缩容预检结果');
+  throw Error('目标字段「' + edits[matched - 1].target + '」存在无法无损存入新类型的值，未提交结构变更');
+}
+
+/** 检查类型变更影响的旧键和本批新增的键，字节预算按目标最终列定义计算。 */
 export async function assertCrossEngineCapacityIndexes(context: StructureTaskContext, document: TableColumnDefinitionDocument,
   database: string, table: string, changes: readonly CrossEngineStructureOperation[], charsets: ReadonlyMap<string, string | null | undefined>): Promise<void> {
-  const types = new Map(changes.filter(field => field.kind === 'widen').map(field => [field.target, field.type]));
+  const types = new Map(changes.filter(field => field.kind === 'widen' || field.kind === 'narrow').map(field => [field.target, field.type]));
   const added = new Map(changes.filter(field => field.kind === 'add').map(field => [field.target, field]));
   const newKeys = changes.filter(field => field.kind === 'key').map(key => ({ name: key.target, parts: key.columns.map(columnName => ({ columnName })) }));
   const supports = new Map(changes.flatMap(change => change.kind === 'foreign' && change.support ? [[change.support.name, change.support]] : []));
