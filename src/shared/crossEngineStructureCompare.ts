@@ -3,6 +3,7 @@ import { postgresIdentifier, postgresRelationName } from './postgresSql';
 export type CrossEngineStructureDefault =
   | { kind: 'number' | 'text' | 'boolean'; value: string }
   | { kind: 'timestamp'; value: 'local' | 'instant' | 'utc'; clock: 'transaction' | 'statement'; precision: number }
+  | { kind: 'temporal'; type: 'date' | 'local' | 'instant'; value: string }
   | { kind: 'manual' };
 
 export interface CrossEngineStructureColumn {

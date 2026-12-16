@@ -808,6 +808,88 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库常量时间默认值 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 同步和新建表保留微秒`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = reverse ? 'time_literal_reverse' : 'time_literal_forward';
+    const pgTable = `"public"."${table}"`, target = reverse ? pgTable : table, copyName = table + '_copy';
+    const copyTable = reverse ? `"public"."${copyName}"` : copyName;
+    const postgres = pg(name), day = '2028-02-29', local = '2028-02-29 07:08:09.123456';
+    const zoned = '2028-02-29 07:08:09.654321', utc = '2028-02-29 01:38:09.654321', old = '2020-01-01';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query("SET TIME ZONE 'Asia/Kolkata'");
+      await mysql.query("SET SESSION time_zone = '+05:30'");
+      const targetColumns = `business_day date DEFAULT '${old}', captured LOCALTYPE, cleared_day date DEFAULT '${old}'`;
+      const sourceColumns = `business_day date DEFAULT '${day}', captured LOCALTYPE DEFAULT '${local}', cleared_day date,
+        event_at INSTANTTYPE NOT NULL DEFAULT 'INSTANTVALUE'`;
+      const pgColumns = (reverse ? targetColumns : sourceColumns).replace('LOCALTYPE', 'timestamp(6) without time zone')
+        .replace('INSTANTTYPE', 'timestamp(6) with time zone').replace('INSTANTVALUE', zoned + '+05:30');
+      const mysqlColumns = (reverse ? sourceColumns : targetColumns).replace('LOCALTYPE', 'DATETIME(6)')
+        .replace('INSTANTTYPE', 'TIMESTAMP(6)').replace('INSTANTVALUE', zoned);
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${pgColumns})`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${mysqlColumns}) ENGINE=InnoDB`);
+      if (reverse) await mysql.query(`ALTER TABLE ${table} MODIFY captured DATETIME(6) DEFAULT '${local}' COMMENT '采集时间'`);
+      else await postgres.query(`COMMENT ON COLUMN ${pgTable}.captured IS '采集时间'`);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await targetSql(`INSERT INTO ${target}(id) VALUES (1)`);
+      if (reverse) await mysql.query(`INSERT INTO ${table}(id) VALUES (10)`);
+      else await postgres.query(`INSERT INTO ${pgTable}(id) VALUES (10)`);
+      const sourceName = reverse ? text.mysqlSource : text.source, targetName = reverse ? text.postgresTarget : text.target;
+      const dialog = await open(reverse);
+      await dialog.getByLabel(sourceName + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel(targetName + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const alert = dialog.getByRole('alert');
+      await expect(result.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await result.getByText(structureText.syncFields, { exact: true }).click();
+      for (const field of [/^business_day.*设置默认值$/, /^captured.*设置默认值$/, /^captured.*更新字段备注$/, /^cleared_day.*清除默认值$/, /^event_at$/])
+        await result.getByRole('checkbox', { name: field }).check();
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      await expect(result.locator('pre')).toContainText(utc);
+      await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.defaultsChanged(3) });
+      await expect(status.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(status).toContainText(structureText.added(1));
+      await targetSql(`INSERT INTO ${target}(id) VALUES (2)`);
+      const read = async (name: string) => {
+        const rows = await targetSql(`SELECT id, ${reverse ?
+          "business_day::text, to_char(captured, 'YYYY-MM-DD HH24:MI:SS.US') AS captured, cleared_day::text, to_char(event_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS.US') AS event_at" :
+          "CAST(business_day AS CHAR) AS business_day, DATE_FORMAT(captured,'%Y-%m-%d %H:%i:%s.%f') AS captured, CAST(cleared_day AS CHAR) AS cleared_day, DATE_FORMAT(event_at,'%Y-%m-%d %H:%i:%s.%f') AS event_at"}
+          FROM ${name} ORDER BY id`);
+        return 'rows' in rows ? rows.rows : rows[0];
+      };
+      const expected = { business_day: day, captured: local, cleared_day: null, event_at: utc };
+      expect(await read(target)).toEqual([
+        { id: 1, business_day: old, captured: null, cleared_day: old, event_at: utc },
+        { id: 2, ...expected },
+      ]);
+      const copy = await open(reverse);
+      await copy.getByLabel(text.targetMode, { exact: true }).selectOption('create');
+      await copy.getByLabel(sourceName + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      if (reverse) await copy.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+      await copy.getByLabel(text.targetTableName, { exact: true }).fill(copyName);
+      await copy.getByRole('button', { name: text.add, exact: true }).click();
+      await copy.getByRole('button', { name: text.previewTransfer, exact: true }).click();
+      const copying = copy.getByRole('button', { name: text.applyTransfer, exact: true });
+      await copying.click();
+      const committed = copy.getByRole('status').filter({ hasText: text.created(1, 1) });
+      await expect(committed.or(copy.getByRole('alert')).first()).toBeVisible();
+      expect(await copy.getByRole('alert').allTextContents()).toEqual([]);
+      await targetSql(`INSERT INTO ${copyTable}(id) VALUES (11)`);
+      expect(await read(copyTable)).toEqual([{ id: 10, ...expected }, { id: 11, ...expected }]);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库同步时间默认值 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保持本地及 UTC 时钟`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

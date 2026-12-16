@@ -119,6 +119,28 @@ describe('跨库结构比较', () => {
     expect(crossEngineStructureReverseScope(mysql)).toEqual({ indexes: [0, 1], together: false });
   });
 
+  it('常量日期和时间使用严格日历和精度，绝对时刻按 UTC 映射', () => {
+    const instant = readPostgresStructureDefault("'2028-02-29 01:38:09.654321+00'::timestamp with time zone", 'timestamp(6) with time zone');
+    expect(instant).toEqual({ kind: 'temporal', type: 'instant', value: '2028-02-29 01:38:09.654321' });
+    if (instant?.kind !== 'temporal') throw Error('时间常量未识别');
+    expect(structureDefaultSql(instant, 'timestamp(6) with time zone', true))
+      .toBe(postgresDdlLiteral('2028-02-29 01:38:09.654321+00') + '::timestamp with time zone');
+    expect(structureDefaultSql(instant, 'timestamptz(6)', true)).toBe(structureDefaultSql(instant, 'timestamp(6) with time zone', true));
+    const projected = projectStructureDefault(instant, false);
+    if (!projected) throw Error('时间常量无法投影');
+    expect(structureDefaultSql(projected, 'DATETIME(6)', false)).toBe("'2028-02-29 01:38:09.654321'");
+    expect(structureDefaultSql(projected, 'DATETIME(3)', false)).toBeUndefined();
+    expect(sameStructureDefault(instant, projected)).toBe(false);
+    const literal = (value: string) => ({ kind: 'literal', valueType: 'text', value } as const);
+    expect(readMysqlStructureDefault(literal('2028-02-29 01:38:09.654321'), 'TIMESTAMP(6)')).toEqual(instant);
+    expect(readMysqlStructureDefault(literal('2028-02-29 01:38:09.650000'), 'DATETIME(6)'))
+      .toEqual({ kind: 'temporal', type: 'local', value: '2028-02-29 01:38:09.65' });
+    expect(readMysqlStructureDefault(literal('0000-00-00'), 'DATE')).toEqual({ kind: 'manual' });
+    expect(readMysqlStructureDefault(literal('2027-02-29'), 'DATE')).toEqual({ kind: 'manual' });
+    expect(readPostgresStructureDefault("'infinity'::date", 'date')).toEqual({ kind: 'manual' });
+    expect(structureDefaultSql({ kind: 'temporal', type: 'date', value: '0999-12-31' }, 'DATE', false)).toBeUndefined();
+  });
+
   it('保持时间默认值的时区和小数精度，区分语句与事务时钟', () => {
     const instant = readPostgresStructureDefault('now()', 'timestamp(3) with time zone');
     const projected = projectStructureDefault(instant, false);

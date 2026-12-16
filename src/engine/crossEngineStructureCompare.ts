@@ -1243,6 +1243,9 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
         try {
           await connection.query("SET LOCAL lock_timeout = '5s'", undefined, noRows);
           await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
+          // 与预览快照使用同一套时间输出规则，避免服务器时区和日期格式制造目录漂移。
+          await connection.query("SET LOCAL TIME ZONE 'UTC'", undefined, noRows);
+          await connection.query("SET LOCAL DateStyle = 'ISO, YMD'", undefined, noRows);
           for (const pair of needed) {
             if ('create' in pair && pair.create) continue;
             await connection.query('LOCK TABLE ONLY ' + relationSql(pair) + ' IN ' +
@@ -1336,6 +1339,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
   };
   try {
     await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+    await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
     const existing = needed.filter(pair => !pair.create);
     await lockMysql(existing);
     await withPostgresMysqlSource(context, scope.source, profile, async connection => {

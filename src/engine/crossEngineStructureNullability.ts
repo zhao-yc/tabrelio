@@ -17,8 +17,9 @@ export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocu
   let nextDefault: ColumnDefaultPatch | undefined;
   if (defaultChange && !timestampDefault) {
     const value = defaultChange.value;
-    if (value && value.kind !== 'text' && value.kind !== 'number') throw Error('无法同步目标字段的默认值');
-    nextDefault = value ? { kind: 'literal', valueType: value.kind, value: value.value } :
+    if (value && value.kind !== 'text' && value.kind !== 'number' && value.kind !== 'temporal')
+      throw Error('无法同步目标字段的默认值');
+    nextDefault = value ? { kind: 'literal', valueType: value.kind === 'number' ? 'number' : 'text', value: value.value } :
       { kind: (nullable ?? changes.currentNullable) ? 'null' : 'none' };
   } else if (type?.kind === 'enumeration' && retainedDefault?.kind === 'text') {
     // ENUM 的默认值需要按标签解析。结构显示可能把完整标签缩成问号。

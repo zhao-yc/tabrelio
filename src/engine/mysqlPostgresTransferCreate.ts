@@ -4,7 +4,7 @@ import { postgresIdentifier as quote, postgresRelationName } from '../shared/pos
 import type { ReadColumnDefault } from '../shared/tableColumnPatches';
 import type { MysqlPostgresTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import { mysqlCheckText, projectCrossEngineCheck } from './crossEngineStructureChecks';
-import { readMysqlStructureDefault, readPostgresCastText, readPostgresStructureDefault, sameStructureDefault,
+import { readMysqlStructureDefault, readPostgresCastText, readPostgresStructureDefault, sameStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import type { TransferTable } from './mysqlDataTransfer';
@@ -85,11 +85,10 @@ function literalDefault(value: ReadColumnDefault, column: Column, target: Projec
     return postgresDdlLiteral('\\x' + value.value) + '::bytea';
   if (target.oid === '1560' && value.valueType === 'binary' && value.encoding === 'bits' && /^[01]+$/.test(value.value))
     return postgresDdlLiteral(value.value.padStart(Number(target.sql.slice(4, -1)), '0')) + '::' + target.sql;
+  if (['1082', '1114', '1184'].includes(target.oid)) return;
   if (value.valueType === 'number' && defaultNumber.test(value.value)) return postgresDdlLiteral(value.value) + '::' + target.sql;
   if (value.valueType !== 'text' || column.binary || !postgresDdlText.safeParse(value.value).success) return;
-  if (['date', 'timestamp', 'timestamptz'].some(type => target.sql.startsWith(type)) && /^0000-|^\d{4}-00-|^\d{4}-\d{2}-00/.test(value.value)) return;
-  const text = target.oid === '1184' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value.value) ? value.value + '+00' : value.value;
-  return postgresDdlLiteral(text) + '::' + target.sql;
+  return postgresDdlLiteral(value.value) + '::' + target.sql;
 }
 
 export function mysqlPostgresEnumDefinition(column: Pick<Column, 'name' | 'typeName' | 'enumLabels'>, schema: string): PostgresEnumDefinition | undefined {
@@ -161,12 +160,13 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     }
     if (!definition.nullable) parts.push('NOT NULL');
     let hasDefault = !!identity;
-    const clock = !identity ? readMysqlStructureDefault(definition.default, source.type) : undefined;
+    const sourceDefault = !identity ? readMysqlStructureDefault(definition.default, source.type) : undefined;
     const enumDefault = enumPlan && definition.default.kind === 'literal' && definition.default.valueType === 'text' &&
       enumPlan.source.labels.includes(definition.default.value) ? definition.default.value : undefined;
     if (!identity) {
       const value = enumPlan ? enumDefault !== undefined ? postgresDdlLiteral(enumDefault) + '::' + type.sql : undefined :
-        clock?.kind === 'timestamp' ? timestampStructureDefaultSql(clock, type.display, true) : literalDefault(definition.default, source, type);
+        sourceDefault?.kind === 'timestamp' ? timestampStructureDefaultSql(sourceDefault, type.display, true) :
+          sourceDefault?.kind === 'temporal' ? structureDefaultSql(sourceDefault, type.display, true) : literalDefault(definition.default, source, type);
       if (value) { parts.push('DEFAULT ' + value); hasDefault = true; }
       else if (definition.default.kind !== 'none' && definition.default.kind !== 'null') notes.push('字段「' + source.name + '」的默认值需要在目标重新配置');
     }
@@ -174,7 +174,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     if (definition.comment && postgresDdlText.safeParse(definition.comment).success)
       comments.push('COMMENT ON COLUMN ' + sql + '.' + field + ' IS ' + postgresDdlLiteral(definition.comment));
     return { name, type, nullable: definition.nullable, identity, hasDefault, enumDefault, definition: parts.join(' '),
-      timestampDefault: hasDefault && clock?.kind === 'timestamp' ? clock : undefined };
+      timeDefault: hasDefault && (sourceDefault?.kind === 'timestamp' || sourceDefault?.kind === 'temporal') ? sourceDefault : undefined };
   });
   if (fields.some(field => field.type.character)) notes.push('字符字段使用目标数据库的排序规则，大小写及空格比较规则可能变化');
   if (enumPlans.length) notes.push('PostgreSQL 枚举按原成员顺序建立，写入时按大小写精确匹配标签');
@@ -272,7 +272,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
       if (catalogue.truncated || actual?.c0 !== schemaOid || actual.c1 !== '{' + expectedIndexes.join(',') + '}' ||
         JSON.stringify(actual.c2 === null ? [] : JSON.parse(String(actual.c2))) !== JSON.stringify(expectedIdentities))
         throw Error('新表「' + entry.target + '」的索引、schema 或自增序列与预览不同');
-      if (checks.length || fields.some(field => field.timestampDefault || field.enumDefault !== undefined)) {
+      if (checks.length || fields.some(field => field.timeDefault || field.enumDefault !== undefined)) {
         const { oid, output } = await readPostgresStructureFacts(connection, entry.target);
         const byName = new Map(output.constraints.map(constraint => [constraint.name, constraint]));
         const columns = new Map(relation.columns.map((column, index) => [column.name, {
@@ -283,7 +283,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
           return !item?.validated || item.inherited || !item.check?.enforced || item.check.noInherit ||
             projectCrossEngineCheck(item.check.expression, 'postgresql', 'postgresql', name => columns.get(name)) !== expected.expression;
         })) throw Error('新表「' + entry.target + '」的 CHECK 与建表预览不一致');
-        if (fields.some((field, index) => field.timestampDefault && !sameStructureDefault(field.timestampDefault,
+        if (fields.some((field, index) => field.timeDefault && !sameStructureDefault(field.timeDefault,
           readPostgresStructureDefault(output.columns[index]?.defaultExpression, field.type.display))))
           throw Error('新表「' + entry.target + '」的时间默认值与建表预览不一致');
         if (fields.some((field, index) => field.enumDefault !== undefined &&

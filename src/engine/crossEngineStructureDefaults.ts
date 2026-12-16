@@ -1,10 +1,12 @@
 import type { CrossEngineStructureDefault } from '../shared/crossEngineStructureCompare';
+import { isCivilDate, readCivilClock, splitCivilDatetime } from '../shared/civilDate';
 import { postgresDdlLiteral, postgresDdlText } from '../shared/postgresCreateTable';
 import { readControlledTimestampDefault, readControlledUtcTimestampDefault, type ReadColumnDefault } from '../shared/tableColumnPatches';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import { stringLiteral } from './sql';
 
 type Default = CrossEngineStructureDefault | undefined;
+type TemporalLiteral = Extract<CrossEngineStructureDefault, { kind: 'temporal' }>;
 const manual = { kind: 'manual' } as const;
 const numberType = /^(?:bigint|integer|int|smallint|tinyint|mediumint|decimal|numeric)(?:\b|\()/i;
 const textType = /^(?:varchar|character varying|text|tinytext|mediumtext|longtext)(?:\b|\()/i;
@@ -37,12 +39,28 @@ function uuid(value: string): CrossEngineStructureDefault {
   return canonical === undefined ? manual : { kind: 'text', value: canonical };
 }
 
+/** 目录须以 ISO 和 UTC 反编译。按日历及小数位校验，保留完整微秒。 */
+function temporalLiteral(value: string, type: TemporalLiteral['type'], precision: number, utcSuffix = false): CrossEngineStructureDefault {
+  if (type === 'date') return isCivilDate(value) ? { kind: 'temporal', type, value } : manual;
+  const parts = splitCivilDatetime(value, 1);
+  const clock = parts && readCivilClock(parts.time, utcSuffix);
+  if (!parts || !clock || clock.clock.length !== 8 || clock.clock.startsWith('24:') ||
+      utcSuffix && !['+00', '+00:00'].includes(clock.offset)) return manual;
+  const fraction = clock.fraction.replace(/0+$/, '');
+  if (fraction.length > precision) return manual;
+  return { kind: 'temporal', type, value: parts.date + ' ' + clock.clock + (fraction ? '.' + fraction : '') };
+}
+
 /** 只识别开启标准字符串后目录反编译的常量和确切的内置时钟。 */
 export function readPostgresStructureDefault(expression: string | null | undefined, type: string): Default {
   if (!expression) return;
   const raw = expression.trim();
   if (/^NULL(?:::[a-z_ ]+(?:\(\d+(?:,\s*\d+)?\))?)?$/i.test(raw)) return;
   const temporal = postgresTimeType.exec(type);
+  if (type === 'date') {
+    const constant = /^'([^']+)'::(?:pg_catalog\.)?date$/i.exec(raw);
+    return constant ? temporalLiteral(constant[1], 'date', 0) : manual;
+  }
   if (temporal) {
     const precision = Number(temporal[1] ?? 6), value = temporal[2].toLowerCase() === 'with' ? 'instant' : 'local';
     const current = /^(CURRENT_TIMESTAMP|LOCALTIMESTAMP)(?:\(([0-6])\))?$/i.exec(raw);
@@ -52,6 +70,9 @@ export function readPostgresStructureDefault(expression: string | null | undefin
     if (/^statement_timestamp\(\)$/i.test(raw)) return { kind: 'timestamp', value, clock: 'statement', precision };
     if (value === 'local' && /^timezone\('UTC'(?:::text)?, statement_timestamp\(\)\)$/i.test(raw))
       return { kind: 'timestamp', value: 'utc', clock: 'statement', precision };
+    const constant = /^'([^']+)'::timestamp(?:\([0-6]\))? (with(?:out)?) time zone$/i.exec(raw);
+    if (constant?.[2].toLowerCase() === temporal[2].toLowerCase())
+      return temporalLiteral(constant[1], value, precision, value === 'instant');
   }
   if (type === 'boolean' && /^(?:true|false)$/i.test(raw)) return { kind: 'boolean', value: raw.toLowerCase() };
   if (type === 'uuid') {
@@ -92,6 +113,12 @@ export function readMysqlStructureDefault(value: ReadColumnDefault, type: string
     if (utc) return { kind: 'timestamp', value: 'utc', clock: 'statement', precision: utc.precision };
   }
   if (value.kind !== 'literal') return manual;
+  const temporal = mysqlTimeType.exec(type);
+  if (/^date$/i.test(type) || temporal) {
+    if (value.valueType !== 'text' || value.introducer) return manual;
+    const kind = temporal ? temporal[1].toLowerCase() === 'timestamp' ? 'instant' : 'local' : 'date';
+    return temporalLiteral(value.value, kind, Number(temporal?.[2] ?? 0));
+  }
   // SHOW CREATE 可将文本默认值写成十六进制。只有目标列字符集和逐字节往返都已确认时才解释为文本。
   if (textType.test(type) && charset === 'utf8mb4' && value.valueType === 'binary' && value.encoding === 'hex') {
     const decoded = Buffer.from(value.value, 'hex').toString('utf8');
@@ -108,12 +135,14 @@ export function readMysqlStructureDefault(value: ReadColumnDefault, type: string
 export function projectStructureDefault(value: Default, postgresTarget: boolean): Default {
   if (!postgresTarget && value?.kind === 'timestamp')
     return { ...value, value: value.value === 'instant' ? 'utc' : value.value, clock: 'statement' };
+  if (!postgresTarget && value?.kind === 'temporal' && value.type === 'instant') return { ...value, type: 'local' };
   return !postgresTarget && value?.kind === 'boolean' ? { kind: 'number', value: value.value === 'true' ? '1' : '0' } : value;
 }
 
 export function sameStructureDefault(left: Default, right: Default) {
   if (left?.kind === 'timestamp' && right?.kind === 'timestamp')
     return left.value === right.value && left.clock === right.clock && left.precision === right.precision;
+  if (left?.kind === 'temporal' && right?.kind === 'temporal') return left.type === right.type && left.value === right.value;
   return left?.kind === right?.kind && (left?.kind === 'manual' || right?.kind === 'manual' || left?.value === right?.value);
 }
 
@@ -138,6 +167,23 @@ export function timestampStructureDefaultSql(value: Extract<CrossEngineStructure
 /** 目标声明必须精确容纳常量，避免服务端截断或舍入后才发现与预览不同。 */
 export function structureDefaultSql(value: CrossEngineStructureDefault, type: string, postgresTarget: boolean,
   noBackslashEscapes = false, emptyStringIsNull = false, enumLabels?: readonly string[]): string | undefined {
+  if (value.kind === 'temporal') {
+    if (enumLabels) return;
+    const date = /^date$/i.test(type);
+    // PostgreSQL 的补列计划使用简写类型，目录回读使用完整类型名。
+    const pg = postgresTarget ? postgresTimeType.exec(type.replace(/^timestamp(tz)?(\([0-6]\))?$/i,
+      (_, zoned, precision) => 'timestamp' + (precision ?? '') + (zoned ? ' with time zone' : ' without time zone'))) : null;
+    const mysql = postgresTarget ? null : mysqlTimeType.exec(type);
+    if (!date && !pg && !mysql) return;
+    const instant = pg?.[2].toLowerCase() === 'with' || mysql?.[1].toLowerCase() === 'timestamp';
+    const kind = date ? 'date' : instant ? 'instant' : 'local';
+    if (kind !== value.type || !postgresTarget && (instant || !isCivilDate(value.value.slice(0, 10), 1000))) return;
+    const precision = Number(pg ? pg[1] ?? 6 : mysql?.[2] ?? 0);
+    if (temporalLiteral(value.value, value.type, precision).kind !== 'temporal') return;
+    if (!postgresTarget) return stringLiteral(value.value, noBackslashEscapes);
+    const cast = date ? 'date' : value.type === 'instant' ? 'timestamp with time zone' : 'timestamp without time zone';
+    return postgresDdlLiteral(value.value + (value.type === 'instant' ? '+00' : '')) + '::' + cast;
+  }
   if (value.kind === 'text') {
     if (enumLabels) {
       if (!enumLabels.includes(value.value) || !postgresTarget && emptyStringIsNull && !value.value) return;

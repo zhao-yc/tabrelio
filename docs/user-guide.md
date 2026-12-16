@@ -850,6 +850,8 @@ MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也
 
 跨库新建表和同步已有字段时，受支持的当前时间默认值会按字段精度转换。本地时间沿用目标会话的时区。PostgreSQL 带时区时间戳转换到 InnoDB 的 `DATETIME` 后，默认值和已复制记录都使用 UTC。MySQL／MariaDB 的语句时间默认值在 PostgreSQL 使用 `statement_timestamp()`；PostgreSQL 的事务时间默认值迁往 InnoDB 后按目标语句开始时间计算。同步已有字段的默认值只影响后续写入。[PostgreSQL 日期和时间函数](https://www.postgresql.org/docs/18/functions-datetime.html) · [MySQL 日期和时间函数](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html)
 
+日期和时间常量默认值也可随新建表或补列迁移，或在已有字段中单独设置和清除。日期及不带时区的时间保留原日历值和微秒。PostgreSQL 带时区时间戳迁往 InnoDB 时，写成 UTC 的 `DATETIME` 常量。MySQL／MariaDB `TIMESTAMP` 迁往 PostgreSQL 时，写成带明确 UTC 偏移的常量。零日期、无穷日期和无法由目标类型精确保存的常量需手工核对。
+
 已有普通字段出现「可空性不同」时，可勾选「允许 NULL」或「设为非空」。默认值、补列及可空性变更可以分别勾选，并在同一张表的预览中确认。设为非空前，应用锁定目标表并检查已有记录。发现 NULL 时会指出冲突字段并拒绝整批变更。InnoDB 可空性修改采用严格模式和 `ALGORITHM=INPLACE`，执行期间会持有目标写锁并重建表。预览会列出目标表、字段与执行算法。[PostgreSQL 可空性修改](https://www.postgresql.org/docs/18/sql-altertable.html) · [MySQL InnoDB 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB InnoDB INPLACE DDL](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-inplace-alter-algorithm)
 
 在「同步字段扩容」或「同步字段差异」中可按来源加宽已有 `VARCHAR`、有符号整数及精确小数。小数扩容须同时容纳原整数位和小数位。单独扩容会保留目标字段原值、默认值、可空性、备注及排序规则。同一字段的默认值、可空性和备注也可按需勾选，一起预览并确认。若来源默认值超出目标字段的原容量，勾选默认值时会自动补选同列扩容。InnoDB 使用 `ALGORITHM=COPY`，在目标写锁内复核索引键长度。PostgreSQL 也会锁定目标表，类型变化可能重写数据和索引。[MySQL 字段在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html)

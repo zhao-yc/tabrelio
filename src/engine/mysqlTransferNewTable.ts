@@ -21,7 +21,7 @@ import { tableCheckConstraintSql } from './tableCheckPlan';
 type WireColumn = TransferRowTable['columns'][number];
 type Field = { source: string; column: WireColumn; nullable: boolean; sql: string; identity?: string; width: number;
   enumDefault?: string;
-  timestampDefault?: Extract<CrossEngineStructureDefault, { kind: 'timestamp' }> };
+  timeDefault?: Extract<CrossEngineStructureDefault, { kind: 'timestamp' | 'temporal' }> };
 type Index = { kind: 'primary' | 'unique' | 'ordinary'; name: string; columns: string[]; sql: string; descending?: boolean[] };
 const charset = ' ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin';
 
@@ -136,10 +136,13 @@ async function verifyTable(context: TransferContext, endpoint: MysqlDataTransfer
       (['VARCHAR', 'LONGTEXT', 'ENUM'].includes(field.column.typeName) && row.Collation !== 'utf8mb4_bin');
   })) throw Error('目标表「' + name + '」的可空性、自增列或编码不一致');
   if (expected.fields.some((field, index) => {
-    if (!field.timestampDefault) return false;
+    if (!field.timeDefault) return false;
     const sql = full.rows[index].Default;
-    const actual = typeof sql === 'string' ? readMysqlStructureDefault({ kind: 'expression', sql }, table.columns[index].type) : undefined;
-    return !sameStructureDefault(field.timestampDefault, actual);
+    if (typeof sql !== 'string') return true;
+    // MariaDB 的目录显示带引号的常量，MySQL 返回默认值文本。统一交给时间类型校验。
+    const defaultValue = field.timeDefault.kind === 'timestamp' ? { kind: 'expression' as const, sql } :
+      { kind: 'literal' as const, valueType: 'text' as const, value: /^'([^']+)'$/.exec(sql)?.[1] ?? sql };
+    return !sameStructureDefault(field.timeDefault, readMysqlStructureDefault(defaultValue, table.columns[index].type));
   })) throw Error('目标表「' + name + '」的时间默认值与建表预览不一致');
   const indexes = new Map(table.indexes.map(index => [index.name, index]));
   if (expected.indexes.some(index => {

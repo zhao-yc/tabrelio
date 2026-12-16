@@ -4,7 +4,8 @@ import { postgresRelationName } from '../shared/postgresSql';
 import type { PostgresMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../shared/postgresStructure';
 import { mysqlCheckText, projectCrossEngineCheck, readPostgresCheckText } from './crossEngineStructureChecks';
-import { projectStructureDefault, readPostgresCastText, readPostgresStructureDefault, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
+import { projectStructureDefault, readPostgresCastText, readPostgresStructureDefault, structureDefaultSql,
+  timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import { mysqlForeignColumnFamily } from './crossEngineStructureForeignKeys';
 import { transferColumnExpression, type TransferTable } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
@@ -102,8 +103,8 @@ function portableDefault(column: Column, type: ReturnType<typeof postgresMysqlCr
     if (defaults.test(number)) return number;
   }
   // 只重编译规范的 SQL 字面量，源端函数和其他表达式进入预览说明。
-  if (type.kind === 'VARCHAR' || type.kind === 'DATE' || type.kind === 'DATETIME') {
-    const match = /^'((?:[^']|'')*)'::(?:text|character varying|character|uuid|date|timestamp(?: without time zone)?)$/.exec(raw);
+  if (type.kind === 'VARCHAR') {
+    const match = /^'((?:[^']|'')*)'::(?:text|character varying|character|uuid)$/.exec(raw);
     if (match && !/[\\\x00]/.test(match[1])) return stringLiteral(match[1].replaceAll("''", "'"), facts.noBackslashEscapes);
   }
 }
@@ -139,23 +140,24 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
       if (column.generation) notes.push('生成字段「' + column.name + '」' + (entry.mode === 'create-structure'
         ? '转换为普通字段，生成公式需要在目标重新配置' : '按普通字段复制已有计算结果'));
       const parts = [identifier(name), type.sql, column.nullable ? 'NULL' : 'NOT NULL'];
-      const clock = readPostgresStructureDefault(column.defaultExpression, column.type);
-      const projected = projectStructureDefault(clock, false);
+      const sourceDefault = readPostgresStructureDefault(column.defaultExpression, column.type);
+      const projected = projectStructureDefault(sourceDefault, false);
       const enumDefault = type.enumLabels && enumDefaultLabel(column, type.enumLabels);
       const defaultSql = enumDefault !== undefined ? stringLiteral(enumDefault, facts.noBackslashEscapes) :
         projected?.kind === 'timestamp' ? timestampStructureDefaultSql(projected, type.sql, false) :
-        portableDefault(column, type, facts);
+        projected?.kind === 'temporal' ? structureDefaultSql(projected, type.sql, false, facts.noBackslashEscapes) :
+          portableDefault(column, type, facts);
       if (defaultSql) parts.push('DEFAULT ' + defaultSql);
       else if (column.defaultExpression && !column.identity) notes.push('字段「' + column.name + '」的默认表达式需要在目标重新配置');
       else if (type.enumLabels && !column.nullable && !column.defaultExpression)
         notes.push('目标 ENUM「' + name + '」省略字段时可使用首个成员作为隐式默认值');
-      if (defaultSql && clock?.kind === 'timestamp' && clock.clock === 'transaction')
+      if (defaultSql && sourceDefault?.kind === 'timestamp' && sourceDefault.clock === 'transaction')
         notes.push('字段「' + column.name + '」的时间默认值采用目标语句开始时间');
       if (column.comment !== null && !column.comment.includes('\0') && [...column.comment].length <= 1024)
         parts.push('COMMENT ' + stringLiteral(column.comment, facts.noBackslashEscapes));
       if (oid === '16') parts.push('CHECK (' + identifier(name) + ' IN (0,1))');
       return { source: field.source, nullable: column.nullable, width: type.width, sql: parts.join(' '),
-        ...(projected?.kind === 'timestamp' && defaultSql ? { timestampDefault: projected } : {}),
+        ...(defaultSql && (projected?.kind === 'timestamp' || projected?.kind === 'temporal') ? { timeDefault: projected } : {}),
         ...(enumDefault !== undefined ? { enumDefault } : {}),
         column: { name, type: type.sql, typeName: type.kind, binary: !!type.binary, allowsOmission: column.nullable || !!defaultSql,
           expression: transferColumnExpression(identifier(name), type.kind, !!type.binary), typeSignature: type.sql,
