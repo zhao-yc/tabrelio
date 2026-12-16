@@ -19,7 +19,8 @@ type Column = TransferRowTable['columns'][number];
 const integers = new Map([['TINYINT', 8], ['SMALLINT', 16], ['MEDIUMINT', 24], ['INT', 32], ['INTEGER', 32], ['BIGINT', 64]]);
 const textTypes = new Set(['VARCHAR', 'TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT']);
 const binaryTypes = new Set(['VARBINARY', 'TINYBLOB', 'BLOB', 'MEDIUMBLOB', 'LONGBLOB']);
-const textOids = new Set(['25', '1042', '1043', '2950', '114', '3802']);
+const characterOids = new Set(['25', '1042', '1043']);
+const textOids = new Set([...characterOids, '2950', '114', '3802']);
 const integerOids = new Set(['20', '21', '23']);
 const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex').toUpperCase();
 const noRows = () => ({ rows: 0, bytes: 0 });
@@ -46,7 +47,7 @@ export function postgresMysqlColumn(oid: string, name: string, target: Column, c
     });
   }
   if (sourceEnum && textTypes.has(kind)) return output(asText, exact);
-  if ((oid === '114' || oid === '3802') && kind === 'JSON') return output(asText, exact);
+  if (kind === 'JSON' && (characterOids.has(oid) || oid === '114' || oid === '3802')) return output(asText, exact);
   if (textOids.has(oid) && textTypes.has(kind) || oid === '17' && binaryTypes.has(kind) || creating && oid === '1700' && kind === 'LONGTEXT')
     return output(oid === '17' ? field : asText, exact);
   if (oid === '2950' && kind === 'UUID') return output(asText, exact);
@@ -157,6 +158,8 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
   const candidate = deletionKeys && crossSyncKeyCandidates(deletionKeys, (raw, index) => {
     const name = entry.fields[index].source, position = columnIndexes.get(name)!;
     const oid = relation.typeOids[position], column = quote(name), decoded = Buffer.from(raw, 'hex').toString('utf8');
+    // 原生 JSON 规范化可能调整空白、成员顺序和数字表示。不得用规范化后的键查找源端原文。
+    if (target.dialect === 'mysql' && target.columns[index].typeName === 'JSON') return;
     const binary = `pg_catalog.decode('${raw}', 'hex')`;
     const enumeration = enumerations.get(name);
     if (enumeration) {

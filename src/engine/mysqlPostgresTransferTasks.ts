@@ -184,33 +184,34 @@ async function readSource(context: TransferContext, connection: PostgresConnecti
     const readsRows = crossTransferReadsRows(entry.mode);
     if (readsRows) assertTransferJsonVersion(table.version, [sourceTable]);
     const where = entry.filter && transferRowsWhere(table, { table: entry.source, filterMode: entry.filter.mode, filters: entry.filter.rules });
-    const jsonbColumns = fields.flatMap((field, index) => field.jsonb ? [index] : []);
-    const documents: string[] = [];
-    let documentBytes = 0;
-    // 预览期间就让目标 PostgreSQL 解析数字和字符范围。绑定原文，聚合查询只返回计数。
-    const verifyJsonb = async () => {
+    const jsonColumns = fields.flatMap((field, index) => field.jsonInput ? [{ index, type: field.jsonInput }] : []);
+    const jsonBatches = { json: { documents: [] as string[], bytes: 0 }, jsonb: { documents: [] as string[], bytes: 0 } };
+    // 预览期间让目标 PostgreSQL 解析其原生类型。分开验证 json 文本和 jsonb，保留文本允许的重复成员及数值写法。
+    const verifyJson = async (type: keyof typeof jsonBatches) => {
+      const batch = jsonBatches[type], { documents } = batch;
       if (!documents.length) return;
       context.checkCancelled();
       const reply = await connection.query(
-        'SELECT pg_catalog.count(input.value::pg_catalog.jsonb) FROM pg_catalog.json_array_elements_text($1::pg_catalog.json) AS input(value)',
+        'SELECT pg_catalog.count(input.value::pg_catalog.' + type + ') FROM pg_catalog.json_array_elements_text($1::pg_catalog.json) AS input(value)',
         [JSON.stringify(documents)], { rows: 1, bytes: 256 }).catch(() => {
         context.checkCancelled();
-        throw Error('目标 PostgreSQL 无法保存所选 jsonb 文档');
+        throw Error('目标 PostgreSQL 无法保存所选 ' + type + ' 文档');
       });
-      if (reply.truncated || reply.rows[0]?.c0 !== String(documents.length)) throw Error('未确认全部目标 jsonb 文档');
+      if (reply.truncated || reply.rows[0]?.c0 !== String(documents.length)) throw Error('未确认全部目标 ' + type + ' 文档');
       documents.length = 0;
-      documentBytes = 0;
+      batch.bytes = 0;
     };
     const observe = async (value: Parameters<typeof mysqlPostgresCopyLine>[1]) => {
       const bytes = Buffer.byteLength(mysqlPostgresCopyLine(fields, value));
       encodedBytes += bytes;
       if (bytes > limits.rowBytes || encodedBytes > limits.bytes) throw Error('转换后的来源记录超过数据传输字节上限');
-      for (const index of jsonbColumns) {
+      for (const { index, type } of jsonColumns) {
         const raw = value[index];
         if (raw === null) continue;
-        if (documents.length >= 64 || documentBytes + raw.length > 512 * 1024) await verifyJsonb();
-        documents.push(Buffer.from(raw, 'hex').toString('utf8'));
-        documentBytes += raw.length;
+        const batch = jsonBatches[type];
+        if (batch.documents.length >= 64 || batch.bytes + raw.length > 512 * 1024) await verifyJson(type);
+        batch.documents.push(Buffer.from(raw, 'hex').toString('utf8'));
+        batch.bytes += raw.length;
       }
     };
     if (selection?.deletions.length) {
@@ -223,12 +224,13 @@ async function readSource(context: TransferContext, connection: PostgresConnecti
           where: selectedWhere, accept: raw => accept(mysqlPostgresCompareValues(keyFields, raw)),
         }));
     }
-    if (selection && jsonbColumns.length) for (const row of selection.rows) await observe(row);
+    if (selection && jsonColumns.length) for (const row of selection.rows) await observe(row);
     const rows = selection ? await stageCrossSyncRows(staging!, selection, context.checkCancelled) :
       !readsRows ? { records: 0, bytes: 0, digest: '0' } :
       staging ? await staging.stage(context, input.source, sourceTable, budget, where, observe) :
       await readTransferRows(context, input.source, sourceTable, budget, key, { where, accept: observe });
-    await verifyJsonb();
+    await verifyJson('json');
+    await verifyJson('jsonb');
     if (previous && JSON.stringify(previous.rows) !== JSON.stringify(rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');
     budget.rows -= rows.records;
     budget.bytes -= rows.bytes;

@@ -4,7 +4,7 @@ import { postgresIdentifier as quote } from '../shared/postgresSql';
 import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareSync';
 import { canonicalCrossEngineTime, postgresClockOrInterval } from './crossEngineTime';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
-import { crossEngineJsonProof } from './crossEngineJson';
+import { crossEngineJsonProof, readCrossEngineJsonText } from './crossEngineJson';
 import type { TransferRowTable, TransferValues } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
 import { identifier } from './sql';
@@ -46,6 +46,7 @@ export function mysqlPostgresSourceKeyWhere(columns: MysqlColumn[], fields: Mysq
         return column + " = CONVERT(UNHEX('" + hex + "') USING utf8mb4) COLLATE " + collation;
       return expression + " = '" + hex.toUpperCase() + "'";
     }
+    if (typeName === 'JSON' && field.cast === 'pg_catalog.text') return expression + " = '" + hex.toUpperCase() + "'";
     if (field.cast === 'pg_catalog.bool' && (decoded === 'true' || decoded === 'false'))
       return column + ' = ' + (decoded === 'true' ? '1' : '0');
     if (typeName === 'BIT' && field.cast.startsWith('pg_catalog.bit(') && /^[01]{1,64}$/.test(decoded))
@@ -77,7 +78,7 @@ export function mysqlPostgresSourceKeyWhere(columns: MysqlColumn[], fields: Mysq
 export interface MysqlPostgresField {
   target: string; cast: string; actual(qualifier?: string): string; floating: boolean;
   enumType?: true;
-  jsonb?: true;
+  jsonInput?: 'json' | 'jsonb';
   convert(raw: string): { input: string; proof?: string };
 }
 
@@ -105,26 +106,29 @@ export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTa
     });
     return enumeration ? { ...result, cast: quote(enumeration.schema) + '.' + quote(enumeration.name), enumType: true } : result;
   }
-  if (textTypes.has(kind) || kind === 'UUID') {
-    if (oid === '2950') return field('uuid', value => {
-      const uuid = canonicalTransferUuid(value);
-      if (uuid === undefined) throw incompatible();
-      return uuid;
-    });
-    if (oid === '25' || oid === '1043') return field('text', value => {
-      if (value.includes('\0')) throw incompatible();
-      return value;
-    });
-  }
-  if (source.binary && oid === '17') return {
-    ...field('bytea', value => value), convert: raw => ({ input: '\\x' + raw.toLowerCase() }),
-  };
-  if (kind === 'JSON' && oid === '114') return field('json', value => {
+  if ((textTypes.has(kind) || kind === 'UUID') && oid === '2950') return field('uuid', value => {
+    const uuid = canonicalTransferUuid(value);
+    if (uuid === undefined) throw incompatible();
+    return uuid;
+  });
+  if ((textTypes.has(kind) || kind === 'UUID' || kind === 'JSON') && (oid === '25' || oid === '1043')) return field('text', value => {
     if (value.includes('\0')) throw incompatible();
     return value;
   });
-  if (kind === 'JSON' && oid === '3802') return {
-    ...field('jsonb', value => value), jsonb: true,
+  if (source.binary && oid === '17') return {
+    ...field('bytea', value => value), convert: raw => ({ input: '\\x' + raw.toLowerCase() }),
+  };
+  const canReadJson = kind === 'JSON' || textTypes.has(kind);
+  if (canReadJson && oid === '114') return { ...field('json', value => {
+    if (value.includes('\0')) throw incompatible();
+    if (kind !== 'JSON') {
+      try { readCrossEngineJsonText(value); }
+      catch (error) { throw Error('目标字段「' + target.name + '」的' + (error as Error).message); }
+    }
+    return value;
+  }), ...(kind !== 'JSON' ? { jsonInput: 'json' as const } : {}) };
+  if (canReadJson && oid === '3802') return {
+    ...field('jsonb', value => value), jsonInput: 'jsonb',
     convert: raw => {
       const input = utf8.decode(Buffer.from(raw, 'hex'));
       try { return { input, proof: crossEngineJsonProof(input, true) }; }
@@ -226,7 +230,7 @@ export async function stageMysqlPostgresInput(connection: PostgresConnection, sl
   let proofIndex = 0;
   return { stage, values: fields.map((field, index) => inputs[index] + '::' + field.cast).join(', '),
     wanted: 'SELECT ' + fields.map((field, index) => (field.floating ? proofs[proofIndex++] :
-      field.jsonb ? '(' + inputs[index] + '::pg_catalog.jsonb::pg_catalog.text)' : inputs[index]) + c).join(', ') + ' FROM ' + stage };
+      field.jsonInput === 'jsonb' ? '(' + inputs[index] + '::pg_catalog.jsonb::pg_catalog.text)' : inputs[index]) + c).join(', ') + ' FROM ' + stage };
 }
 
 export function mysqlPostgresProof(fields: readonly MysqlPostgresField[], qualifier?: string) {

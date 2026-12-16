@@ -89,7 +89,7 @@ export function openPostgresCompareTarget(connection: PostgresConnection, relati
   // 浮点保留位模式，时间和 bytea 使用连接固定的输出格式。
   return streamPostgresTransferRows(connection, fields.map(field => ({
     sql: `pg_catalog.encode(pg_catalog.convert_to((${field.actual()}), 'UTF8'), 'hex')`,
-    convert: value => field.jsonb ? hex(crossEngineJsonProof(Buffer.from(value, 'hex').toString('utf8'), true)) : value,
+    convert: value => field.jsonInput === 'jsonb' ? hex(crossEngineJsonProof(Buffer.from(value, 'hex').toString('utf8'), true)) : value,
   })), from, check);
 }
 
