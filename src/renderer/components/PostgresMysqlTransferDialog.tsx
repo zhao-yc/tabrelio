@@ -657,7 +657,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     mysqlBackupTableName.safeParse(freshName).success ? freshName : '';
   const hasCreations = pairs.some(pair => crossTransferCreatesTable(pair.destination));
   const existingPairs = pairs.filter(pair => !crossTransferCreatesTable(pair.destination));
-  const structurePairs = pairs.filter(pair => !crossTransferCreatesTable(pair.destination) || reverse && pair.destination === 'create-structure');
+  const structurePairs = pairs.filter(pair => pair.destination !== 'create');
   const hasKeyed = pairs.some(pair => crossTransferUsesKey(pair.destination));
   const hasReplacement = pairs.some(pair => pair.destination === 'replace');
   const comparison = comparisonRun?.result, syncPreview = !!syncRoute;
@@ -673,7 +673,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const showDeletionCount = syncDeletes || hasReplacement && !syncPreview;
   const resultDeleted = result?.status === 'committed' ? result.tables.reduce((sum, table) => sum + (table.deleted ?? 0), 0) : 0;
   const generalTransfer = hasCreations || hasKeyed || hasReplacement;
-  const incompatible = !reverse && pairs.length > 0 && hasCreations !== creating;
+  const mixedStructure = !reverse && hasCreations && !!existingPairs.length;
+  const incompatible = !reverse && (creating ? !!existingPairs.length && destination === 'create' : pairs.some(pair => pair.destination === 'create'));
   const canAdd = !!source.table && !!target.database && !!selectedTarget && !incompatible && pairs.length < limits.tables &&
     !pairs.some(pair => reverse ? pair.target === selectedTarget : pair.target.toLowerCase() === selectedTarget.toLowerCase());
   const canSuggest = !!source.database && !!target.database && (!reverse || !creating || !!schema) && !incompatible && pairs.length < limits.tables;
@@ -701,7 +702,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       <option value="replace">{text.replace}</option>
       <option value="create">{text.create}</option><option value="create-structure">{text.createStructure}</option>
     </select></Field>
-    {incompatible && <p>{text.separateMysqlBatch}</p>}
+    {(incompatible || mixedStructure) && <p>{text.separateMysqlBatch}</p>}
     {!creating && destination !== 'replace' && <p>{crossTransferUsesKey(destination) ? reverse ? text.postgresKeyed : text.mysqlKeyed : reverse ? text.postgresExisting : text.keepExisting}</p>}
     <div className="schema-compare-endpoints">
       <CompareEndpoint label={reverse ? text.mysqlSource : text.source} dialect={reverse ? 'mysql' : 'postgres'} connections={reverse ? mysql : postgres} disabled={locked} value={source}
@@ -902,7 +903,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
     {!!structurePairs.length && <button type="button" disabled={locked} onClick={compareStructure}>{structureText.compare}</button>}
     {!!existingPairs.length && <button type="button" disabled={locked} onClick={compare}>{text.compareTarget}</button>}
-    <button type="button" disabled={locked || !pairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>
+    <button type="button" disabled={locked || !pairs.length || mixedStructure} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>
     {preview && <button type="button" className="primary" disabled={locked || !!preview.confirmation && confirmation !== preview.confirmation ||
       !preview.records && !hasCreations && !preview.tables.some(table => table.replacement?.deleted || table.deleted)}
       onClick={apply}>{syncPreview ? text.compareSyncApply : preview.confirmation ? text.applyReplace : generalTransfer ? text.applyTransfer : text.apply}</button>}

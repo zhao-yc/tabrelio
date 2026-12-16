@@ -153,7 +153,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
       }}>{text.previewBatchSql}</button>
       {batchReview && <section aria-label={text.batchSqlTitle}>
         <p>{text.batchSqlScope(reviewed.length, reviewed[0].plan.mysql)}</p>
-        {!!creating.size && <p>{text.creationBatchOrder}</p>}
+        {!!creating.size && <p>{reviewed[0].plan.mysql ? text.mysqlCreationBatchOrder : text.creationBatchOrder}</p>}
         {reviewed.map(({ plan, selection }) => {
           const notes = result.tables[selection.tableIndex].creation?.notes;
           return <div key={plan.stamp}>

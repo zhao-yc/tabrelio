@@ -18,7 +18,7 @@ const objects = { p: 'primary', u: 'unique' } as const;
 const kinds = { a: 'NO ACTION', r: 'RESTRICT', c: 'CASCADE', n: 'SET NULL' } as const;
 const intTypes = new Map([['20', ['BIGINT', 8]], ['21', ['SMALLINT', 2]], ['23', ['INT', 4]]]) as ReadonlyMap<string, readonly [string, number]>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const nameFor = (table: string, kind: string, name: string) => 'tabrelio_' + hash([table, kind, name]).slice(0, 28);
+export const mysqlCreationObjectName = (table: string, kind: string, name: string) => 'tabrelio_' + hash([table, kind, name]).slice(0, 28);
 const defaults = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
 export interface PostgresMysqlCreateTarget extends MysqlTransferCreation {
@@ -81,7 +81,8 @@ function portableDefault(column: Column, type: ReturnType<typeof postgresMysqlCr
 }
 
 /** 源端结构、主键顺序、索引和外键都从原生目录读取，DDL 只从验证后的模型生成。 */
-export async function preparePostgresMysqlCreations(connection: PostgresConnection, input: PostgresMysqlTransferPreviewInput, facts: CreateTargetFacts) {
+export async function preparePostgresMysqlCreations(connection: PostgresConnection, input: Pick<PostgresMysqlTransferPreviewInput, 'tables'>,
+  facts: CreateTargetFacts, planForeign = true) {
   const output: PostgresMysqlCreateTarget[] = [];
   const structures: PostgresStructureResult[] = [];
   for (const entry of input.tables) {
@@ -98,7 +99,8 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
       if (!column || !oid) throw Error('来源字段「' + field.source + '」已不存在');
       const type = postgresMysqlCreateType(oid, column.type, facts);
       if (type.note) notes.push('字段「' + column.name + '」' + type.note);
-      if (column.generation) notes.push('生成字段「' + column.name + '」按普通字段复制已有计算结果');
+      if (column.generation) notes.push('生成字段「' + column.name + '」' + (entry.mode === 'create-structure'
+        ? '转换为普通字段，生成公式需要在目标重新配置' : '按普通字段复制已有计算结果'));
       const parts = [identifier(name), type.sql, column.nullable ? 'NULL' : 'NOT NULL'];
       const constant = portableDefault(column, type, facts);
       if (constant) parts.push('DEFAULT ' + constant);
@@ -126,9 +128,10 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
         continue;
       }
       const kind = index.primary ? objects.p : index.unique ? objects.u : 'ordinary';
-      const name = kind === 'primary' ? 'PRIMARY' : nameFor(entry.target, 'index', index.name);
-      const list = columns.map((column, i) => identifier(column!) + (parts[i].descending && kind !== 'primary' ? ' DESC' : '')).join(', ');
-      indexes.push({ name, kind, columns: columns as string[], sql: (kind === 'primary' ? 'PRIMARY KEY' :
+      const name = kind === 'primary' ? 'PRIMARY' : mysqlCreationObjectName(entry.target, 'index', index.name);
+      const descending = parts.map(part => part.descending && kind !== 'primary');
+      const list = columns.map((column, i) => identifier(column!) + (descending[i] ? ' DESC' : '')).join(', ');
+      indexes.push({ name, kind, columns: columns as string[], descending, sql: (kind === 'primary' ? 'PRIMARY KEY' :
         (kind === 'unique' ? 'UNIQUE KEY ' : 'KEY ') + identifier(name)) + ' (' + list + ')' });
     }
     const identities = structure.columns.filter(column => column.identity);
@@ -162,6 +165,8 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
       write: { name: entry.target, dialect: facts.dialect, columns: fields.map(field => field.column) },
       sourceStamp: hash([relation.stamp, structure.columns, structure.constraints, structure.indexes, structure.comment, fields.map(field => field.identity)]) });
   }
+  // 结构比较按完整配对清单另行解析父表，包含已经存在的目标。
+  if (!planForeign) return output;
   for (const [index, creation] of output.entries()) {
     const names = new Map(creation.fields.map(field => [field.source, field.column.name]));
     for (const constraint of structures[index].constraints) {
@@ -181,7 +186,7 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
         continue;
       }
       if (constraint.deferrable) creation.notes.push('外键「' + constraint.name + '」在目标使用立即校验');
-      creation.foreign.push({ name: nameFor(creation.target, 'fk', constraint.name), parent: parent.target,
+      creation.foreign.push({ name: mysqlCreationObjectName(creation.target, 'fk', constraint.name), parent: parent.target,
         columns: local as string[], remote: remote as string[], onUpdate: kinds[foreign.onUpdate as keyof typeof kinds],
         onDelete: kinds[foreign.onDelete as keyof typeof kinds] });
     }

@@ -98,7 +98,10 @@ const forwardProfileTable = table.safeExtend({ compareKey, compareTargetFilter: 
 const reverseProfileTable = reverseTable.safeExtend({ compareKey, compareTargetFilter: filter.optional() })
   .refine(mappedCompareKey, compareKeyError).refine(existingComparison, comparisonTableError).refine(compareTargetScope, compareTargetScopeError);
 export const crossEngineTransferSavedConfigurationSchema = z.union([
-  postgresMysqlTransferConfigurationSchema.safeExtend({ tables: transferTables(forwardProfileTable, true) }),
+  endpoints.extend({ tables: transferTables(forwardProfileTable, true) })
+    .refine(({ tables }) => tables.every(entry => crossTransferCreatesTable(entry.mode) === crossTransferCreatesTable(tables[0].mode)) ||
+      tables.every(entry => entry.mode !== 'create'), '含记录的新建表和已有表写入须分别保存')
+    .refine(filtersInBudget, '来源与目标筛选超过字节上限'),
   mysqlPostgresTransferConfigurationSchema.safeExtend({ tables: transferTables(reverseProfileTable) }),
 ]);
 const task = { taskId: z.uuid() };
@@ -122,7 +125,8 @@ export const crossEngineTransferCompareSchema = z.union([
 ]);
 export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransferCompareSchema>;
 
-const forwardStructurePair = forwardReadTable.omit({ filter: true }).partial({ fields: true });
+const forwardStructurePair = forwardReadTable.omit({ filter: true }).partial({ fields: true }).extend({ create: z.literal(true).optional() })
+  .refine(pair => !pair.create || !!pair.fields?.length, '补建目标表需要选择字段映射');
 const reverseStructurePair = reverseReadTable.omit({ filter: true }).partial({ fields: true }).extend({ create: z.literal(true).optional() })
   .refine(pair => !pair.create || !!pair.fields?.length, '补建目标表需要选择字段映射');
 const forwardStructure = endpoints.extend({ ...task, tables: transferTables(forwardStructurePair, true) });

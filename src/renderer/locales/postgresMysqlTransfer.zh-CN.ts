@@ -31,7 +31,7 @@ export const postgresMysqlTransferZh = {
   replaceConfirmation: '确认目标数据库', replaceConfirmationHint: '请输入目标数据库名称以确认删除并替换记录。',
   replacementRows: (deleted: number, written: number) => `删除 ${deleted} 行 · 写入 ${written} 行`,
   targetSchema: '目标 schema', targetTableName: '新表名称', previewTransfer: '预览传输', applyTransfer: '确认传输',
-  separateMysqlBatch: 'MySQL／MariaDB 的新建表和已有表写入分别提交。',
+  separateMysqlBatch: 'MySQL／MariaDB 的新建表和已有表写入分别提交。「仅新建表结构」可与已有表一起比较和同步结构。',
   table: '表配对', sourceField: '来源字段', targetField: '目标字段', skip: '跳过', remove: '移除',
   filter: '筛选来源记录', preview: '预览追加', apply: '确认追加',
   compareTargetFilter: '筛选核对目标记录',

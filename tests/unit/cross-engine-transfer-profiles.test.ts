@@ -49,13 +49,18 @@ it('重开配置库后恢复双向批次、键、异名映射和筛选，读取�
   expect(readFileSync(file)).toEqual(initial);
   const [source] = store.mutateCrossEngineTransferProfiles(validateCommand('crossEngineTransferProfiles.mutate', add));
   const [, target] = store.mutateCrossEngineTransferProfiles({ ...add, profile: { name: '回写及新建', configuration: backward } });
+  const mixed: CrossEngineTransferProfileConfiguration = { ...forward, tables: [forward.tables[0], { ...forward.tables[1], mode: 'create-structure' }] };
+  const [, , structure] = store.mutateCrossEngineTransferProfiles(validateCommand('crossEngineTransferProfiles.mutate',
+    { ...add, profile: { name: '补建及结构同步', configuration: mixed } }));
   store.saveConnection({ ...postgres, name: '来源已改名' });
   store.close();
   store = await LocalStore.open(file, wasm, protector);
-  expect(store.listCrossEngineTransferProfiles()).toEqual([source, target]);
+  expect(store.listCrossEngineTransferProfiles()).toEqual([source, target, structure]);
   expect(Object.keys(source).sort()).toEqual(['name', 'revision']);
   expect(store.readCrossEngineTransferProfile({ selected: source })).toEqual(forward);
   expect(store.readCrossEngineTransferProfile({ selected: target })).toEqual(backward);
+  expect(store.readCrossEngineTransferProfile({ selected: structure })).toEqual(mixed);
+  expect(crossEngineTransferConfigurationSchema.safeParse(mixed).success).toBe(false);
   expect(store.listMysqlDataTransferProfiles()).toEqual([]);
   expect(store.listPostgresBatchDataTransferProfiles()).toEqual([]);
 });
@@ -86,7 +91,7 @@ it('新旧方案可并存，核对复合键和两端筛选随方案重开，传�
   expect(crossEngineTransferConfigurationSchema.safeParse(configured).success).toBe(false);
 });
 
-it('拒绝错向连接、凭据、运行回执、嵌套筛选和混合正向新建策略', () => {
+it('拒绝错向连接、凭据、运行回执、嵌套筛选和混合正向新建并写入记录', () => {
   const initial = readFileSync(file);
   const replacement = backward.tables[2];
   const rules = [{ column: '批次', operator: '=', value: '当期' }];
@@ -94,7 +99,7 @@ it('拒绝错向连接、凭据、运行回执、嵌套筛选和混合正向新�
     { ...forward, taskId: 'b1c30e4b-b3bd-4aac-90da-bef6532c1872' },
     { ...forward, previewId: 'b1c30e4b-b3bd-4aac-90da-bef6532c1872', confirmed: true },
     { ...forward, source: { ...forward.source, password: '无效资料' } },
-    { ...forward, tables: [forward.tables[0], { ...forward.tables[1], mode: 'create-structure' }] },
+    { ...forward, tables: [forward.tables[0], { ...forward.tables[1], mode: 'create' }] },
     { ...forward, tables: [{ ...forward.tables[0], filter: { ...forward.tables[0].filter, group: { mode: 'any', children: [0] } } }] },
     { ...forward, tables: [{ ...forward.tables[2], replacement: undefined }] },
     { ...forward, tables: [{ ...forward.tables[2], mode: 'append' }] },

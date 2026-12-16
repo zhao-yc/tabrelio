@@ -61,7 +61,7 @@ export const structureSyncReceiptSchema = z.object({
   if (single ? receipt.planned !== 1 || !receipt.target.table || receipt.tables.some(table => table.table !== receipt.target.table) : receipt.target.table)
     return false;
   if (receipt.crossEngine && (single || receipt.planned < 2 || receipt.planned > batchPairLimit || receipt.viewSync || receipt.target.dialect === 'sqlite' ||
-      receipt.tables.length !== receipt.planned || receipt.tables.some(table => table.kind || table.create && receipt.target.dialect !== 'postgresql'))) return false;
+      receipt.tables.length !== receipt.planned || receipt.tables.some(table => table.kind || table.create && table.selected !== 1))) return false;
   if (receipt.target.dialect === 'sqlite') {
     const expected = atomicStages[receipt.outcome];
     const keys = receipt.tables.map(({ kind, table }) => (kind === 'trigger' ? 'trigger' : 'relation') + '\0' +
@@ -82,7 +82,7 @@ export const structureSyncReceiptSchema = z.object({
   return !receipt.viewSync && (single || receipt.planned > 1) && receipt.planned <= (receipt.crossEngine ? batchPairLimit : schemaCompareLimits.snapshots) &&
     uniqueTables(receipt) && (!receipt.tables.length || receipt.tables.length === receipt.planned) &&
     receipt.outcome !== 'not-committed' && receipt.outcome !== 'rolled-back' &&
-    receipt.tables.every(table => !table.kind && !table.create && mysqlStage.safeParse(table.stage).success && table.selected <= schemaCompareLimits.selections) &&
+    receipt.tables.every(table => !table.kind && (!table.create || receipt.crossEngine) && mysqlStage.safeParse(table.stage).success && table.selected <= schemaCompareLimits.selections) &&
     (receipt.outcome === 'pending' || receipt.tables.every(table => table.stage !== 'submitted')) &&
     (receipt.outcome !== 'verified' || receipt.tables.length === receipt.planned && receipt.tables.every(table => table.stage === 'verified')) &&
     (receipt.outcome !== 'not-sent' || receipt.tables.every(table => table.stage === 'not-sent'));
@@ -223,7 +223,7 @@ export function mergeStructureSyncProgress(receipt: StructureSyncReceipt, progre
       previous.source.table !== source.table) return;
     if (previous.stage === 'verified' || previous.stage === 'rejected' || previous.stage === 'unverified') return previous;
     if (previous.stage === 'submitted' && table.stage === 'not-sent') return previous;
-    return { ...table, source: previous.source };
+    return { ...table, source: previous.source, ...(previous.create ? { create: true } : {}) };
   });
   const parsed = structureSyncReceiptSchema.safeParse({ ...receipt, tables });
   if (parsed.success) return progress.finished ? settleStructureSyncReceipt(parsed.data, 'finished') : parsed.data;

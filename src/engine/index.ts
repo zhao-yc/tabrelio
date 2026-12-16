@@ -268,6 +268,7 @@ export class Engine {
   private readonly dataSearchRecords=new DataSearchRecords();
   private readonly tableCopySources = new TableCopySources();
   private readonly mysqlDataTransfers: MysqlDataTransferTasks;
+  private readonly transferTarget: MysqlTransferTargetPort['target'];
   private readonly crossEngineCompareSnapshots = new CrossEngineCompareSnapshots();
   private readonly postgresMysqlTransfers: PostgresMysqlTransferTasks;
   private readonly mysqlPostgresTransfers: MysqlPostgresTransferTasks;
@@ -301,6 +302,7 @@ export class Engine {
       (managed, control) => action({ managed, ...control, stopRead: () => this.stopIndependentRead(taskId, '数据传输', null) }),
       undefined, write ? '执行数据传输' : '预览数据传输', 'no-default-database',
       () => ({}), false, undefined, write ? { targets: write.tables.map(table => ({ database: endpoint.database, table })), commitProtected: write.protected } : undefined);
+    this.transferTarget = transferTarget;
     this.mysqlDataTransfers = new MysqlDataTransferTasks({
       source: async (endpoint, signal, action) => {
         if (signal?.aborted) throw Error('数据传输已取消');
@@ -691,9 +693,9 @@ export class Engine {
               ? { targets: shapeTargets.map(pair => ({ database: endpoint.database, table: pair.target })), commitProtected: protect } : undefined,
             undefined, writingStructure ? protect : undefined)));
         if (comparison.kind === 'sync') return run(context => applyCrossEngineStructure(context, comparison.request, scope, postgres,
-          action => this.postgres.useCrossTransferTarget(postgres, pgEndpoint.database, context.managed.signal, action), () => { submitted = true; }));
+          action => this.postgres.useCrossTransferTarget(postgres, pgEndpoint.database, context.managed.signal, action), this.transferTarget, () => { submitted = true; }));
         if (comparison.kind === 'batch') return run(context => applyCrossEngineStructureBatch(context, comparison.request, scope, postgres,
-          action => this.postgres.useCrossTransferTarget(postgres, pgEndpoint.database, context.managed.signal, action), () => { submitted = true; },
+          action => this.postgres.useCrossTransferTarget(postgres, pgEndpoint.database, context.managed.signal, action), this.transferTarget, () => { submitted = true; },
           (rows, finished) => {
             if (reverse) return;
             const selections = new Map(comparison.request.selections.map(selection => [selection.tableIndex, selection.selected.length]));

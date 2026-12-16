@@ -155,6 +155,7 @@ export function crossEngineMissingParents(plan: CrossEngineStructurePlan, ids: r
   const parents = plan.fields.filter(field => selected.has(field.id)).flatMap(field =>
     field.kind === 'create' ? field.parents : field.kind === 'foreign' ? [field.definition.parent] : []);
   const canonical = (table: string) => {
+    if (plan.mysql) return table.toLowerCase();
     const { schema, name } = postgresRelationName(table);
     return postgresIdentifier(schema) + '.' + postgresIdentifier(name);
   };

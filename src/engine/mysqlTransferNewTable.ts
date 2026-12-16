@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { ResultSetHeader } from 'mysql2';
 import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import type { PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { mysqlDataTransferServerSeries, readTransferAutoIncrement, readTransferRows, writeTransferRows,
@@ -14,7 +15,7 @@ import { structureTaskQuery as query } from './structureDefinition';
 
 type WireColumn = TransferRowTable['columns'][number];
 type Field = { source: string; column: WireColumn; nullable: boolean; sql: string; identity?: string; width: number };
-type Index = { kind: 'primary' | 'unique' | 'ordinary'; name: string; columns: string[]; sql: string };
+type Index = { kind: 'primary' | 'unique' | 'ordinary'; name: string; columns: string[]; sql: string; descending?: boolean[] };
 const charset = ' ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin';
 
 export interface CreateTargetFacts { dialect: 'mysql' | 'mariadb'; noBackslashEscapes: boolean; pageSize: number; }
@@ -130,14 +131,14 @@ async function lockStages(context: TransferContext, target: MysqlDataTransferEnd
 }
 
 /** 只清理能够锁定并证明属于本次操作的中间表，保留外键检查以保护其他表的可能引用。 */
-async function cleanup(port: MysqlTransferTargetPort, target: MysqlDataTransferEndpoint, stamp: string, stages: Staged[]) {
+async function cleanup(port: MysqlTransferTargetPort, target: MysqlDataTransferEndpoint, stamp: string, stages: Staged[], existing: readonly string[]) {
   const owned = stages.filter(stage => stage.id);
   if (!owned.length) return;
   await port.target(target, randomUUID(), async context => {
     const facts = await targetFacts(context, target);
     if (facts.stamp !== stamp) throw Error('目标服务器或会话已变化，无法清理中间表');
     await configureWrites(context, facts.mode);
-    await lockStages(context, target, owned.map(stage => stage.name));
+    await lockStages(context, target, [...owned.map(stage => stage.name), ...existing]);
     try {
       for (const stage of owned) if (await readTransferTableId(context, target, stage.name) !== stage.id) throw Error('中间表身份已变化');
       for (const stage of owned) for (const key of stage.installed) {
@@ -157,10 +158,18 @@ interface PreparedCreation {
   evidence: { rows: TransferRows; slot?: number }[];
 }
 
+type StructurePublication = {
+  existing: string[];
+  revalidate(): Promise<void>;
+  submitted(): void;
+  published(ids: ReadonlyMap<string, string>): Promise<void>;
+};
+
 /** 写入和回读使用同一批记录证据。只有整批中间表核对成功才能发布正式名称。 */
 export async function publishMysqlTransferCreations(ports: MysqlTransferTargetPort, endpoint: MysqlDataTransferEndpoint,
   taskId: string, stamp: string, finals: string[], key: Buffer | undefined,
-  prepare: (context: TransferContext, facts: Awaited<ReturnType<typeof targetFacts>>, staging: MysqlDataTransferStaging) => Promise<PreparedCreation>
+  prepare: (context: TransferContext, facts: Awaited<ReturnType<typeof targetFacts>>, staging: MysqlDataTransferStaging) => Promise<PreparedCreation>,
+  structure?: StructurePublication,
 ): Promise<PostgresMysqlTransferResult> {
   const staging = new MysqlDataTransferStaging(key);
   const digestKey = Buffer.from(staging.digestKey);
@@ -168,6 +177,7 @@ export async function publishMysqlTransferCreations(ports: MysqlTransferTargetPo
   let renameSubmitted = false, renameAccepted = false, disposed = false;
   let receipt: Extract<PostgresMysqlTransferResult, { status: 'committed' }> | undefined;
   let phase = '核对数据传输预览';
+  const existing = structure?.existing ?? [];
   try {
     return await ports.target(endpoint, taskId, async context => {
       const target = await targetFacts(context, endpoint);
@@ -176,16 +186,19 @@ export async function publishMysqlTransferCreations(ports: MysqlTransferTargetPo
       const observed = await prepare(context, target, staging);
       await configureWrites(context, target.mode);
       const grants = await readTransferTargetGrants(context, '迁移');
-      const middle = new Map(observed.plans.map(plan => [plan.target, '_tabrelio_stage_' + randomUUID().replaceAll('-', '')]));
+      const middle = new Map([...existing.map(name => [name, name] as const),
+        ...observed.plans.map(plan => [plan.target, '_tabrelio_stage_' + randomUUID().replaceAll('-', '')] as const)]);
       phase = '创建中间表';
       for (const blueprint of observed.plans) {
         const name = middle.get(blueprint.target)!;
         const created: Staged = { name, marker: 'tabrelio transfer ' + randomUUID(), plan: blueprint, installed: new Set() };
-        await query(context, mysqlTransferCreationSql(blueprint, endpoint.database, target.facts, middle, created.marker).create, () => { stages.push(created); });
+        const { rows: reply } = await query<ResultSetHeader>(context,
+          mysqlTransferCreationSql(blueprint, endpoint.database, target.facts, middle, created.marker).create, () => { stages.push(created); });
         const id = await readTransferTableId(context, endpoint, name);
         if (await tableComment(context, endpoint, name) !== created.marker || await readTransferTableId(context, endpoint, name) !== id)
           throw Error('无法确认新建中间表身份');
         created.id = id;
+        if (structure && reply.warningStatus !== 0) throw Error('补建目标表返回未核对的警告');
       }
       phase = '写入并核对中间表';
       await query(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
@@ -201,21 +214,23 @@ export async function publishMysqlTransferCreations(ports: MysqlTransferTargetPo
       await query(context, 'COMMIT');
       let locked = false;
       try {
-        await lockStages(context, endpoint, stages.map(stage => stage.name));
+        await lockStages(context, endpoint, [...stages.map(stage => stage.name), ...existing]);
         locked = true;
         phase = '安装并核对中间表外键';
         for (const stage of stages) await verifyTable(context, endpoint, stage, stage.name, grants, middle, false);
         for (const stage of stages) {
           const statements = mysqlTransferCreationSql(stage.plan, endpoint.database, target.facts, middle).foreign;
           for (const [index, statement] of statements.entries()) {
-            await query(context, statement);
+            const { rows: reply } = await query<ResultSetHeader>(context, statement);
             // InnoDB 重建可能改变表号，此处始终持有前一对象的排他锁。
             stage.id = await readTransferTableId(context, endpoint, stage.name);
             stage.installed.add(stage.plan.foreign[index].name);
+            if (structure && reply.warningStatus !== 0) throw Error('补建外键返回未核对的警告');
           }
-          await query(context, 'ALTER TABLE ' + qualified(endpoint.database, stage.name) +
+          const { rows: reply } = await query<ResultSetHeader>(context, 'ALTER TABLE ' + qualified(endpoint.database, stage.name) +
             ' COMMENT=' + stringLiteral(stage.plan.comment ?? '', target.facts.noBackslashEscapes));
           stage.id = await readTransferTableId(context, endpoint, stage.name);
+          if (structure && reply.warningStatus !== 0) throw Error('补建表备注返回未核对的警告');
         }
         const verifyAll = async (names: Map<string, string>) => {
           for (const [index, stage] of stages.entries()) {
@@ -230,6 +245,11 @@ export async function publishMysqlTransferCreations(ports: MysqlTransferTargetPo
         phase = '核对发布前的字段、外键和记录';
         await verifyAll(middle);
         await assertVacant(context, endpoint, finals, target.fold);
+        if (structure) {
+          await query(context, 'SET SESSION sql_mode=?', undefined, [target.mode]);
+          await structure.revalidate();
+          await configureWrites(context, target.mode);
+        }
         await staging.dispose();
         disposed = true;
         if (target.facts.dialect === 'mariadb') {
@@ -240,11 +260,17 @@ export async function publishMysqlTransferCreations(ports: MysqlTransferTargetPo
         phase = '发布正式表名';
         const rename = 'RENAME TABLE ' + stages.map(stage => qualified(endpoint.database, stage.name) + ' TO ' +
           qualified(endpoint.database, stage.plan.target)).join(', ');
-        await query(context, rename, () => { renameSubmitted = true; });
+        const { rows: renameReply } = await query<ResultSetHeader>(context, rename, () => { renameSubmitted = true; structure?.submitted(); });
         renameAccepted = true;
-        if (!locked) { await lockStages(context, endpoint, finals); locked = true; }
-        const published = new Map(finals.map(name => [name, name]));
+        if (structure && renameReply.warningStatus !== 0) throw Error('发布正式表名返回未核对的警告');
+        if (!locked) { await lockStages(context, endpoint, [...finals, ...existing]); locked = true; }
+        const published = new Map([...finals, ...existing].map(name => [name, name]));
         await verifyAll(published);
+        if (structure) {
+          await query(context, 'SET SESSION sql_mode=?', undefined, [target.mode]);
+          await structure.revalidate();
+          await structure.published(new Map(stages.map(stage => [stage.plan.target, stage.id!])));
+        }
         receipt = { status: 'committed', tables: stages.map((stage, index) => ({ target: stage.plan.target, records: observed.evidence[index].rows.records, created: true })) };
         return receipt;
       } finally { if (locked) await query(context, 'UNLOCK TABLES'); }
@@ -256,7 +282,7 @@ export async function publishMysqlTransferCreations(ports: MysqlTransferTargetPo
     if (renameSubmitted && code !== 'ER_TABLE_EXISTS_ERROR')
       return { status: 'unknown', message: '正式表名的发布回执未知，请核对目标库' };
     if (!stages.length) throw reason;
-    try { await cleanup(ports, endpoint, stamp, stages); }
+    try { await cleanup(ports, endpoint, stamp, stages, existing); }
     catch { /* 保留无法证明安全清理的中间表，不按名称猜测归属。 */ }
     const detail = code && /^ER_[A-Z0-9_]{1,70}$/.test(code) ? '（' + code + '）' : '';
     return { status: stages.length ? 'notPublished' : 'rolledBack',

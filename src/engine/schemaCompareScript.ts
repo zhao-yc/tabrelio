@@ -13,7 +13,7 @@ export function mysqlStructureScript(target: MysqlScriptTarget, statements: read
   return [
     '-- Tabrelio MySQL / MariaDB 结构同步',
     '-- 请新开目标实例连接，核对目标库的当前结构和数据，遇错停止执行。',
-    '-- DDL 会隐式提交，发生错误前已成功的 ALTER 可能保留。',
+    '-- DDL 会隐式提交，发生错误前已成功的建表及结构变更可能保留。',
     'SET NAMES utf8mb4 COLLATE utf8mb4_bin;',
     'USE ' + identifier(target.target.database) + ';',
     'SET SESSION sql_mode = ' + stringLiteral(mode, true) + ';',

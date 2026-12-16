@@ -20,10 +20,13 @@ import { crossEngineForeignIdentity, crossEngineForeignParent, planCrossEngineFo
 import { postgresCrossEngineKeyNames, readPostgresCrossEngineKeyNames, readPostgresStandardStructureKeys } from './crossEngineStructureKeys';
 import { assertNoNullForStructure, mysqlStructureModifiedColumn, prepareMysqlStructureRebuild } from './crossEngineStructureNullability';
 import { beginMysqlTransferSource, readTransferTable, type TransferContext } from './mysqlDataTransfer';
+import { readTransferTableId } from './mysqlDataTransferParents';
+import { assertVacant, mysqlTransferCreationSql, publishMysqlTransferCreations, targetFacts, type MysqlTransferCreation } from './mysqlTransferNewTable';
+import type { MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { mysqlPostgresCreateType, prepareMysqlPostgresCreate, type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
 import type { PostgresConnection } from './postgres/connection';
-import { postgresMysqlCreateType } from './postgresMysqlTransferCreate';
+import { mysqlCreationObjectName, postgresMysqlCreateType, preparePostgresMysqlCreations } from './postgresMysqlTransferCreate';
 import { readLockedPostgresTransferRelation, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { readSchemaCompareForeignKeys, readSchemaComparisonTarget } from './schemaCompare';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
@@ -44,7 +47,9 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   keyNames?: string[]; namespace?: string[]; mysqlChildKeys?: string[][]; descendingIndexes?: boolean;
   mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; commentBudgets?: CrossEngineCommentBudgets;
     foreignRanges: Map<string, number> } };
-type ComparedPair = { pair: Pair; source: Catalogue; target: Catalogue; table: CrossEngineStructureTableComparison; creation?: MysqlPostgresCreation };
+type MysqlCreation = { blueprint: MysqlTransferCreation; target: Awaited<ReturnType<typeof targetFacts>>; notes: string[] };
+type ComparedPair = { pair: Pair; source: Catalogue; target: Catalogue; table: CrossEngineStructureTableComparison;
+  creation?: MysqlPostgresCreation; mysqlCreation?: MysqlCreation };
 type Owner = { owner: string; revision: number };
 type Scope = Pick<CrossEngineStructureCompareInput, 'source' | 'target'>;
 type Target = <T>(action: (connection: PostgresConnection) => Promise<T>) => Promise<T>;
@@ -52,6 +57,8 @@ const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const resultBytes = 16 * 1024 * 1024;
 const planKey = randomBytes(32);
 const noRows = { rows: 0, bytes: 0 };
+const createdResult: CrossEngineStructureApplyResult = { created: true, added: 0, changedDefaults: 0, changedNullability: 0, widened: 0,
+  changedColumnComments: 0, changedTableComment: false, addedKeys: 0, addedIndexes: 0, replacedIndexes: 0, addedForeignKeys: 0 };
 class CrossEngineStructureReadbackError extends Error {}
 
 function columnFacts({ projection: _projection, plain: _plain, charset: _charset, collation: _collation, ...column }: Column): CrossEngineStructureColumn { return column; }
@@ -389,6 +396,24 @@ function structureKeyChanges(target: Catalogue, table: CrossEngineStructureTable
 /** 同一列的默认值、可空性、扩容及备注按来源配对生成独立候选。 */
 function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related: readonly CrossEngineForeignPair[]): CrossEngineStructurePlan | undefined {
   const { pair, source, target, table } = child;
+  if (child.mysqlCreation) {
+    const { blueprint, target: environment, notes } = child.mysqlCreation;
+    const foreign = planCrossEngineForeignKeys(scope, child, related, []);
+    table.foreignKeys = foreign.diffs;
+    blueprint.foreign = foreign.selected.map(({ definition }) => ({ name: mysqlCreationObjectName(pair.target, 'fk', definition.name),
+      parent: definition.parent, columns: definition.columns, remote: definition.parentColumns,
+      onDelete: definition.onDelete, onUpdate: definition.onUpdate }));
+    const names = new Map([pair.target, ...foreign.references.map(parent => parent.pair.target)].map(name => [name, name]));
+    const sql = mysqlTransferCreationSql(blueprint, scope.target.database, environment.facts, names);
+    const tableSql = qualified(scope.target.database, pair.target);
+    const plan = { confirmation: scope.target.database + '.' + pair.target, tableSql, mysql: true,
+      fields: [{ id: 'create:0', kind: 'create' as const, name: pair.target, target: pair.target, statements: [sql.create], foreign: sql.foreign,
+        parents: [...new Set(blueprint.foreign.map(key => key.parent))] }],
+      ...(foreign.references.length ? { references: foreign.references.map(parent => parent.pair) } : {}) };
+    const stamp = createHmac('sha256', planKey).update(JSON.stringify([owner, scope.source, scope.target, pair, source.stamp, target.stamp,
+      plan, notes, foreign.references.map(parent => [parent.source.stamp, parent.target.stamp])])).digest('hex');
+    return { ...plan, stamp };
+  }
   if (child.creation) {
     const { parents, sql, statements, foreign, notes } = child.creation;
     const { schema, name } = postgresRelationName(pair.target);
@@ -555,24 +580,27 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       assertMissingParents(plan, selection.selected, creating);
       bytes += Buffer.byteLength(sql.join('\n'));
       if (bytes > resultBytes) throw Error('结构同步 SQL 超过结果上限，请分批另存');
-      if (compared.creation) {
-        createStatements.push(...compared.creation.statements);
-        foreignStatements.push(...compared.creation.foreign);
+      const creation = plan.fields[0];
+      if (creation.kind === 'create') {
+        createStatements.push(...creation.statements);
+        foreignStatements.push(...creation.foreign);
       } else statements.push(...sql);
       if (plan.mysql) {
         const selected = new Set(selection.selected);
         const changes = plan.fields.filter(operation => selected.has(operation.id));
         await verifyMysqlDefaultEncoding(context, compared.target, changes);
-        strict ||= changes.some(change => ['widen', 'key', 'foreign', 'nullability', 'column-comment', 'table-comment'].includes(change.kind));
+        strict ||= changes.some(change => ['create', 'widen', 'key', 'foreign', 'nullability', 'column-comment', 'table-comment'].includes(change.kind));
       }
     }
     const { database } = compare.target;
     if ('direction' in compare) return postgresStructureScript(database, [...createStatements, ...statements, ...foreignStatements]);
-    const { dialect, mysql } = pairs[0].target;
-    if (dialect === 'postgresql' || !mysql || pairs.some(pair => pair.target.mysql?.mode !== mysql.mode))
+    const { dialect } = pairs[0].target;
+    const modes = new Set(pairs.map(pair => pair.target.mysql?.mode).filter(mode => mode !== undefined));
+    if (!modes.size) modes.add(pairs[0].mysqlCreation!.target.mode);
+    if (dialect === 'postgresql' || modes.size !== 1)
       throw Error('无法确认目标 SQL 模式，请重新比较');
-    return mysqlStructureScript({ target: { database }, context: { dialect }, normalizedMode: mysql.mode },
-      statements.map(sql => sql + ';'), strict);
+    return mysqlStructureScript({ target: { database }, context: { dialect }, normalizedMode: [...modes][0] },
+      [...createStatements, ...foreignStatements, ...statements].map(sql => sql + ';'), strict);
   });
 }
 
@@ -590,11 +618,36 @@ async function readStructurePairs(context: TransferContext, connection: Postgres
   const output: ComparedPair[] = [];
   const mysql = reverse ? scope.source : scope.target;
   const creations = new Map<Pair, Awaited<ReturnType<typeof readTransferTable>>>();
+  const mysqlCreations = !reverse ? pairs.filter(pair => pair.create) : [];
+  const environment = mysqlCreations.length ? await targetFacts(context, mysql) : undefined;
+  if (environment) {
+    if (environment.storesLowercase && mysqlCreations.some(pair => pair.target !== pair.target.toLowerCase()))
+      throw Error('目标实例按小写保存新表，请使用小写目标名称');
+    await assertVacant(context, mysql, mysqlCreations.map(pair => pair.target), environment.fold);
+  }
   let bytes = 0;
   for (const pair of pairs) {
     context.checkCancelled();
-    if ('create' in pair && pair.create) {
-      if (!reverse) throw Error('当前方向不能补建比较中缺少的表');
+    if (pair.create && environment) {
+      const { facts } = environment;
+      const [blueprint] = await preparePostgresMysqlCreations(connection, { tables: [{ source: pair.source, target: pair.target,
+        fields: pair.fields!, mode: 'create-structure' }] }, facts, false);
+      if (!environment.identityStep && blueprint.fields.some(field => field.identity))
+        throw Error('目标会话的自增步长及偏移须为 1，才能按来源定位下一编号');
+      const source = await readPostgresCatalogue(connection, pair.source, facts.dialect);
+      const target: Catalogue = { dialect: facts.dialect, columns: [], keys: [], comment: '', editable: true, mysqlChildKeys: [],
+        stamp: [environment.stamp, blueprint.sourceStamp] };
+      const table = compareCrossEngineStructurePair(pair, source, target);
+      table.creation = { notes: blueprint.notes };
+      target.columns = blueprint.fields.map(({ column, nullable, identity }, index) => ({ name: column.name, type: column.type,
+        position: index + 1, nullable, generated: false, identity: !!identity, comment: '',
+        ...(['VARCHAR', 'LONGTEXT'].includes(column.typeName) ? { charset: 'utf8mb4', collation: 'utf8mb4_bin' } : {}) }));
+      target.keys = blueprint.indexes.map(index => ({ name: index.name, kind: index.kind === 'ordinary' ? 'index' : index.kind,
+        columns: index.columns, portable: index.kind === 'ordinary' || !index.descending?.some(Boolean),
+        ...(index.descending ? { order: index.descending.map(desc => ({ direction: desc ? 'desc' : 'asc', nullsFirst: !desc })) } : {}) }));
+      bytes += Buffer.byteLength(JSON.stringify([source.stamp, target.stamp, blueprint.fields, blueprint.indexes]));
+      output.push({ pair, source, target, table, mysqlCreation: { blueprint, target: environment, notes: blueprint.notes } });
+    } else if (pair.create) {
       await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(mysql.database, pair.source) + ' LIMIT 0');
       const original = await readTransferTable(context, mysql, pair.source, { lockedForeignKeys: true, creationSource: true });
       if (!original.serverIdentity) throw Error('无法核对待补建表的实际来源');
@@ -771,8 +824,8 @@ type StructureBatchProgress = (rows: readonly CrossEngineStructureBatchRow[], fi
 
 /** 旧单表入口与批量入口共用锁、签名复核、DDL 及回读路径。 */
 export async function applyCrossEngineStructure(context: TransferContext, input: CrossEngineStructureApplyInput, owner: Owner,
-  profile: PostgresConnectionProfile, useTarget: Target, submitting: () => void) {
-  const result = await applyStructureSelections(context, input, 'direction' in input, owner, profile, useTarget, submitting,
+  profile: PostgresConnectionProfile, useTarget: Target, mysqlTarget: MysqlTransferTargetPort['target'], submitting: () => void) {
+  const result = await applyStructureSelections(context, input, 'direction' in input, owner, profile, useTarget, mysqlTarget, submitting,
     [{ tableIndex: 0, pair: input.tables[0], references: input.references ?? [], stamp: input.stamp,
       selected: input.selected, confirmation: input.confirmation }]);
   const row = result.tables[0];
@@ -781,16 +834,16 @@ export async function applyCrossEngineStructure(context: TransferContext, input:
 }
 
 export function applyCrossEngineStructureBatch(context: TransferContext, input: CrossEngineStructureBatchApplyInput, owner: Owner,
-  profile: PostgresConnectionProfile, useTarget: Target, submitting: () => void, progress: StructureBatchProgress) {
+  profile: PostgresConnectionProfile, useTarget: Target, mysqlTarget: MysqlTransferTargetPort['target'], submitting: () => void, progress: StructureBatchProgress) {
   const selections = [...input.selections].sort((a, b) => a.tableIndex - b.tableIndex).map(selection => ({
     ...selection, pair: input.tables[selection.tableIndex], references: selection.references.map(index => input.tables[index]),
   }));
-  return applyStructureSelections(context, input, 'direction' in input, owner, profile, useTarget, submitting, selections, progress);
+  return applyStructureSelections(context, input, 'direction' in input, owner, profile, useTarget, mysqlTarget, submitting, selections, progress);
 }
 
 /** 只锁所选表及计划绑定的父表。所有签名和无写入预检通过后才发送第一条 DDL。 */
-async function applyStructureSelections(context: TransferContext, scope: Scope, pgTarget: boolean, owner: Owner,
-  profile: PostgresConnectionProfile, useTarget: Target, submitting: () => void,
+async function applyStructureSelections(context: TransferContext, scope: Scope & { taskId: string }, pgTarget: boolean, owner: Owner,
+  profile: PostgresConnectionProfile, useTarget: Target, mysqlTarget: MysqlTransferTargetPort['target'], submitting: () => void,
   selections: StructureSelection[], progress?: StructureBatchProgress): Promise<CrossEngineStructureBatchResult> {
   const changesNeeded = new Set(selections.map(selection => selection.pair));
   const relationSql = (pair: Pair) => pgTarget ? crossEngineForeignParent(pair.target, true) : qualified(scope.target.database, pair.target);
@@ -859,8 +912,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope, 
             context.checkCancelled();
             if (plan.creation) {
               await plan.creation.verify();
-              verified.push({ created: true, added: 0, changedDefaults: 0, changedNullability: 0, widened: 0,
-                changedColumnComments: 0, changedTableComment: false, addedKeys: 0, addedIndexes: 0, replacedIndexes: 0, addedForeignKeys: 0 });
+              verified.push(createdResult);
             } else verified.push(verifyStructureChanges(plan.pair, plan.source, plan.target,
               await readPostgresCatalogue(connection, plan.pair.target, context.managed.status.dialect), plan.changes));
           }
@@ -897,32 +949,100 @@ async function applyStructureSelections(context: TransferContext, scope: Scope, 
   }
 
   let locked = false;
+  const lockMysql = async (pairs: readonly Pair[]) => {
+    if (!pairs.length) return;
+    await structureTaskQuery(context, 'LOCK TABLES ' + pairs.map(pair => relationSql(pair) + (changesNeeded.has(pair) ? ' WRITE' : ' READ')).join(', '));
+    locked = true;
+  };
+  const unlockMysql = async () => {
+    if (!locked) return;
+    await structureTaskQuery(context, 'UNLOCK TABLES');
+    locked = false;
+  };
   try {
     await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
-    await structureTaskQuery(context, 'LOCK TABLES ' + needed.map(pair => relationSql(pair) + (changesNeeded.has(pair) ? ' WRITE' : ' READ')).join(', '));
-    locked = true;
+    const existing = needed.filter(pair => !pair.create);
+    await lockMysql(existing);
     await withPostgresMysqlSource(context, scope.source, profile, async connection => {
       await connection.query('SET LOCAL search_path = pg_catalog', undefined, noRows);
       const budgets = await readCrossEngineCommentBudgets(context);
-      const plans = resolve(await readBound(connection, budgets));
+      const bound = await readBound(connection, budgets), plans = resolve(bound);
       const rebuilds = new Set<number>();
-      for (const [index, plan] of plans.entries()) {
-        current = index;
-        const { changes, target, pair } = plan;
-        await verifyMysqlDefaultEncoding(context, target, changes);
-        const checkIndexes = changes.some(change => change.kind === 'widen' || change.kind === 'key' || change.kind === 'foreign');
-        if (!checkIndexes && !changes.some(change => change.kind === 'nullability' || change.kind === 'column-comment' || change.kind === 'table-comment')) continue;
-        if (!target.mysql) throw Error('无法核对目标原生表定义');
-        rebuilds.add(index);
-        await assertNoNullForStructure(changes, relationSql(pair), identifier,
-          async statement => (await structureTaskQuery<Record<string, unknown>[]>(context, statement)).rows);
-        if (checkIndexes) await assertCrossEngineCapacityIndexes(context, target.mysql.document, scope.target.database, pair.target,
-          changes, new Map(target.columns.map(column => [column.name, column.charset])));
+      const preflight = async () => {
+        for (const [index, plan] of plans.entries()) {
+          if (plan.mysqlCreation) continue;
+          current = index;
+          const { changes, target, pair } = plan;
+          await verifyMysqlDefaultEncoding(context, target, changes);
+          const checkIndexes = changes.some(change => change.kind === 'widen' || change.kind === 'key' || change.kind === 'foreign');
+          if (!checkIndexes && !changes.some(change => change.kind === 'nullability' || change.kind === 'column-comment' || change.kind === 'table-comment')) continue;
+          if (!target.mysql) throw Error('无法核对目标原生表定义');
+          rebuilds.add(index);
+          await assertNoNullForStructure(changes, relationSql(pair), identifier,
+            async statement => (await structureTaskQuery<Record<string, unknown>[]>(context, statement)).rows);
+          if (checkIndexes) await assertCrossEngineCapacityIndexes(context, target.mysql.document, scope.target.database, pair.target,
+            changes, new Map(target.columns.map(column => [column.name, column.charset])));
+        }
+      };
+      await preflight();
+      const additions = plans.flatMap((plan, index) => plan.mysqlCreation ? [{ index, ...plan.mysqlCreation }] : []);
+      if (additions.length) {
+        // 服务器不能锁定尚不存在的正式表。先记下已有表，再由中间表发布器在持锁时复核，发布后重新锁定整批。
+        const identities = new Map<string, string>();
+        for (const { target } of existing) identities.set(target, await readTransferTableId(context, scope.target, target));
+        const environment = additions[0].target;
+        const verifyExisting = async () => {
+          for (const pair of existing) {
+            const actual = await readMysqlCatalogue(context, scope.target, pair.target, budgets);
+            if (await readTransferTableId(context, scope.target, pair.target) !== identities.get(pair.target) ||
+                JSON.stringify(actual.stamp) !== JSON.stringify(bound.get(pair)!.target.stamp))
+              throw Error('目标已有表「' + pair.target + '」已变化，请重新比较');
+          }
+        };
+        current = additions[0].index;
+        await unlockMysql();
+        await structureTaskQuery(context, 'SET SESSION sql_mode=?', undefined, [environment.mode]);
+        const publicationStamps = new Map<string, unknown>();
+        const ports: MysqlTransferTargetPort = { target: (endpoint, taskId, action, write) => taskId === scope.taskId ?
+          action(context) : mysqlTarget(endpoint, taskId, action, write) };
+        const publication = await publishMysqlTransferCreations(ports, scope.target, scope.taskId, environment.stamp,
+          additions.map(({ blueprint }) => blueprint.target), undefined, async () => ({ plans: additions.map(({ blueprint }) => blueprint),
+            evidence: additions.map(() => ({ rows: { records: 0, bytes: 0, digest: '0' } })) }), {
+            existing: existing.map(pair => pair.target), revalidate: verifyExisting,
+            submitted: () => {
+              submitting();
+              for (const { index } of additions) rows[index] = { tableIndex: rows[index].tableIndex, stage: 'submitted', warnings: null };
+              progress?.(rows, false);
+            },
+            published: async ids => {
+              for (const [name, id] of ids) {
+                identities.set(name, id);
+                publicationStamps.set(name, (await readMysqlCatalogue(context, scope.target, name)).stamp);
+              }
+            },
+          });
+        if (publication.status !== 'committed') {
+          for (const { index } of additions) if (rows[index].stage === 'submitted') rows[index] = { ...rows[index],
+            stage: publication.status === 'rolledBack' || publication.status === 'notPublished' ? 'rejected' : 'unverified', warnings: null };
+          throw Error(publication.message ?? '补建目标表结果待核对');
+        }
+        for (const { index } of additions) rows[index] = { ...rows[index], stage: 'verified', warnings: 0, changes: createdResult };
+        progress?.(rows, false);
+        await lockMysql(needed);
+        await verifyExisting();
+        for (const { blueprint } of additions) {
+          const actual = await readMysqlCatalogue(context, scope.target, blueprint.target);
+          if (await readTransferTableId(context, scope.target, blueprint.target) !== identities.get(blueprint.target) ||
+              JSON.stringify(actual.stamp) !== JSON.stringify(publicationStamps.get(blueprint.target)))
+            throw Error('已补建目标表「' + blueprint.target + '」已变化，请重新比较');
+        }
+        await preflight();
       }
       const rebuild = plans.find((_, index) => rebuilds.has(index))?.target.mysql;
       current = undefined;
       if (rebuild) await prepareMysqlStructureRebuild(context, rebuild.document, rebuild.mode);
       for (const [index, plan] of plans.entries()) {
+        if (plan.mysqlCreation) continue;
         current = index;
         currentPlan = plan;
         const { tableIndex } = rows[index];
@@ -958,7 +1078,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope, 
       reason: row?.stage === 'submitted' && !serverRejected ? message + '，请重新比较实际结构' : message };
   } finally {
     // 独立会话关闭也会释放写锁。终态事件保留已逐表回读的事实。
-    if (locked) await structureTaskQuery(context, 'UNLOCK TABLES').catch(() => undefined);
+    await unlockMysql().catch(() => undefined);
     progress?.(rows, true);
   }
   return result;

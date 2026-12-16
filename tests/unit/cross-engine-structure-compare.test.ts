@@ -6,6 +6,7 @@ import { postgresCrossEngineKeyNames } from '../../src/engine/crossEngineStructu
 import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../src/engine/crossEngineStructureForeignKeys';
 import { readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
 import { crossEngineMissingParents, crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
+import { crossEngineTransferSavedConfigurationSchema } from '../../src/shared/postgresMysqlTransfer';
 import { validateCommand } from '../../src/shared/validation';
 
 const facts = { position: 1, nullable: false, comment: '', generated: false, identity: false };
@@ -109,7 +110,6 @@ describe('跨库结构比较', () => {
     const reverse = { ...scope, direction: 'mysql-to-postgres', tables: [parent, child] };
     expect(validateCommand('mysql.dataTransfer.crossCompareStructure', reverse)).toEqual(reverse);
     expect(() => validateCommand('mysql.dataTransfer.crossCompareStructure', { ...reverse, tables: [{ ...parent, fields: undefined }] })).toThrow();
-    expect(() => validateCommand('mysql.dataTransfer.crossCompareStructure', { ...scope, tables: [{ ...parent, source: '"public"."orders"', target: 'invoice' }] })).toThrow();
     const plan: CrossEngineStructurePlan = { stamp: 'a'.repeat(64), confirmation: 'b.archive.Invoice', tableSql: child.target, mysql: false,
       fields: [{ kind: 'create', id: 'create:0', name: 'Invoice', target: 'Invoice',
         statements: ['CREATE TABLE "archive"."Invoice" ("owner_id" integer)'], foreign: ['ALTER TABLE "archive"."Invoice" ADD FOREIGN KEY ("owner_id") REFERENCES "archive"."Account" ("account_id")'],
@@ -117,6 +117,25 @@ describe('跨库结构比较', () => {
     expect(crossEngineMissingParents(plan, ['create:0'], new Set(['"public"."Account"']))).toEqual([parent.target]);
     expect(crossEngineMissingParents(plan, ['create:0'], new Set([parent.target]))).toEqual([]);
     expect(crossEngineStructureStatements(plan, ['create:0'])).toHaveLength(2);
+  });
+
+  it('InnoDB 缺表只接受结构字段映射，比较按目标表名绑定待补建的父表', () => {
+    const parent = { source: '"public"."account"', target: 'Customer', fields: [{ source: 'origin', target: 'account_id' }], create: true as const };
+    const child = { source: '"public"."orders"', target: 'invoice', fields: [{ source: 'ref', target: 'owner_id' }] };
+    const request = { ...scope, tables: [parent, child] };
+    expect(validateCommand('mysql.dataTransfer.crossCompareStructure', request)).toEqual(request);
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareStructure', { ...request, tables: [{ ...parent, fields: undefined }, child] })).toThrow();
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareStructure', { ...request, tables: [parent, { ...child, target: 'customer' }] })).toThrow();
+    const { create: _create, ...settings } = parent;
+    const configuration = { source: scope.source, target: scope.target, tables: [{ ...settings, mode: 'create-structure' }, child] };
+    expect(crossEngineTransferSavedConfigurationSchema.parse(configuration)).toEqual(configuration);
+    expect(() => validateCommand('mysql.dataTransfer.crossPreview', { ...configuration, taskId: scope.taskId })).toThrow();
+    const plan: CrossEngineStructurePlan = { stamp: 'a'.repeat(64), confirmation: 'b.invoice', tableSql: '`b`.`invoice`', mysql: true,
+      fields: [{ kind: 'foreign', id: 'foreign:1', name: 'ref', target: 'ref', requires: [], clause: 'ADD CONSTRAINT ref FOREIGN KEY ...',
+        definition: { name: 'ref', parent: 'customer', columns: ['owner_id'], parentColumns: ['account_id'], onDelete: 'RESTRICT',
+          onUpdate: 'RESTRICT', portable: true } }], references: [parent] };
+    expect(crossEngineMissingParents(plan, ['foreign:1'], new Set())).toEqual([parent.target]);
+    expect(crossEngineMissingParents(plan, ['foreign:1'], new Set([parent.target]))).toEqual([]);
   });
 
   it('补列语句按目录顺序合并，确认请求只接受不同的字段名和原计划签名', () => {

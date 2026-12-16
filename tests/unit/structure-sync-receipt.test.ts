@@ -119,10 +119,12 @@ it('拒绝其它目标与未核验的完成事件', () => {
 });
 
 it('跨库逐表进度接受 PostgreSQL 限定名，恢复时保留已核验的 MySQL 表', () => {
-  const tables = ['alpha', 'beta', 'gamma'].map(name => ({ source: `"${'schema_'.repeat(8)}"."${name}_archive"`, target: name }));
+  const tables = ['alpha', 'beta', 'gamma'].map((name, index) => ({ source: `"${'schema_'.repeat(8)}"."${name}_archive"`, target: name,
+    ...(index === 0 ? { create: true as const, fields: [{ source: 'id', target: 'id' }] } : {}) }));
   const receipt = createCrossEngineStructureReceipt({ taskId: '4d89d79c-d998-4fbb-beb8-ed25a022e555',
     source: { connectionId: 'source-id', database: 'source_db' }, target: planned.target,
-    confirmation: 'target_db', tables, selections: [0,1,2].map(tableIndex => ({ tableIndex, references: [], stamp: 'a'.repeat(64), selected: ['add:1'] })),
+    confirmation: 'target_db', tables, selections: [0,1,2].map(tableIndex => ({ tableIndex, references: [], stamp: 'a'.repeat(64),
+      selected: [tableIndex === 0 ? 'create:0' : 'add:1'] })),
   }, '来源连接', pending.target);
   const observations = planned.tables.map((row, index) => ({ ...row, source: { ...row.source, table: tables[index].source } }));
   expect(structureSyncProgressSchema.safeParse({ ...planned, tables: observations }).success).toBe(false);
@@ -137,6 +139,7 @@ it('跨库逐表进度接受 PostgreSQL 限定名，恢复时保留已核验的 
     message: '', startedAt: '2026-12-16T00:00:00Z', structureSyncReceipt: active });
   expect(restarted.structureSyncReceipt?.outcome).toBe('unknown');
   expect(restarted.structureSyncReceipt?.tables.map(table => table.stage)).toEqual(['verified', 'unverified', 'unverified']);
+  expect(restarted.structureSyncReceipt?.tables[0].create).toBe(true);
   expect(JSON.stringify(restarted)).not.toContain('source-id');
 });
 

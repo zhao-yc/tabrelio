@@ -23,6 +23,7 @@ export const crossEngineStructureZh = {
   applyCreation: '确认补建表',
   created: '目标表已补建并回读核对。',
   creationBatchOrder: '先补建所选表及父键，再同步已有表并安装新表外键。',
+  mysqlCreationBatchOrder: '先核验并发布所选新表及其外键，再逐表同步已有表。途中停止时保留已发布的新表和已核验结果。',
   missingParents: (parents: string[]) => '请在同一批次勾选补建外键父表 ' + parents.join('、'),
   fieldDefault: '默认值',
   manualDefault: '需手工核对',
