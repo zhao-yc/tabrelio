@@ -1,29 +1,29 @@
 import type { CrossEngineStructureOperation } from '../shared/crossEngineStructureCompare';
 import type { TableEncodingPair } from '../shared/tableDefaultEncoding';
-import type { ColumnDefaultPatch, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
+import type { ColumnDefaultPatch, ColumnTypePatch, TableColumnDefinition, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { requireInnoDbStrictMode } from './schemaCompareRowFormat';
 import { stringLiteral } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql';
 import { modifiedColumnDefinitionSql } from './tableColumnPatchSql';
 
-type DefaultChange = Extract<CrossEngineStructureOperation, { kind: 'default' }>;
-
-/** 使用目标原生列定义重述可空性，保留已有的类型、编码、备注及默认值。 */
-export function mysqlStructureNullabilitySql(document: TableColumnDefinitionDocument, name: string, nullable: boolean,
-  encoding?: TableEncodingPair, defaultChange?: DefaultChange): string {
-  const column = document.columnsByName.get(name);
-  if (!column?.access.nullable.editable) throw Error('无法安全重述目标字段的可空性');
+/** 只替换所选目标属性。TEXT 编码和未选的默认值、备注等沿用原生列定义。 */
+export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocument, column: TableColumnDefinition,
+  changes: { nullable?: boolean; currentNullable?: boolean; defaultChange?: Extract<CrossEngineStructureOperation, { kind: 'default' }>;
+    type?: ColumnTypePatch; comment?: string },
+  encoding?: TableEncodingPair): string {
+  const { nullable, defaultChange, type, comment } = changes;
   let nextDefault: ColumnDefaultPatch | undefined;
   if (defaultChange) {
     const value = defaultChange.value;
     if (value && value.kind !== 'text' && value.kind !== 'number') throw Error('无法同步目标字段的默认值');
-    nextDefault = value ? { kind: 'literal', valueType: value.kind, value: value.value } : { kind: nullable ? 'null' : 'none' };
-  } else if (nullable && column.default.kind === 'none' || !nullable && column.default.kind === 'null') {
+    nextDefault = value ? { kind: 'literal', valueType: value.kind, value: value.value } :
+      { kind: (nullable ?? changes.currentNullable) ? 'null' : 'none' };
+  } else if (nullable !== undefined && (nullable && column.default.kind === 'none' || !nullable && column.default.kind === 'null')) {
     // 转换可空性时，默认 NULL 与省略默认值需要按目标可空性重新表达。
     nextDefault = { kind: nullable ? 'null' : 'none' };
   }
-  return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(column, { nullable, default: nextDefault }, document, true, encoding).trimStart();
+  return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(column, { nullable, default: nextDefault, type, comment }, document, true, encoding).trimStart();
 }
 
 /** 目标锁内只读寻找第一条不满足非空约束的记录，结果仅用于指出冲突字段。 */

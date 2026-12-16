@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStructureCompare';
 import { crossEngineCapacityIncrease } from '../../src/engine/crossEngineStructureCapacity';
+import { canSyncMysqlColumnComment, canSyncMysqlTableComment } from '../../src/engine/crossEngineStructureComments';
 import { readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
 import { crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
@@ -75,12 +76,13 @@ describe('跨库结构比较', () => {
 
   it('补列语句按目录顺序合并，确认请求只接受不同的字段名和原计划签名', () => {
     const stamp = 'a'.repeat(64);
-    const plan: CrossEngineStructurePlan = { stamp, confirmation: 'b.invoice', tableSql: '`b`.`invoice`', mysql: true, fields: [
+    const plan: CrossEngineStructurePlan = { stamp, confirmation: 'b.invoice', tableSql: '`b`.`invoice`', mysql: true,
+      combined: { 'default:3+nullability:3': 'MODIFY COLUMN `third` INT NOT NULL' }, fields: [
       { kind: 'add', id: 'add:1', name: 'first', target: 'first', clause: 'ADD COLUMN `first` INT NULL' },
       { kind: 'add', id: 'add:2', name: 'second', target: 'second', clause: 'ADD COLUMN `second` LONGTEXT NULL' },
       { kind: 'default', id: 'default:3', name: 'third', target: 'third', clause: 'ALTER COLUMN `third` DROP DEFAULT' },
       { kind: 'nullability', id: 'nullability:3', name: 'third', target: 'third', nullable: false,
-        clause: 'MODIFY COLUMN `third` INT NOT NULL DEFAULT 5', withDefault: 'MODIFY COLUMN `third` INT NOT NULL' },
+        clause: 'MODIFY COLUMN `third` INT NOT NULL DEFAULT 5' },
       { kind: 'widen', id: 'widen:4', name: 'fourth', target: 'fourth', type: 'BIGINT', clause: 'MODIFY COLUMN `fourth` BIGINT NULL' },
     ] };
     expect(crossEngineStructureStatements(plan, ['add:2', 'add:1'])).toEqual([
@@ -119,6 +121,32 @@ describe('跨库结构比较', () => {
     expect(crossEngineCapacityIncrease('varchar(90)', 'varchar(20)')).toBeUndefined();
     expect(crossEngineCapacityIncrease('varchar(20)', 'text')).toBeUndefined();
     expect(crossEngineCapacityIncrease('char(20)', 'varchar(90)')).toBeUndefined();
+  });
+
+  it('合并同一列的备注和默认值，PostgreSQL 单独改备注时不生成空 ALTER', () => {
+    const plan: CrossEngineStructurePlan = { stamp: 'a'.repeat(64), confirmation: 'b.invoice', tableSql: 'invoice', mysql: true,
+      combined: { 'column-comment:2+default:2': "MODIFY COLUMN note VARCHAR(8) DEFAULT 'x' COMMENT ''" }, fields: [
+        { kind: 'table-comment', id: 'table-comment:0', name: '', target: '', value: '新表备注', clause: "COMMENT = '新表备注'" },
+        { kind: 'column-comment', id: 'column-comment:2', name: 'note', target: 'note', value: '', clause: "MODIFY COLUMN note VARCHAR(8) COMMENT ''" },
+        { kind: 'default', id: 'default:2', name: 'note', target: 'note', value: { kind: 'text', value: 'x' }, clause: "ALTER COLUMN note SET DEFAULT 'x'" },
+      ] };
+    expect(crossEngineStructureStatements(plan, ['default:2', 'table-comment:0', 'column-comment:2'])).toEqual([
+      "ALTER TABLE invoice\n  COMMENT = '新表备注',\n  MODIFY COLUMN note VARCHAR(8) DEFAULT 'x' COMMENT '',\n  ALGORITHM=INPLACE",
+    ]);
+    expect(crossEngineStructureStatements({ ...plan, mysql: false, fields: [
+      { kind: 'table-comment', id: 'table-comment:0', name: '', target: '', value: '', comment: 'COMMENT ON TABLE invoice IS NULL' },
+    ] }, ['table-comment:0'])).toEqual(['COMMENT ON TABLE invoice IS NULL']);
+  });
+
+  it('按备注元数据编码限制字符和字节，拦截表备注里的引擎选项', () => {
+    const budget = { characters: 4, utf8Bytes: 8, supplementary: false, metadataCharset: 'utf8mb3' };
+    expect(canSyncMysqlColumnComment('备注', budget)).toBe(true);
+    expect(canSyncMysqlColumnComment('备注字', budget)).toBe(false);
+    expect(canSyncMysqlColumnComment('🐱', budget)).toBe(false);
+    expect(canSyncMysqlColumnComment('🐱', { ...budget, supplementary: true })).toBe(true);
+    expect(canSyncMysqlColumnComment('a\0b', budget)).toBe(false);
+    expect(canSyncMysqlTableComment('', budget)).toBe(true);
+    expect(canSyncMysqlTableComment('MERGE_THRESHOLD=40', { ...budget, characters: 24, utf8Bytes: 64 })).toBe(false);
   });
 
   it('按目标类型核对常量默认值，保留精确数值和文字量边界', () => {

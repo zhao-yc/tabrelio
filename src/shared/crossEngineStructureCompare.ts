@@ -56,12 +56,15 @@ export interface CrossEngineStructureComparison {
 
 export const crossEngineStructureChangeLimit = 32;
 
-type StructureFieldOperation = { id: string; name: string; target: string; clause: string };
+type StructureFieldOperation = { id: string; name: string; target: string };
+type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
 export type CrossEngineStructureOperation = StructureFieldOperation & (
-  | { kind: 'add'; comment?: string }
-  | { kind: 'default'; value?: CrossEngineStructureDefault; comment?: never }
-  | { kind: 'nullability'; nullable: boolean; withDefault?: string; comment?: never }
-  | { kind: 'widen'; type: string; comment?: never }
+  | { kind: 'add'; clause: string; comment?: string }
+  | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; comment?: never }
+  | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
+  | { kind: 'widen'; clause: string; type: string; comment?: never }
+  | ({ kind: 'column-comment' } & StructureCommentOperation)
+  | ({ kind: 'table-comment' } & StructureCommentOperation)
 );
 
 export interface CrossEngineStructurePlan {
@@ -70,6 +73,7 @@ export interface CrossEngineStructurePlan {
   tableSql: string;
   mysql: boolean;
   fields: CrossEngineStructureOperation[];
+  combined?: Record<string, string>;
 }
 
 export interface CrossEngineStructureApplyResult {
@@ -77,7 +81,12 @@ export interface CrossEngineStructureApplyResult {
   changedDefaults: number;
   changedNullability: number;
   widened: number;
+  changedColumnComments: number;
+  changedTableComment: boolean;
 }
+
+export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineStructureOperation[]) =>
+  fields.map(field => field.id).sort().join('+');
 
 /** 预览和执行共用目录生成的片段，并按来源字段顺序合并为一条 ALTER。 */
 export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, ids: readonly string[]) {
@@ -85,21 +94,25 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const changes = plan.fields.filter(field => selected.has(field.id));
   if (!changes.length || changes.length !== ids.length || changes.length > crossEngineStructureChangeLimit)
     throw Error('请选择仍可同步的字段');
-  const defaults = new Set(changes.filter(field => field.kind === 'default').map(field => field.target));
-  const combined = new Map<string, string>();
-  for (const field of changes) {
-    if (field.kind === 'nullability' && field.withDefault && defaults.has(field.target)) combined.set(field.target, field.withDefault);
-  }
-  // InnoDB 重述可空性时需在同一字段定义内携带所选默认值，避免两项操作互相覆盖。
-  const clauses = changes.flatMap(field => {
-    const joint = combined.get(field.target);
-    return joint ? field.kind === 'default' ? [] : [joint] : [field.clause];
-  });
+  let clauses = changes.flatMap(field => field.clause ? [field.clause] : []);
   if (plan.mysql) {
+    const groups = new Map<string, CrossEngineStructureOperation[]>();
+    for (const field of changes) {
+      const key = field.kind === 'table-comment' ? field.id : 'column:' + field.target;
+      const group = groups.get(key);
+      if (group) group.push(field);
+      else groups.set(key, [field]);
+    }
+    // 同一 InnoDB 字段只出现一次，所选组合来自目标原生列定义。
+    clauses = [...groups.values()].map(group => {
+      const clause = group.length === 1 ? group[0].clause : plan.combined?.[crossEngineStructureCombinationKey(group)];
+      if (!clause) throw Error('无法合并当前选择的字段变更，请重新比较');
+      return clause;
+    });
     const algorithm = changes.some(field => field.kind === 'widen') ? 'COPY' :
-      changes.some(field => field.kind === 'nullability') ? 'INPLACE' : 'INSTANT';
+      changes.some(field => ['nullability', 'column-comment', 'table-comment'].includes(field.kind)) ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
   }
-  return ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  '),
+  return [...(clauses.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  ')] : []),
     ...changes.flatMap(field => field.comment ? [field.comment] : [])];
 }

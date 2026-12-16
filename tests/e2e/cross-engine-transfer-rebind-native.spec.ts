@@ -461,6 +461,111 @@ for (const reverse of [false, true]) {
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
   });
+
+  test(`跨库备注同步 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 单独更新表备注并合并已有字段差异`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'remarks_reverse' : 'remarks_forward', pgTable = `"public"."${table}"`;
+    const next = "同步 '备注' \\ 路径\n原文", before = '旧备注';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const source = "source_code varchar(24) NOT NULL DEFAULT 'new', wide_code varchar(90), cleared int, stable int";
+      const target = 'wide_code varchar(20), cleared int, stable int';
+      const pgColumns = reverse ? `local_code varchar(24) COLLATE "C" DEFAULT 'old', ${target}` : source;
+      const myColumns = reverse ? source : `local_code varchar(24) COLLATE utf8mb4_bin DEFAULT 'old', ${target}`;
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${pgColumns}, unrelated interval)`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${myColumns}, unrelated date) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+      const pgRemark = (column: string | undefined, value: string) => postgres.query(`COMMENT ON ${column ? 'COLUMN ' + pgTable + '.' + column : 'TABLE ' + pgTable} IS ${value ? '$$' + value + '$$' : 'NULL'}`);
+      const myDefinitions: Record<string, string> = { source_code: "varchar(24) NOT NULL DEFAULT 'new'",
+        local_code: "varchar(24) COLLATE utf8mb4_bin DEFAULT 'old'", wide_code: `varchar(${reverse ? 90 : 20})`,
+        cleared: 'int', stable: 'int', unrelated: 'date' };
+      const myRemark = (column: string | undefined, value: string) => mysql!.query(`ALTER TABLE ${table} ${column ?
+        `MODIFY COLUMN ${column} ${myDefinitions[column]} COMMENT ?` : 'COMMENT=?'}`, [value]);
+      const markSource = reverse ? myRemark : pgRemark, markTarget = reverse ? pgRemark : myRemark;
+      await markSource(undefined, next);
+      await markTarget(undefined, before);
+      for (const field of ['source_code', 'wide_code', 'stable', 'unrelated']) await markSource(field, next);
+      for (const field of ['local_code', 'wide_code', 'cleared', 'stable', 'unrelated']) await markTarget(field, before);
+      if (reverse) await postgres.query(`INSERT INTO ${pgTable}(id,local_code,wide_code,cleared,stable) VALUES (1,'kept','雪',7,8)`);
+      else await mysql.query(`INSERT INTO ${table}(id,local_code,wide_code,cleared,stable) VALUES (1,'kept','雪',7,8)`);
+
+      const notes = async () => {
+        const tableComment = reverse ? (await postgres.query(`SELECT obj_description($1::regclass) AS comment`, [pgTable])).rows :
+          (await mysql!.query(`SELECT TABLE_COMMENT AS comment FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, [mysqlDb, table]))[0];
+        const columnComments = reverse ? (await postgres.query(`SELECT attname AS name, coalesce(col_description(attrelid,attnum),'') AS comment
+          FROM pg_attribute WHERE attrelid=$1::regclass AND attnum>1 ORDER BY attname`, [pgTable])).rows :
+          (await mysql!.query(`SELECT COLUMN_NAME AS name, COLUMN_COMMENT AS comment FROM information_schema.COLUMNS
+          WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND ORDINAL_POSITION>1 ORDER BY COLUMN_NAME`, [mysqlDb, table]))[0];
+        return { tableComment, columnComments };
+      };
+      const dialog = await open(reverse), targetName = reverse ? pgTable : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${targetName} source_code ${text.targetField}`, { exact: true }).selectOption('local_code');
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const preview = async (fields: (string | RegExp)[]) => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
+        expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        for (const field of fields) await result.getByRole('checkbox', { name: field, exact: typeof field === 'string' }).check();
+        await result.getByRole('button', { name: structureText.previewSync }).click();
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const confirm = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const sql = result.locator('pre');
+      const status = dialog.getByRole('status').filter({ hasText: structureText.changedTableComment });
+      const original = await notes();
+      await preview([structureText.setTableComment]);
+      await markSource(undefined, '预览后改动');
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText('两端表结构已变化');
+      expect(await notes()).toEqual(original);
+
+      await markSource(undefined, next);
+      await preview([structureText.setTableComment]);
+      await expect(sql).toContainText(reverse ? 'COMMENT ON TABLE' : 'ALGORITHM=INPLACE');
+      await expect(sql).not.toContainText(/MODIFY COLUMN|ALTER COLUMN|COMMENT ON COLUMN/);
+      if (reverse) await expect(sql).not.toContainText('ALTER TABLE');
+      await confirm.click();
+      await expect(status).toBeVisible();
+      expect(await notes()).toEqual({ ...original, tableComment: [{ comment: next }] });
+
+      await markSource(undefined, '');
+      await preview([structureText.clearTableComment, /^source_code → local_code.*更新字段备注$/, /^source_code → local_code.*设为非空$/,
+        /^source_code → local_code.*设置默认值$/, /^wide_code.*更新字段备注$/, /^wide_code.*扩容至/, /^cleared.*清除字段备注$/,
+        /^unrelated.*更新字段备注$/]);
+      if (reverse) {
+        await expect(sql).toContainText('IS NULL');
+        await expect(sql).toContainText('ALTER COLUMN "local_code" SET DEFAULT');
+      } else {
+        await expect(sql).toContainText('ALGORITHM=COPY');
+        expect((await sql.innerText()).match(/MODIFY COLUMN `local_code`/g)).toHaveLength(1);
+        expect((await sql.innerText()).match(/MODIFY COLUMN `wide_code`/g)).toHaveLength(1);
+      }
+      await confirm.click();
+      await expect(status).toContainText(structureText.changedColumnComments(4));
+      await expect(status).toContainText(structureText.defaultsChanged(1));
+      await expect(status).toContainText(structureText.nullabilityChanged(1));
+      await expect(status).toContainText(structureText.widened(1));
+      expect(await notes()).toEqual({ tableComment: [{ comment: reverse ? null : '' }], columnComments: [
+        { name: 'cleared', comment: '' }, { name: 'local_code', comment: next }, { name: 'stable', comment: before },
+        { name: 'unrelated', comment: next }, { name: 'wide_code', comment: next },
+      ] });
+      const long = '长'.repeat(40);
+      if (reverse) await postgres.query(`INSERT INTO ${pgTable}(id,wide_code) VALUES (2,$1)`, [long]);
+      else await mysql.query(`INSERT INTO ${table}(id,wide_code) VALUES (2,?)`, [long]);
+      const fields = 'id,local_code,wide_code,cleared,stable';
+      const data = reverse ? (await postgres.query(`SELECT ${fields} FROM ${pgTable} ORDER BY id`)).rows :
+        (await mysql.query(`SELECT ${fields} FROM ${table} ORDER BY id`))[0];
+      expect(data).toEqual([{ id: 1, local_code: 'kept', wide_code: '雪', cleared: 7, stable: 8 },
+        { id: 2, local_code: 'new', wide_code: long, cleared: null, stable: null }]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */

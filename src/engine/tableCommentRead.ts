@@ -10,11 +10,17 @@ export interface TableCommentRead extends StructureDefinitionRead {
 }
 const literal = (value: string) => `CONVERT(X'${Buffer.from(value).toString('hex')}' USING utf8mb4)`;
 /** 注释文字容量和补充平面支持取实际元数据；兼容的调用方共用同一预算。 */
-export async function readTableCommentBudget(context: StructureTaskContext): Promise<TableCommentBudget> {
-  const columns = (await structureTaskQuery<{ charset: string; characters: string | number; bytes: string | number; maxlen: string | number }[]>(context, "SELECT c.CHARACTER_SET_NAME AS charset, c.CHARACTER_MAXIMUM_LENGTH AS characters, c.CHARACTER_OCTET_LENGTH AS bytes, s.MAXLEN AS maxlen FROM information_schema.COLUMNS c JOIN information_schema.CHARACTER_SETS s ON s.CHARACTER_SET_NAME=c.CHARACTER_SET_NAME WHERE c.TABLE_SCHEMA='information_schema' AND c.TABLE_NAME='TABLES' AND c.COLUMN_NAME='TABLE_COMMENT' LIMIT 2")).rows;
+export async function readTableCommentBudget(context: StructureTaskContext, scope: 'table' | 'column' = 'table'): Promise<TableCommentBudget> {
+  const [view, name] = scope === 'table' ? ['TABLES', 'TABLE_COMMENT'] : ['COLUMNS', 'COLUMN_COMMENT'];
+  const columns = (await structureTaskQuery<{ charset: string; characters: string | number; bytes: string | number; maxlen: string | number }[]>(context,
+    'SELECT c.CHARACTER_SET_NAME AS charset, c.CHARACTER_MAXIMUM_LENGTH AS characters, c.CHARACTER_OCTET_LENGTH AS bytes, s.MAXLEN AS maxlen ' +
+    'FROM information_schema.COLUMNS c JOIN information_schema.CHARACTER_SETS s ON s.CHARACTER_SET_NAME=c.CHARACTER_SET_NAME ' +
+    `WHERE c.TABLE_SCHEMA='information_schema' AND c.TABLE_NAME='${view}' AND c.COLUMN_NAME='${name}' LIMIT 2`)).rows;
   const column = columns[0];
   if (columns.length !== 1 || !['utf8', 'utf8mb3', 'utf8mb4'].includes(column.charset) || ![3, 4, '3', '4'].includes(column.maxlen) || !/^\d+$/.test(String(column.characters)) || !/^\d+$/.test(String(column.bytes)) || Number(column.characters) < 1 || Number(column.bytes) < 1) throw new Error('注释目录字符编码或长度能力未知');
-  return { characters: Math.min(tableCommentLimits.characters, Number(column.characters)), utf8Bytes: Math.min(tableCommentLimits.utf8Bytes, Number(column.bytes)), supplementary: column.charset === 'utf8mb4' && Number(column.maxlen) === 4, metadataCharset: column.charset };
+  return { characters: Math.min(scope === 'table' ? tableCommentLimits.characters : 1024, Number(column.characters)),
+    utf8Bytes: Math.min(scope === 'table' ? tableCommentLimits.utf8Bytes : 4096, Number(column.bytes)),
+    supplementary: column.charset === 'utf8mb4' && Number(column.maxlen) === 4, metadataCharset: column.charset };
 }
 /** 独立结构会话显示完整GIPK，并保持FK/唯一检查打开，不修改查询标签或全局。 */
 async function prepare(context: StructureTaskContext): Promise<void> {

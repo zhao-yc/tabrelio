@@ -29,16 +29,18 @@ function SyncColumns({ plan, locked, onApply }: {
   const hasDefault = plan.fields.some(field => field.kind === 'default');
   const hasNullability = plan.fields.some(field => field.kind === 'nullability');
   const hasWidening = plan.fields.some(field => field.kind === 'widen');
+  const hasComments = plan.fields.some(field => field.kind === 'column-comment' || field.kind === 'table-comment');
   const headings = [hasAddition && text.addMissing, hasDefault && text.syncDefaults,
-    hasNullability && text.syncNullability, hasWidening && text.syncCapacity].filter(Boolean);
+    hasNullability && text.syncNullability, hasWidening && text.syncCapacity, hasComments && text.syncComments].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasDefault || hasNullability || hasWidening;
+  const sync = hasDefault || hasNullability || hasWidening || hasComments;
   return <details>
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
     {hasDefault && <p>{text.defaultScope}</p>}
     {hasNullability && <p>{plan.mysql ? text.mysqlNullabilityScope + ' ' : ''}{text.nullabilityScope}</p>}
     {hasWidening && <p>{plan.mysql ? text.mysqlCapacityScope : text.postgresCapacityScope}</p>}
+    {hasComments && plan.mysql && <p>{text.mysqlCommentScope}</p>}
     <fieldset className="cross-compare-record" disabled={locked}>
       <div className="cross-compare-key-fields">{plan.fields.map(field => <label key={field.id}>
         <input type="checkbox" checked={selected.includes(field.id)}
@@ -51,6 +53,8 @@ function SyncColumns({ plan, locked, onApply }: {
         {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}</span>}
         {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
         {field.kind === 'widen' && <span>· {text.widenTo} <code>{field.type}</code></span>}
+        {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
+        {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
       </label>)}</div>
       <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
