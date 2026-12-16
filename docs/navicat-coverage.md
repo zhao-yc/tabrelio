@@ -192,6 +192,8 @@ MySQL 或 MariaDB 到 PostgreSQL 的批次可逐表新建结构、建表并复�
 
 PostgreSQL 到 MySQL 或 MariaDB 的批次可混合复制到缺表及已有表，可按显式映射绑定目标父键。混合批次先原子发布空的新 InnoDB 表，再在同一事务中按外键顺序写入各表、回读并提交记录。数据回滚时回执保留已发布的表结构。纯新建批次仍在中间表核对记录后再发布正式名称。M01 继续为部分覆盖。[跨引擎数据传输](user-guide.md)
 
+PostgreSQL 与 MySQL／MariaDB 双向同名批量配对可一次加入已有表和缺表，缺表可仅建结构或同时复制数据。反向配对以所选目标 schema 为范围。添加前复核待建名称的占用状态。M01 和 M02 继续为部分覆盖。[跨引擎批量配对](user-guide.md)
+
 「数据库工具 → 传输暂存记录」统一选择 PostgreSQL、SQLite、MySQL 和 MariaDB 目标。MySQL 和 MariaDB 选择已有 InnoDB 表后进入锁定目标的字段映射流程。M04 继续为部分覆盖。[跨库记录传输](development/query-network-record-transfer-20261106.md)
 
 跨引擎暂存记录可新建 PostgreSQL 表。确认后在同一事务创建、写入并核对，支持精确数字、二进制及 SQLite 混合存储类型。M01 继续为部分覆盖。[从暂存记录新建 PostgreSQL 表](development/postgres-record-transfer-20261106.md#从暂存记录新建-postgresql-表)

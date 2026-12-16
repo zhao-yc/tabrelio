@@ -80,6 +80,29 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     expect((await target.query('SELECT id FROM public.mk_bulk_alpha UNION ALL SELECT id FROM public.mk_bulk_beta')).rows).toEqual([]);
     for (const name of ['mk_bulk_alpha', 'mk_bulk_beta'])
       await dialog.getByRole('button', { name: text.remove + ' "public"."' + name + '"', exact: true }).click();
+    await target.query(`CREATE SCHEMA paired;
+      CREATE TABLE paired.mk_bulk_alpha(id int PRIMARY KEY);
+      INSERT INTO paired.mk_bulk_alpha VALUES (100);
+      CREATE SEQUENCE paired.mk_bulk_taken;`);
+    await source.query('INSERT INTO mk_bulk_beta VALUES (19)');
+    await dialog.getByRole('button', { name: text.suggestPairs, exact: true }).click();
+    await suggested.getByLabel(text.suggestionMode).selectOption('create');
+    await suggested.getByLabel(text.suggestionSchema).selectOption('paired');
+    await expect(suggested.getByLabel(text.suggestionSchema)).toHaveValue('paired');
+    await suggested.getByRole('searchbox', { name: text.filterPairs, exact: true }).fill('mk_bulk_');
+    await expect(suggested.getByRole('checkbox', { name: `mk_bulk_alpha → "paired"."mk_bulk_alpha" · ${text.append}`, exact: true })).toBeVisible();
+    await expect(suggested.getByRole('checkbox', { name: `mk_bulk_beta → "paired"."mk_bulk_beta" · ${text.create}`, exact: true })).toBeVisible();
+    await expect(suggested.getByRole('checkbox')).toHaveCount(2);
+    await suggested.getByRole('button', { name: text.selectMatchingPairs, exact: true }).click();
+    await suggested.getByRole('button', { name: text.addSuggestedPairs(2), exact: true }).click();
+    await dialog.getByRole('button', { name: text.previewTransfer, exact: true }).click();
+    await dialog.getByRole('button', { name: text.applyTransfer, exact: true }).click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(1, 2));
+    expect((await target.query('SELECT id FROM paired.mk_bulk_alpha ORDER BY id')).rows).toEqual([{ id: 18 }, { id: 100 }]);
+    expect((await target.query('SELECT id FROM paired.mk_bulk_beta')).rows).toEqual([{ id: 19 }]);
+    expect((await target.query('SELECT id FROM public.mk_bulk_beta')).rows).toEqual([]);
+    for (const table of ['mk_bulk_alpha', 'mk_bulk_beta'])
+      await dialog.getByRole('button', { name: `${text.remove} "paired"."${table}"`, exact: true }).click();
     const add = async (from: string, to: string, mode: 'append' | 'create' | 'create-structure') => {
       await dialog.getByLabel(text.targetMode, { exact: true }).selectOption(mode);
       await dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption(from);

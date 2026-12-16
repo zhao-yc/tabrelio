@@ -35,3 +35,12 @@ export function suggestCrossEnginePairs(postgres: readonly PostgresStructureCata
   }
   return candidates;
 }
+
+/** PostgreSQL 作为目标时，两类配对都使用选中的 schema，避免从其他 schema 借用同名表。 */
+export function suggestCrossEngineMixedPairs(postgres: readonly PostgresStructureCatalogueObject[], mysql: readonly SchemaCompareCatalogueObject[],
+  options: { reverse: boolean; schema: string; current: readonly CrossEngineTablePair[] }) {
+  const catalogue = options.reverse ? postgres.filter(item => parsePostgresCatalogName(item.name)?.schema === options.schema) : postgres;
+  const existing = suggestCrossEnginePairs(catalogue, mysql, { ...options, creating: false });
+  const missing = suggestCrossEnginePairs(catalogue, mysql, { ...options, creating: true, current: [...options.current, ...existing] });
+  return { existing, missing };
+}

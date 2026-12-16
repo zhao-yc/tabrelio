@@ -19,7 +19,7 @@ import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, cro
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
 import { structureSyncReceiptZh as receiptText } from '../../shared/structureSyncReceipt';
-import { suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
+import { suggestCrossEngineMixedPairs, suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
 import { errorMessage, invoke, uid } from '../lib';
 import { dataCompareResultZh as reviewText } from '../locales/dataCompareResult.zh-CN';
 import { crossEngineStructureZh as structureText } from '../locales/crossEngineStructure.zh-CN';
@@ -50,6 +50,9 @@ const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, databas
 type TransferRoute = { source: ReturnType<typeof scope>; target: ReturnType<typeof scope>; direction?: 'mysql-to-postgres' };
 const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.append, create: text.create, 'create-structure': text.createStructure,
   merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing, replace: text.replace };
+const suggestionModes = { current: text.suggestCurrentMode, 'create-structure': text.suggestMixedStructure, create: text.suggestMixedData } as const;
+type SuggestedPair = CrossEngineTablePair & { destination: MysqlPostgresTransferMode };
+type Suggestions = { pairs: SuggestedPair[]; mode: keyof typeof suggestionModes; schema: string; schemas: string[] };
 const suggestionPageSize = 20;
 const listProfiles = () => invoke('crossEngineTransferProfiles.list', {});
 function mutateProfiles(input: NamedProfileChange<CrossEngineTransferProfileConfiguration>) {
@@ -133,7 +136,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const [pairs, setPairs] = useState<Pair[]>([]);
   const [routeDraft, setRouteDraft] = useState<Route>();
   const [routeNotice, setRouteNotice] = useState('');
-  const [suggestions, setSuggestions] = useState<CrossEngineTablePair[]>();
+  const [suggestions, setSuggestions] = useState<Suggestions>();
   const [suggestionFilter, setSuggestionFilter] = useState(''), [suggestionPage, setSuggestionPage] = useState(0);
   const [checkedSuggestions, setCheckedSuggestions] = useState<ReadonlySet<string>>(new Set());
   const [preview, setPreview] = useState<PostgresMysqlTransferPreview>();
@@ -216,7 +219,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       finally { readingPairs.current = undefined; }
     }, taskId);
   }
-  function resetSuggestions(next?: CrossEngineTablePair[]) {
+  function resetSuggestions(next?: Suggestions) {
     setSuggestions(next); setSuggestionFilter(''); setSuggestionPage(0); setCheckedSuggestions(new Set());
   }
   function changeEndpoint(previous: Endpoint, next: Endpoint, change: (value: Endpoint) => void) {
@@ -250,29 +253,54 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
-  function loadSuggestions() {
+  /** 读取全部候选后才替换当前面板。混合范围只在选定的 PostgreSQL 目标 schema 内匹配。 */
+  function loadSuggestions(mode: Suggestions['mode'] = 'current', requestedSchema = schema) {
     void runPairRead(async (nextTaskId, current) => {
       const postgresScope = scope(reverse ? target : source), mysqlScope = scope(reverse ? source : target);
-      const pgCatalogue = reverse && creating ? [] : await invoke('postgres.structureCompare.catalogue', { ...postgresScope, taskId: nextTaskId() });
+      const mixed = mode !== 'current';
+      const candidateSchemas = reverse && mixed ? await invoke('postgres.createTable.schemas', postgresScope) : [];
+      if (!current()) return false;
+      if (reverse && mixed && !candidateSchemas.length) throw Error(text.suggestionSchemaUnavailable);
+      const candidateSchema = candidateSchemas.find(name => name === requestedSchema) ??
+        candidateSchemas.find(name => name === 'public') ?? candidateSchemas[0] ?? schema;
+      const pgCatalogue = reverse && creating && !mixed ? [] : await invoke('postgres.structureCompare.catalogue', { ...postgresScope, taskId: nextTaskId() });
       if (!current()) return false;
       const mysqlCatalogue = await invoke('mysql.schemaCompare.catalogue', { ...mysqlScope, taskId: nextTaskId() });
       if (!current()) return false;
-      const candidates = suggestCrossEnginePairs(pgCatalogue, mysqlCatalogue, { reverse, creating, schema, current: pairs });
-      // PostgreSQL 的索引、序列等也可占用新表名，按所提议的全名查验占用。
-      const occupied = reverse && creating && candidates.length ? new Set((await invoke('postgres.structureCompare.catalogue', {
-        ...postgresScope, taskId: nextTaskId(), occupiedNames: candidates.map(pair => pair.target),
+      const options = { reverse, schema: candidateSchema, current: pairs };
+      const candidates: SuggestedPair[] = [];
+      if (mixed) {
+        const { existing, missing } = suggestCrossEngineMixedPairs(pgCatalogue, mysqlCatalogue, options);
+        const existingMode = creating ? 'append' : destination;
+        candidates.push(...existing.map(pair => ({ ...pair, destination: existingMode })),
+          ...missing.map(pair => ({ ...pair, destination: mode })));
+      } else candidates.push(...suggestCrossEnginePairs(pgCatalogue, mysqlCatalogue, { ...options, creating }).map(pair => ({ ...pair, destination })));
+      // PostgreSQL 的索引和序列也会占用表名，按待补建的限定名再次核对。
+      const newNames = candidates.filter(pair => crossTransferCreatesTable(pair.destination)).map(pair => pair.target);
+      const occupied = reverse && newNames.length ? new Set((await invoke('postgres.structureCompare.catalogue', {
+        ...postgresScope, taskId: nextTaskId(), occupiedNames: newNames,
       })).map(item => item.name)) : undefined;
       if (!current()) return false;
-      setError(''); resetSuggestions(occupied ? candidates.filter(pair => !occupied.has(pair.target)) : candidates);
+      resetSuggestions({ pairs: occupied ? candidates.filter(pair => !occupied.has(pair.target)) : candidates,
+        mode, schema: candidateSchema, schemas: candidateSchemas });
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
   function addSuggestedPairs() {
     if (!selectedSuggestions.length || selectedSuggestions.length + pairs.length > limits.tables) return;
     void runPairRead(async (nextTaskId, current) => {
+      const names = selectedSuggestions.filter(pair => crossTransferCreatesTable(pair.destination)).map(pair => pair.target);
+      if (names.length) {
+        const occupied = reverse ? await invoke('postgres.structureCompare.catalogue', { ...scope(target), occupiedNames: names, taskId: nextTaskId() }) :
+          await invoke('mysql.schemaCompare.catalogue', { ...scope(target), taskId: nextTaskId() });
+        if (!current()) return false;
+        const keys = new Set(occupied.map(item => reverse ? item.name : item.name.toLowerCase()));
+        const conflict = names.find(name => keys.has(reverse ? name : name.toLowerCase()));
+        if (conflict) throw Error(text.suggestionOccupied(conflict));
+      }
       const next: Pair[] = [];
       for (const pair of selectedSuggestions) {
-        next.push(await readNewPair(reverse, { ...source, table: pair.source }, { ...target, table: pair.target }, destination, nextTaskId()));
+        next.push(await readNewPair(reverse, { ...source, table: pair.source }, { ...target, table: pair.target }, pair.destination, nextTaskId()));
         if (!current()) return false;
       }
       invalidate(); setPairs(items => [...items, ...next]); resetSuggestions();
@@ -696,7 +724,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const canAdd = !!source.table && !!target.database && !!selectedTarget && pairs.length < limits.tables &&
     !pairs.some(pair => reverse ? pair.target === selectedTarget : pair.target.toLowerCase() === selectedTarget.toLowerCase());
   const canSuggest = !!source.database && !!target.database && (!reverse || !creating || !!schema) && pairs.length < limits.tables;
-  const listed = suggestions?.filter(pair => !pairs.some(item => item.source === pair.source ||
+  const listed = suggestions?.pairs.filter(pair => !pairs.some(item => item.source === pair.source ||
     (reverse ? item.target === pair.target : item.target.toLowerCase() === pair.target.toLowerCase()))) ?? [];
   const search = suggestionFilter.trim().toLowerCase();
   const matching = listed.filter(pair => `${pair.source} ${pair.target}`.toLowerCase().includes(search));
@@ -737,7 +765,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     </div>}
     <div className="inline-field">
       <button type="button" disabled={locked || !canAdd} onClick={addPair}>{text.add}</button>
-      <button type="button" disabled={locked || !canSuggest} onClick={loadSuggestions}>{text.suggestPairs}</button>
+      <button type="button" disabled={locked || !canSuggest} onClick={() => loadSuggestions(suggestions?.mode, suggestions?.schema)}>
+        {suggestions ? text.refreshSuggestions : text.suggestPairs}</button>
       {!!pairs.length && !routeDraft && <button type="button" disabled={busy} onClick={() => {
         setError(''); setRouteNotice('');
         setRouteDraft({ source: { ...scope(source), table: '' }, target: { ...scope(target), table: '' } });
@@ -760,6 +789,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     </fieldset>}
     {routeNotice && <p role="status">{routeNotice}</p>}
     {suggestions && <fieldset disabled={locked} className="schema-compare-results"><legend>{text.suggestedPairs}</legend>
+      <Field label={text.suggestionMode}><select aria-label={text.suggestionMode} value={suggestions.mode}
+        onChange={event => loadSuggestions(event.target.value as Suggestions['mode'], suggestions.schema)}>
+        {Object.entries(suggestionModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select></Field>
+      {suggestions.schemas.length > 0 && <Field label={text.suggestionSchema}><select aria-label={text.suggestionSchema} value={suggestions.schema}
+        onChange={event => loadSuggestions(suggestions.mode, event.target.value)}>
+        {suggestions.schemas.map(name => <option key={name}>{name}</option>)}
+      </select></Field>}
       {!!listed.length && <Field label={text.filterPairs}><input type="search" aria-label={text.filterPairs} value={suggestionFilter}
         onChange={event => { setSuggestionFilter(event.target.value); setSuggestionPage(0); }}/></Field>}
       {listed.length > remaining && <p>{text.availablePairSlots(remaining)}</p>}
@@ -768,7 +805,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
           const next = new Set(checkedSuggestions);
           if (event.target.checked) next.add(pair.target); else next.delete(pair.target);
           setCheckedSuggestions(next);
-        }}/>{pair.source} → {pair.target}</label></li>)}</ul> : <p>{text.noSuggestedPairs}</p>}
+        }}/>{pair.source} → {pair.target}{suggestions.mode !== 'current' && ' · ' + modeText[pair.destination]}</label></li>)}</ul> : <p>{text.noSuggestedPairs}</p>}
       {pageCount > 1 && <div className="inline-field">
         <button type="button" disabled={!page} onClick={() => setSuggestionPage(page - 1)}>{text.previousPairs}</button>
         <span>{text.pairPage(page + 1, pageCount)}</span>

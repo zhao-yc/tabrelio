@@ -17,6 +17,10 @@ export const crossEngineTransferProfilesZh = {
 export const postgresMysqlTransferZh = {
   source: 'PostgreSQL 来源', target: 'MySQL／MariaDB 目标', add: '添加表配对', slots: '已选表配对',
   suggestPairs: '按同名批量配对', suggestedPairs: '同名表候选', filterPairs: '搜索候选表', noSuggestedPairs: '当前范围内没有可加入的同名配对。',
+  suggestionMode: '配对范围', suggestCurrentMode: '沿用当前写入方式', suggestMixedStructure: '已有表及缺表（仅建结构）',
+  suggestMixedData: '已有表及缺表（建表并复制数据）', suggestionSchema: '配对目标 schema',
+  suggestionSchemaUnavailable: '目标数据库没有可用于补建表的 schema。', refreshSuggestions: '刷新候选表',
+  suggestionOccupied: (name: string) => `目标名称「${name}」已被占用，请刷新候选表。`,
   previousPairs: '上一页候选', nextPairs: '下一页候选', pairPage: (page: number, total: number) => `第 ${page} / ${total} 页`,
   selectMatchingPairs: '勾选筛选结果', clearSuggestedPairs: '清空勾选', addSuggestedPairs: (count: number) => `添加已选配对（${count}）`,
   dismissSuggestedPairs: '收起候选', availablePairSlots: (count: number) => `本批还可添加 ${count} 对表。`,

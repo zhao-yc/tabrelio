@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { suggestCrossEnginePairs } from '../../src/renderer/crossEngineTransferPairs';
+import { suggestCrossEngineMixedPairs, suggestCrossEnginePairs } from '../../src/renderer/crossEngineTransferPairs';
 import type { PostgresStructureCatalogueObject } from '../../src/shared/postgresStructureCompare';
 import type { SchemaCompareCatalogueObject } from '../../src/shared/schemaCompare';
 
@@ -24,4 +24,19 @@ it('新建目标时按目标方言识别占用，保持指定的 PostgreSQL sche
   expect(suggestCrossEnginePairs([{ ...pg('归档 区', 'taken'), kind: 'occupied' }], ['taken', 'new_table'].map(mysql), {
     reverse: true, creating: true, schema: '归档 区', current: [],
   })).toEqual([{ source: 'new_table', target: '"归档 区"."new_table"' }]);
+});
+
+it('正向混合配对沿用已有表并补建缺表，跳过已占用名称和手工配对', () => {
+  const left = ['existing', 'missing', 'taken', 'manual'].map(name => pg('public', name));
+  expect(suggestCrossEngineMixedPairs(left, [mysql('existing'), { ...mysql('TAKEN'), innoDB: false, baseTable: false, view: true }], {
+    reverse: false, schema: '', current: [{ source: '"public"."manual"', target: 'custom' }],
+  })).toEqual({ existing: [{ source: '"public"."existing"', target: 'existing' }], missing: [{ source: '"public"."missing"', target: 'missing' }] });
+});
+
+it('反向混合配对统一限定到指定 schema，分区和同名视图占用的名称均不可补建', () => {
+  const left = [pg('public', 'existing'), pg('public', 'missing'), pg('归档 区', 'existing'),
+    { ...pg('归档 区', 'child'), partition: true as const }, { ...pg('归档 区', 'view'), kind: 'view' as const }];
+  expect(suggestCrossEngineMixedPairs(left, ['existing', 'missing', 'child', 'view'].map(mysql), {
+    reverse: true, schema: '归档 区', current: [],
+  })).toEqual({ existing: [{ source: 'existing', target: '"归档 区"."existing"' }], missing: [{ source: 'missing', target: '"归档 区"."missing"' }] });
 });

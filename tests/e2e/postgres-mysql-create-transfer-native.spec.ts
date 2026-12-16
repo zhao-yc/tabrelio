@@ -244,6 +244,37 @@ test('跨引擎混合数据传输先发布新表，记录整批回滚后可按�
       [table.name, table.structure, table.rows])).toEqual([
       ['mixed_dst_good', 'existing', 1], ['mixed_dst_existing', 'existing', 2], ['mixed_dst_bad', 'existing', 1], ['mixed_dst_extra', 'created', 1],
     ]);
+    for (const table of ['mixed_dst_good', 'mixed_dst_existing', 'mixed_dst_bad', 'mixed_dst_extra'])
+      await dialog.getByRole('button', { name: `${text.remove} ${table}`, exact: true }).click();
+    await source.query(`CREATE TABLE paired_existing(id int PRIMARY KEY);
+      CREATE TABLE paired_missing(id int PRIMARY KEY);
+      INSERT INTO paired_existing VALUES (2);
+      INSERT INTO paired_missing VALUES (3);`);
+    await db.query('CREATE TABLE paired_existing(id INT PRIMARY KEY) ENGINE=InnoDB');
+    await db.query('INSERT INTO paired_existing VALUES (1)');
+    await chooseMode.selectOption('append');
+    await dialog.getByRole('button', { name: text.suggestPairs, exact: true }).click();
+    const suggestions = dialog.getByRole('group', { name: text.suggestedPairs, exact: true });
+    await suggestions.getByLabel(text.suggestionMode).selectOption('create-structure');
+    await expect(suggestions.getByLabel(text.suggestionMode)).toHaveValue('create-structure');
+    await suggestions.getByRole('searchbox', { name: text.filterPairs }).fill('paired_');
+    await expect(suggestions.getByRole('checkbox', { name: `"public"."paired_existing" → paired_existing · ${text.append}`, exact: true })).toBeVisible();
+    await expect(suggestions.getByRole('checkbox', { name: `"public"."paired_missing" → paired_missing · ${text.createStructure}`, exact: true })).toBeVisible();
+    await suggestions.getByRole('button', { name: text.selectMatchingPairs, exact: true }).click();
+    const addSelected = suggestions.getByRole('button', { name: text.addSuggestedPairs(2), exact: true });
+    await db.query('CREATE TABLE paired_missing(guard INT PRIMARY KEY) ENGINE=InnoDB');
+    await addSelected.click();
+    await expect(alert).toContainText(text.suggestionOccupied('paired_missing'));
+    await expect(dialog.getByRole('group', { name: text.slots, exact: true })).toHaveCount(0);
+    await db.query('DROP TABLE paired_missing');
+    await addSelected.click();
+    await expect(dialog.getByRole('button', { name: `${text.remove} paired_missing`, exact: true })).toBeEnabled();
+    await preview();
+    await submit.click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(1, 1));
+    expect(await newRows('paired_existing')).toEqual([{ id: 1 }, { id: 2 }]);
+    expect(await newRows('paired_missing')).toEqual([]);
+    await db.query('DROP TABLE paired_existing, paired_missing');
     expect(pageErrors).toEqual([]);
     await db.query('DROP TABLE mixed_dst_good, mixed_dst_bad, mixed_dst_extra, mixed_dst_empty');
     await db.query('DROP TABLE mixed_dst_existing');
