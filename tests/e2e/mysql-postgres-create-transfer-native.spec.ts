@@ -40,7 +40,15 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await source.query("INSERT INTO mk_template VALUES (17,'此行不会复制')");
     await source.query('CREATE TABLE mk_seed (id INT PRIMARY KEY) ENGINE=InnoDB');
     await source.query('INSERT INTO mk_seed VALUES (2)');
+    await source.query('CREATE TABLE mk_ref_parent (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await source.query('CREATE TABLE mk_ref_child (id INT PRIMARY KEY, parent_id INT, FOREIGN KEY (parent_id) REFERENCES mk_ref_parent(id)) ENGINE=InnoDB');
+    await source.query('INSERT INTO mk_ref_parent VALUES (10), (11)');
+    await source.query('INSERT INTO mk_ref_child VALUES (101,10)');
     await target.query('CREATE TABLE public.mk_existing (id int PRIMARY KEY); INSERT INTO public.mk_existing VALUES (1)');
+    await target.query(`CREATE TABLE public.mk_ref_destination (owner_id int PRIMARY KEY, label text NOT NULL);
+      INSERT INTO public.mk_ref_destination VALUES (10,'目标父键');
+      CREATE FUNCTION public.reject_ref_inserts() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '父表禁止插入'; END $$;
+      CREATE TRIGGER reject_ref BEFORE INSERT ON public.mk_ref_destination FOR EACH ROW EXECUTE FUNCTION public.reject_ref_inserts();`);
     for (const name of ['mk_bulk_alpha', 'mk_bulk_beta', 'mk_bulk_taken'])
       await source.query('CREATE TABLE ?? (id INT PRIMARY KEY) ENGINE=InnoDB', [name]);
     await source.query('INSERT INTO mk_bulk_alpha VALUES (18)');
@@ -103,10 +111,10 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     expect((await target.query('SELECT id FROM public.mk_bulk_beta')).rows).toEqual([]);
     for (const table of ['mk_bulk_alpha', 'mk_bulk_beta'])
       await dialog.getByRole('button', { name: `${text.remove} "paired"."${table}"`, exact: true }).click();
-    const add = async (from: string, to: string, mode: 'append' | 'create' | 'create-structure') => {
+    const add = async (from: string, to: string, mode: 'append' | 'create' | 'create-structure' | 'reference') => {
       await dialog.getByLabel(text.targetMode, { exact: true }).selectOption(mode);
       await dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption(from);
-      if (mode === 'append') await dialog.getByLabel(text.postgresTarget + endpoint.table, { exact: true }).selectOption('"public"."' + to + '"');
+      if (mode === 'append' || mode === 'reference') await dialog.getByLabel(text.postgresTarget + endpoint.table, { exact: true }).selectOption('"public"."' + to + '"');
       else {
         await dialog.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
         await dialog.getByLabel(text.targetTableName, { exact: true }).fill(to);
@@ -160,6 +168,19 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     expect((await target.query('SELECT id FROM public.mk_template_in')).rows).toEqual([]);
     expect((await target.query('SELECT id FROM public.mk_existing ORDER BY id')).rows).toEqual([{ id: 1 }, { id: 2 }]);
     expect((await target.query("SELECT obj_description('public.mk_supplier_in'::regclass) AS comment")).rows).toEqual([{ comment: '上游供应商' }]);
+    for (const table of ['mk_shipment_in', 'mk_supplier_in', 'mk_template_in', 'mk_existing'])
+      await dialog.getByRole('button', { name: `${text.remove} "public"."${table}"`, exact: true }).click();
+    await add('mk_ref_parent', 'mk_ref_destination', 'reference');
+    await dialog.getByLabel(`"public"."mk_ref_destination" id ${text.targetField}`, { exact: true }).selectOption('owner_id');
+    await add('mk_ref_child', 'mk_ref_child_copy', 'create');
+    await preview();
+    await expect(dialog.getByRole('row').filter({ hasText: '→ "public"."mk_ref_destination"' })).toContainText(text.reference);
+    await expect(dialog.locator('pre').filter({ hasText: 'FOREIGN KEY ("parent_id")' })).toContainText('"mk_ref_destination" ("owner_id")');
+    await submit.click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(1, 1));
+    expect((await target.query('SELECT owner_id, label FROM public.mk_ref_destination')).rows).toEqual([{ owner_id: 10, label: '目标父键' }]);
+    expect((await target.query('SELECT id, parent_id FROM public.mk_ref_child_copy')).rows).toEqual([{ id: 101, parent_id: 10 }]);
+    await expect(target.query('INSERT INTO public.mk_ref_child_copy VALUES (102,11)')).rejects.toMatchObject({ code: '23503' });
     expect(pageErrors).toEqual([]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await source?.end(); await target.end(); }

@@ -22,7 +22,7 @@ const postgresTable = postgresTableTargetSchema.shape.table.refine(value => {
 const fields = z.array(z.object({ source: column, target: column }).strict()).min(1).max(limits.columns);
 const filter = postgresAdvancedTableFilterSchema.refine(isPostgresTableFiltered, '至少启用一条筛选条件');
 const mysqlFilter = filter.refine(value => !value.group, 'MySQL／MariaDB 使用平铺筛选条件');
-const modes = ['append', 'create', 'create-structure'] as const;
+const modes = ['append', 'create', 'create-structure', 'reference'] as const;
 const keyedModes = ['merge', 'update-existing', 'skip-existing'] as const;
 export type MysqlPostgresKeyMode = typeof keyedModes[number];
 export type MysqlPostgresTransferMode = typeof modes[number] | MysqlPostgresKeyMode | 'replace';
@@ -52,7 +52,7 @@ const forwardReadTable = z.object({
   filter: filter.optional(),
 }).strict();
 const table = forwardReadTable.extend({ mode, replacement: flatReplacement.optional(), key: matchKey })
-  .refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选')
+  .refine(value => crossTransferReadsRows(value.mode) || !value.filter, '仅建结构或引用父表时无需设置记录筛选')
   .refine(hasReplacementScope, replacementError).refine(mappedMatchKey, keyError);
 const reverseReadTable = z.object({ source: mysqlBackupTableName, target: postgresTable,
   fields: fields.refine(fields => new Set(fields.map(field => field.source.toLowerCase())).size === fields.length &&
@@ -60,11 +60,14 @@ const reverseReadTable = z.object({ source: mysqlBackupTableName, target: postgr
   filter: mysqlFilter.optional(),
 }).strict();
 const reverseTable = reverseReadTable.extend({ mode, replacement: postgresTableReplacementSchema.optional(), key: matchKey })
-  .refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选')
+  .refine(value => crossTransferReadsRows(value.mode) || !value.filter, '仅建结构或引用父表时无需设置记录筛选')
   .refine(hasReplacementScope, replacementError)
   .refine(mappedMatchKey, keyError);
 export function crossTransferCreatesTable(value: MysqlPostgresTransferMode | undefined) {
   return value === 'create' || value === 'create-structure';
+}
+export function crossTransferReadsRows(value: MysqlPostgresTransferMode | undefined) {
+  return value !== 'create-structure' && value !== 'reference';
 }
 export function crossTransferUsesKey(value: MysqlPostgresTransferMode | undefined): value is MysqlPostgresKeyMode {
   return value === 'merge' || value === 'update-existing' || value === 'skip-existing';
@@ -77,17 +80,20 @@ const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof fil
 const transferTables = <Row extends z.ZodType<{ target: string }>>(row: Row, caseInsensitive = false) =>
   z.array(row).min(1).max(limits.tables).refine(tables =>
     new Set(tables.map(item => caseInsensitive ? item.target.toLowerCase() : item.target)).size === tables.length, '本批目标表不能重复');
+const referencesHaveCreations = ({ tables }: { tables: readonly { mode?: MysqlPostgresTransferMode }[] }) =>
+  !tables.some(table => table.mode === 'reference') || tables.some(table => crossTransferCreatesTable(table.mode));
+const referenceError = '引用已有父表须与本批新建的子表一起预览';
 const postgresMysqlTransferConfigurationSchema = endpoints.extend({
   tables: transferTables(table, true),
-}).refine(filtersInBudget, '来源与目标筛选超过字节上限');
+}).refine(referencesHaveCreations, referenceError).refine(filtersInBudget, '来源与目标筛选超过字节上限');
 const mysqlPostgresTransferConfigurationSchema = reverseEndpoints.extend({
   tables: transferTables(reverseTable),
-}).refine(filtersInBudget, '来源与目标筛选超过字节上限');
+}).refine(referencesHaveCreations, referenceError).refine(filtersInBudget, '来源与目标筛选超过字节上限');
 export const crossEngineTransferConfigurationSchema = z.union([postgresMysqlTransferConfigurationSchema, mysqlPostgresTransferConfigurationSchema]);
 
 // 核对设置只随本机方案和方案文件保存。传输预览继续使用严格的写入配置。
 const existingComparison = (pair: { mode?: MysqlPostgresTransferMode; compareKey?: string[]; compareTargetFilter?: unknown }) =>
-  !crossTransferCreatesTable(pair.mode) || !pair.compareKey && !pair.compareTargetFilter;
+  !crossTransferCreatesTable(pair.mode) && pair.mode !== 'reference' || !pair.compareKey && !pair.compareTargetFilter;
 const compareTargetScope = (pair: { mode?: MysqlPostgresTransferMode; compareTargetFilter?: unknown }) =>
   pair.mode !== 'replace' || !pair.compareTargetFilter;
 const comparisonTableError = '仅已有目标表可保存核对设置';
@@ -277,6 +283,7 @@ export interface PostgresMysqlTransferPreview {
   previewId: string;
   expiresAt: string;
   tables: { source: string; target: string; records: number; defaultFields: string[];
+    referenceOnly?: true;
     matching?: { key: string; counts: FileImportConflictCounts };
     replacement?: { deleted: number }; deleted?: number;
     creation?: { statements: string[]; notes: string[]; structureOnly: boolean } }[];

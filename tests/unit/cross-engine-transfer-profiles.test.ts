@@ -76,6 +76,22 @@ it('路由或方案修订改变后拒绝旧引用，手动更新可绑定新路�
   expect(store.mutateCrossEngineTransferProfiles({ kind: 'delete', selected: updated })).toEqual([]);
 });
 
+it('双向方案保留仅引用的父键映射，并拒绝单独传输或筛选引用父表', () => {
+  const toMysql = { ...forward, tables: [{ ...forward.tables[1], mode: 'reference' as const },
+    { ...forward.tables[2], source: '"public"."子表"', mode: 'create' as const, replacement: undefined }] };
+  const toPostgres = { ...backward, tables: [{ ...backward.tables[0], mode: 'reference' as const }, backward.tables[1]] };
+  for (const [index, configuration] of [toMysql, toPostgres].entries()) {
+    const profile = { name: '仅引用父表 ' + index, configuration };
+    const summaries = store.mutateCrossEngineTransferProfiles(validateCommand('crossEngineTransferProfiles.mutate', { kind: 'add', profile }));
+    const selected = summaries.find(summary => summary.name === profile.name)!;
+    expect(store.readCrossEngineTransferProfile({ selected })).toEqual(configuration);
+    expect(crossEngineTransferConfigurationSchema.safeParse({ ...configuration, tables: configuration.tables.slice(0, 1) }).success).toBe(false);
+    const filter = { mode: 'all', rules: [{ column: 'id', operator: '=', value: '3' }] };
+    expect(crossEngineTransferConfigurationSchema.safeParse({ ...configuration,
+      tables: [{ ...configuration.tables[0], filter }, configuration.tables[1]] }).success).toBe(false);
+  }
+});
+
 it('新旧方案可并存，核对复合键和两端筛选随方案重开，传输配置保持严格', async () => {
   const [legacy] = store.mutateCrossEngineTransferProfiles(add);
   const configured: CrossEngineTransferProfileConfiguration = { ...forward, tables: [

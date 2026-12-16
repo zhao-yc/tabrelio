@@ -77,9 +77,9 @@ export async function readTransferTargetGrants(context: StructureTaskContext, op
   });
 }
 
-/** 在目标事务内先取得 MDL，再绑定 InnoDB 表编号、结构及可见的空触发器目录。 */
-export async function readTransferWriteTarget(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
-  name: string, operation: string, grants: string[], lock: boolean, lockedForeignKeys = false): Promise<{ table: TransferTable; id: string }> {
+/** 读取已有目标时先取得 MDL，防止目录读取期间对象被替换。 */
+async function readTransferExistingTable(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
+  name: string, operation: string, lock: boolean, lockedForeignKeys: boolean) {
   const parameters = [target.database, name];
   const assertInnoDb = async () => {
     const { rows } = await completionQuery<{ kind: string; engine: string }[]>(context.managed, context,
@@ -93,11 +93,23 @@ export async function readTransferWriteTarget(context: StructureTaskContext, tar
     await assertInnoDb();
   }
   // 调用方也可预先持有排他的 LOCK TABLES，此时同样允许原生外键目录复核。
-  const table = await readTransferTable(context, target, name, { lockedForeignKeys });
+  return readTransferTable(context, target, name, { lockedForeignKeys });
+}
+
+/** 父表只供外键引用，不需要证明其写入触发器为空。 */
+export async function readTransferReferenceTarget(context: StructureTaskContext, target: MysqlDataTransferEndpoint, name: string) {
+  const table = await readTransferExistingTable(context, target, name, '引用', true, true);
+  return { table, id: await readTransferTableId(context, target, name) };
+}
+
+/** 写入已有目标仍须证明其物理身份和可见的空触发器目录。 */
+export async function readTransferWriteTarget(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
+  name: string, operation: string, grants: string[], lock: boolean, lockedForeignKeys = false): Promise<{ table: TransferTable; id: string }> {
+  const table = await readTransferExistingTable(context, target, name, operation, lock, lockedForeignKeys);
   if (!resultInsertTriggerVisibility(grants, { ...target, table: name }, table.context))
     throw Error('无法完整读取' + operation + '目标表的触发器目录 ' + name);
   const triggers = (await completionQuery<unknown[]>(context.managed, context,
-    'SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? LIMIT 1', parameters)).rows;
+    'SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? LIMIT 1', [target.database, name])).rows;
   if (triggers.length) throw Error(operation + '目标表含触发器 ' + name);
   return { table, id: await readTransferTableId(context, target, name) };
 }

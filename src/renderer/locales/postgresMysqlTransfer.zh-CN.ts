@@ -29,6 +29,7 @@ export const postgresMysqlTransferZh = {
   routeTargetOccupied: (name: string) => `新目标中的名称「${name}」已被占用，请选择其他目标数据库或调整目标名。`,
   mysqlSource: 'MySQL／MariaDB 来源', postgresTarget: 'PostgreSQL 目标', direction: '传输方向',
   targetMode: '目标写入方式', append: '追加到已有表', create: '新建表并复制数据', createStructure: '仅新建表结构',
+  reference: '仅引用已有父表', referenceHint: '映射新建子表所需的父键字段，目标父表的现有记录保持原样。',
   merge: '按键合并到已有表', update: '仅更新匹配行', insertMissing: '仅新增未匹配行', key: '目标匹配键', primary: '使用目标主键',
   replace: '替换已有表记录', replacementTitle: '预计删除行数', applyReplace: '确认替换并传输',
   chooseReplacement: '请为每张替换表选择目标范围。', enableTargetFilter: '按条件替换时，请至少启用一条目标筛选条件。',

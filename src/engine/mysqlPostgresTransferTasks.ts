@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
-import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
+import { crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
   type PostgresMysqlTransferPreview, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, mysqlCompareTableStamp,
   stageCrossSyncRows, verifyFilteredCrossSyncResult, type CrossSyncSelection } from './crossEngineCompareSync';
@@ -69,33 +69,35 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
         stamp: JSON.stringify([connection.serverIdentity, connection.version, creation.schemaOid, creation.statements, creation.foreign, creation.notes]) });
       continue;
     }
-    const keyMode = crossTransferUsesKey(entry.mode) ? entry.mode : undefined;
+    const keyMode = crossTransferUsesKey(entry.mode) ? entry.mode : undefined, referenceOnly = entry.mode === 'reference';
     // 核对同步使用目标整表投影作为提交前证据，新增时也须锁住并发修改。
     const selection = sync?.tables[index];
     const deleteOnly = !!selection && !selection.rows.length;
     const exclusive = selection || entry.mode === 'replace' || keyMode === 'merge' || keyMode === 'update-existing';
-    const relation = await readPostgresTransferRelation(connection, entry.target, {
+    const relation = await readPostgresTransferRelation(connection, entry.target, referenceOnly ? undefined : {
       insert: keyMode !== 'update-existing' && (!selection || !!selection.inserted),
       update: keyMode === 'merge' || keyMode === 'update-existing', delete: entry.mode === 'replace' || !!selection?.deletions.length,
-    }, writing ? exclusive ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE' : undefined);
+    }, writing ? referenceOnly ? 'ACCESS SHARE' : exclusive ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE' : undefined);
     const members = relation.partitions?.members ?? [relation.oid];
     if (selection?.deletions.length) await assertPostgresTransferDeleteActions(connection, members);
-    const state = await connection.query(`SELECT NOT EXISTS (
-      SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_constraint f ON f.oid=t.tgconstraint
-      WHERE t.tgrelid=ANY($1::oid[]) AND f.contype='f' AND t.tgenabled NOT IN ('O','A')
-    )`, [members], { rows: 1, bytes: 256 });
-    if (state.rows[0]?.c0 !== 't') throw Error('目标表「' + entry.target + '」存在未启用的外键检查');
+    if (!referenceOnly) {
+      const state = await connection.query(`SELECT NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_constraint f ON f.oid=t.tgconstraint
+        WHERE t.tgrelid=ANY($1::oid[]) AND f.contype='f' AND t.tgenabled NOT IN ('O','A')
+      )`, [members], { rows: 1, bytes: 256 });
+      if (state.rows[0]?.c0 !== 't') throw Error('目标表「' + entry.target + '」存在未启用的外键检查');
+    }
     if (relation.columns.length > limits.columns) throw Error('目标字段目录超过数据传输上限');
     const available = new Map(relation.columns.map((column, i) => [column.name, { column, oid: relation.typeOids[i] }]));
     const mapped = entry.fields.map(({ target }) => {
       const field = available.get(target);
-      if (!field || field.column.generated && !field.column.identityAlways) throw Error('目标字段「' + target + '」不存在或由服务器生成');
+      if (!field || !referenceOnly && field.column.generated && !field.column.identityAlways) throw Error('目标字段「' + target + '」不存在或由服务器生成');
       available.delete(target);
       return field;
     });
     const omitted = [...available.values()].map(({ column }) => column);
     const required = omitted.find(column => !column.nullable && !column.defaultValue && !column.generated);
-    if (required && !keyMode) throw Error('目标字段「' + entry.target + '.' + required.name + '」没有默认值，必须映射');
+    if (required && !keyMode && !referenceOnly) throw Error('目标字段「' + entry.target + '.' + required.name + '」没有默认值，必须映射');
     const keyed = keyMode ? await prepareMysqlPostgresKey(connection, relation, mapped.map(field => field.column), keyMode, entry.key, required?.name,
       selection?.keys, deleteOnly) : undefined;
     if (selection?.changedFields.some(name => !keyed?.updates.includes(name)))
@@ -104,9 +106,15 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
     deleted += replacement?.deleted ?? 0;
     if (deleted > limits.rows) throw Error('同一批次最多替换 100,000 条目标记录');
     targets.push({ sql: relation.sql, stamp: JSON.stringify([connection.serverIdentity, connection.version, relation.stamp, keyed?.id]),
-      members, mapped, keyed, replacement, defaults: omitted.filter(column => column !== required).map(column => column.name) });
+      members, mapped, keyed, replacement, defaults: referenceOnly ? [] : omitted.filter(column => column !== required).map(column => column.name) });
   }
-  const current = await readPostgresTransferOrder(connection, targets.map(target => target.members), check);
+  const referenced = new Set(targets.flatMap(target => target.creation?.parents ?? []));
+  const unused = input.tables.find(entry => entry.mode === 'reference' && !referenced.has(entry.target));
+  if (unused) throw Error('父表「' + unused.target + '」没有可迁移的外键引用，请核对新建子表和键列映射');
+  const members = targets.flatMap(target => target.members);
+  if (members.length !== new Set(members).size) throw Error('批内目标表或分区范围重叠');
+  const current = await readPostgresTransferOrder(connection, targets.map((target, index) =>
+    input.tables[index].mode === 'reference' ? [] : target.members), check);
   if (!targets.some(target => target.creation)) return { targets, order: current.order };
   const positions = new Map(input.tables.map((entry, index) => [entry.target, index]));
   const dependencies = targets.flatMap((target, child) => (target.creation?.parents ?? []).map(parent => ({ child, parent: positions.get(parent)! })));
@@ -156,9 +164,10 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
     if (previous && (previous.source !== stamp || previous.target !== target.stamp)) throw Error('来源表或目标表定义已变化，请重新预览');
     if (previous && previous.replacementStamp !== target.replacement?.stamp)
       throw Error('目标表「' + entry.target + '」的待替换记录已变化，请重新预览');
-    const fields = selected.map((column, i) => mysqlPostgresColumn(column, target.mapped[i].column, target.mapped[i].oid));
+    const fields = entry.mode === 'reference' ? [] : selected.map((column, i) => mysqlPostgresColumn(column, target.mapped[i].column, target.mapped[i].oid));
     const sourceTable = { name: table.name, dialect: table.dialect, columns: selected };
-    if (entry.mode !== 'create-structure') assertTransferJsonVersion(table.version, [sourceTable]);
+    const readsRows = crossTransferReadsRows(entry.mode);
+    if (readsRows) assertTransferJsonVersion(table.version, [sourceTable]);
     const where = entry.filter && transferRowsWhere(table, { table: entry.source, filterMode: entry.filter.mode, filters: entry.filter.rules });
     const observe = (value: Parameters<typeof mysqlPostgresCopyLine>[1]) => {
       const bytes = Buffer.byteLength(mysqlPostgresCopyLine(fields, value));
@@ -176,7 +185,7 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
         }));
     }
     const rows = selection ? await stageCrossSyncRows(staging!, selection, context.checkCancelled) :
-      entry.mode === 'create-structure' ? { records: 0, bytes: 0, digest: '0' } :
+      !readsRows ? { records: 0, bytes: 0, digest: '0' } :
       staging ? await staging.stage(context, input.source, sourceTable, budget, where, observe) :
       await readTransferRows(context, input.source, sourceTable, budget, key, { where, accept: async row => { observe(row); } });
     if (previous && JSON.stringify(previous.rows) !== JSON.stringify(rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');
@@ -198,7 +207,7 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
   const verifyScopes: ((() => Promise<void>) | undefined)[] = [];
   let slot = 0;
   for (const [index, entry] of observed.entries()) {
-    if (input.tables[index].mode === 'create-structure') continue;
+    if (!crossTransferReadsRows(input.tables[index].mode)) continue;
     const position = slot++;
     const { keyed, replacement, sql } = targets[index], rows = entry.evidence.rows;
     if (!keyed && !plan) continue;
@@ -266,6 +275,7 @@ export class MysqlPostgresTransferTasks {
         const deleted = crossSyncDeleteCount(sync, index);
         return { source: pair.source, target: pair.target, records: evidence[index].rows.records,
           defaultFields: (sync || matched) && !matched?.counts.inserted ? [] : targets[index].defaults,
+          ...(pair.mode === 'reference' ? { referenceOnly: true as const } : {}),
           ...(keyed && matched ? { matching: { key: keyed.name, counts: matched.counts } } : {}),
           ...(replacement ? { replacement: { deleted: replacement.deleted } } : {}), ...(deleted ? { deleted } : {}),
           ...(creation ? { creation: { statements: [...creation.statements, ...creation.foreign], notes: creation.notes,
