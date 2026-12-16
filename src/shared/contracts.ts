@@ -199,6 +199,7 @@ export interface CommandMap {
   'table.filteredUpdate.apply': { input: import('./tableFilteredUpdate').TableFilteredUpdateApplyInput; output: import('./tableFilteredUpdate').TableFilteredUpdateApplyOutput };
   'table.filteredUpdate.release': { input: import('./tableFilteredUpdate').TableFilteredUpdateReleaseInput; output: void };
   'binaryCellFiles.open': { input: import('./binaryCellFiles').BinaryCellFileOpenInput; output: import('./binaryCellFiles').BinaryCellFileOpenOutput };
+  'sqlite.jsonb.convert': { input: import('./sqliteJsonb').SqliteJsonbConvertInput; output: import('./sqliteJsonb').SqliteJsonbConvertOutput };
   'binaryCellFiles.save': { input: import('./binaryCellFiles').BinaryCellFileSaveInput; output: import('./binaryCellFiles').BinaryCellFileSaveOutput };
   'relationshipDiagram.savePng': { input: import('./relationshipDiagramPng').RelationshipDiagramPngInput; output: import('./binaryCellFiles').BinaryCellFileSaveOutput };
   'gridRange.choosePng': { input: Record<string, never>; output: FileChoice | null };

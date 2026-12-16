@@ -130,6 +130,7 @@ export const publicCommands: Record<Command, true> = {
   'postgres.table.presets.list': true, 'postgres.table.presets.save': true, 'postgres.table.presets.delete': true, 'postgres.table.presets.read': true,
   'postgres.table.presets.open': true,
   'sqlite.tablePage': true,
+  'sqlite.jsonb.convert': true,
   'sqlite.relationships': true,
   'sqlite.referencePage': true,
   'sqlite.incomingPage': true,

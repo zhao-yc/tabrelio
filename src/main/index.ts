@@ -67,6 +67,7 @@ import { routineInvocationZh as routineInvocationMessages } from '../shared/rout
 import { mergeTableFilteredDeleteProgress } from './tableFilteredDeleteProgress';
 import type { TableFilteredDeletePreviewInput, TableFilteredDeleteApplyInput, TableFilteredDeleteProgress } from '../shared/tableFilteredDelete';
 import { readBinaryCellFile, writeBinaryCellFile, writeOwnedLocalFile, writeTextCellFile } from './binaryCellFiles';
+import { convertSqliteJsonbCell } from './sqliteJsonb';
 import { privateAtomicFileIO } from '../engine/atomicFile';
 import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportZh, encodeDataCompareReport } from '../shared/dataCompareReport';
 import { crossEngineCompareReportZh } from '../shared/crossEngineCompareReport';
@@ -1982,6 +1983,11 @@ async function executeSqliteSync(input: import('../shared/sqliteTableEdit').Sqli
 
 /** 只将真实主文档、连接修订和已保存配置交给表页引擎；提交后以原事务回执为准。 */
 async function dispatch(command: Command, input: any, columns?: MainInvocation): Promise<unknown> {
+  if (command === 'sqlite.jsonb.convert') {
+    columnsMain.assertCapturedOwner(columns);
+    if (shuttingDown) throw Error('客户端正在退出，不能转换 SQLite JSONB');
+    return convertSqliteJsonbCell(input);
+  }
   let batchPreflightOwner: ImportBatchGrant | undefined;
   let batchWorkbookSource: { grant: ImportBatchGrant; sha256: string; bytes: number } | undefined;
   if ((command === 'query.execute' || command === 'query.executeParameterized' || command === 'query.explain') &&
@@ -5049,6 +5055,7 @@ else {
         const historyDeleteCancel = payload.command === 'query.cancel' && !!payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && typeof historyDelete !== 'undefined' && historyDelete.owns(payload.input.taskId);
         if (payload.command.startsWith('result.insert') || payload.command === 'query.cancel' && !!payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && tasks.get(payload.input.taskId)?.kind.startsWith('result.insert') && resultInserts.has(payload.input.taskId)) columns = columnsMain.capture(event);
         if (payload.command.startsWith('history.delete') || historyDeleteCancel || payload.command.startsWith('binaryCellFiles.') || payload.command === 'cellFiles.saveText' || payload.command === 'relationshipDiagram.savePng' || payload.command.startsWith('gridRange.') || payload.command.startsWith('table.filteredUpdate.') || payload.command === 'query.cancel' && !!payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && filteredUpdates.has(payload.input.taskId)) columns = columnsMain.capture(event);
+        if (payload.command === 'sqlite.jsonb.convert') columns = columnsMain.capture(event);
         if (payload.command.startsWith('table.filteredDelete.') || payload.command === 'query.cancel' && !!payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && filteredDeletes.has(payload.input.taskId)) columns = columnsMain.capture(event);
         if (payload.command.startsWith('schema.tableChecks.') || payload.command === 'queries.readText' || payload.command === 'queries.readBatch' || payload.command === 'history.readBatch' || payload.command === 'queries.copySql' || payload.command === 'history.copySql' || payload.command === 'history.exportSql' || payload.command === 'history.exportSqlArchive' || payload.command === 'history.saveQuery' || payload.command === 'history.saveQueryBatch' || payload.command === 'queries.exportSql' || payload.command === 'queries.exportSqlArchive' || payload.command === 'queries.importSql') columns = columnsMain.capture(event);
         if (payload.command.startsWith('schema.databaseDrop.') || payload.command === 'table.valueOptions' || payload.command === 'table.exportFiltered' || payload.command === 'sqlite.tableExport' || payload.command === 'sqlite.queryExport' || payload.command === 'sqlite.workbookExport' || payload.command === 'postgres.workbookExport' || payload.command === 'mysql.workbookExport' || filteredExportCancel) columns = columnsMain.capture(event);
@@ -5125,6 +5132,7 @@ else {
           }
           // 载入字节只能发布给原文档；另存成功事实由文件服务返回，不能诱导自动重放覆盖。
           if (payload.command === 'binaryCellFiles.open') { columnsMain.assertCapturedOwner(columns); if (shuttingDown) throw Error(binaryCellFileText.shuttingDown); }
+          if (payload.command === 'sqlite.jsonb.convert') columnsMain.assertCapturedOwner(columns);
           // 本地快照也不能迟到发布给已经导航或退出的旧文档；已提交配置不自动重放或撤回。
           if (payload.command.startsWith('files.importPresets.')) { columnsMain.assertCapturedOwner(columns); if (shuttingDown) throw Error('客户端正在退出，导入配置回执未发布，请重新读取'); }
           if (databaseEncodingCommand) { databaseEncodingResult = result; await databaseEncodingOwners.after(databaseEncodingCommand, input, result, columns!); }

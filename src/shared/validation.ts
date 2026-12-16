@@ -124,6 +124,7 @@ import { assertQueryTabPinWrite } from './queryTabPin';
 import { uiMenuStateSchema, objectCategories, assertObjectBrowserTabs } from './uiCommands';
 import { tableFilteredDeletePreviewInputSchema, tableFilteredDeleteApplyInputSchema, tableFilteredDeleteReleaseInputSchema } from './tableFilteredDelete';
 import { binaryCellFileOpenSchema, binaryCellFileSaveSchema, textCellFileSaveSchema } from './binaryCellFiles';
+import { sqliteJsonbConvertSchema } from './sqliteJsonb';
 import { dataCompareReportDocumentSchema } from './dataCompareReport';
 import { crossEngineCompareReportInputSchema } from './crossEngineCompareReport';
 import { crossEngineStructureReportInputSchema } from './crossEngineStructureReport';
@@ -950,6 +951,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'resultSnapshotFiles.save': z.object({ snapshot: z.unknown().transform(value => parseQueryResultSnapshot(value)) }).strict(),
   'tableDraftFiles.open': tableDraftOpenSchema, 'tableDraftFiles.save': tableDraftSaveSchema, 'table.draftVerify': tableDraftVerifySchema,
   'binaryCellFiles.open': binaryCellFileOpenSchema,
+  'sqlite.jsonb.convert': sqliteJsonbConvertSchema,
   'table.filteredDelete.preview': tableFilteredDeletePreviewInputSchema,
   'table.filteredDelete.apply': tableFilteredDeleteApplyInputSchema,
   'table.filteredDelete.release': tableFilteredDeleteReleaseInputSchema,

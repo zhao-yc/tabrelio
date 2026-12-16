@@ -20,6 +20,7 @@ import { RecordTemporalControls } from './RecordTemporalControls';
 import { SqliteBinaryField } from './SqliteBinaryField';
 import { HtmlCellPreviewToggle } from './HtmlCellPreview';
 import { sqliteBinaryInputHex } from '../sqliteBinaryInput';
+import { sqliteJsonbZh } from '../locales/sqliteJsonb.zh-CN';
 
 interface FieldDraft { include: boolean; kind: SqliteOriginalValue['kind']; value: string; changed: boolean; }
 interface RecordNavigation {
@@ -53,6 +54,8 @@ export function SqliteTableValueDialog({ ticket, page, row, column, initialFocus
   type TreeDraft = { values: readonly (SqliteOriginalValue | undefined)[]; revision: number };
   const [tree, setTree] = useState<TreeDraft>(), treeRef = useRef(tree); treeRef.current = tree;
   const [treePending, setTreePending] = useState(false), pendingTreeRef = useRef<{ source: TreeDraft; token: object } | undefined>(undefined);
+  const pendingJsonb = useRef(new Set<object>()), [jsonbPending, setJsonbPending] = useState(false);
+  const inputPending = treePending || jsonbPending;
   const modeRef = useRef(mode), jsonRef = useRef(json); modeRef.current = mode; jsonRef.current = json;
   const content = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -93,6 +96,7 @@ export function SqliteTableValueDialog({ ticket, page, row, column, initialFocus
   function switchMode(next: 'form' | 'json' | 'tree'): void {
     if (next === mode || owner.column !== undefined || !localCurrent() || saving.current || !duplicateCurrent() || !owner.current()) return;
     if (pendingTreeRef.current) { setError(treeText.pending); return; }
+    if (pendingJsonb.current.size) { setError(sqliteJsonbZh.pending); return; }
     try {
       const values = inputValues();
       if (next === 'json') { const input = beginSqliteRecordJson(columns, values, owner.row.index === undefined); const draft = { input, text: input.initial }; jsonRef.current = draft; setJson(draft); }
@@ -121,6 +125,7 @@ export function SqliteTableValueDialog({ ticket, page, row, column, initialFocus
   function save(destination?: { direction: -1 | 1 } | { index: number }): void {
     if (!localCurrent() || saving.current || !duplicateCurrent() || !owner.current()) { if (committed.current === renderTicket) setError(text.stale); return; }
     if (pendingTreeRef.current) { setError(treeText.pending); return; }
+    if (pendingJsonb.current.size) { setError(sqliteJsonbZh.pending); return; }
     const navigation = owner.navigation;
     if (destination && 'direction' in destination &&
         !(destination.direction === -1 ? navigation?.previous : navigation?.next)) return;
@@ -136,7 +141,19 @@ export function SqliteTableValueDialog({ ticket, page, row, column, initialFocus
       if (!destination) owner.onClose();
     } catch (reason) { setError(errorMessage(reason)); } finally { saving.current = false; }
   }
-  function change(index: number, patch: Partial<FieldDraft>): void { if (!localCurrent() || saving.current || !duplicateCurrent()) return; const next = fields.map((field, i) => i === index ? { ...field, ...patch, changed: true } : field); live.current = next; setFields(next); }
+  function change(index: number, patch: Partial<FieldDraft>): void {
+    if (!localCurrent() || saving.current || !duplicateCurrent() || (pendingJsonb.current.size && ('kind' in patch || 'include' in patch))) return;
+    const next = fields.map((field, i) => i === index ? { ...field, ...patch, changed: true } : field);
+    live.current = next;
+    setFields(next);
+  }
+  /** 每个字段独立持有待应用文档，旧字段卸载只释放自己的输入。 */
+  function jsonbPendingChange(token: object, pending: boolean) {
+    const wasPending = pendingJsonb.current.size > 0;
+    if (pending) pendingJsonb.current.add(token);
+    else pendingJsonb.current.delete(token);
+    if (!closed.current && wasPending !== (pendingJsonb.current.size > 0)) setJsonbPending(!wasPending);
+  }
   /** 显示只核准确字段来源；字段写入事件仍另核已提交渲染票据，不能在首次渲染时永久禁用入口。 */
   function fieldSourceAvailable(index: number): boolean { return !invalid.current && !closed.current && !saving.current && live.current[index] === fields[index] && duplicateCurrent() && owner.current(); }
   /** SQLite 日期仍保存为 TEXT，不为普通整数、REAL 或动态字段推测时间语义。 */
@@ -154,21 +171,21 @@ export function SqliteTableValueDialog({ ticket, page, row, column, initialFocus
     {owner.batch.sourcePage !== undefined && <p role="status">{batchText.sourcePage(owner.batch.sourcePage)}</p>}</>}{owner.duplicate && <p>{text.duplicateHint}</p>}{owner.duplicatePosition && <p role="status">{owner.duplicatePosition}</p>}{owner.navigation && !owner.batch && <p>{text.recordNavigation}</p>}
     {records && <RecordNavigator state={records.state} source={records.rows} count={records.rows.length}
       columns={columns.map(column => ({ key: column.name, name: column.name }))}
-      active={activeRecord} disabled={treePending} stage={changed}
+      active={activeRecord} disabled={inputPending} stage={changed}
       canSelect={index => existingRecord(records.rows[index])}
       value={(index, key) => recordSummary(records.rows[index].values[columns.findIndex(column => column.name === key)])}
       onSelect={index => save({ index })}/>}
-    {owner.column === undefined && <div role="group" aria-label={jsonText.modes}><button type="button" aria-label={jsonText.form} aria-pressed={mode === 'form'} disabled={treePending} onClick={() => switchMode('form')}>{jsonText.form}</button><button type="button" aria-label={jsonText.json} aria-pressed={mode === 'json'} disabled={treePending} onClick={() => switchMode('json')}>{jsonText.json}</button><button type="button" aria-label={treeText.mode} aria-pressed={mode === 'tree'} disabled={treePending} onClick={() => switchMode('tree')}>{treeText.mode}</button></div>}{mode === 'tree' && tree ? <SqliteRecordTree key={tree.revision} columns={columns} values={tree.values} current={() => localCurrent() && modeRef.current === 'tree' && treeRef.current === tree && owner.current()} onPending={(token, pending) => treePendingChange(tree, token, pending)} onChange={(index, value, values, token) => treeChange(tree, index, value, values, token)}/> : mode === 'json' && json ? <><p>{jsonText.hint}</p><BoundedRecordTextarea aria-label={jsonText.input} spellCheck={false} rows={18} style={{ width: '100%', fontFamily: 'monospace' }} value={json.text} inputIdentity={json.input} budget={sqliteRecordJsonBudget} onValueChange={changeJson}/></> : columns.map((item, index) => column !== undefined && index !== column ? null : <fieldset key={item.name}><legend>{item.name}{item.generated ? ' · ' + text.generated : ''}</legend>{row.index === undefined && <label><input type="checkbox" aria-label={text.include(item.name)} checked={fields[index].include} disabled={item.generated} onChange={event => change(index, { include: event.target.checked })}/>{text.include(item.name)}</label>}<select aria-label={text.type(item.name)} value={fields[index].kind} disabled={item.generated || !fields[index].include} onChange={event => change(index, { kind: event.target.value as FieldDraft['kind'] })}>{Object.entries(text.kinds).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}</select>{fields[index].kind === 'blob' && fields[index].include ? <SqliteBinaryField value={fields[index].value} label={text.value(item.name)} readonlyReason={item.generated ? text.generated : ''} source={[owner.ticket, owner.page, owner.row, index, fields[index]]} current={() => localCurrent() && fieldSourceAvailable(index)} available={() => fieldSourceAvailable(index)} onChange={value => change(index, { value })}/> : owner.batch ? <BoundedRecordTextarea aria-label={text.value(item.name)} value={fields[index].value} inputIdentity={owner.row} budget={{ units: 65536, bytes: 65536 * 4, message: batchText.budget }} disabled={item.generated || !fields[index].include || fields[index].kind === 'null'} onValueChange={value => change(index, { value })}/> : <textarea aria-label={text.value(item.name)} value={fields[index].value} maxLength={65536} disabled={item.generated || !fields[index].include || fields[index].kind === 'null'} onChange={event => change(index, { value: event.target.value })}/>}
+    {owner.column === undefined && <div role="group" aria-label={jsonText.modes}><button type="button" aria-label={jsonText.form} aria-pressed={mode === 'form'} disabled={inputPending} onClick={() => switchMode('form')}>{jsonText.form}</button><button type="button" aria-label={jsonText.json} aria-pressed={mode === 'json'} disabled={inputPending} onClick={() => switchMode('json')}>{jsonText.json}</button><button type="button" aria-label={treeText.mode} aria-pressed={mode === 'tree'} disabled={inputPending} onClick={() => switchMode('tree')}>{treeText.mode}</button></div>}{mode === 'tree' && tree ? <SqliteRecordTree key={tree.revision} columns={columns} values={tree.values} current={() => localCurrent() && modeRef.current === 'tree' && treeRef.current === tree && owner.current()} onPending={(token, pending) => treePendingChange(tree, token, pending)} onChange={(index, value, values, token) => treeChange(tree, index, value, values, token)}/> : mode === 'json' && json ? <><p>{jsonText.hint}</p><BoundedRecordTextarea aria-label={jsonText.input} spellCheck={false} rows={18} style={{ width: '100%', fontFamily: 'monospace' }} value={json.text} inputIdentity={json.input} budget={sqliteRecordJsonBudget} onValueChange={changeJson}/></> : columns.map((item, index) => column !== undefined && index !== column ? null : <fieldset key={item.name}><legend>{item.name}{item.generated ? ' · ' + text.generated : ''}</legend>{row.index === undefined && <label><input type="checkbox" aria-label={text.include(item.name)} checked={fields[index].include} disabled={item.generated || jsonbPending} onChange={event => change(index, { include: event.target.checked })}/>{text.include(item.name)}</label>}<select aria-label={text.type(item.name)} value={fields[index].kind} disabled={item.generated || !fields[index].include || jsonbPending} onChange={event => change(index, { kind: event.target.value as FieldDraft['kind'] })}>{Object.entries(text.kinds).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}</select>{fields[index].kind === 'blob' && fields[index].include ? <SqliteBinaryField value={fields[index].value} label={text.value(item.name)} readonlyReason={item.generated ? text.generated : ''} source={[owner.ticket, owner.page, owner.row, index, fields[index]]} current={() => localCurrent() && fieldSourceAvailable(index)} available={() => fieldSourceAvailable(index)} onJsonbPending={jsonbPendingChange} onChange={value => change(index, { value })}/> : owner.batch ? <BoundedRecordTextarea aria-label={text.value(item.name)} value={fields[index].value} inputIdentity={owner.row} budget={{ units: 65536, bytes: 65536 * 4, message: batchText.budget }} disabled={item.generated || !fields[index].include || fields[index].kind === 'null'} onValueChange={value => change(index, { value })}/> : <textarea aria-label={text.value(item.name)} value={fields[index].value} maxLength={65536} disabled={item.generated || !fields[index].include || fields[index].kind === 'null'} onChange={event => change(index, { value: event.target.value })}/>}
     {temporalField(index)}
     {fields[index].include && fields[index].kind === 'text' && <HtmlCellPreviewToggle value={fields[index].value}/>}
-    </fieldset>)}</div><ErrorBox message={owner.duplicate && !duplicateSource.current ? text.stale : error}/><footer className="modal-footer sqlite-record-input-footer">{owner.navigation && <>
+    </fieldset>)}{jsonbPending && <p role="status">{sqliteJsonbZh.pending}</p>}</div><ErrorBox message={owner.duplicate && !duplicateSource.current ? text.stale : error}/><footer className="modal-footer sqlite-record-input-footer">{owner.navigation && <>
     {records && <RecordBoundaryButton label={changed ? navigatorText.stageFirstRecord : navigatorText.firstRecord}
-      index={records.rows.findIndex(existingRecord)} active={activeRecord} disabled={treePending} onSelect={index => save({ index })}/>}
-    <button type="button" aria-label={owner.batch ? changed ? batchText.savePrevious : batchText.previous : owner.navigation.pagePrevious ? changed ? text.savePreviousPageRecord : text.previousPageRecord : changed ? text.savePreviousRecord : text.previousRecord} disabled={treePending || !owner.navigation.previous} onClick={() => save({ direction: -1 })}>{owner.batch ? changed ? batchText.savePrevious : batchText.previous : owner.navigation.pagePrevious ? changed ? text.savePreviousPageRecord : text.previousPageRecord : changed ? text.savePreviousRecord : text.previousRecord}</button>
-    <button type="button" aria-label={owner.batch ? changed ? batchText.saveNext : batchText.next : owner.navigation.pageNext ? changed ? text.saveNextPageRecord : text.nextPageRecord : changed ? text.saveNextRecord : text.nextRecord} disabled={treePending || !owner.navigation.next} onClick={() => save({ direction: 1 })}>{owner.batch ? changed ? batchText.saveNext : batchText.next : owner.navigation.pageNext ? changed ? text.saveNextPageRecord : text.nextPageRecord : changed ? text.saveNextRecord : text.nextRecord}</button>
+      index={records.rows.findIndex(existingRecord)} active={activeRecord} disabled={inputPending} onSelect={index => save({ index })}/>}
+    <button type="button" aria-label={owner.batch ? changed ? batchText.savePrevious : batchText.previous : owner.navigation.pagePrevious ? changed ? text.savePreviousPageRecord : text.previousPageRecord : changed ? text.savePreviousRecord : text.previousRecord} disabled={inputPending || !owner.navigation.previous} onClick={() => save({ direction: -1 })}>{owner.batch ? changed ? batchText.savePrevious : batchText.previous : owner.navigation.pagePrevious ? changed ? text.savePreviousPageRecord : text.previousPageRecord : changed ? text.savePreviousRecord : text.previousRecord}</button>
+    <button type="button" aria-label={owner.batch ? changed ? batchText.saveNext : batchText.next : owner.navigation.pageNext ? changed ? text.saveNextPageRecord : text.nextPageRecord : changed ? text.saveNextRecord : text.nextRecord} disabled={inputPending || !owner.navigation.next} onClick={() => save({ direction: 1 })}>{owner.batch ? changed ? batchText.saveNext : batchText.next : owner.navigation.pageNext ? changed ? text.saveNextPageRecord : text.nextPageRecord : changed ? text.saveNextRecord : text.nextRecord}</button>
     {records && <RecordBoundaryButton label={changed ? navigatorText.stageLastRecord : navigatorText.lastRecord}
-      index={lastRecord} active={activeRecord} disabled={treePending} onSelect={index => save({ index })}/>}
-  <span className="grow"/></>}<button aria-label={owner.batch ? batchText.cancel : owner.duplicate ? text.duplicateCancel : text.cancelInput} onClick={close}>{owner.batch ? batchText.cancel : owner.duplicate ? text.duplicateCancel : text.cancelInput}</button><button className="primary" aria-label={owner.batch ? batchText.save : owner.duplicate ? text.duplicateSave : text.saveInput} disabled={treePending || owner.duplicate && !duplicateSource.current} onClick={() => save()}>{owner.batch ? batchText.save : owner.duplicate ? text.duplicateSave : text.saveInput}</button></footer></Modal>;
+      index={lastRecord} active={activeRecord} disabled={inputPending} onSelect={index => save({ index })}/>}
+  <span className="grow"/></>}<button aria-label={owner.batch ? batchText.cancel : owner.duplicate ? text.duplicateCancel : text.cancelInput} onClick={close}>{owner.batch ? batchText.cancel : owner.duplicate ? text.duplicateCancel : text.cancelInput}</button><button className="primary" aria-label={owner.batch ? batchText.save : owner.duplicate ? text.duplicateSave : text.saveInput} disabled={inputPending || owner.duplicate && !duplicateSource.current} onClick={() => save()}>{owner.batch ? batchText.save : owner.duplicate ? text.duplicateSave : text.saveInput}</button></footer></Modal>;
 }
 
 /** 真实 modal 明确确认集中写入；预览关闭不丢本地草稿，也不伪取消已发送提交。 */

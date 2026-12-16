@@ -6,8 +6,9 @@ import { BinaryCellViewer } from './BinaryCellViewer';
 import { ErrorBox } from './ui';
 
 /** SQLite继续使用原字段预算；文件载入和Hex输入都仅修改准确表单缓冲。 */
-export function SqliteBinaryField({ value, label, readonlyReason = '', source, current, available, onChange }: {
-  value: string; label: string; readonlyReason?: string; source: readonly unknown[]; current(): boolean; available(): boolean; onChange(value: string): void;
+export function SqliteBinaryField({ value, label, readonlyReason = '', source, current, available, onChange, onJsonbPending }: {
+  value: string; label: string; readonlyReason?: string; source: readonly unknown[]; current(): boolean; available(): boolean;
+  onChange(value: string): void; onJsonbPending(token: object, pending: boolean): void;
 }) {
   const input = useMemo(() => {
     let reason = readonlyReason;
@@ -18,5 +19,6 @@ export function SqliteBinaryField({ value, label, readonlyReason = '', source, c
   // 完整原值不可查看时只显示错误，不能用undefined把已有大BLOB误标成DEFAULT。
   if (input.error) return <ErrorBox message={input.error}/>;
   return <BinaryCellViewer value={input.cell} hexInput={input.reason ? undefined : value} label={label} reason={input.reason}
-    source={source} isCurrent={current} isAvailable={available} onHexChange={input.reason ? undefined : next => { sqliteBinaryInputHex(next); onChange(next); }}/>;
+    source={source} isCurrent={current} isAvailable={available} sqliteJsonb onJsonbPending={onJsonbPending}
+    onHexChange={input.reason ? undefined : next => { sqliteBinaryInputHex(next); onChange(next); }}/>;
 }

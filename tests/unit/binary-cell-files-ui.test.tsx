@@ -4,6 +4,7 @@ import type { ColumnInfo, DataRow, ResultColumn } from '../../src/shared/contrac
 import type { RecordContext } from '../../src/renderer/recordViews';
 import type { DraftRow } from '../../src/renderer/dataChanges';
 import { binaryCellFilesZh as text } from '../../src/renderer/locales/binaryCellFiles.zh-CN';
+import { sqliteJsonbZh as jsonb } from '../../src/renderer/locales/sqliteJsonb.zh-CN';
 import { memoryDocument, MemoryEvent, type MemoryNode } from '../fixtures/memory-dom';
 
 const port=vi.hoisted(()=>({invoke:vi.fn(async(_command:string,_input?:any):Promise<any>=>null),grid:null as any}));
@@ -32,6 +33,28 @@ function reactProps(node:MemoryNode):Record<string,any>{const key=Object.keys(no
 const binary=(base64='AP+A')=>({type:'binary' as const,base64});
 const reply=(base64='AP+A')=>({base64,bytes:Buffer.from(base64,'base64').length,name:'源.bin'});
 const current=()=>true,source={};
+
+it('SQLite JSONB 编码等待期间字段切走并返回时，不应用旧文档', async () => {
+  const pending = deferred<unknown>(), change = vi.fn();
+  const render = (field: string) => <Viewer value={binary()} hexInput="33343536" source={[field]}
+    isCurrent={current} sqliteJsonb onHexChange={change}/>;
+  await mount(render('A'));
+  port.invoke.mockImplementation(async (_command, input) => input.action === 'decode'
+    ? { action: 'decode', text: '456' } : pending.promise);
+  await click(button(jsonb.mode));
+  const field = doc.querySelectorAll('textarea')[0];
+  await act(async () => {
+    field.value = '789';
+    reactProps(field).onChange({ currentTarget: field });
+  });
+  await click(button(jsonb.apply));
+  expect(port.invoke).toHaveBeenCalledWith('sqlite.jsonb.convert', { action: 'encode', text: '789' });
+  await act(async () => root!.render(render('B')));
+  await act(async () => root!.render(render('A')));
+  await act(async () => pending.resolve({ action: 'encode', hex: '33373839' }));
+  expect(change).not.toHaveBeenCalled();
+  expect(doc.querySelectorAll('textarea')[0].value).toBe('456');
+});
 
 describe('二进制文件查看器真实React RAM（无系统文件/剪贴板/数据库）',()=>{
   it('完整载入只更新Hex缓冲；另存传当前完整缓冲而非分页，零数据库命令',async()=>{

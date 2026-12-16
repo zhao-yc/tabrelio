@@ -1,8 +1,26 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { SqliteJsonTransferReader, SqliteJsonTransferWriter } from '../../src/engine/sqlite/jsonTransfer';
+import { convertSqliteJsonbCell } from '../../src/main/sqliteJsonb';
+import { sqliteJsonbConvertSchema } from '../../src/shared/sqliteJsonb';
 
 describe('SQLite JSONB 传输', () => {
+  it('显式查看原生 JSONB 支持重复成员与歧义数字，转换受字段草稿上限约束', () => {
+    const encode = (text: string) => convertSqliteJsonbCell(sqliteJsonbConvertSchema.parse({ action: 'encode', text }));
+    const decode = (hex: string) => convertSqliteJsonbCell(sqliteJsonbConvertSchema.parse({
+      action: 'decode', base64: Buffer.from(hex, 'hex').toString('base64'),
+    }));
+    expect(decode('33343536')).toEqual({ action: 'decode', text: '456' });
+    const document = '{"n":1,"n":9007199254740993,"s":"😀","value":null}';
+    const encoded = encode(document);
+    if (encoded.action !== 'encode') throw Error('应返回完整十六进制草稿');
+    expect(decode(encoded.hex)).toEqual({ action: 'decode', text: document });
+    expect(() => encode('{n:1}')).toThrow('标准 JSON');
+    expect(() => encode('"' + 'a'.repeat(32768) + '"')).toThrow('单元格编辑上限');
+    expect(() => decode('00ff')).toThrow('不是有效的 SQLite JSONB');
+    expect(sqliteJsonbConvertSchema.safeParse({ action: 'encode', text: '"\ud800"' }).success).toBe(false);
+  });
+
   it('将标准 JSON 编码为原生 BLOB，保留数字原文及重复对象成员', () => {
     const db = new DatabaseSync(':memory:'), writer = new SqliteJsonTransferWriter();
     try {

@@ -8,12 +8,19 @@ import { formatText } from '../locales/zh-CN';
 import { binaryCellZh as text } from '../locales/binaryCell.zh-CN';
 import { ErrorBox, UsageHelp } from './ui';
 import { HtmlCellPreviewToggle } from './HtmlCellPreview';
+import { SqliteJsonbPanel } from './SqliteJsonbPanel';
+import { sqliteJsonbZh } from '../locales/sqliteJsonb.zh-CN';
 import { useWorkspace } from '../store';
 import '../binaryCell.css';
 
-interface Props { value: CellValue | undefined; hexInput?: string; onHexChange?(value: string): void; label?: string; reason?: string; focus?: boolean; source?: readonly unknown[]; isCurrent?(): boolean; isAvailable?(): boolean; }
+interface Props {
+  value: CellValue | undefined; hexInput?: string; onHexChange?(value: string): void; label?: string; reason?: string; focus?: boolean;
+  source?: readonly unknown[]; isCurrent?(): boolean; isAvailable?(): boolean; sqliteJsonb?: boolean;
+  onJsonbPending?(token: object, pending: boolean): void;
+}
 /** 一份有界完整值提供三种展示；只有明确的 Hex 输入回调可进入既有记录缓冲。 */
-export function BinaryCellViewer({ value, hexInput, onHexChange, label = text.hexLabel, reason = '', focus = false, source = [], isCurrent, isAvailable }: Props) {
+export function BinaryCellViewer({ value, hexInput, onHexChange, label = text.hexLabel, reason = '', focus = false, source = [], isCurrent,
+  isAvailable, sqliteJsonb = false, onJsonbPending }: Props) {
   const host = useRef<HTMLElement>(null), alive = useRef(true), operation = useRef<object | null>(null);
   const [fileBusy, setFileBusy] = useState(false), [fileNotice, setFileNotice] = useState('');
   const identity = [...source, hexInput === undefined ? value : hexInput, reason, label, !!onHexChange];
@@ -23,13 +30,19 @@ export function BinaryCellViewer({ value, hexInput, onHexChange, label = text.he
   const revision = lease.current.revision;
   useEffect(() => { alive.current = true; return () => { alive.current = false; lease.current.revision++; }; }, []);
   useEffect(() => { setFileNotice(''); setInputError(''); }, [revision]);
-  const [mode, setMode] = useState<'hex' | 'text' | 'image'>('hex'), [encoding, setEncoding] = useState<BinaryEncoding>('utf-8'), [page, setPage] = useState(0);
+  const [mode, setMode] = useState<'hex' | 'text' | 'image' | 'jsonb'>('hex'), [encoding, setEncoding] = useState<BinaryEncoding>('utf-8'), [page, setPage] = useState(0);
+  const [jsonbPending, setJsonbPending] = useState(false);
   const [imageState, setImageState] = useState<{ url: string; source: Uint8Array } | null>(null), [imageError, setImageError] = useState('');
   const [inputError, setInputError] = useState('');
   const decoded = useMemo(() => { try { return { bytes: hexInput !== undefined ? parseBinaryHex(hexInput) : decodeBinaryCell(value), error: '', size: binaryByteLength(value) }; } catch (reason) { return { bytes: null, error: errorMessage(reason), size: null }; } }, [value, hexInput]);
   const bytes = decoded.bytes;
   const image = useMemo(() => { if (mode !== 'image' || !bytes) return null; try { return { info: inspectBinaryImage(bytes), error: '' }; } catch (reason) { return { info: null, error: errorMessage(reason) }; } }, [bytes, mode]);
   const decodedText = useMemo(() => { if (mode !== 'text' || !bytes) return null; try { return { value: decodeBinaryText(bytes, encoding), error: '' }; } catch (reason) { return { value: '', error: errorMessage(reason) }; } }, [bytes, encoding, mode]);
+  const jsonbSource = useMemo(() => {
+    if (mode !== 'jsonb' || !bytes?.length) return;
+    if (hexInput !== undefined) return binaryCellFromHex(hexInput).base64;
+    return value && typeof value === 'object' ? value.base64 : undefined;
+  }, [mode, bytes, hexInput, value]);
   const editable = !!onHexChange && !reason && hexInput !== undefined;
   /** 原父来源与本查看器的唯一模态共同准入；别的弹窗不能借旧按钮读写文件。 */
   function fileCurrent(requireDom = true): boolean {
@@ -42,9 +55,18 @@ export function BinaryCellViewer({ value, hexInput, onHexChange, label = text.he
       return !dialogs.length || dialogs.length === 1 && !!host.current && dialogs[0].contains(host.current);
     } catch { return false; }
   }
+  /** JSONB 输入和文件选择器不能同时替换同一份字段缓冲。 */
+  function jsonbCurrent() {
+    return alive.current && lease.current.revision === revision && !operation.current && (!isCurrent || fileCurrent());
+  }
+  function applyJsonb(hex: string): boolean {
+    if (!editable || !jsonbCurrent()) return false;
+    onHexChange?.(hex);
+    return true;
+  }
   /** 文件任务只持有原值租约；不提供虚构取消，也不释放尚未结算的文件任务。 */
   async function fileAction(kind: 'open' | 'save'): Promise<void> {
-    if (operation.current || !fileCurrent() || kind === 'open' && !editable || kind === 'save' && !bytes) return;
+    if (operation.current || jsonbPending || !fileCurrent() || kind === 'open' && !editable || kind === 'save' && !bytes) return;
     const owner = {}; operation.current = owner; setFileBusy(true); setInputError(''); setFileNotice('');
     let invalid = false;
     const current = () => { if (invalid || operation.current !== owner || !fileCurrent()) { invalid = true; return false; } return true; };
@@ -100,10 +122,19 @@ export function BinaryCellViewer({ value, hexInput, onHexChange, label = text.he
   }
   const length = bytes?.length ?? 0;
   return <section ref={host} className="binary-cell-viewer" aria-label={text.title} data-binary-cell-files-viewer>
-    <div className="binary-modes" role="group" aria-label={text.title}>{(['hex', 'text', 'image'] as const).map(item => <button key={item} type="button" aria-pressed={mode === item} onClick={() => setMode(item)}>{text[item]}</button>)}</div>
+    <div className="binary-modes" role="group" aria-label={text.title}>
+      {(['hex', 'text', 'image'] as const).map(item => <button key={item} type="button" aria-pressed={mode === item}
+        disabled={jsonbPending} onClick={() => setMode(item)}>{text[item]}</button>)}
+      {sqliteJsonb && <button type="button" aria-pressed={mode === 'jsonb'} disabled={fileBusy}
+        onClick={() => setMode('jsonb')}>{sqliteJsonbZh.mode}</button>}
+    </div>
     <p role="status">{bytes ? length ? formatText(text.bytes, length) : text.empty : value === null ? text.null : value === undefined ? text.default : decoded.error}</p>
-    {isCurrent && <><div className="binary-modes">{editable && <button type="button" disabled={fileBusy || !fileCurrent(false)} onClick={() => void fileAction('open')}>{filesText.load}</button>}<button type="button" disabled={fileBusy || !bytes || !fileCurrent(false)} onClick={() => void fileAction('save')}>{filesText.save}</button></div><UsageHelp><p>{editable ? filesText.hint : filesText.readonlyHint}</p></UsageHelp>{fileBusy && <p role="status">{filesText.busy}</p>}{fileNotice && <p role="status">{fileNotice}</p>}</>}
-    {mode === 'hex' ? <>
+    {isCurrent && <><div className="binary-modes">{editable && <button type="button" disabled={fileBusy || jsonbPending || !fileCurrent(false)} onClick={() => void fileAction('open')}>{filesText.load}</button>}<button type="button" disabled={fileBusy || jsonbPending || !bytes || !fileCurrent(false)} onClick={() => void fileAction('save')}>{filesText.save}</button></div><UsageHelp><p>{editable ? filesText.hint : filesText.readonlyHint}</p></UsageHelp>{fileBusy && <p role="status">{filesText.busy}</p>}{fileNotice && <p role="status">{fileNotice}</p>}</>}
+    {mode === 'jsonb' && sqliteJsonb ? <SqliteJsonbPanel key={revision} base64={jsonbSource} current={jsonbCurrent}
+      onApply={editable ? applyJsonb : undefined} onPending={(token, pending) => {
+        if (alive.current) setJsonbPending(pending);
+        onJsonbPending?.(token, pending);
+      }}/> : mode === 'hex' ? <>
       {hexInput !== undefined ? <><label>{label}<textarea aria-label={label} className="record-field-input binary-hex" value={hexInput} readOnly={!editable || fileBusy} autoFocus={focus} spellCheck={false} onBeforeInput={event => {
         if (operation.current) { event.preventDefault(); return; }
         const inserted = (event.nativeEvent as InputEvent).data; if (!editable || inserted === null || inserted === undefined) return;
