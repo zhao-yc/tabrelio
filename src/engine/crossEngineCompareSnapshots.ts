@@ -11,7 +11,7 @@ import { crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLi
 import type { CrossSyncProof, CrossSyncSelection, CrossSyncTable } from './crossEngineCompareSync';
 import type { TransferValues } from './mysqlDataTransfer';
 
-export type CompareValueFormat = 'text' | 'mysql-binary' | 'mysql-float' | 'postgres-float' |
+export type CompareValueFormat = 'text' | 'mysql-enum-label' | 'mysql-binary' | 'mysql-float' | 'postgres-float' |
   { enumLabels: readonly string[] };
 export interface PackedCompareRow { bytes: Buffer; copies: number; }
 export interface CompareSideSnapshot { rows: PackedCompareRow[]; formats: CompareValueFormat[]; }
@@ -64,6 +64,7 @@ export function unpackCompareHex(row: PackedCompareRow, width: number): Transfer
 }
 
 function decodeValue(value: Buffer, format: CompareValueFormat): string {
+  if (format === 'mysql-enum-label') return value.subarray(1).toString('utf8');
   if (typeof format === 'object') {
     const ordinal = value.toString('ascii');
     return format.enumLabels[Number(ordinal) - 1] ?? '无效枚举值（序号 ' + ordinal + '）';

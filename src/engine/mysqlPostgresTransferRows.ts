@@ -16,11 +16,19 @@ const c = ' COLLATE pg_catalog."C"';
 const budget = () => ({ rows: 1, bytes: 4096 });
 const trimFraction = (value: string) => value.includes('.') ? value.replace(/0+$/, '').replace(/\.$/, '') : value;
 
+/** 读取实际标签，避免 MySQL 目录对补充平面字符的替换。前导标志区分错误序号 0 与合法空标签。 */
+export function mysqlPostgresSourceColumn(column: MysqlColumn): MysqlColumn {
+  if (column.typeName !== 'ENUM') return column;
+  const name = identifier(column.name);
+  return { ...column, expression: `HEX(CONCAT(IF(CAST(${name} AS UNSIGNED) = 0, '0', '1'), CONVERT(${name} USING utf8mb4)))` };
+}
+
 /** 目标键使用 PostgreSQL 回读表示。条件选出所有可能匹配的 MySQL 原值，再由正常转换逐键确认。 */
 export function mysqlPostgresSourceKeyWhere(columns: MysqlColumn[], fields: MysqlPostgresField[], keys: TransferValues[]) {
   const predicate = crossSyncKeyCandidates(keys, (hex, index) => {
     const { name, typeName, binary, typeSignature, expression } = columns[index], field = fields[index];
     const column = identifier(name), decoded = utf8.decode(Buffer.from(hex, 'hex'));
+    if (typeName === 'ENUM') return `HEX(CONVERT(${column} USING utf8mb4)) = '${hex.toUpperCase()}'`;
     if (binary && field.cast === 'pg_catalog.bytea' && /^\\x(?:[0-9a-f]{2})*$/i.test(decoded))
       return column + " = UNHEX('" + decoded.slice(2) + "')";
     if (field.cast === 'pg_catalog.uuid') {
@@ -62,11 +70,15 @@ export function mysqlPostgresSourceKeyWhere(columns: MysqlColumn[], fields: Mysq
 
 export interface MysqlPostgresField {
   target: string; cast: string; actual(qualifier?: string): string; floating: boolean;
+  enumType?: true;
   convert(raw: string): { input: string; proof?: string };
 }
 
+export interface MysqlPostgresEnumTarget { schema: string; name: string; labels: readonly string[]; }
+
 /** 转换读取到的原生值，同时构造与 PostgreSQL 实际存储值比较的标量表示。 */
-export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTableColumn, 'name'>, oid: string): MysqlPostgresField {
+export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTableColumn, 'name'>, oid: string,
+  enumeration?: MysqlPostgresEnumTarget): MysqlPostgresField {
   const name = quote(target.name), kind = source.typeName;
   const incompatible = () => Error('来源字段「' + source.name + '」的值无法完整写入目标字段「' + target.name + '」');
   const field = (cast: string, convert: (value: string) => string, representation = (value: string) => value + '::pg_catalog.text'): MysqlPostgresField => ({
@@ -74,6 +86,18 @@ export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTa
     actual: qualifier => representation(qualifier ? qualifier + '.' + name : name),
     convert: raw => ({ input: convert(utf8.decode(Buffer.from(raw, 'hex'))) }),
   });
+  if (kind === 'ENUM' && (enumeration || oid === '25' || oid === '1043')) {
+    const labels = enumeration && new Set(enumeration.labels);
+    const result = field('text', value => {
+      if (value[0] === '0') throw Error('来源 ENUM「' + source.name + '」包含错误序号 0，请先修正来源记录');
+      if (value[0] !== '1') throw incompatible();
+      const label = value.slice(1);
+      if (label.includes('\0')) throw incompatible();
+      if (labels && !labels.has(label)) throw Error('来源 ENUM「' + source.name + '」含目标枚举未声明的成员');
+      return label;
+    });
+    return enumeration ? { ...result, cast: quote(enumeration.schema) + '.' + quote(enumeration.name), enumType: true } : result;
+  }
   if (textTypes.has(kind) || kind === 'UUID') {
     if (oid === '2950') return field('uuid', value => {
       const uuid = canonicalTransferUuid(value);

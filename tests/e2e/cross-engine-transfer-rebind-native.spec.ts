@@ -311,6 +311,74 @@ test('跨库 ENUM 匹配键按目标成员序号同步，按标签核对和复�
   await confirmOwnedDesktopExit(info);
 });
 
+test('MySQL 枚举反向匹配 PostgreSQL 按标签同步并拒绝错误序号', async ({}, info) => {
+  test.setTimeout(120000);
+  const { name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name), table = 'enum_reverse_sync', pgTable = `"public"."${table}"`;
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    await postgres.query(`CREATE TYPE public.enum_reverse_state AS ENUM ('完成', '😀', '', '1');
+      CREATE TABLE ${pgTable} (state public.enum_reverse_state PRIMARY KEY, note varchar(40));
+      INSERT INTO ${pgTable} VALUES ('1','旧值'),('完成','仅目标有'),('','相同')`);
+    await mysql.query(`CREATE TABLE ${table} (state ENUM('', '1', '😀', '完成', '仅来源') PRIMARY KEY, note VARCHAR(40))
+      ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+    await mysql.query(`INSERT INTO ${table} VALUES ('1','更新'),('😀','新增'),('','相同')`);
+    const readTarget = async () => (await postgres.query(`SELECT state::text, note FROM ${pgTable} AS rules ORDER BY rules.state`)).rows;
+    const before = await readTarget();
+    const dialog = await open(true);
+    await dialog.getByLabel(text.mysqlSource + endpoint.table, { exact: true }).selectOption(table);
+    await dialog.getByLabel(text.postgresTarget + endpoint.table, { exact: true }).selectOption(pgTable);
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await dialog.getByText(text.compareKey, { exact: true }).click();
+    await dialog.getByRole('checkbox', { name: 'state → state', exact: true }).check();
+    const compare = dialog.getByRole('button', { name: text.compareTarget, exact: true });
+    const alert = dialog.getByRole('alert');
+    await mysql.query(`INSERT IGNORE INTO ${table} VALUES ('不合法','序号零')`);
+    expect((await mysql.query(`SELECT state+0 AS ordinal FROM ${table} WHERE state+0 = 0`))[0]).toEqual([{ ordinal: 0 }]);
+    await compare.click();
+    await expect(alert).toContainText('错误序号 0', { timeout: 15000 });
+    await mysql.query(`DELETE FROM ${table} WHERE state+0 = 0`);
+    await mysql.query(`INSERT INTO ${table} VALUES ('仅来源','成员缺失')`);
+    await compare.click();
+    await expect(alert).toContainText('目标枚举未声明的成员', { timeout: 15000 });
+    expect(await readTarget()).toEqual(before);
+    await mysql.query(`DELETE FROM ${table} WHERE state = '仅来源'`);
+    const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+    const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+    const rows = details.getByRole('table', { name: text.differenceRows, exact: true }).locator('tbody tr');
+    const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+    const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+    const previewSync = async () => {
+      await compare.click();
+      await comparison.getByRole('button', { name: text.openDifferences, exact: true }).click({ timeout: 15000 });
+      for (const [side, label] of [['changed', '1'], ['source', '😀'], ['target', '完成']]) {
+        await details.getByLabel(text.differenceSide).selectOption(side);
+        await expect(rows).toHaveCount(1);
+        await expect(rows.getByRole('cell').nth(2)).toHaveText(label);
+        await rows.getByRole('checkbox').check();
+      }
+      await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+      await expect.poll(async () => await preview.isVisible() ? await preview.innerText() : (await alert.allTextContents()).join('；'),
+        { timeout: 15000 }).toContain(text.keyCounts({ inserted: 1, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }));
+      await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(name);
+    };
+    await previewSync();
+    await mysql.query(`INSERT INTO ${table} VALUES ('完成','来源新记录')`);
+    await apply.click();
+    await expect(alert).toContainText('待删除记录的匹配键已出现在来源', { timeout: 15000 });
+    expect(await readTarget()).toEqual(before);
+    await mysql.query(`DELETE FROM ${table} WHERE state = '完成'`);
+    await previewSync();
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(2, 1), { timeout: 15000 });
+    expect(await readTarget()).toEqual([{ state: '😀', note: '新增' }, { state: '', note: '相同' }, { state: '1', note: '更新' }]);
+    expect(pageErrors).toEqual([]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
 for (const reverse of [false, true]) {
   test(`只读比较${reverse ? ' MySQL／MariaDB → PostgreSQL' : ' PostgreSQL → MySQL／MariaDB'} 的配对表结构和键列`, async ({}, info) => {
     test.setTimeout(120000);
@@ -2356,8 +2424,9 @@ test('跨库同批补建 PostgreSQL 表及同步已有表，回滚后按异名�
     await postgres.connect(); mysql = await network(mysqlDb);
     await postgres.query(`CREATE SCHEMA "${schema}"; CREATE TABLE ${pgExisting}(id int PRIMARY KEY,parent_id int);
       INSERT INTO ${pgExisting}(id,parent_id) VALUES (1,9)`);
-    await mysql.query(`CREATE TABLE ${sourceParent}(source_id int PRIMARY KEY) ENGINE=InnoDB`);
-    await mysql.query(`CREATE TABLE ${sourceChild}(id int PRIMARY KEY,source_ref int,
+    const enumType = "ENUM('待办','😀','') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin";
+    await mysql.query(`CREATE TABLE ${sourceParent}(source_id int PRIMARY KEY, state ${enumType} DEFAULT '😀') ENGINE=InnoDB`);
+    await mysql.query(`CREATE TABLE ${sourceChild}(id int PRIMARY KEY,source_ref int, state ${enumType},
       CONSTRAINT valid_child CHECK (source_ref IS NULL OR id > 0),
       FOREIGN KEY(source_ref) REFERENCES ${sourceParent}(source_id)) ENGINE=InnoDB`);
     await mysql.query(`CREATE TABLE ${sourceExisting}(id int PRIMARY KEY,parent_id int,extra int DEFAULT 11,
@@ -2400,6 +2469,10 @@ test('跨库同批补建 PostgreSQL 表及同步已有表，回滚后按异名�
       await comparison.getByRole('checkbox', { name: 'extra', exact: true }).check();
       await comparison.getByRole('checkbox', { name: new RegExp(`^${existingFk}.*${structureText.addForeignKey}`) }).check();
       await chooseCreate(pgChild, child);
+      const state = comparison.getByRole('table', { name: structureText.columnDifferences, exact: true })
+        .getByRole('row').filter({ hasText: 'state' });
+      await expect(state).toContainText('tabrelio_');
+      await expect(state).not.toContainText(structureText.columnChanges['unsupported-type']);
       if (checkParent) {
         await openBatch();
         await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase, exact: true }).fill(name);
@@ -2421,6 +2494,8 @@ test('跨库同批补建 PostgreSQL 表及同步已有表，回滚后按异名�
     await batch.getByRole('button', { name: structureText.exportBatchSql, exact: true }).click();
     await expect(dialog.getByRole('status')).toContainText(scriptText.exportedSql('mixed-structure.sql'));
     const script = await readFile(sqlPath, 'utf8');
+    expect(script.match(/CREATE TYPE /g)).toHaveLength(1);
+    expect(script.indexOf('CREATE TYPE ')).toBeLessThan(script.indexOf(`CREATE TABLE ${pgChild}`));
     expect(script).toContain(`CREATE TABLE ${pgParent}`);
     expect(script).toContain(`CREATE TABLE ${pgChild}`);
     expect(script).toContain('"owner_id" IS NULL');
@@ -2442,6 +2517,8 @@ test('跨库同批补建 PostgreSQL 表及同步已有表，回滚后按异名�
     await expect(receipt.getByRole('status')).toHaveText(receiptText['rolled-back']);
     await expect(receipt.getByRole('alert')).toContainText('目标表存在找不到父记录的外键值');
     expect(await relations()).toEqual({ parent: null, child: null });
+    expect((await postgres.query("SELECT count(*) FROM pg_type WHERE typnamespace='rebuild_scope'::regnamespace AND typtype='e'")).rows)
+      .toEqual([{ count: '0' }]);
     expect((await postgres.query(`SELECT * FROM ${pgExisting}`)).rows).toEqual([{ id: 1, parent_id: 9 }]);
     await expect.poll(async () => (await tasks()).find(item => item?.outcome === 'rolled-back')?.tables.map(table => [table.table, !!table.create, table.stage]))
       .toEqual([[pgExisting, false, 'rolled-back'], [pgChild, true, 'rolled-back'], [pgParent, true, 'rolled-back']]);
@@ -2456,6 +2533,8 @@ test('跨库同批补建 PostgreSQL 表及同步已有表，回滚后按异名�
     await expect(postgres.query(`INSERT INTO ${pgChild}(id,owner_id) VALUES (2,9)`)).rejects.toMatchObject({ code: '23503' });
     await expect(postgres.query(`INSERT INTO ${pgExisting}(id,parent_id) VALUES (2,9)`)).rejects.toMatchObject({ code: '23503', constraint: existingFk });
     await postgres.query(`INSERT INTO ${pgParent}(account_id) VALUES (9); INSERT INTO ${pgChild}(id,owner_id) VALUES (2,9)`);
+    expect((await postgres.query(`SELECT state::text, enum_range(state)::text[] AS labels FROM ${pgParent}`)).rows)
+      .toEqual([{ state: '😀', labels: ['待办', '😀', ''] }]);
     await expect(postgres.query(`INSERT INTO ${pgChild}(id,owner_id) VALUES (-1,9)`)).rejects.toMatchObject({ code: '23514' });
     await expect.poll(async () => (await tasks()).find(item => item?.outcome === 'verified')?.tables.map(table => [table.table, !!table.create, table.stage]))
       .toEqual([[pgExisting, false, 'verified'], [pgChild, true, 'verified'], [pgParent, true, 'verified']]);

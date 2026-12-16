@@ -71,6 +71,14 @@ export function readPostgresStructureDefault(expression: string | null | undefin
   return manual;
 }
 
+/** 已核对目标类型后，只解析目录中的同类型文本常量。 */
+export function readPostgresCastText(expression: string | null | undefined, type: string): string | undefined {
+  const cast = '::' + type;
+  if (!expression?.endsWith(cast)) return;
+  const value = readPostgresStructureDefault(expression.slice(0, -cast.length) + '::text', 'text');
+  if (value?.kind === 'text') return value.value;
+}
+
 /** MySQL 可把数值 DEFAULT 放在引号中，仍按目录报告的列类型解析。 */
 export function readMysqlStructureDefault(value: ReadColumnDefault, type: string, charset?: string | null): Default {
   if (value.kind === 'none' || value.kind === 'null') return;

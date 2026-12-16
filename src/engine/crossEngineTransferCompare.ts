@@ -12,7 +12,8 @@ import { mysqlCompareTableStamp, type CrossSyncProof } from './crossEngineCompar
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferTable, type TransferValues } from './mysqlDataTransfer';
 import { readTransferTableId } from './mysqlDataTransferParents';
-import { mysqlPostgresColumn, type MysqlPostgresField } from './mysqlPostgresTransferRows';
+import { mysqlPostgresColumn, mysqlPostgresSourceColumn, type MysqlPostgresField } from './mysqlPostgresTransferRows';
+import { readPostgresScalarTransferEnums, type TransferEnumColumn } from './postgres/tableTransferEnums';
 import type { PostgresConnection } from './postgres/connection';
 import { openPostgresMysqlRows, readLockedPostgresTransferRelation, streamPostgresTransferRows, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { qualified } from './sql';
@@ -51,20 +52,20 @@ function mysqlProjection(table: TransferTable, columns: string[]) {
 }
 
 function mysqlReader(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferTable,
-  projection: ReturnType<typeof mysqlProjection>, filter?: PostgresAdvancedTableFilter) {
+  projection: ReturnType<typeof mysqlProjection>, filter?: PostgresAdvancedTableFilter, reverse = false) {
   assertTransferJsonVersion(table.version, [projection]);
   const where = filter && transferRowsWhere(table, { table: table.name, filterMode: filter.mode, filters: filter.rules });
   const read: Reader = (budget, key, accept) => readTransferRows(context, endpoint, projection, budget, key, { where, accept });
   const formats = projection.columns.map<CompareValueFormat>(column =>
-    column.enumLabels ? { enumLabels: column.enumLabels } :
+    reverse && column.typeName === 'ENUM' ? 'mysql-enum-label' : column.enumLabels ? { enumLabels: column.enumLabels } :
       column.binary ? 'mysql-binary' : column.typeName === 'FLOAT' || column.typeName === 'DOUBLE' ? 'mysql-float' : 'text');
   return { read, formats };
 }
 
 type PostgresCompareRelation = Awaited<ReturnType<typeof readLockedPostgresTransferRelation>>;
 
-export function postgresCompareStamp(connection: PostgresConnection, relation: PostgresCompareRelation) {
-  return JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint]);
+export function postgresCompareStamp(connection: PostgresConnection, relation: PostgresCompareRelation, enums: ReadonlyMap<string, TransferEnumColumn>) {
+  return JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint, ...(enums.size ? [[...enums]] : [])]);
 }
 
 /** 反向核对和删除前来源查验使用相同的 PostgreSQL 键值表示。 */
@@ -93,19 +94,21 @@ export function openPostgresCompareTarget(connection: PostgresConnection, relati
 async function postgresTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair,
   mysql: ReturnType<typeof mysqlReader>, mysqlColumns: ReturnType<typeof mysqlProjection>['columns']) {
   const relation = await readLockedPostgresTransferRelation(connection, pair.target);
+  const enums = await readPostgresScalarTransferEnums(connection, relation.oid);
   const indexes = new Map(relation.columns.map((column, index) => [column.name, index]));
   const pgField = (name: string) => {
     const index = indexes.get(name);
     if (index === undefined) throw Error('PostgreSQL 字段「' + name + '」已不存在');
     return index;
   };
-  const fields = pair.fields.map(({ target }, index) => mysqlPostgresColumn(mysqlColumns[index], { name: target }, relation.typeOids[pgField(target)]));
+  const fields = pair.fields.map(({ target }, index) => mysqlPostgresColumn(mysqlColumns[index], { name: target },
+    relation.typeOids[pgField(target)], enums.get(target)?.type));
   const target = openPostgresCompareTarget(connection, relation, fields, context.checkCancelled, pair.targetFilter);
   const normalize = (values: TransferValues) => mysqlPostgresCompareValues(fields, values);
   const source: CompareReader = (budget, key, accept) => mysql.read(budget, key, async values => accept(normalize(values), values));
   const from: CompareSide = { read: source, formats: mysql.formats, normalize };
   return { from, to: sameValues(target, fields.map(field => field.floating ? 'postgres-float' : 'text')),
-    stamp: postgresCompareStamp(connection, relation), mysqlId: undefined, sourceStamp: undefined };
+    stamp: postgresCompareStamp(connection, relation, enums), mysqlId: undefined, sourceStamp: undefined };
 }
 
 async function mysqlTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair, endpoint: MysqlDataTransferEndpoint,
@@ -184,7 +187,8 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
         context.checkCancelled();
         const table = await lockedMysqlTable(context, my, reverse ? pair.source : pair.target);
         const projection = mysqlProjection(table, pair.fields.map(field => reverse ? field.source : field.target));
-        const mysql = mysqlReader(context, my, table, projection, reverse ? pair.filter : pair.targetFilter);
+        if (reverse) projection.columns = projection.columns.map(mysqlPostgresSourceColumn);
+        const mysql = mysqlReader(context, my, table, projection, reverse ? pair.filter : pair.targetFilter, reverse);
         const readers = reverse ? await postgresTargetReaders(connection, context, pair, mysql, projection.columns) :
           await mysqlTargetReaders(connection, context, pair, my, table, projection, mysql);
         const { from, to, stamp, mysqlId } = readers;

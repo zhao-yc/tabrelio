@@ -26,12 +26,13 @@ export interface MysqlPostgresKeyEvidence {
 export async function prepareMysqlPostgresKey(connection: PostgresConnection,
   relation: Awaited<ReturnType<typeof readPostgresTransferRelation>>, columns: PostgresTableColumn[], mode: MysqlPostgresKeyMode,
   selection: { name: string; columns: string[] } | undefined, required: string | undefined,
-  compareKey?: string[], deleteOnly = false): Promise<MysqlPostgresKeyPlan> {
+  compareKey?: string[], deleteOnly = false, enumOids: readonly string[] = []): Promise<MysqlPostgresKeyPlan> {
   const keys = compareKey ?? selection?.columns ?? relation.keys;
   if (!keys.length || keys.some(name => !columns.some(column => column.name === name)))
     throw Error('请选择目标的完整匹配键，并映射键的全部字段');
   const selected = new Set(columns.filter(column => keys.includes(column.name)).map(column => column.key));
-  const allowed = await readPostgresImportKeyDetails(connection, relation, deleteOnly ? 'DELETE' : mode === 'skip-existing' ? 'INSERT' : 'UPDATE');
+  const allowed = await readPostgresImportKeyDetails(connection, relation,
+    deleteOnly ? 'DELETE' : mode === 'skip-existing' ? 'INSERT' : 'UPDATE', enumOids);
   const key = allowed.find(candidate => (!selection || candidate.name === selection.name) &&
     candidate.columns.length === selected.size && candidate.columns.every(column => selected.has(column)));
   if (!key) throw Error('按键传输需要当前写入方式允许的完整、非空、立即生效的唯一键');
@@ -48,7 +49,7 @@ export function postgresSyncDeletePredicate(fields: readonly MysqlPostgresField[
     const proof = `pg_catalog.convert_to((${field.actual('destination')}), 'UTF8') = ${raw}`;
     // 原生等值条件允许规划器使用目标唯一索引。原字节条件仍负责最终认定记录身份。
     // 只为能从比较输出无损读回的类型添加原生候选条件。
-    if (!nativeDeleteKeyCasts.has(field.cast)) return [proof];
+    if (!field.enumType && !nativeDeleteKeyCasts.has(field.cast)) return [proof];
     const collation = collations?.get(field.target);
     const typed = `pg_catalog.convert_from(${raw}, 'UTF8')::${field.cast}` + (collation ? ' COLLATE ' + collation : '');
     return [`destination.${quote(field.target)} OPERATOR(pg_catalog.=) (${typed})`, proof];

@@ -14,6 +14,7 @@ import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
 import { readTransferChecks, type TransferCheck } from './mysqlDataTransferChecks';
 import { transferNumericValue, transferUsesUnsignedInteger } from './mysqlDataTransferIntegrity';
+import { probeMysqlTransferEnum } from './mysqlTransferEnumProbe';
 import { isPortableMariaExpression, readVerifiedGeneratedColumns } from './tableGeneratedColumnCatalog';
 import { readExistingTransferParents, type TransferParentProof } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
@@ -66,13 +67,26 @@ export interface TransferRows { records: number; digest: string; bytes: number; 
 export interface TransferContext extends StructureTaskContext { stopRead(): Promise<void>; }
 
 /** 来源目录与行在同一 InnoDB 快照中读取。时间文本固定以 UTC 提取。 */
-export async function beginMysqlTransferSource(context: TransferContext) {
+export async function beginMysqlTransferSource(context: TransferContext, temporaryEnumProbe = false) {
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   await structureTaskQuery(context, context.managed.status.dialect === 'mysql' ?
     'SET SESSION max_execution_time = 120000' : 'SET SESSION max_statement_time = 120');
   await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
   await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-  await structureTaskQuery(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+  await structureTaskQuery(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, ' + (temporaryEnumProbe ? 'READ WRITE' : 'READ ONLY'));
+}
+
+class MysqlEnumTemporaryProbeRequired extends Error {}
+
+/** 仅在来源目录有损时重新锁定目录。重读后只允许连接私有的枚举探测表写入。 */
+export async function withMysqlTransferEnumCatalogue<T>(context: TransferContext, read: (probe: boolean) => Promise<T>): Promise<T> {
+  try { return await read(false); }
+  catch (error) {
+    if (!(error instanceof MysqlEnumTemporaryProbeRequired)) throw error;
+    await structureTaskQuery(context, 'ROLLBACK');
+    await beginMysqlTransferSource(context, true);
+    return read(true);
+  }
 }
 type Row = Record<string, unknown>;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -138,8 +152,10 @@ export async function readTransferAutoIncrement(context: StructureTaskContext, e
 
 /** 保留服务器原定义和完整的跨库引用，供后续配对及目标回读。 */
 export async function readTransferTable(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string,
-  { preserveTableOptions = false, explicitEncoding = false, portableSql = false, lockedForeignKeys = false, creationSource = false }: {
+  { preserveTableOptions = false, explicitEncoding = false, portableSql = false, lockedForeignKeys = false, creationSource = false,
+    nativeEnumFields = [], probeEnums = false }: {
     preserveTableOptions?: boolean; explicitEncoding?: boolean; portableSql?: boolean; lockedForeignKeys?: boolean; creationSource?: boolean;
+    nativeEnumFields?: readonly string[]; probeEnums?: boolean;
   } = {}): Promise<TransferTable> {
   const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name }, { storage: preserveTableOptions }), doc = structureDocumentOf(read);
   const indexes = readSchemaCompareIndexes(doc);
@@ -317,14 +333,28 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     };
   }
   let crossEngine: TransferTable['creationSource'];
+  const enumProofs: [string, readonly string[]][] = [];
   if (creationSource) {
     const nullability = new Map(read.nullability);
-    const columns = doc.columns.map(column => ({ name: column.name, nullable: nullability.get(column.name) === true,
+    const definitions = doc.columns.map(column => ({ name: column.name, nullable: nullability.get(column.name) === true,
       default: column.default, comment: column.comment, autoIncrement: column.attributes.some(attribute => attribute.kind === 'auto-increment') }));
+    for (const [index, column] of columns.entries()) {
+      if (column.typeName !== 'ENUM' || column.enumLabels || !nativeEnumFields.includes(column.name)) continue;
+      if (!column.enumLabelCount) throw Error('无法核对来源 ENUM「' + column.name + '」的成员数量');
+      if (!probeEnums) throw new MysqlEnumTemporaryProbeRequired();
+      const definition = definitions[index];
+      const { labels, defaultMember } = await probeMysqlTransferEnum(context, endpoint.database, name, column.name,
+        column.enumLabelCount, definition.default.kind === 'literal');
+      if (new Set(labels).size !== labels.length || defaultMember && labels[defaultMember.ordinal - 1] !== defaultMember.label)
+        throw Error('来源 ENUM「' + column.name + '」的成员或默认值不能完整核对');
+      column.enumLabels = labels;
+      if (defaultMember) definition.default = { kind: 'literal', valueType: 'text', value: defaultMember.label };
+      enumProofs.push([column.name, labels]);
+    }
     const option = options.find(option => option.key === 'COMMENT');
     const comment = option ? tableDefinitionTokens(option.sql, read.context).find(token => token.kind === 'string')?.value : undefined;
-    crossEngine = { columns, comment };
-    if (columns.some(column => column.autoIncrement)) {
+    crossEngine = { columns: definitions, comment };
+    if (definitions.some(column => column.autoIncrement)) {
       const { rows } = await structureTaskQuery<{ step: string; offset: string }[]>(context,
         'SELECT CAST(@@SESSION.auto_increment_increment AS CHAR) AS step, CAST(@@SESSION.auto_increment_offset AS CHAR) AS `offset`');
       crossEngine.autoIncrement = await readTransferAutoIncrement(context, endpoint, name);
@@ -341,7 +371,8 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     serverIdentity: read.namespace?.serverIdentity ?? '', context: read.context,
     safeDefaults: doc.columns.every(column => column.default.kind !== 'expression' || uuidDefaults.has(column) ||
       !!readControlledTimestampDefault(column.default.sql) || !!readControlledUtcTimestampDefault(column.default.sql, column.type.raw)),
-    legacyFloatingWarnings, definitionKey: digest([canonical, nonEncodingOptions, read.encodings, read.tableEncoding, read.nullability]) };
+    legacyFloatingWarnings, definitionKey: digest([canonical, nonEncodingOptions, read.encodings, read.tableEncoding, read.nullability,
+      ...(enumProofs.length ? [enumProofs] : [])]) };
 }
 
 function transferReference(key: Pick<TransferForeignKey, 'parent' | 'beforeReference' | 'afterReference'>): string {

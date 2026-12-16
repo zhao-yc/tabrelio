@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceKeyWhere } from '../../src/engine/mysqlPostgresTransferRows';
+import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceColumn, mysqlPostgresSourceKeyWhere } from '../../src/engine/mysqlPostgresTransferRows';
 import { postgresSyncDeletePredicate } from '../../src/engine/mysqlPostgresTransferKeyed';
 import { crossSyncKeyCandidates } from '../../src/engine/crossEngineCompareSync';
 import type { TransferRowTable } from '../../src/engine/mysqlDataTransfer';
@@ -42,6 +42,20 @@ const pg: PostgresTableColumn = { name: '目标值', type: 'text', key: 'c0', nu
 const hex = (value: string) => Buffer.from(value).toString('hex');
 
 describe('MySQL／MariaDB 到 PostgreSQL 的原值投影', () => {
+  it('回读真实枚举标签，区分合法空串、NULL 和错误序号 0', () => {
+    const source = mysqlPostgresSourceColumn(mysql('ENUM'));
+    const destination = { schema: '项目', name: '状态"值', labels: ['1', '', '😀'] };
+    const field = mysqlPostgresColumn(source, pg, '20900', destination);
+    expect(source.expression).toContain("IF(CAST(`来源值` AS UNSIGNED) = 0, '0', '1')");
+    expect(field.cast).toBe('"项目"."状态""值"');
+    expect(mysqlPostgresCopyLine([field, field, field, field], [null, hex('1'), hex('1😀'), hex('11')])).toBe('\\N\t\t😀\t1\n');
+    expect(() => field.convert(hex('0'))).toThrow('错误序号 0');
+    expect(() => field.convert(hex('1其它'))).toThrow('未声明的成员');
+    expect(mysqlPostgresColumn(source, pg, '25').convert(hex('1其它')).input).toBe('其它');
+    expect(mysqlPostgresSourceKeyWhere([source], [field], [[hex('😀')]])).toContain("HEX(CONVERT(`来源值` USING utf8mb4)) = 'F09F9880'");
+    expect(postgresSyncDeletePredicate([field])).toContain('::"项目"."状态""值")');
+  });
+
   it('以 PostgreSQL 回读的 UUID 作为匹配键，文本格式差异不改变键值', () => {
     const uuid = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
     const source = mysql('VARCHAR'), native = mysql('UUID');

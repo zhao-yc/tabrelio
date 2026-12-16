@@ -4,18 +4,24 @@ import { postgresIdentifier as quote, postgresRelationName } from '../shared/pos
 import type { ReadColumnDefault } from '../shared/tableColumnPatches';
 import type { MysqlPostgresTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import { mysqlCheckText, projectCrossEngineCheck } from './crossEngineStructureChecks';
-import { readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
+import { readMysqlStructureDefault, readPostgresCastText, readPostgresStructureDefault, sameStructureDefault,
+  timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import type { TransferTable } from './mysqlDataTransfer';
+import type { MysqlPostgresEnumTarget } from './mysqlPostgresTransferRows';
 import type { PostgresConnection } from './postgres/connection';
 import { preflightPostgresNewRelation } from './postgres/relationPreflight';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
 import { readPostgresTransferRelation } from './postgres/tableTransfer';
+import { postgresEnumMatchesPlan, postgresTransferEnumSql, preparePostgresEnumDefinitions, readPostgresScalarTransferEnums,
+  type PostgresEnumDefinition, type TransferEnumPlan } from './postgres/tableTransferEnums';
 import { readRelation } from './postgres/tableWorkspace';
 
 type Column = TransferTable['columns'][number];
 type Entry = MysqlPostgresTransferPreviewInput['tables'][number];
-type ProjectedType = { sql: string; display: string; oid: string; range?: [string, string]; identityMax?: string; character?: true };
+type ProjectedType = { sql: string; display: string; oid: string; range?: [string, string]; identityMax?: string; character?: true;
+  enumPlan?: ImportedEnumPlan };
+type ImportedEnumPlan = TransferEnumPlan<PostgresEnumDefinition>;
 const intBits = new Map([['TINYINT', 8n], ['SMALLINT', 16n], ['MEDIUMINT', 24n], ['INT', 32n], ['INTEGER', 32n], ['BIGINT', 64n]]);
 const plain = (sql: string, oid: string, display = sql): ProjectedType => ({ sql, display, oid });
 const safeInteger = /^\d{1,20}$/;
@@ -86,12 +92,27 @@ function literalDefault(value: ReadColumnDefault, column: Column, target: Projec
   return postgresDdlLiteral(text) + '::' + target.sql;
 }
 
+function mysqlPostgresEnumDefinition(column: Column, schema: string): PostgresEnumDefinition | undefined {
+  if (column.typeName !== 'ENUM') return;
+  const labels = column.enumLabels;
+  if (!labels?.length || labels.some(label => !postgresDdlText.safeParse(label).success))
+    throw Error('无法核对来源 ENUM「' + column.name + '」的完整成员，或目标枚举无法表示该成员');
+  // 同 schema 内相同有序成员共享一个类型，使配对表的枚举外键保持原生类型相容。
+  const name = objectName('enum', JSON.stringify(labels));
+  return { schema, name, labels: [...labels], comment: null, managed: false };
+}
+
 export interface MysqlPostgresCreation {
   schemaOid: string; sql: string; statements: string[]; foreign: string[]; notes: string[];
+  enumPlans: ImportedEnumPlan[];
   reserved: string[]; parents: string[]; verify(): Promise<void>;
-  mapped: { column: { name: string }; oid: string }[];
+  mapped: { column: { name: string }; oid: string; enumeration?: MysqlPostgresEnumTarget }[];
   targetColumns: { name: string; type: string; nullable: boolean }[];
   parentKeys: { kind: 'primary' | 'unique'; name: string; columns: string[]; portable: true }[];
+}
+
+export function mysqlPostgresCreationTypes(creations: readonly MysqlPostgresCreation[]) {
+  return postgresTransferEnumSql(creations.flatMap(creation => creation.enumPlans), creations.flatMap(creation => creation.reserved));
 }
 
 /** 在只读预览或执行事务中构造同一份建表计划，外键只重绑到本批明确配对的父表。 */
@@ -105,13 +126,25 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
   const sources = new Map(table.columns.map(column => [column.name, column]));
   const native = new Map(origin.columns.map(column => [column.name, column]));
   const names = new Map(entry.fields.map(field => [field.source, field.target]));
+  const enumDefinitions = new Map(entry.fields.flatMap(({ source }) => {
+    const column = sources.get(source);
+    const definition = column && mysqlPostgresEnumDefinition(column, schema);
+    return definition ? [[source, definition] as const] : [];
+  }));
+  if (enumDefinitions.size) await connection.query('SET LOCAL standard_conforming_strings = on', undefined, { rows: 0, bytes: 0 });
+  const enumPlans = await preparePostgresEnumDefinitions(connection,
+    [...new Map([...enumDefinitions.values()].map(type => [type.name, type])).values()]);
+  const enums = new Map(enumPlans.map(plan => [plan.source.name, plan]));
   const notes: string[] = [];
   const children: string[] = [];
   const comments: string[] = [];
   const fields = entry.fields.map(mapping => {
     const source = sources.get(mapping.source), definition = native.get(mapping.source);
     if (!source || !definition) throw Error('来源字段「' + mapping.source + '」已不存在');
-    const type = mysqlPostgresCreateType(source), name = postgresNewIdentifier.parse(mapping.target), field = quote(name);
+    const known = enumDefinitions.get(source.name), enumPlan = known && enums.get(known.name);
+    const type: ProjectedType = enumPlan ? { ...plain(quote(schema) + '.' + quote(enumPlan.source.name), enumPlan.existing?.oid ?? '0'), enumPlan } :
+      mysqlPostgresCreateType(source);
+    const name = postgresNewIdentifier.parse(mapping.target), field = quote(name);
     if (source.generated) notes.push('生成字段「' + source.name + '」按普通字段保存，已存在的计算结果随数据复制');
     if (source.onUpdate) notes.push('字段「' + source.name + '」的自动更新时间需要在目标重新配置');
     if (source.typeName === 'CHAR') notes.push('定长字段「' + source.name + '」转换为 PostgreSQL varchar');
@@ -129,19 +162,22 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     if (!definition.nullable) parts.push('NOT NULL');
     let hasDefault = !!identity;
     const clock = !identity ? readMysqlStructureDefault(definition.default, source.type) : undefined;
+    const enumDefault = enumPlan && definition.default.kind === 'literal' && definition.default.valueType === 'text' &&
+      enumPlan.source.labels.includes(definition.default.value) ? definition.default.value : undefined;
     if (!identity) {
-      const value = clock?.kind === 'timestamp' ? timestampStructureDefaultSql(clock, type.display, true) :
-        literalDefault(definition.default, source, type);
+      const value = enumPlan ? enumDefault !== undefined ? postgresDdlLiteral(enumDefault) + '::' + type.sql : undefined :
+        clock?.kind === 'timestamp' ? timestampStructureDefaultSql(clock, type.display, true) : literalDefault(definition.default, source, type);
       if (value) { parts.push('DEFAULT ' + value); hasDefault = true; }
       else if (definition.default.kind !== 'none' && definition.default.kind !== 'null') notes.push('字段「' + source.name + '」的默认值需要在目标重新配置');
     }
     if (type.range) parts.push('CHECK (' + field + ' BETWEEN ' + type.range[0] + ' AND ' + type.range[1] + ')');
     if (definition.comment && postgresDdlText.safeParse(definition.comment).success)
       comments.push('COMMENT ON COLUMN ' + sql + '.' + field + ' IS ' + postgresDdlLiteral(definition.comment));
-    return { name, type, nullable: definition.nullable, identity, hasDefault, definition: parts.join(' '),
+    return { name, type, nullable: definition.nullable, identity, hasDefault, enumDefault, definition: parts.join(' '),
       timestampDefault: hasDefault && clock?.kind === 'timestamp' ? clock : undefined };
   });
   if (fields.some(field => field.type.character)) notes.push('字符字段使用目标数据库的排序规则，大小写及空格比较规则可能变化');
+  if (enumPlans.length) notes.push('PostgreSQL 枚举按原成员顺序建立，写入时按大小写精确匹配标签');
   const checkFields = new Map(entry.fields.map(({ source }, index) =>
     [source.toLowerCase(), { source: sources.get(source)!, target: fields[index] }]));
   const checkDialect = { ...table.context, oracleText: table.mode.split(',').includes('ORACLE') };
@@ -207,15 +243,19 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     [schemaOid, name], { rows: 1, bytes: 256 });
   if (types.rows.length) throw Error('目标 schema 已存在同名类型 ' + quote(name));
   const statements = ['CREATE TABLE ' + sql + ' (\n  ' + definitions.join(',\n  ') + '\n)', ...indexes, ...comments];
-  return { schemaOid, sql, statements, foreign, notes, parentKeys,
+  return { schemaOid, sql, statements, foreign, notes, parentKeys, enumPlans,
     targetColumns: fields.map(field => ({ name: field.name, type: field.type.display, nullable: field.nullable })),
-    mapped: fields.map(field => ({ column: { name: field.name }, oid: field.type.oid })),
+    mapped: fields.map(field => ({ column: { name: field.name }, oid: field.type.oid, enumeration: field.type.enumPlan?.source })),
     reserved: [name, ...children].map(relation => quote(schema) + '.' + quote(relation)),
     parents: expectedKeys.map(key => key.target.target), async verify() {
       const relation = await readPostgresTransferRelation(connection, entry.target, { insert: true, update: false, delete: false });
-      if (relation.kind !== 'r' || relation.columns.length !== fields.length || relation.columns.some((field, i) =>
-        field.name !== fields[i].name || field.type !== fields[i].type.display || field.nullable !== fields[i].nullable ||
-        field.defaultValue !== fields[i].hasDefault || relation.typeOids[i] !== fields[i].type.oid) ||
+      const enumColumns = enumPlans.length ? await readPostgresScalarTransferEnums(connection, relation.oid) : undefined;
+      if (relation.kind !== 'r' || relation.columns.length !== fields.length || relation.columns.some((field, i) => {
+        const expected = fields[i], actual = enumColumns?.get(field.name);
+        const sameType = expected.type.enumPlan ? actual && postgresEnumMatchesPlan(expected.type.enumPlan, actual) :
+          field.type === expected.type.display && relation.typeOids[i] === expected.type.oid;
+        return field.name !== expected.name || !sameType || field.nullable !== expected.nullable || field.defaultValue !== expected.hasDefault;
+      }) ||
         JSON.stringify(relation.keys) !== JSON.stringify(primary)) throw Error('新表「' + entry.target + '」的字段、类型或主键与预览不同');
       const catalogue = await connection.query(`
         SELECT c.relnamespace::text,
@@ -232,7 +272,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
       if (catalogue.truncated || actual?.c0 !== schemaOid || actual.c1 !== '{' + expectedIndexes.join(',') + '}' ||
         JSON.stringify(actual.c2 === null ? [] : JSON.parse(String(actual.c2))) !== JSON.stringify(expectedIdentities))
         throw Error('新表「' + entry.target + '」的索引、schema 或自增序列与预览不同');
-      if (checks.length || fields.some(field => field.timestampDefault)) {
+      if (checks.length || fields.some(field => field.timestampDefault || field.enumDefault !== undefined)) {
         const { oid, output } = await readPostgresStructureFacts(connection, entry.target);
         const byName = new Map(output.constraints.map(constraint => [constraint.name, constraint]));
         const columns = new Map(relation.columns.map((column, index) => [column.name, {
@@ -246,6 +286,9 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
         if (fields.some((field, index) => field.timestampDefault && !sameStructureDefault(field.timestampDefault,
           readPostgresStructureDefault(output.columns[index]?.defaultExpression, field.type.display))))
           throw Error('新表「' + entry.target + '」的时间默认值与建表预览不一致');
+        if (fields.some((field, index) => field.enumDefault !== undefined &&
+          readPostgresCastText(output.columns[index]?.defaultExpression, output.columns[index]?.type ?? '') !== field.enumDefault))
+          throw Error('新表「' + entry.target + '」的枚举默认值与建表预览不一致');
       }
       const keys = await connection.query(`SELECT f.conname, f.confrelid::text, f.confupdtype, f.confdeltype, f.convalidated,
         (SELECT pg_catalog.jsonb_agg(a.attname ORDER BY k.ordinality)::text FROM pg_catalog.unnest(f.conkey) WITH ORDINALITY k(attnum, ordinality)

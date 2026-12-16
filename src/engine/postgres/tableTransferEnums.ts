@@ -11,7 +11,10 @@ const enumeration = z.object({
 const enumColumns = z.array(z.object({ name: z.string(), typeOid: oid }).strict());
 type Enumeration = z.infer<typeof enumeration>;
 export type TransferEnumColumn = { type: Enumeration; typeOid: string };
-export type TransferEnumPlan = { source: Enumeration; namespace: string; existing?: Enumeration; sql: string[] };
+export type PostgresEnumDefinition = Pick<Enumeration, 'schema' | 'name' | 'labels' | 'comment' | 'managed'>;
+export type TransferEnumPlan<Source extends PostgresEnumDefinition = Enumeration> = {
+  source: Source; namespace: string; existing?: Enumeration; sql: string[];
+};
 const budget = () => ({ rows: 2001, bytes: 4 * 1024 * 1024 });
 
 const enumJson = `pg_catalog.jsonb_build_object('oid', e.oid::text, 'arrayOid', e.typarray::text,
@@ -21,8 +24,8 @@ const enumJson = `pg_catalog.jsonb_build_object('oid', e.oid::text, 'arrayOid', 
   'comment', pg_catalog.obj_description(e.oid, 'pg_type'), 'managed', EXISTS (
     SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_type'::regclass AND d.objid=e.oid AND d.deptype IN ('e','x')
   ), 'usable', pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_type_privilege(e.oid, 'USAGE'))::text`;
-const qualified = (type: Enumeration) => quote(type.schema) + '.' + quote(type.name);
-const sameEnum = (left: Enumeration, right: Enumeration) =>
+const qualified = (type: PostgresEnumDefinition) => quote(type.schema) + '.' + quote(type.name);
+const sameEnum = (left: PostgresEnumDefinition, right: PostgresEnumDefinition) =>
   left.schema === right.schema && left.name === right.name && JSON.stringify(left.labels) === JSON.stringify(right.labels);
 const isArray = (field: TransferEnumColumn) => field.typeOid === field.type.arrayOid;
 
@@ -60,6 +63,11 @@ export async function readPostgresScalarTransferEnums(connection: PostgresConnec
 /** 复用同名且成员顺序一致的目标类型。缺失的独立枚举随新表事务建立。 */
 export async function preparePostgresTransferEnums(connection: PostgresConnection, fields: ReadonlyMap<string, TransferEnumColumn>) {
   const types = [...new Map([...fields.values()].map(({ type }) => [type.oid, type])).values()];
+  return preparePostgresEnumDefinitions(connection, types);
+}
+
+/** 跨引擎的来源没有 PostgreSQL OID，仍使用同一套目标类型身份和有序成员校验。 */
+export async function preparePostgresEnumDefinitions<Source extends PostgresEnumDefinition>(connection: PostgresConnection, types: readonly Source[]) {
   if (!types.length) return [];
   if (!connection.standardStrings) throw Error('枚举标签的字符串模式未确认');
   const result = await connection.query(`
@@ -71,7 +79,7 @@ export async function preparePostgresTransferEnums(connection: PostgresConnectio
     LEFT JOIN pg_catalog.pg_type e ON e.typnamespace=n.oid AND e.typname::text COLLATE pg_catalog."C"=requested.item->>'name'
     ORDER BY requested.position`, [JSON.stringify(types.map(({ schema, name }) => ({ schema, name })))], budget());
   if (result.truncated || result.rows.length !== types.length) throw Error('目标枚举目录未完整返回');
-  return types.map((source, index): TransferEnumPlan => {
+  return types.map((source, index): TransferEnumPlan<Source> => {
     const row = result.rows[index], name = qualified(source);
     if (typeof row.c0 !== 'string') throw Error('目标缺少枚举所在 schema：' + name);
     if (row.c1 !== null) {
@@ -82,7 +90,10 @@ export async function preparePostgresTransferEnums(connection: PostgresConnectio
     if (source.managed) throw Error('目标需已有与来源扩展匹配的枚举：' + name);
     if (row.c3 !== 't' || source.schema.startsWith('pg_') || source.schema === 'information_schema')
       throw Error('目标 schema 缺少新建枚举的权限：' + name);
-    if (Buffer.byteLength(source.name) > Number(row.c4)) throw Error('枚举类型名超过目标标识符长度：' + name);
+    const limit = Number(row.c4);
+    if (Buffer.byteLength(source.name) > limit) throw Error('枚举类型名超过目标标识符长度：' + name);
+    if (connection.serverEncoding === 'UTF8' && source.labels.some(label => Buffer.byteLength(label) > limit))
+      throw Error('枚举成员超过目标允许的字节长度：' + name);
     const sql = ['CREATE TYPE ' + name + ' AS ENUM (' + source.labels.map(postgresDdlLiteral).join(', ') + ')'];
     if (source.comment !== null) sql.push('COMMENT ON TYPE ' + name + ' IS ' + postgresDdlLiteral(source.comment));
     return { source, namespace: row.c0, sql };
@@ -90,8 +101,8 @@ export async function preparePostgresTransferEnums(connection: PostgresConnectio
 }
 
 /** 同批表共用同一个枚举。发现目标名称冲突或计划期间的目录漂移时中止。 */
-export function postgresTransferEnumSql(plans: readonly TransferEnumPlan[], targets: readonly string[]) {
-  const result = new Map<string, TransferEnumPlan>(), reserved = new Set(targets);
+export function postgresTransferEnumSql<Source extends PostgresEnumDefinition>(plans: readonly TransferEnumPlan<Source>[], targets: readonly string[]) {
+  const result = new Map<string, TransferEnumPlan<Source>>(), reserved = new Set(targets);
   for (const plan of plans) {
     const name = qualified(plan.source), previous = result.get(name);
     if (reserved.has(name)) throw Error('目标枚举与待建的表或视图名称冲突：' + name);
@@ -99,6 +110,13 @@ export function postgresTransferEnumSql(plans: readonly TransferEnumPlan[], targ
     result.set(name, plan);
   }
   return [...result.values()].flatMap(plan => plan.sql);
+}
+
+/** 原生创建后回读真实类型身份、成员顺序及目标 schema。 */
+export function postgresEnumMatchesPlan(plan: TransferEnumPlan<PostgresEnumDefinition>, found: TransferEnumColumn) {
+  return found.type.usable && sameEnum(plan.source, found.type) && found.type.namespace === plan.namespace &&
+    (plan.existing ? found.type.oid === plan.existing.oid && found.type.arrayOid === plan.existing.arrayOid :
+      found.type.comment === plan.source.comment && !found.type.managed);
 }
 
 export function compatiblePostgresTransferEnums(left: TransferEnumColumn | undefined, right: TransferEnumColumn | undefined) {
@@ -111,9 +129,7 @@ export function verifyPostgresCreatedEnums(source: ReadonlyMap<string, TransferE
   if (source.size !== actual.size) throw Error('目标枚举列的数量与来源不同，整批未提交');
   for (const [column, field] of source) {
     const found = actual.get(column), plan = byOid.get(field.type.oid);
-    if (!plan || !found || !compatiblePostgresTransferEnums(field, found) || found.type.namespace !== plan.namespace ||
-        (plan.existing ? found.type.oid !== plan.existing.oid || found.type.arrayOid !== plan.existing.arrayOid
-          : found.type.comment !== field.type.comment || found.type.managed))
+    if (!plan || !found || !compatiblePostgresTransferEnums(field, found) || !postgresEnumMatchesPlan(plan, found))
       throw Error('目标字段的枚举定义或绑定与预览不同：' + column);
   }
 }

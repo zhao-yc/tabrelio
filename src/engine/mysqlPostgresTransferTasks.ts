@@ -6,15 +6,16 @@ import { crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey
 import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, mysqlCompareTableStamp,
   stageCrossSyncRows, verifyFilteredCrossSyncResult, type CrossSyncSelection } from './crossEngineCompareSync';
 import { mysqlPostgresCompareValues, openPostgresCompareTarget, postgresCompareStamp } from './crossEngineTransferCompare';
-import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceKeyWhere, MysqlPostgresTargetScopeError,
-  stageMysqlPostgresRows } from './mysqlPostgresTransferRows';
-import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
+import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceColumn, mysqlPostgresSourceKeyWhere, MysqlPostgresTargetScopeError,
+  stageMysqlPostgresRows, type MysqlPostgresEnumTarget } from './mysqlPostgresTransferRows';
+import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere, withMysqlTransferEnumCatalogue,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
-import { prepareMysqlPostgresCreate, type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
+import { mysqlPostgresCreationTypes, prepareMysqlPostgresCreate, type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
 import { prepareMysqlPostgresKey, prepareMysqlPostgresSyncDelete, stageMysqlPostgresKeyed, type MysqlPostgresKeyEvidence,
   type MysqlPostgresKeyPlan } from './mysqlPostgresTransferKeyed';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import type { PostgresConnection } from './postgres/connection';
+import { readPostgresScalarTransferEnums } from './postgres/tableTransferEnums';
 import { assertPostgresTransferDeleteActions, beginPostgresTransferTransaction, deletePostgresTransferRows, preparePostgresTransferReplacement,
   readPostgresTransferRelation } from './postgres/tableTransfer';
 import { orderPostgresTransferTables, readPostgresTransferOrder } from './postgres/tableTransferOrder';
@@ -38,7 +39,7 @@ const noRows = () => ({ rows: 0, bytes: 0 });
 
 interface TargetPlan {
   sql: string; stamp: string; members: string[]; defaults: string[];
-  mapped: { column: { name: string }; oid: string }[]; creation?: MysqlPostgresCreation; keyed?: MysqlPostgresKeyPlan;
+  mapped: { column: { name: string }; oid: string; enumeration?: MysqlPostgresEnumTarget }[]; creation?: MysqlPostgresCreation; keyed?: MysqlPostgresKeyPlan;
   replacement?: Awaited<ReturnType<typeof preparePostgresTransferReplacement>>;
 }
 
@@ -59,14 +60,15 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
     check();
     if (crossTransferCreatesTable(entry.mode)) {
       const creation = await prepareMysqlPostgresCreate(connection, input, entry, source[index]);
-      ddlBytes += Buffer.byteLength(JSON.stringify([creation.statements, creation.foreign, creation.notes]));
+      ddlBytes += Buffer.byteLength(JSON.stringify([creation.enumPlans, creation.statements, creation.foreign, creation.notes]));
       if (ddlBytes > limits.definitionBytes) throw Error('目标建表计划超过数据传输上限');
       for (const name of creation.reserved) {
         if (reserved.has(name)) throw Error('目标表、索引或自增序列存在批内重名：' + name);
         reserved.add(name);
       }
       targets.push({ sql: creation.sql, members: [], mapped: creation.mapped, defaults: [], creation,
-        stamp: JSON.stringify([connection.serverIdentity, connection.version, creation.schemaOid, creation.statements, creation.foreign, creation.notes]) });
+        stamp: JSON.stringify([connection.serverIdentity, connection.version, creation.schemaOid, creation.enumPlans,
+          creation.statements, creation.foreign, creation.notes]) });
       continue;
     }
     const keyMode = crossTransferUsesKey(entry.mode) ? entry.mode : undefined, referenceOnly = entry.mode === 'reference';
@@ -88,7 +90,10 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
       if (state.rows[0]?.c0 !== 't') throw Error('目标表「' + entry.target + '」存在未启用的外键检查');
     }
     if (relation.columns.length > limits.columns) throw Error('目标字段目录超过数据传输上限');
-    const available = new Map(relation.columns.map((column, i) => [column.name, { column, oid: relation.typeOids[i] }]));
+    const enums = await readPostgresScalarTransferEnums(connection, relation.oid);
+    const available = new Map(relation.columns.map((column, i) => [column.name, {
+      column, oid: relation.typeOids[i], enumeration: enums.get(column.name)?.type,
+    }]));
     const mapped = entry.fields.map(({ target }) => {
       const field = available.get(target);
       if (!field || !referenceOnly && field.column.generated && !field.column.identityAlways) throw Error('目标字段「' + target + '」不存在或由服务器生成');
@@ -98,14 +103,16 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
     const omitted = [...available.values()].map(({ column }) => column);
     const required = omitted.find(column => !column.nullable && !column.defaultValue && !column.generated);
     if (required && !keyMode && !referenceOnly) throw Error('目标字段「' + entry.target + '.' + required.name + '」没有默认值，必须映射');
+    const enumKeys = mapped.flatMap((field, slot) => field.enumeration?.usable &&
+      source[index].columns.some(column => column.name === entry.fields[slot].source && column.typeName === 'ENUM') ? [field.oid] : []);
     const keyed = keyMode ? await prepareMysqlPostgresKey(connection, relation, mapped.map(field => field.column), keyMode, entry.key, required?.name,
-      selection?.keys, deleteOnly) : undefined;
+      selection?.keys, deleteOnly, enumKeys) : undefined;
     if (selection?.changedFields.some(name => !keyed?.updates.includes(name)))
       throw Error('目标表「' + entry.target + '」的差异含受保护的身份或键字段');
     const replacement = entry.replacement ? await preparePostgresTransferReplacement(connection, relation, entry.replacement) : undefined;
     deleted += replacement?.deleted ?? 0;
     if (deleted > limits.rows) throw Error('同一批次最多替换 100,000 条目标记录');
-    targets.push({ sql: relation.sql, stamp: JSON.stringify([connection.serverIdentity, connection.version, relation.stamp, keyed?.id]),
+    targets.push({ sql: relation.sql, stamp: JSON.stringify([connection.serverIdentity, connection.version, relation.stamp, keyed?.id, [...enums]]),
       members, mapped, keyed, replacement, defaults: referenceOnly ? [] : omitted.filter(column => column !== required).map(column => column.name) });
   }
   const referenced = new Set(targets.flatMap(target => target.creation?.parents ?? []));
@@ -115,29 +122,36 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
   if (members.length !== new Set(members).size) throw Error('批内目标表或分区范围重叠');
   const current = await readPostgresTransferOrder(connection, targets.map((target, index) =>
     input.tables[index].mode === 'reference' ? [] : target.members), check);
-  if (!targets.some(target => target.creation)) return { targets, order: current.order };
+  const creations = targets.flatMap(target => target.creation ? [target.creation] : []);
+  const enumSql = mysqlPostgresCreationTypes(creations);
+  if (!creations.length) return { targets, order: current.order, enumSql };
   const positions = new Map(input.tables.map((entry, index) => [entry.target, index]));
   const dependencies = targets.flatMap((target, child) => (target.creation?.parents ?? []).map(parent => ({ child, parent: positions.get(parent)! })));
   const pending = orderPostgresTransferTables(targets.length, dependencies).order.filter(index => !!targets[index].creation);
-  return { targets, order: [...current.order.filter(index => !targets[index].creation), ...pending] };
+  return { targets, order: [...current.order.filter(index => !targets[index].creation), ...pending], enumSql };
 }
 
 /** 先固定全批来源目录，后续类型推导及记录读取共用这一只读快照。 */
 async function readDefinitions(context: TransferContext, input: MysqlPostgresTransferPreviewInput) {
   await beginMysqlTransferSource(context);
-  let definitionsBytes = 0;
-  const tables: TransferTable[] = [];
-  for (const entry of input.tables) {
-    const tableSql = qualified(input.source.database, entry.source);
-    await structureTaskQuery(context, 'SELECT 1 FROM ' + tableSql + ' LIMIT 0');
-    const table = await readTransferTable(context, input.source, entry.source,
-      { lockedForeignKeys: true, creationSource: crossTransferCreatesTable(entry.mode) });
-    if (!table.serverIdentity) throw Error('无法核对来源表「' + entry.source + '」所在的实例');
-    definitionsBytes += Buffer.byteLength(JSON.stringify([table.items, table.options]));
-    if (definitionsBytes > limits.definitionBytes) throw Error('来源表定义超过批量传输上限');
-    tables.push(table);
-  }
-  return tables;
+  return withMysqlTransferEnumCatalogue(context, async probe => {
+    let definitionsBytes = 0;
+    const tables: TransferTable[] = [];
+    for (const entry of input.tables) {
+      const tableSql = qualified(input.source.database, entry.source);
+      await structureTaskQuery(context, 'SELECT 1 FROM ' + tableSql + ' LIMIT 0');
+      const table = await readTransferTable(context, input.source, entry.source, {
+        lockedForeignKeys: true, creationSource: crossTransferCreatesTable(entry.mode),
+        nativeEnumFields: entry.fields.map(field => field.source), probeEnums: probe,
+      });
+      if (!table.serverIdentity) throw Error('无法核对来源表「' + entry.source + '」所在的实例');
+      definitionsBytes += Buffer.byteLength(JSON.stringify([table.items, table.options, table.creationSource,
+        table.columns.flatMap(column => column.enumLabels ? [column.enumLabels] : [])]));
+      if (definitionsBytes > limits.definitionBytes) throw Error('来源表定义超过批量传输上限');
+      tables.push(table);
+    }
+    return tables;
+  });
 }
 
 /** 从同一个 MySQL／MariaDB 只读快照取全批，摘要使用服务器读取的原生值。 */
@@ -152,7 +166,7 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
     const selected = entry.fields.map(field => {
       const column = columns.get(field.source);
       if (!column) throw Error('来源字段「' + field.source + '」已不存在');
-      return column;
+      return mysqlPostgresSourceColumn(column);
     });
     const stamp = JSON.stringify([table.serverIdentity, table.definitionKey, table.version, table.mode, table.foreignKeys, table.checks, table.creationSource]);
     const target = targets[index];
@@ -164,7 +178,8 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
     if (previous && (previous.source !== stamp || previous.target !== target.stamp)) throw Error('来源表或目标表定义已变化，请重新预览');
     if (previous && previous.replacementStamp !== target.replacement?.stamp)
       throw Error('目标表「' + entry.target + '」的待替换记录已变化，请重新预览');
-    const fields = entry.mode === 'reference' ? [] : selected.map((column, i) => mysqlPostgresColumn(column, target.mapped[i].column, target.mapped[i].oid));
+    const fields = entry.mode === 'reference' ? [] : selected.map((column, i) =>
+      mysqlPostgresColumn(column, target.mapped[i].column, target.mapped[i].oid, target.mapped[i].enumeration));
     const sourceTable = { name: table.name, dialect: table.dialect, columns: selected };
     const readsRows = crossTransferReadsRows(entry.mode);
     if (readsRows) assertTransferJsonVersion(table.version, [sourceTable]);
@@ -217,7 +232,8 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
       if (selection) {
         const relation = await readLockedPostgresTransferRelation(connection, input.tables[index].target);
         const readScope = openPostgresCompareTarget(connection, relation, entry.fields, check, selection.targetFilter);
-        await assertCrossSyncTarget(selection, postgresCompareStamp(connection, relation), sync.targetKey, readScope);
+        const enums = await readPostgresScalarTransferEnums(connection, relation.oid);
+        await assertCrossSyncTarget(selection, postgresCompareStamp(connection, relation, enums), sync.targetKey, readScope);
         if (plan && selection.targetFilter) verifyScopes[index] = () => verifyFilteredCrossSyncResult(selection, sync.targetKey, readScope,
           row => mysqlPostgresCompareValues(entry.fields, row));
         if (selection.deletions.length) deletes[index] = await prepareMysqlPostgresSyncDelete(connection, keyed, entry.fields, selection.deletions, check);
@@ -278,7 +294,7 @@ export class MysqlPostgresTransferTasks {
           ...(pair.mode === 'reference' ? { referenceOnly: true as const } : {}),
           ...(keyed && matched ? { matching: { key: keyed.name, counts: matched.counts } } : {}),
           ...(replacement ? { replacement: { deleted: replacement.deleted } } : {}), ...(deleted ? { deleted } : {}),
-          ...(creation ? { creation: { statements: [...creation.statements, ...creation.foreign], notes: creation.notes,
+          ...(creation ? { creation: { statements: [...mysqlPostgresCreationTypes([creation]), ...creation.statements, ...creation.foreign], notes: creation.notes,
             structureOnly: pair.mode === 'create-structure' } } : {}) };
       });
       this.previews.set(previewId, { input, evidence, order, sync, key, expires, revision, owner });
@@ -313,7 +329,7 @@ export class MysqlPostgresTransferTasks {
           let stage = '准备目标事务';
           try {
             const source = await readDefinitions(context, plan.input);
-            const { targets, order } = await prepareTargets(connection, plan.input, source, true, context.checkCancelled, plan.sync);
+            const { targets, order, enumSql } = await prepareTargets(connection, plan.input, source, true, context.checkCancelled, plan.sync);
             if (order.some((index, position) => index !== plan.order[position])) throw Error('目标外键顺序已变化，请重新预览');
             const observed = await readSource(context, plan.input, source, targets, staging.digestKey, plan, staging, plan.sync);
             const { commands, deletes, verifyScopes } = await prepareWrites(connection, plan.input, targets, observed, staging, context.checkCancelled, plan, plan.sync);
@@ -321,6 +337,12 @@ export class MysqlPostgresTransferTasks {
             disposed = true;
             // 先建全批表及索引，再绑定外键；新表校验、记录回读和最终提交位于同一事务。
             const creations = targets.flatMap(target => target.creation ? [target.creation] : []);
+            for (const statement of enumSql) {
+              stage = '创建目标 PostgreSQL 枚举类型失败';
+              context.checkCancelled();
+              writeStarted = ddlStarted = true;
+              await connection.query(statement, undefined, noRows());
+            }
             for (const creation of creations) {
               stage = '创建目标表 ' + creation.sql + ' 失败';
               for (const statement of creation.statements) {

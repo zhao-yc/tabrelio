@@ -4,7 +4,7 @@ import { postgresRelationName } from '../shared/postgresSql';
 import type { PostgresMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../shared/postgresStructure';
 import { mysqlCheckText, projectCrossEngineCheck, readPostgresCheckText } from './crossEngineStructureChecks';
-import { projectStructureDefault, readPostgresStructureDefault, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
+import { projectStructureDefault, readPostgresCastText, readPostgresStructureDefault, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import { mysqlForeignColumnFamily } from './crossEngineStructureForeignKeys';
 import { transferColumnExpression, type TransferTable } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
@@ -110,10 +110,8 @@ function portableDefault(column: Column, type: ReturnType<typeof postgresMysqlCr
 
 /** 只迁移目录反编译的同类型枚举常量。默认函数仍由用户重新配置。 */
 function enumDefaultLabel(column: Column, labels: readonly string[]): string | undefined {
-  const expression = column.defaultExpression, cast = '::' + column.type;
-  if (!expression?.endsWith(cast)) return;
-  const value = readPostgresStructureDefault(expression.slice(0, -cast.length) + '::text', 'text');
-  if (value?.kind === 'text' && labels.includes(value.value)) return value.value;
+  const label = readPostgresCastText(column.defaultExpression, column.type);
+  if (label !== undefined && labels.includes(label)) return label;
 }
 
 /** 源端结构、主键顺序、索引和外键都从原生目录读取，DDL 只从验证后的模型生成。 */

@@ -27,17 +27,20 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
   try {
     await target.connect();
     source = await mysql.createConnection({ ...login, database: mysqlDb, port: mysqlPort, charset: 'utf8mb4_bin' });
+    const enumType = "ENUM('待办','1','😀','') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin";
     await source.query(`CREATE TABLE mk_supplier (id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      label VARCHAR(32) NOT NULL DEFAULT '工厂' COMMENT '公司名称', UNIQUE KEY supplier_label (label)) ENGINE=InnoDB COMMENT='上游供应商'`);
-    await source.query("INSERT INTO mk_supplier (id,label) VALUES (7,'甲'),(8,'乙')");
+      label VARCHAR(32) NOT NULL DEFAULT '工厂' COMMENT '公司名称', UNIQUE KEY supplier_label (label),
+      state ${enumType} NOT NULL DEFAULT '😀', UNIQUE KEY supplier_state (state)) ENGINE=InnoDB COMMENT='上游供应商'`);
+    await source.query("INSERT INTO mk_supplier (id,label,state) VALUES (7,'甲','1'),(8,'乙','')");
     await source.query('ALTER TABLE mk_supplier AUTO_INCREMENT=42');
     await source.query(`CREATE TABLE mk_shipment (id INT PRIMARY KEY, supplier_id INT UNSIGNED NOT NULL, flags BIT(5),
-      amount DECIMAL(30,8) NOT NULL DEFAULT 0, raw VARBINARY(8), data JSON,
+      amount DECIMAL(30,8) NOT NULL DEFAULT 0, raw VARBINARY(8), data JSON, state ${enumType},
       KEY shipment_amount (amount), CONSTRAINT nonnegative_amount CHECK (amount >= 0.00),
       CONSTRAINT known_shipment CHECK (id IN (91, 92, 93)),
-      CONSTRAINT mk_supplier_fk FOREIGN KEY (supplier_id) REFERENCES mk_supplier(id) ON DELETE CASCADE) ENGINE=InnoDB`);
-    await source.query(`INSERT INTO mk_shipment VALUES (91,7,b'10001',9007199254740993.01234000,X'00FF','{"count":9007199254740993}'),
-      (92,8,b'00101',0,X'',NULL)`);
+      CONSTRAINT mk_supplier_fk FOREIGN KEY (supplier_id) REFERENCES mk_supplier(id) ON DELETE CASCADE,
+      CONSTRAINT mk_supplier_state_fk FOREIGN KEY (state) REFERENCES mk_supplier(state)) ENGINE=InnoDB`);
+    await source.query(`INSERT INTO mk_shipment VALUES (91,7,b'10001',9007199254740993.01234000,X'00FF','{"count":9007199254740993}','1'),
+      (92,8,b'00101',0,X'',NULL,NULL)`);
     const template = 'CREATE TABLE mk_template (id INT PRIMARY KEY, label VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, ' +
       "created_at DATETIME(3) DEFAULT (UTC_TIMESTAMP(3)), CONSTRAINT present_label CHECK (label IS NOT NULL), " +
       "CONSTRAINT known_label CHECK (label IN ('此行不会复制', '仅结构')), ";
@@ -160,6 +163,7 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
       await expect.poll(async () => await submit.isVisible() ? '就绪' : (await outcome.allTextContents()).join('；'), { timeout: 18000 }).toBe('就绪');
     };
     await preview();
+    await expect(dialog.locator('pre').filter({ hasText: 'CREATE TABLE "public"."mk_supplier_in"' })).toContainText('AS ENUM (');
     await expect(dialog.locator('pre').filter({ hasText: 'FOREIGN KEY ("supplier_id")' })).toContainText('"mk_supplier_in" ("supplier_key")');
     await expect(dialog.locator('pre').filter({ hasText: 'CREATE TABLE "public"."mk_shipment_in"' })).toContainText('"net_amount" >= 0');
     const manualCheck = dialect === 'mysql' ? 'inactive_id' : 'manual_id';
@@ -181,8 +185,14 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.created(3, 5));
     expect((await target.query(`SELECT supplier_key, label FROM public.mk_supplier_in ORDER BY supplier_key`)).rows)
       .toEqual([{ supplier_key: '7', label: '甲' }, { supplier_key: '8', label: '乙' }]);
-    expect((await target.query(`INSERT INTO public.mk_supplier_in DEFAULT VALUES RETURNING supplier_key, label`)).rows)
-      .toEqual([{ supplier_key: '42', label: '工厂' }]);
+    expect((await target.query(`INSERT INTO public.mk_supplier_in DEFAULT VALUES RETURNING supplier_key, label, state::text`)).rows)
+      .toEqual([{ supplier_key: '42', label: '工厂', state: '😀' }]);
+    expect((await target.query("SELECT enum_range(state)::text[] AS labels FROM public.mk_supplier_in LIMIT 1")).rows)
+      .toEqual([{ labels: ['待办', '1', '😀', ''] }]);
+    expect((await target.query("SELECT state::text FROM public.mk_supplier_in ORDER BY supplier_key")).rows)
+      .toEqual([{ state: '1' }, { state: '' }, { state: '😀' }]);
+    expect((await target.query("SELECT state::text FROM public.mk_shipment_in ORDER BY id")).rows)
+      .toEqual([{ state: '1' }, { state: null }]);
     expect((await target.query(`SELECT id,flags::text,net_amount::text AS amount,encode(raw,'hex') AS raw,data::text FROM public.mk_shipment_in ORDER BY id`)).rows)
       .toEqual([{ id: 91, flags: '10001', amount: '9007199254740993.01234000', raw: '00ff', data: expect.stringContaining('9007199254740993') },
         { id: 92, flags: '00101', amount: '0.00000000', raw: '', data: null }]);
