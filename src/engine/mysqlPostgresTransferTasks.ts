@@ -1,10 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { PostgresConnectionProfile } from '../shared/contracts';
+import { crossEngineSyncPreviewExpired } from '../shared/dataSyncSqlReview';
+import type { DataSyncSqlReviewGroup } from '../shared/dataSyncSqlReviewText';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
   type PostgresMysqlTransferPreview, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
-import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, mysqlCompareTableStamp,
-  stageCrossSyncRows, verifyFilteredCrossSyncResult, type CrossSyncSelection } from './crossEngineCompareSync';
+import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, crossSyncReviewGroups,
+  mysqlCompareTableStamp, stageCrossSyncRows, verifyFilteredCrossSyncResult, type CrossSyncReviewTable, type CrossSyncSelection } from './crossEngineCompareSync';
 import { mysqlPostgresCompareValues, openPostgresCompareTarget, postgresCompareStamp } from './crossEngineTransferCompare';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceColumn, mysqlPostgresSourceKeyWhere, MysqlPostgresTargetScopeError,
   stageMysqlPostgresRows, type MysqlPostgresEnumTarget } from './mysqlPostgresTransferRows';
@@ -32,6 +34,7 @@ interface Evidence { source: string; target: string; rows: TransferRows; matched
 interface Plan {
   input: MysqlPostgresTransferPreviewInput; evidence: Evidence[]; order: number[];
   sync?: CrossSyncSelection;
+  review?: DataSyncSqlReviewGroup[];
   key: Buffer; expires: number; revision: number; owner: string;
 }
 const sameEndpoint = (a: MysqlDataTransferEndpoint, b: MysqlDataTransferEndpoint) => a.connectionId === b.connectionId && a.database === b.database;
@@ -249,6 +252,7 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
   const commands: ((() => Promise<void>) | undefined)[] = [];
   const deletes: ((() => Promise<void>) | undefined)[] = [];
   const verifyScopes: ((() => Promise<void>) | undefined)[] = [];
+  const review = sync && !plan ? input.tables.map(({ target }): CrossSyncReviewTable => ({ table: target, deletes: [], writes: [] })) : undefined;
   let slot = 0;
   for (const [index, entry] of observed.entries()) {
     if (!crossTransferReadsRows(input.tables[index].mode)) continue;
@@ -265,10 +269,18 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
         await assertCrossSyncTarget(selection, postgresCompareStamp(connection, relation, enums), sync.targetKey, readScope);
         if (plan && selection.targetFilter) verifyScopes[index] = () => verifyFilteredCrossSyncResult(selection, sync.targetKey, readScope,
           row => mysqlPostgresCompareValues(entry.fields, row));
-        if (selection.deletions.length) deletes[index] = await prepareMysqlPostgresSyncDelete(connection, keyed, entry.fields, selection.deletions, check);
+        if (selection.deletions.length) {
+          const deletion = await prepareMysqlPostgresSyncDelete(connection, keyed, entry.fields, selection.deletions, check);
+          deletes[index] = deletion.write;
+          review?.[index].deletes.push(deletion.statement);
+        }
         if (!rows.records) continue;
       }
-      const command = await stageMysqlPostgresKeyed(connection, index, sql, keyed, entry.fields, batches, rows.records, check);
+      const command = await stageMysqlPostgresKeyed(connection, index, sql, keyed, entry.fields, batches, rows.records, check, review && selection?.rows);
+      if (review) {
+        review[index].preparation = command.preparation;
+        review[index].writes.push(...command.review);
+      }
       if (selection) assertCrossSyncCounts(selection, command.evidence.counts);
       entry.evidence.matched = command.evidence;
       if (plan && JSON.stringify(command.evidence) !== JSON.stringify(plan.evidence[index].matched))
@@ -278,7 +290,7 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
       commands[index] = await stageMysqlPostgresRows(connection, index, sql, entry.fields, batches, rows.records, check, replacement?.condition);
     }
   }
-  return { commands, deletes, verifyScopes };
+  return { commands, deletes, verifyScopes, review };
 }
 
 export class MysqlPostgresTransferTasks {
@@ -294,6 +306,13 @@ export class MysqlPostgresTransferTasks {
     plan.key.fill(0);
   }
 
+  reviewSql(id: string, owner: string, revision: number) {
+    const plan = this.previews.get(id);
+    if (!plan?.review || plan.owner !== owner || plan.revision !== revision || plan.expires <= this.now())
+      throw Error(crossEngineSyncPreviewExpired);
+    return plan.review;
+  }
+
   async preview(raw: unknown, profile: PostgresConnectionProfile, revision: number, owner: string, sync?: CrossSyncSelection): Promise<PostgresMysqlTransferPreview> {
     const input = mysqlPostgresTransferPreviewSchema.parse(raw);
     for (const [id, plan] of this.previews) if (plan.expires <= this.now()) this.release(id, plan.owner);
@@ -301,16 +320,16 @@ export class MysqlPostgresTransferTasks {
     const key = randomBytes(32);
     this.running = true;
     try {
-      const { targets, order, observed } = await this.ports.source(input.source, input.taskId, context =>
+      const { targets, order, observed, review } = await this.ports.source(input.source, input.taskId, context =>
         this.ports.target(profile, input.target.database, context.managed.signal, async connection => {
           const source = await readDefinitions(context, input);
           const { targets, order } = await prepareTargets(context, connection, input, source, false, sync);
           const staging = targets.some(target => target.keyed) ? new MysqlDataTransferStaging(key) : undefined;
           try {
             const observed = await readSource(context, connection, input, source, targets, key, undefined, staging, sync);
-            if (staging) await prepareWrites(connection, input, targets, observed, staging, context.checkCancelled, undefined, sync);
+            const prepared = staging && await prepareWrites(connection, input, targets, observed, staging, context.checkCancelled, undefined, sync);
             await connection.query('ROLLBACK', undefined, noRows());
-            return { targets, order, observed };
+            return { targets, order, observed, review: prepared?.review };
           } finally { await staging?.dispose(); }
         }), () => false);
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
@@ -326,7 +345,7 @@ export class MysqlPostgresTransferTasks {
           ...(creation ? { creation: { statements: [...mysqlPostgresCreationTypes([creation]), ...creation.statements, ...creation.foreign], notes: creation.notes,
             structureOnly: pair.mode === 'create-structure' } } : {}) };
       });
-      this.previews.set(previewId, { input, evidence, order, sync, key, expires, revision, owner });
+      this.previews.set(previewId, { input, evidence, order, sync, review: review && crossSyncReviewGroups(review, order), key, expires, revision, owner });
       return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((sum, table) => sum + table.records, 0),
         ...(tables.some(table => table.replacement || table.deleted) ? { confirmation: input.target.database } : {}) };
     } catch (error) {

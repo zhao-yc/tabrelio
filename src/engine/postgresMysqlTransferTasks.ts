@@ -1,20 +1,24 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
+import { crossEngineSyncPreviewExpired } from '../shared/dataSyncSqlReview';
+import type { DataSyncSqlReviewGroup } from '../shared/dataSyncSqlReviewText';
 import type { MysqlDataTransferCheckpoint, MysqlTransferDataOutcome } from '../shared/dataTransferReceipt';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema,
   sqliteMysqlTransferApplySchema, sqliteMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferApplyInput, type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
-import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, findMysqlCrossSyncKey, mysqlCompareTableStamp, stageCrossSyncRows,
-  verifyFilteredCrossSyncResult, type CrossSyncSelection } from './crossEngineCompareSync';
+import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, crossSyncReviewGroups,
+  findMysqlCrossSyncKey, mysqlCompareTableStamp, stageCrossSyncRows, verifyFilteredCrossSyncResult,
+  type CrossSyncReviewTable, type CrossSyncSelection } from './crossEngineCompareSync';
 import { crossEngineMysqlWhere, orderTransferTables, readTransferRows, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
   type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readTransferReferenceTarget, readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
 import { setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
 import { bindTransferBatchParentAliases } from './mysqlDataTransferParents';
 import { assertTransferReplacementActions, readReplacementTargetRows, transferDeleteSql } from './mysqlDataTransferReplace';
-import { assertTransferMergeBoundary, deleteTransferMergeRows, planTransferMergeTarget, transferMergeFacts, verifyTransferMergeDeleteKeys,
+import { assertTransferMergeBoundary, deleteTransferMergeRows, planTransferMergeTarget, transferMergeDeleteStatement, transferMergeFacts,
+  transferMergeReviewBatch, verifyTransferMergeDeleteKeys,
   verifyTransferMergeTarget, writeTransferMergeRows,
   type MergeColumns } from './mysqlDataTransferMerge';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
@@ -37,6 +41,7 @@ interface Plan {
   replacements: (TransferRows | undefined)[];
   creation?: MixedCreation;
   sync?: CrossSyncSelection;
+  review?: DataSyncSqlReviewGroup[];
   key: Buffer; expires: number; revision: number; owner: string; sqlite: boolean;
 }
 interface TargetEntry {
@@ -191,6 +196,24 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
   return observed;
 }
 
+/** 复用预览内的键匹配及加密暂存批次，导出时无需再访问数据库。 */
+async function mysqlSyncReview(context: TransferContext, endpoint: MysqlDataTransferEndpoint, targets: Awaited<ReturnType<typeof readTargets>>,
+  evidence: Evidence[], observed: Awaited<ReturnType<typeof observeTargets>>, staging: MysqlDataTransferStaging, sync: CrossSyncSelection) {
+  const tables: CrossSyncReviewTable[] = [];
+  for (const [index, { write, keyed }] of targets.entries.entries()) {
+    const matched = observed[index].matched;
+    if (!keyed || !matched) throw Error(crossEngineSyncPreviewExpired);
+    const { deletions } = sync.tables[index];
+    const review: CrossSyncReviewTable = { table: write.name, writes: [],
+      deletes: deletions.length ? [transferMergeDeleteStatement(endpoint, keyed.columns, deletions)] : [] };
+    for await (const batch of staging.read(index, write, evidence[index].rows, context.checkCancelled)) {
+      review.writes.push(...transferMergeReviewBatch(endpoint, keyed.columns, matched.state, batch.map(matched.normalize), staging.digestKey));
+    }
+    tables.push(review);
+  }
+  return crossSyncReviewGroups(tables, targets.order);
+}
+
 /** 复核选中范围的完整目标记录，执行时持有范围锁直到提交或回滚。 */
 async function observeReplacements(context: TransferContext, endpoint: MysqlDataTransferEndpoint, entries: TargetEntry[],
   key: Buffer, expected?: Plan['replacements']) {
@@ -303,6 +326,13 @@ export class PostgresMysqlTransferTasks {
     plan.key.fill(0);
   }
 
+  reviewSql(id: string, owner: string, revision: number) {
+    const plan = this.previews.get(id);
+    if (!plan?.review || plan.owner !== owner || plan.revision !== revision || plan.expires <= this.now())
+      throw Error(crossEngineSyncPreviewExpired);
+    return plan.review;
+  }
+
   async preview(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string, sync?: CrossSyncSelection): Promise<PostgresMysqlTransferPreview> {
     const input = postgresMysqlTransferPreviewSchema.parse(value);
     const creating = input.tables.filter(entry => crossTransferCreatesTable(entry.mode));
@@ -345,8 +375,9 @@ export class PostgresMysqlTransferTasks {
           const { evidence, creation } = await streamSource(context, input, source, targets.entries.map(entry => entry.write), key, staging, undefined, sync,
             environment && { environment, existing: targets.entries });
           const observed = staging ? await observeTargets(context, input.target, targets.entries, evidence, staging, undefined, sync) : [];
+          const review = sync && staging ? await mysqlSyncReview(context, input.target, targets, evidence, observed, staging, sync) : undefined;
           await structureTaskQuery(context, 'ROLLBACK');
-          return { targets, evidence, observed, replacements, creation };
+          return { targets, evidence, observed, replacements, creation, review };
         } finally { await staging?.dispose(); }
       });
       const prepared = result.creation;
@@ -368,7 +399,7 @@ export class PostgresMysqlTransferTasks {
       });
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
       this.previews.set(previewId, { input, evidence: result.evidence, targetStamps: result.targets.entries.map(entry => entry.stamp),
-        matches: result.observed.map(entry => entry.facts), replacements: result.replacements, creation: prepared, sync, key, expires, revision, owner,
+        matches: result.observed.map(entry => entry.facts), replacements: result.replacements, creation: prepared, sync, review: result.review, key, expires, revision, owner,
         sqlite: 'sqliteSnapshot' in source });
       return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((count, table) => count + table.records, 0),
         ...(tables.some(table => table.replacement || table.deleted) ? { confirmation: input.target.database } : {}) };

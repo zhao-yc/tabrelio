@@ -487,7 +487,7 @@ export class Engine {
       case 'mysql.compareData.reviewSql': {
         const { owner, connectionRevision, snapshotId, ...raw } = input;
         const request = dataSyncSqlReviewSchema.parse(raw);
-        if (request.family !== 'mysql' || typeof owner !== 'string' || !Number.isSafeInteger(connectionRevision))
+        if (request.mode === 'cross-engine' || request.family !== 'mysql' || typeof owner !== 'string' || !Number.isSafeInteger(connectionRevision))
           throw Error('同步缺少可信文档及连接修订');
         return this.mysqlDataComparisons.reviewSql(request, { owner, connectionRevision }, snapshotId);
       }
@@ -740,6 +740,10 @@ export class Engine {
         if (command === 'mysql.dataTransfer.crossCompareSelectionPage')
           return this.crossEngineCompareSnapshots.selectionPage(crossEngineCompareSelectionPageSchema.parse(request), owner, connectionRevision);
         return this.crossEngineCompareSnapshots.record(crossEngineCompareRecordSchema.parse(request), owner, connectionRevision);
+      }
+      case 'mysql.dataTransfer.crossReviewSql': {
+        const { previewId, owner, connectionRevision, reverse } = input;
+        return (reverse ? this.mysqlPostgresTransfers : this.postgresMysqlTransfers).reviewSql(previewId, owner, connectionRevision);
       }
       case 'mysql.dataTransfer.crossPreview':
       case 'mysql.dataTransfer.crossApply': {

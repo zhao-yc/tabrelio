@@ -1,5 +1,6 @@
 import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import type { FileImportConflictCounts } from '../shared/fileImportConflict';
+import type { DataSyncSqlReviewStatement } from '../shared/dataSyncSqlReviewText';
 import type { PostgresAdvancedTableFilter } from '../shared/postgresTable';
 import type { TransferRows, TransferTable, TransferValues } from './mysqlDataTransfer';
 import type { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
@@ -23,6 +24,28 @@ export interface CrossSyncTable extends CrossSyncProof {
 }
 
 export interface CrossSyncSelection { targetKey: string; tables: CrossSyncTable[]; }
+
+export interface CrossSyncReviewTable {
+  table: string;
+  preparation?: DataSyncSqlReviewStatement[];
+  deletes: DataSyncSqlReviewStatement[];
+  writes: DataSyncSqlReviewStatement[];
+}
+
+/** 审阅按实际提交的两阶段顺序展示：子表优先删除，父表优先写入。 */
+export function crossSyncReviewGroups(tables: readonly CrossSyncReviewTable[], order: readonly number[]) {
+  const preparation = tables.flatMap(({ table, preparation }) => preparation?.length ?
+    [{ table: '暂存 · ' + table, statements: preparation }] : []);
+  const deletes = [...order].reverse().flatMap(index => {
+    const { table, deletes } = tables[index];
+    return deletes.length ? [{ table: '删除 · ' + table, statements: deletes }] : [];
+  });
+  const writes = order.flatMap(index => {
+    const { table, writes } = tables[index];
+    return writes.length ? [{ table: '写入 · ' + table, statements: writes }] : [];
+  });
+  return [...preparation, ...deletes, ...writes];
+}
 
 /** 只用能证明覆盖所有候选的键条件。遇到无法缩小范围的键时沿用原有读流。 */
 export function crossSyncKeyCandidates(keys: readonly TransferValues[], condition: (value: string, index: number) => string | undefined) {

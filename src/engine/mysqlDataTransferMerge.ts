@@ -3,7 +3,7 @@ import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint, type MysqlDataTransferFieldMapping,
   type MysqlDataTransferMatchKey, type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
-import { readTransferRows, transferColumnExpression, transferParameter, transferValuePlaceholder, writeTransferRows,
+import { readTransferRows, transferColumnExpression, transferInsertBatches, transferParameter, transferValuePlaceholder, writeTransferRows,
   type TransferContext, type TransferRows, type TransferRowTable, type TransferTable, type TransferValues } from './mysqlDataTransfer';
 import type { ExistingTransferTarget } from './mysqlDataTransferExisting';
 import { identifier, qualified } from './sql';
@@ -226,6 +226,42 @@ export function transferMergeUpdateSql(endpoint: MysqlDataTransferEndpoint, plan
   return plan.update.length ? mergeUpdate(plan, endpoint, 1) : undefined;
 }
 
+function mergeKeyParameters(plan: MergeColumns, row: TransferValues) {
+  return plan.keys.map(index => {
+    const column = plan.target.write.columns[index];
+    return ['FLOAT', 'DOUBLE'].includes(column.typeName) ? transferParameter(column, row[index]) : row[index];
+  });
+}
+
+function mergeUpdateStatement(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, updates: TransferValues[]) {
+  return { sql: mergeUpdate(plan, endpoint, updates.length),
+    parameters: updates.flatMap(row => [...mergeKeyParameters(plan, row),
+      ...plan.update.map(index => transferParameter(plan.target.write.columns[index], row[index]))]) };
+}
+
+export function transferMergeDeleteStatement(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, deletions: TransferValues[]) {
+  const columns = plan.keys.map(index => plan.target.write.columns[index]);
+  // 独立传输连接不使用默认库。单表 DELETE 的外层列直接限定库表，不依赖多表删除的别名解析。
+  const target = qualified(endpoint.database, plan.target.table.name);
+  return { sql: 'DELETE FROM ' + target + ' WHERE EXISTS (SELECT 1 FROM ' + mergeKeyInput(columns, [], deletions.length) +
+    ' WHERE ' + mergeKeyCondition(columns, target) + ')', parameters: deletions.flatMap(row => mergeKeyParameters(plan, row)) };
+}
+
+/** 从预览已核对的原生键拆分批次，沿用正式写入的参数及转换，同时保留原匹配证据。 */
+export function transferMergeReviewBatch(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, state: MergeTargetState,
+  batch: TransferValues[], key: Buffer) {
+  const inserts: TransferValues[] = [], updates: TransferValues[] = [];
+  for (const row of batch) {
+    const id = transferMergeKey(key, row, plan.keys);
+    if (!id) throw Error('来源记录的匹配键含 NULL');
+    if (state.rows.has(id)) {
+      if (plan.update.length) updates.push(row);
+    } else if (plan.mode !== 'updateExisting') inserts.push(row);
+  }
+  return [...(updates.length ? [mergeUpdateStatement(endpoint, plan, updates)] : []),
+    ...[...transferInsertBatches(endpoint, plan.target.write, inserts)].map(({ sql, parameters }) => ({ sql, parameters }))];
+}
+
 export function verifyTransferMergeDeleteKeys(plan: MergeColumns, state: MergeTargetState, rows: TransferValues[], key: Buffer) {
   const ids = rows.map(row => {
     const id = transferMergeKey(key, row, plan.keys);
@@ -240,14 +276,8 @@ export function verifyTransferMergeDeleteKeys(plan: MergeColumns, state: MergeTa
 export async function deleteTransferMergeRows(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
   state: MergeTargetState, deletions: TransferValues[], key: Buffer, writing: () => void) {
   const ids = verifyTransferMergeDeleteKeys(plan, state, deletions, key);
-  const columns = plan.keys.map(index => plan.target.write.columns[index]);
-  const params = deletions.flatMap(row => plan.keys.map((index, slot) => ['FLOAT', 'DOUBLE'].includes(columns[slot].typeName)
-    ? transferParameter(columns[slot], row[index]) : row[index]));
-  // 独立传输连接不使用默认库。单表 DELETE 的外层列直接限定库表，不依赖多表删除的别名解析。
-  const target = qualified(endpoint.database, plan.target.table.name);
-  const sql = 'DELETE FROM ' + target + ' WHERE EXISTS (SELECT 1 FROM ' + mergeKeyInput(columns, [], deletions.length) +
-    ' WHERE ' + mergeKeyCondition(columns, target) + ')';
-  const { rows } = await completionQuery<ResultSetHeader>(context.managed, context, sql, params, writing);
+  const { sql, parameters } = transferMergeDeleteStatement(endpoint, plan, deletions);
+  const { rows } = await completionQuery<ResultSetHeader>(context.managed, context, sql, parameters, writing);
   if (rows.warningStatus !== 0 || rows.affectedRows !== ids.length) throw Error('实际删除记录数与同步预览不一致');
   for (const id of ids) state.rows.delete(id);
 }
@@ -255,8 +285,7 @@ export async function deleteTransferMergeRows(context: StructureTaskContext, end
 /** 先按已锁定的主键拆分 UPDATE 和 INSERT。其他唯一索引冲突由服务器拒绝。 */
 export async function writeTransferMergeRows(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
   state: MergeTargetState, batch: readonly TransferValues[], key: Buffer, writing: () => void): Promise<void> {
-  const inserts: TransferValues[] = [], updates: (string | number | null)[] = [];
-  let updatesCount = 0;
+  const inserts: TransferValues[] = [], updates: TransferValues[] = [];
   for (const row of batch) {
     const id = transferMergeKey(key, row, plan.keys);
     if (id === undefined) throw Error('来源记录的匹配键含 NULL');
@@ -266,17 +295,12 @@ export async function writeTransferMergeRows(context: StructureTaskContext, endp
     if (!before) { inserts.push(row); state.rows.set(id, { projected }); continue; }
     if (before.untouched || before.projected) throw Error('合并的匹配键与预览不一致');
     before.projected = projected;
-    if (!plan.update.length) continue;
-    updatesCount++;
-    for (const index of plan.keys) {
-      const column = plan.target.write.columns[index];
-      updates.push(['DOUBLE', 'FLOAT'].includes(column.typeName) ? transferParameter(column, row[index]) : row[index]);
-    }
-    for (const index of plan.update) updates.push(transferParameter(plan.target.write.columns[index], row[index]));
+    if (plan.update.length) updates.push(row);
   }
-  if (updatesCount) {
-    const { rows } = await completionQuery<ResultSetHeader>(context.managed, context, mergeUpdate(plan, endpoint, updatesCount), updates, writing);
-    if (rows.warningStatus !== 0 || !Number.isSafeInteger(rows.affectedRows) || rows.affectedRows < 0 || rows.affectedRows > updatesCount)
+  if (updates.length) {
+    const { sql, parameters } = mergeUpdateStatement(endpoint, plan, updates);
+    const { rows } = await completionQuery<ResultSetHeader>(context.managed, context, sql, parameters, writing);
+    if (rows.warningStatus !== 0 || !Number.isSafeInteger(rows.affectedRows) || rows.affectedRows < 0 || rows.affectedRows > updates.length)
       throw Error('按主键更新返回警告或记录数异常');
   }
   if (inserts.length) {

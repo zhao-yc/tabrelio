@@ -83,9 +83,12 @@ export async function readPostgresImportKeyDetails(connection: PostgresConnectio
 }
 
 /** 按列直接投影保留 PostgreSQL 类型和排序规则，COPY 的数据解释与普通导入一致。 */
-export async function createPostgresImportStage(connection: PostgresConnection, target: string, columns: PostgresTableColumn[]): Promise<string> {
+export async function createPostgresImportStage(connection: PostgresConnection, target: string, columns: PostgresTableColumn[],
+  captureSql?: (sql: string) => void): Promise<string> {
   const name = quote('tabrelio_import_' + randomUUID().replaceAll('-', ''));
-  await connection.query(`CREATE TEMP TABLE ${name} ON COMMIT DROP AS SELECT ${columns.map(column => quote(column.name)).join(', ')} FROM ${target} WITH NO DATA`, undefined, budget());
+  const sql = `CREATE TEMP TABLE ${name} ON COMMIT DROP AS SELECT ${columns.map(column => quote(column.name)).join(', ')} FROM ${target} WITH NO DATA`;
+  await connection.query(sql, undefined, budget());
+  captureSql?.(sql);
   return 'pg_temp.' + name;
 }
 

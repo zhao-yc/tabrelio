@@ -215,8 +215,9 @@ export async function stageMysqlPostgresInput(connection: PostgresConnection, sl
   const inputs = fields.map((_, index) => 'v' + index);
   const proofs = fields.filter(field => field.floating).map((_, index) => 'p' + index);
   const columns = [...inputs, ...proofs];
-  await connection.query('CREATE TEMP TABLE ' + name + ' (' + columns.map(column => column + ' pg_catalog.text').join(', ') +
-    ') ON COMMIT DROP', undefined, budget());
+  const create = 'CREATE TEMP TABLE ' + name + ' (' + columns.map(column => column + ' pg_catalog.text').join(', ') + ') ON COMMIT DROP';
+  const copy = 'COPY ' + stage + ' (' + columns.join(', ') + ") FROM STDIN WITH (FORMAT text, ENCODING 'UTF8')";
+  await connection.query(create, undefined, budget());
   const stream = Readable.from((async function* () {
     for await (const batch of batches) for (const row of batch) {
       check();
@@ -224,11 +225,11 @@ export async function stageMysqlPostgresInput(connection: PostgresConnection, sl
     }
   })(), { objectMode: false });
   try {
-    const copies = await connection.copyIn('COPY ' + stage + ' (' + columns.join(', ') + ") FROM STDIN WITH (FORMAT text, ENCODING 'UTF8')", stream);
+    const copies = await connection.copyIn(copy, stream);
     if (copies !== expected) throw Error('目标暂存行数与来源快照不一致');
   } finally { stream.destroy(); }
   let proofIndex = 0;
-  return { stage, values: fields.map((field, index) => inputs[index] + '::' + field.cast).join(', '),
+  return { stage, create, copy, values: fields.map((field, index) => inputs[index] + '::' + field.cast).join(', '),
     wanted: 'SELECT ' + fields.map((field, index) => (field.floating ? proofs[proofIndex++] :
       field.jsonInput === 'jsonb' ? '(' + inputs[index] + '::pg_catalog.jsonb::pg_catalog.text)' : inputs[index]) + c).join(', ') + ' FROM ' + stage };
 }
@@ -241,17 +242,24 @@ export class MysqlPostgresTargetScopeError extends Error {
   constructor() { super('有写入记录不满足目标筛选条件'); }
 }
 
-/** 双向比较整个多重集合，避免先转换后核对掩盖舍入或重复数据。 */
-export async function verifyMysqlPostgresRows(connection: PostgresConnection, observed: string, wanted: string, expected: number,
-  options: { matchGate?: string; scope?: { condition: string; fields: readonly MysqlPostgresField[] } } = {}) {
+type VerifyOptions = { matchGate?: string; scope?: { condition: string; fields: readonly MysqlPostgresField[] } };
+
+export function mysqlPostgresVerifyRowsSql(observed: string, wanted: string, options: VerifyOptions = {}) {
   const { matchGate, scope } = options;
   const projection = scope ? `SELECT ${mysqlPostgresProof(scope.fields)} FROM written` : 'TABLE written';
   const check = matchGate ? ', (TABLE match_gate)' : scope ? `, NOT EXISTS (SELECT FROM written WHERE (${scope.condition}) IS NOT TRUE)` : '';
-  const actual = await connection.query(`
+  return `
     WITH ${matchGate ? `match_gate AS MATERIALIZED (SELECT ${matchGate}), ` : ''}written AS (${observed}), expected AS (${wanted})
     SELECT (SELECT pg_catalog.count(*) FROM written), NOT EXISTS (
       (${projection} EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL ${projection})
-    )${check}`, undefined, budget());
+    )${check}`;
+}
+
+/** 双向比较整个多重集合，避免先转换后核对掩盖舍入或重复数据。 */
+export async function verifyMysqlPostgresRows(connection: PostgresConnection, observed: string, wanted: string, expected: number,
+  options: VerifyOptions = {}) {
+  const { matchGate, scope } = options;
+  const actual = await connection.query(mysqlPostgresVerifyRowsSql(observed, wanted, options), undefined, budget());
   if (matchGate && actual.rows[0]?.c2 !== 't') throw Error('目标匹配记录已变化，请重新预览');
   if (actual.truncated || actual.rows[0]?.c0 !== String(expected) || actual.rows[0]?.c1 !== 't')
     throw Error('目标实际字段值或行数与来源不一致');

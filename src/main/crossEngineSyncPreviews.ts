@@ -1,4 +1,5 @@
 import { createCrossEngineSyncReceipt, type DataSyncReceipt } from '../shared/dataSyncReceipt';
+import { crossEngineSyncPreviewExpired } from '../shared/dataSyncSqlReview';
 import type { CrossEngineSyncPreviewInput, CrossEngineTransferApplyInput, PostgresMysqlTransferPreview } from '../shared/postgresMysqlTransfer';
 
 interface SyncGrant {
@@ -30,15 +31,21 @@ export class CrossEngineSyncPreviews {
   }
 
   claim(document: object, request: CrossEngineTransferApplyInput, revision: number) {
-    const grants = this.documents.get(document), grant = grants?.get(request.previewId);
+    const grant = this.documents.get(document)?.get(request.previewId);
     if (!grant) return undefined;
     if (grant.expires <= this.now() || grant.revision !== revision || grant.reverse !== ('direction' in request) ||
         grant.source.connectionId !== request.source.connectionId || grant.source.database !== request.source.database ||
         grant.target.connectionId !== request.target.connectionId || grant.target.database !== request.target.database)
       throw Error('跨库同步预览或绑定的连接已变化，请重新预览');
     if (grant.confirmation && grant.confirmation !== request.confirmation) throw Error('请输入预览中的目标数据库名称以确认所选删除');
-    grants!.delete(request.previewId);
+    this.release(document, request.previewId);
     return grant.receipt;
+  }
+
+  read(document: object, previewId: string, revision: number): Readonly<SyncGrant> {
+    const grant = this.documents.get(document)?.get(previewId);
+    if (!grant || grant.expires <= this.now() || grant.revision !== revision) throw Error(crossEngineSyncPreviewExpired);
+    return grant;
   }
 
   release(document: object, previewId: string): void {

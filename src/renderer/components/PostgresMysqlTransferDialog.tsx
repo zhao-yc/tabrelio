@@ -6,6 +6,7 @@ import { crossEngineStructureReviewOnly, type CrossEngineStructureBatchResult, t
   type CrossEngineStructurePlan } from '../../shared/crossEngineStructureCompare';
 import { sameCompareScope } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits } from '../../shared/dataCompareProfiles';
+import { dataSyncSqlReviewZh } from '../../shared/dataSyncSqlReview';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { mysqlDataTransferLimits as limits } from '../../shared/mysqlDataTransfer';
@@ -43,6 +44,7 @@ import { CrossEngineCompareBatchSelection, type CrossEngineBatchSelectionFeedbac
 import { CrossEngineCompareDetails } from './CrossEngineCompareDetails';
 import { CrossEngineSelectedDiffReview } from './CrossEngineSelectedDiffReview';
 import { CrossEngineStructureResults } from './CrossEngineStructureResults';
+import { StructureScriptExport } from './StructureScriptExport';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 import '../schemaCompare.css';
@@ -1395,6 +1397,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         {!!table.creation.notes.length && <ul>{table.creation.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
         <details><summary>{text.creationPreview} · {table.target}</summary><pre>{table.creation.statements.join(';\n\n') + ';'}</pre></details>
       </div>)}
+      {syncPreview && <StructureScriptExport key={preview.previewId} text={dataSyncSqlReviewZh} disabled={locked}
+        save={() => invoke('dataSync.exportSqlReview', { mode: 'cross-engine', previewId: preview.previewId })}/>}
       {preview.confirmation && <Field label={text.replaceConfirmation}>
         <p>{syncDeletes ? text.compareSyncDeleteHint : text.replaceConfirmationHint} <code>{preview.confirmation}</code></p>
         <input aria-label={text.replaceConfirmation} value={confirmation} autoComplete="off" disabled={locked}

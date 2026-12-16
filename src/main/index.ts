@@ -12,8 +12,8 @@ import { inspectMysqlRestoreSql } from '../engine/mysqlSqlFileInspection';
 import type { PostgresBatchSyncPreview, PostgresBatchSyncPreviewInput } from '../shared/postgresBatchSync';
 import type { MysqlBatchSyncPreviewInput } from '../shared/mysqlBatchSync';
 import { requireBatchSyncSelection, type BatchSyncApplyInput } from '../shared/dataCompareBatchSync';
-import type { DataSyncSqlReviewInput } from '../shared/dataSyncSqlReview';
-import { dataSyncSqlReviewText } from '../shared/dataSyncSqlReviewText';
+import { crossEngineSyncPreviewExpired, dataSyncSqlReviewZh, type DataSyncSqlReviewInput } from '../shared/dataSyncSqlReview';
+import { dataSyncSqlReviewText, type DataSyncSqlReviewGroup } from '../shared/dataSyncSqlReviewText';
 import { createBatchSyncReceipt, createDataSyncReceipt, crossEngineSyncReceiptOutcome, dataSyncReceiptMessage, dataSyncReceiptStatus, syncReceiptCount,
   type DataSyncReceipt, type DataSyncReceiptOutcome } from '../shared/dataSyncReceipt';
 import { advanceMysqlTransferReceipt, dataTransferReceiptSchema, dataTransferReceiptZh, dataTransferTaskStatus, finishDataTransferReceipt,
@@ -1873,7 +1873,26 @@ function assertSqliteSyncOwner<Scope extends SqliteSyncScope>(record: Scope | un
 /** 导出只使用 Main 持有的同步证据，原窗口和预览必须一直有效到文件替换前。 */
 function exportDataSyncSqlReview(input: DataSyncSqlReviewInput, owner: MainInvocation | undefined) {
   const save = (assertCurrent: () => void, readSql: () => string | Promise<string>) => saveStructureScript(owner!,
-    '另存数据同步 SQL 审阅稿', assertCurrent, readSql, path => assertSqliteExportDestination(path, store.connections()), '数据同步审阅.sql');
+    dataSyncSqlReviewZh.exportSql, assertCurrent, readSql, path => assertSqliteExportDestination(path, store.connections()), '数据同步审阅.sql');
+  if (input.mode === 'cross-engine') {
+    const assertCurrent = () => {
+      columnsMain.assertCapturedOwner(owner);
+      if (shuttingDown) throw Error(crossEngineSyncPreviewExpired);
+      const grant = crossEngineSyncPreviews.read(owner!.owner.document, input.previewId, store.connectionRevision());
+      connectionConfig.assertAvailable(grant.source.connectionId);
+      connectionConfig.assertAvailable(grant.target.connectionId);
+      return grant;
+    };
+    const grant = assertCurrent();
+    return save(assertCurrent, async () => {
+      const { receipt, reverse, revision } = grant;
+      const groups: DataSyncSqlReviewGroup[] = await broker.request('mysql.dataTransfer.crossReviewSql', {
+        previewId: input.previewId, owner: networkCompareOwner(owner!), connectionRevision: revision, reverse,
+      });
+      const describe = ({ connection, database }: DataSyncReceipt['target'], dialect: string) => dialect + ' ' + connection + ' / ' + database;
+      return dataSyncSqlReviewText(describe(receipt.target, receipt.engine), groups, describe(receipt.source!, receipt.source!.dialect));
+    });
+  }
   if (input.family === 'sqlite') {
     if (input.mode === 'batch') {
       const record = sqliteBatchSync;

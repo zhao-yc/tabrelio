@@ -1097,7 +1097,7 @@ export class PostgresEngine {
   private reviewSyncSql(raw: Input) {
     const { owner, connectionRevision, snapshotId, ...request } = raw;
     const input = dataSyncSqlReviewSchema.parse(request);
-    if (input.family !== 'postgres') throw Error(postgresDataSyncZh.stale);
+    if (input.mode === 'cross-engine' || input.family !== 'postgres') throw Error(postgresDataSyncZh.stale);
     const scope = { owner, connectionRevision };
     if (input.mode === 'batch') {
       const record = this.requireBatchSync(scope, input.previewId);

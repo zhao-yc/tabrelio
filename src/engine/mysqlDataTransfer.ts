@@ -779,7 +779,7 @@ export function transferParameter(column: TransferRowTable['columns'][number], r
 }
 
 /** 参数传输不拼接记录值，按包限制分批；有警告或写入行数不符时由调用方回滚。 */
-export async function writeTransferRows(context: StructureTaskContext, target: MysqlDataTransferEndpoint, table: TransferRowTable, values: TransferValues[]) {
+export function* transferInsertBatches(target: MysqlDataTransferEndpoint, table: TransferRowTable, values: TransferValues[]) {
   // 生成列仍留在暂存及整行摘要中，实际参数按同一列序跳过目标会计算的值。
   const fields = table.columns.flatMap((column, index) => column.generated ? [] : [{ column, index }]);
   let index = 0;
@@ -794,7 +794,13 @@ export async function writeTransferRows(context: StructureTaskContext, target: M
       }
       index++; chunks++;
     }
-    const { rows: result } = await query<ResultSetHeader>(context, transferInsertSql(target, table, chunks), params);
+    yield { sql: transferInsertSql(target, table, chunks), parameters: params, chunks };
+  }
+}
+
+export async function writeTransferRows(context: StructureTaskContext, target: MysqlDataTransferEndpoint, table: TransferRowTable, values: TransferValues[]) {
+  for (const { sql, parameters, chunks } of transferInsertBatches(target, table, values)) {
+    const { rows: result } = await query<ResultSetHeader>(context, sql, parameters);
     if (result.warningStatus !== 0 || result.affectedRows !== chunks) throw Error('目标写入返回警告或行数不一致');
   }
 }

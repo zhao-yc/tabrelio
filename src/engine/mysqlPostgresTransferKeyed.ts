@@ -1,9 +1,11 @@
 import type { FileImportConflictCounts } from '../shared/fileImportConflict';
+import type { DataSyncSqlReviewStatement } from '../shared/dataSyncSqlReviewText';
 import { isPostgresImportUpdateColumn, type PostgresTableColumn } from '../shared/postgresTable';
 import type { MysqlPostgresKeyMode } from '../shared/postgresMysqlTransfer';
 import { postgresIdentifier as quote } from '../shared/postgresSql';
 import type { TransferValues } from './mysqlDataTransfer';
-import { mysqlPostgresProof, stageMysqlPostgresInput, verifyMysqlPostgresRows, type MysqlPostgresField } from './mysqlPostgresTransferRows';
+import { mysqlPostgresCopyLine, mysqlPostgresProof, mysqlPostgresVerifyRowsSql, stageMysqlPostgresInput, verifyMysqlPostgresRows,
+  type MysqlPostgresField } from './mysqlPostgresTransferRows';
 import type { PostgresConnection } from './postgres/connection';
 import { createPostgresImportStage, indexPostgresImportStage, readPostgresImportKeyDetails } from './postgres/importConflict';
 import type { readPostgresTransferRelation } from './postgres/tableTransfer';
@@ -67,22 +69,29 @@ export async function prepareMysqlPostgresSyncDelete(connection: PostgresConnect
   check();
   const found = await connection.query(`SELECT pg_catalog.count(*) FROM ${target} JOIN ${selected} ON ${predicate}`, params, budget());
   if (found.truncated || found.rows[0]?.c0 !== String(rows.length)) throw Error('待删除记录的原始匹配键已变化，请重新核对');
-  return async () => {
-    check();
-    const deleted = await connection.query(`WITH deleted AS (
+  const sql = `WITH deleted AS (
       DELETE FROM ${target} USING ${selected} WHERE ${predicate} RETURNING 1
-    ) SELECT pg_catalog.count(*) FROM deleted`, params, budget());
+    ) SELECT pg_catalog.count(*) FROM deleted`;
+  return { statement: { sql, parameters: params }, async write() {
+    check();
+    const deleted = await connection.query(sql, params, budget());
     if (deleted.truncated || deleted.rows[0]?.c0 !== String(rows.length)) throw Error('实际删除记录数与同步预览不一致');
-  };
+  } };
 }
 
 /** 以带目标类型及排序规则的临时主键拒绝重复或 NULL，再绑定匹配目标的行版本。 */
 export async function stageMysqlPostgresKeyed(connection: PostgresConnection, slot: number, target: string, plan: MysqlPostgresKeyPlan,
-  fields: MysqlPostgresField[], batches: AsyncIterable<TransferValues[]>, rows: number, check: () => void) {
+  fields: MysqlPostgresField[], batches: AsyncIterable<TransferValues[]>, rows: number, check: () => void, reviewRows?: TransferValues[]) {
   const raw = await stageMysqlPostgresInput(connection, slot, fields, batches, rows, check);
-  const stage = await createPostgresImportStage(connection, plan.range, plan.columns);
+  const preparation: DataSyncSqlReviewStatement[] = reviewRows ? [
+    { sql: raw.create, parameters: [] }, { sql: raw.copy, parameters: [], copyText: reviewRows.map(row => mysqlPostgresCopyLine(fields, row)) },
+  ] : [];
+  const stage = await createPostgresImportStage(connection, plan.range, plan.columns,
+    reviewRows && (sql => preparation.push({ sql, parameters: [] })));
   const names = fields.map(field => quote(field.target));
-  await connection.query(`INSERT INTO ${stage} (${names.join(', ')}) SELECT ${raw.values} FROM ${raw.stage}`, undefined, budget());
+  const convertStage = `INSERT INTO ${stage} (${names.join(', ')}) SELECT ${raw.values} FROM ${raw.stage}`;
+  await connection.query(convertStage, undefined, budget());
+  if (reviewRows) preparation.push({ sql: convertStage, parameters: [] });
   await verifyMysqlPostgresRows(connection, `SELECT ${mysqlPostgresProof(fields)} FROM ${stage}`, raw.wanted, rows);
   await connection.query('DROP TABLE ' + raw.stage, undefined, budget());
   try { await indexPostgresImportStage(connection, stage, plan.keys); }
@@ -111,27 +120,34 @@ export async function stageMysqlPostgresKeyed(connection: PostgresConnection, sl
   const evidence: MysqlPostgresKeyEvidence = { stamp: row.c1, counts };
   // 普通表仅补入可使用只有 SELECT 和 INSERT 的账号。在真正插入的同一语句快照内再次核对匹配范围。
   const matchGate = plan.mode === 'skip-existing' ? `(SELECT matched = ${matched} AND stamp = '${evidence.stamp}' FROM (${scope}) AS current_scope)` : undefined;
-  return { evidence, async write() {
-    check();
-    if (counts.matchedUpdates) {
-      const updates = new Set(plan.updates);
-      const projection = fields.filter(field => updates.has(field.target));
-      const assignments = projection.map(field => `${quote(field.target)} = source.${quote(field.target)}`).join(', ');
-      const equal = projection.map(field => `(${mysqlPostgresProof([field], 'destination')} IS NOT DISTINCT FROM ${mysqlPostgresProof([field], 'source')})`).join(' AND ');
-      const updated = await connection.query(`WITH written AS (
+  const updateSql = counts.matchedUpdates ? (() => {
+    const updates = new Set(plan.updates);
+    const projection = fields.filter(field => updates.has(field.target));
+    const assignments = projection.map(field => `${quote(field.target)} = source.${quote(field.target)}`).join(', ');
+    const equal = projection.map(field => `(${mysqlPostgresProof([field], 'destination')} IS NOT DISTINCT FROM ${mysqlPostgresProof([field], 'source')})`).join(' AND ');
+    return `WITH written AS (
         UPDATE ${plan.range} AS destination SET ${assignments} FROM ${stage} AS source WHERE ${match}
         RETURNING (${equal}) AS verified
-      ) SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE verified) FROM written`, undefined, budget());
+      ) SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE verified) FROM written`;
+  })() : undefined;
+  // 同一语句的插入和期望投影读取同一目标快照。更新已匹配行时保留匹配键。
+  const missing = `FROM ${stage} AS source WHERE NOT EXISTS (SELECT FROM ${plan.range} AS destination WHERE ${match})`;
+  const insert = `INSERT INTO ${target} (${names.join(', ')}) OVERRIDING SYSTEM VALUE
+        SELECT ${names.map(name => 'source.' + name).join(', ')} ${missing}${matchGate ? ' AND (TABLE match_gate)' : ''} RETURNING ${mysqlPostgresProof(fields)}`;
+  const wanted = `SELECT ${mysqlPostgresProof(fields, 'source')} ${missing}`;
+  const review: DataSyncSqlReviewStatement[] = [];
+  if (reviewRows && updateSql) review.push({ sql: updateSql, parameters: [] });
+  if (reviewRows && counts.inserted) review.push({ sql: mysqlPostgresVerifyRowsSql(insert, wanted, { matchGate }), parameters: [] });
+  return { evidence, review, preparation, async write() {
+    check();
+    if (updateSql) {
+      const updated = await connection.query(updateSql, undefined, budget());
       if (updated.truncated || updated.rows[0]?.c0 !== String(counts.matchedUpdates) || updated.rows[0]?.c1 !== String(counts.matchedUpdates))
         throw Error('目标实际更新的字段值或行数与来源不一致');
     }
     if (counts.inserted) {
       check();
-      // 同一语句的插入和期望投影读取同一目标快照。更新已匹配行时保留匹配键。
-      const missing = `FROM ${stage} AS source WHERE NOT EXISTS (SELECT FROM ${plan.range} AS destination WHERE ${match})`;
-      await verifyMysqlPostgresRows(connection, `INSERT INTO ${target} (${names.join(', ')}) OVERRIDING SYSTEM VALUE
-        SELECT ${names.map(name => 'source.' + name).join(', ')} ${missing}${matchGate ? ' AND (TABLE match_gate)' : ''} RETURNING ${mysqlPostgresProof(fields)}`,
-      `SELECT ${mysqlPostgresProof(fields, 'source')} ${missing}`, counts.inserted, { matchGate });
+      await verifyMysqlPostgresRows(connection, insert, wanted, counts.inserted, { matchGate });
     } else if (matchGate) {
       const current = await connection.query('SELECT ' + matchGate, undefined, budget());
       if (current.truncated || current.rows[0]?.c0 !== 't') throw Error('目标匹配记录已变化，请重新预览');

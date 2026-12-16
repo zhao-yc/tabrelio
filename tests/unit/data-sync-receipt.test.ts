@@ -80,16 +80,23 @@ describe('数据同步任务回执', () => {
       previewId: preview.previewId, confirmed: true, confirmation: target.database };
     grants.capture(document, previewInput, 4, preview, crossSource, crossTarget);
     expect(grants.claim(otherDocument, apply, 4)).toBeUndefined();
+    expect(() => grants.read(otherDocument, preview.previewId, 4)).toThrow('预览已失效');
+    expect(() => grants.read(document, preview.previewId, 5)).toThrow('预览已失效');
+    expect(grants.read(document, preview.previewId, 4).receipt.source).toEqual(crossSource);
+    expect(grants.read(document, preview.previewId, 4).receipt.outcome).toBe('pending');
     expect(() => grants.claim(document, { ...apply, target: { ...apply.target, database: '另一个库' } }, 4)).toThrow('绑定的连接已变化');
     expect(() => grants.claim(document, apply, 5)).toThrow('绑定的连接已变化');
     expect(() => grants.claim(document, { ...apply, confirmation: '另一个库' }, 4)).toThrow('确认所选删除');
     expect(grants.claim(document, apply, 4)?.source).toEqual(crossSource);
+    expect(() => grants.read(document, preview.previewId, 4)).toThrow('预览已失效');
     expect(grants.claim(document, apply, 4)).toBeUndefined();
     grants.capture(document, previewInput, 4, preview, crossSource, crossTarget);
     grants.release(document, preview.previewId);
+    expect(() => grants.read(document, preview.previewId, 4)).toThrow('预览已失效');
     expect(grants.claim(document, apply, 4)).toBeUndefined();
     grants.capture(document, previewInput, 4, preview, crossSource, crossTarget);
     now = 3000;
+    expect(() => grants.read(document, preview.previewId, 4)).toThrow('预览已失效');
     expect(() => grants.claim(document, apply, 4)).toThrow('预览或绑定的连接已变化');
   });
 

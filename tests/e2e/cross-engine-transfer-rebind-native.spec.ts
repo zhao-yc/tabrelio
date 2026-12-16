@@ -10,6 +10,7 @@ import { crossEngineStructureReportFormat, crossEngineStructureReportZh as struc
   type CrossEngineStructureReport } from '../../src/shared/crossEngineStructureReport';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { dataSyncReceiptZh as syncReceiptText } from '../../src/shared/dataSyncReceipt';
+import { dataSyncSqlReviewZh as sqlReviewText } from '../../src/shared/dataSyncSqlReview';
 import { crossEngineDataCompareMenu, crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu,
   postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
@@ -4193,19 +4194,20 @@ for (const reverse of [false, true]) {
 }
 
 /** 仅指定原生另存对话框的结果，目录复核和脚本写入沿用正式 IPC。 */
-async function stubCrossEngineSqlSave(info: TestInfo, filePath: string, canceled = false) {
+async function stubCrossEngineSqlSave(info: TestInfo, filePath: string, canceled = false, dataReview = false) {
   await mkdir(info.outputDir, { recursive: true });
   await ownedDesktopResources(info).application.evaluate(({ dialog, BrowserWindow }, input) => {
     const original = dialog.showSaveDialog;
     dialog.showSaveDialog = (async (...args: unknown[]) => {
       const options = args.at(-1) as Electron.SaveDialogOptions;
-      if (!(args[0] instanceof BrowserWindow) || options.title !== '另存跨库结构同步 SQL' ||
-          options.defaultPath !== '结构同步.sql' || !options.filters?.some(filter => filter.extensions.includes('sql')))
+      if (!(args[0] instanceof BrowserWindow) || options.title !== input.title ||
+          options.defaultPath !== input.defaultPath || !options.filters?.some(filter => filter.extensions.includes('sql')))
         throw Error('非本例跨库 SQL 保存对话框');
       dialog.showSaveDialog = original;
       return input.canceled ? { canceled: true, filePath: '' } : { canceled: false, filePath: input.filePath };
     }) as typeof original;
-  }, { filePath, canceled });
+  }, { filePath, canceled, title: dataReview ? sqlReviewText.exportSql : '另存跨库结构同步 SQL',
+    defaultPath: dataReview ? '数据同步审阅.sql' : '结构同步.sql' });
 }
 
 async function bulkChooseMissingStructureParent(comparison: Locator, child: string, parent: string, existing: string) {
@@ -5220,7 +5222,7 @@ for (const reverse of [false, true]) {
         await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(targetName);
         await expect(apply).toBeEnabled();
       };
-      const select = async () => {
+      const select = async (confirmDeletes = true) => {
         await openDifferences();
         await expect(details.getByLabel(text.differenceSide)).toHaveValue('changed');
         await rows.getByRole('checkbox').check();
@@ -5231,9 +5233,47 @@ for (const reverse of [false, true]) {
         await review.click();
         await expect(preview).toContainText(text.keyCounts({ inserted: 1, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }), { timeout: 12000 });
         await expect(preview.getByRole('cell', { name: '1', exact: true })).toBeVisible();
-        await confirm();
+        if (confirmDeletes) await confirm();
       };
-      await select();
+      await select(false);
+      const beforeReview = await readTarget();
+      const save = preview.getByRole('button', { name: sqlReviewText.exportSql, exact: true });
+      const reviewFile = info.outputPath('数据同步审阅.sql');
+      const previousFile = '-- 原审阅文件\n';
+      await writeFile(reviewFile, previousFile, 'utf8');
+      await stubCrossEngineSqlSave(info, reviewFile, true, true);
+      await save.click();
+      await expect(save).toBeEnabled();
+      expect(await readFile(reviewFile, 'utf8')).toBe(previousFile);
+      await stubCrossEngineSqlSave(info, reviewFile, false, true);
+      await save.click();
+      await expect(preview.getByRole('status')).toContainText(sqlReviewText.exportedSql('数据同步审阅.sql'));
+      await expect(apply).toBeDisabled();
+      const reviewSql = await readFile(reviewFile, 'utf8'), lines = reviewSql.split('\n');
+      expect(lines.filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+      expect(reviewSql).toContain('跨库同步方向');
+      expect(reviewSql).toContain(' / ' + (reverse ? mysqlDb : name) + ' → ');
+      expect(reviewSql).toContain(' / ' + targetName + '\n');
+      expect(reviewSql.indexOf('DELETE FROM')).toBeGreaterThan(0);
+      expect(reviewSql.indexOf('UPDATE ')).toBeGreaterThan(reviewSql.indexOf('DELETE FROM'));
+      expect(reviewSql).toContain('INSERT INTO');
+      for (const excluded of ['local_note', '来源私有', '未选择', '暂不选择', '目标旧值']) expect(reviewSql).not.toContain(excluded);
+      const records = (prefix: string) => lines.filter(line => line.startsWith(prefix)).map(line => JSON.parse(line.slice(prefix.length)));
+      if (reverse) {
+        expect(reviewSql).toContain('OVERRIDING SYSTEM VALUE');
+        expect(reviewSql).toContain('::pg_catalog.numeric');
+        const copy = records('-- COPY 文本 ').flat() as string[];
+        expect(copy).toHaveLength(2);
+        expect(copy.find(line => line.startsWith('A\t'))?.trimEnd().split('\t')).toEqual([
+          'A', '9007199254740993', '9007199254740993.125', '\\\\x00ff', '\\N',
+        ]);
+      } else {
+        expect(reviewSql).toContain('UNHEX(?)');
+        expect(records('-- 绑定参数 ')).toContainEqual(['B', '9007199254740993', '2.125', 'A0', '新增']);
+        expect(records('-- 绑定参数 ').flat()).toEqual(expect.arrayContaining(['9007199254740993.125', '00FF', null]));
+      }
+      expect(await readTarget()).toEqual(beforeReview);
+      await confirm();
       await setTarget('并发更改');
       const concurrent = await readTarget();
       await apply.click();
@@ -5449,6 +5489,18 @@ for (const reverse of [false, true]) {
       expect(selectedReport.tables[1].differences).toEqual([{ side: 'source', source: ['999', '另一表'], copies: 1 }]);
       await review.click();
       await expect(preview).toContainText(text.keyCounts({ inserted: inserted.length, matchedUpdates: 0, skippedExisting: 0, skippedMissing: 0 }));
+      const reviewFile = info.outputPath('跨表同步审阅.sql');
+      await stubCrossEngineSqlSave(info, reviewFile, false, true);
+      await preview.getByRole('button', { name: sqlReviewText.exportSql, exact: true }).click();
+      await expect(preview.getByRole('status')).toContainText(sqlReviewText.exportedSql('跨表同步审阅.sql'));
+      const reviewSql = await readFile(reviewFile, 'utf8');
+      const deleteAt = reviewSql.indexOf('-- 目标 删除 · ' + primary.target + '\n');
+      expect(deleteAt).toBeGreaterThan(0);
+      expect(reviewSql.indexOf('-- 目标 写入 · ')).toBeGreaterThan(deleteAt);
+      expect(reviewSql).toContain('-- 目标 写入 · ' + primary.target + '\n');
+      expect(reviewSql).toContain('-- 目标 写入 · ' + secondary.target + '\n');
+      expect(reviewSql).toContain('另一表');
+      expect(reviewSql).not.toContain('改后');
       const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
       await expect(apply).toBeDisabled();
       await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
