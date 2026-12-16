@@ -29,15 +29,16 @@ export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocu
 /** 目标锁内只读寻找第一条不满足非空约束的记录，结果仅用于指出冲突字段。 */
 export async function assertNoNullForStructure(changes: CrossEngineStructureOperation[], table: string, quote: (name: string) => string,
   read: (sql: string) => Promise<readonly Record<string, unknown>[]>): Promise<void> {
-  const tightened = changes.filter(change => change.kind === 'nullability' && !change.nullable);
+  const tightened = [...new Set(changes.flatMap(change => change.kind === 'nullability' && !change.nullable ? [change.target] :
+    change.kind === 'key' ? change.checkNotNull : []))];
   if (!tightened.length) return;
-  const tests = tightened.map(change => quote(change.target) + ' IS NULL');
+  const tests = tightened.map(name => quote(name) + ' IS NULL');
   const columns = tests.map((test, index) => 'CASE WHEN ' + test + ' THEN 1 ELSE 0 END AS c' + index);
   const rows = await read('SELECT ' + columns.join(', ') + ' FROM ' + table + ' WHERE ' + tests.join(' OR ') + ' LIMIT 1');
   if (!rows.length) return;
   const failed = tightened.find((_, index) => String(rows[0]['c' + index]) === '1');
   if (!failed) throw Error('无法确认目标存量记录的可空性');
-  throw Error('目标字段「' + failed.target + '」仍含 NULL，请处理已有记录后重新同步');
+  throw Error('目标字段「' + failed + '」仍含 NULL，请处理已有记录后重新同步');
 }
 
 /** 重建 InnoDB 时保持严格模式与约束检查，并保留原有自增零值。 */

@@ -38,6 +38,7 @@ export interface CrossEngineStructureKeyDifference {
   target?: CrossEngineStructureKey;
   expectedColumns?: string[];
   status: 'same' | 'different' | 'source-only' | 'target-only' | 'manual';
+  syncUnavailable?: 'name' | 'fields' | 'foreign-key' | 'limit';
 }
 
 export interface CrossEngineStructureTableComparison {
@@ -59,13 +60,15 @@ export const crossEngineStructureChangeLimit = 32;
 type StructureFieldOperation = { id: string; name: string; target: string };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
 export type CrossEngineStructureOperation = StructureFieldOperation & (
-  | { kind: 'add'; clause: string; comment?: string }
+  | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string }
   | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
   | { kind: 'widen'; clause: string; type: string; comment?: never }
   | ({ kind: 'column-comment' } & StructureCommentOperation)
   | ({ kind: 'table-comment' } & StructureCommentOperation)
+  | { kind: 'key'; key: 'primary' | 'unique'; columns: string[]; requires: string[]; checkNotNull: string[]; clause: string; comment?: never }
 );
+export type CrossEngineStructureKeyOperation = Extract<CrossEngineStructureOperation, { kind: 'key' }>;
 
 export interface CrossEngineStructurePlan {
   stamp: string;
@@ -83,6 +86,7 @@ export interface CrossEngineStructureApplyResult {
   widened: number;
   changedColumnComments: number;
   changedTableComment: boolean;
+  addedKeys: number;
 }
 
 export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineStructureOperation[]) =>
@@ -94,11 +98,13 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const changes = plan.fields.filter(field => selected.has(field.id));
   if (!changes.length || changes.length !== ids.length || changes.length > crossEngineStructureChangeLimit)
     throw Error('请选择仍可同步的字段');
+  if (changes.some(field => field.kind === 'key' && field.requires.some(id => !selected.has(id))))
+    throw Error('同步键前须一并选择依赖的补列或扩容');
   let clauses = changes.flatMap(field => field.clause ? [field.clause] : []);
   if (plan.mysql) {
     const groups = new Map<string, CrossEngineStructureOperation[]>();
     for (const field of changes) {
-      const key = field.kind === 'table-comment' ? field.id : 'column:' + field.target;
+      const key = field.kind === 'table-comment' || field.kind === 'key' ? field.id : 'column:' + field.target;
       const group = groups.get(key);
       if (group) group.push(field);
       else groups.set(key, [field]);
@@ -110,7 +116,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
       return clause;
     });
     const algorithm = changes.some(field => field.kind === 'widen') ? 'COPY' :
-      changes.some(field => ['nullability', 'column-comment', 'table-comment'].includes(field.kind)) ? 'INPLACE' : 'INSTANT';
+      changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key'].includes(field.kind)) ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
   }
   return [...(clauses.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  ')] : []),

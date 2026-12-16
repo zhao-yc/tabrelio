@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStructureCompare';
 import { crossEngineCapacityIncrease } from '../../src/engine/crossEngineStructureCapacity';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment } from '../../src/engine/crossEngineStructureComments';
+import { postgresCrossEngineKeyNames } from '../../src/engine/crossEngineStructureKeys';
 import { readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
 import { crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
@@ -147,6 +148,21 @@ describe('跨库结构比较', () => {
     expect(canSyncMysqlColumnComment('a\0b', budget)).toBe(false);
     expect(canSyncMysqlTableComment('', budget)).toBe(true);
     expect(canSyncMysqlTableComment('MERGE_THRESHOLD=40', { ...budget, characters: 24, utf8Bytes: 64 })).toBe(false);
+  });
+
+  it('新增键必须带上有依赖关系的字段变更，并与同名字段分别生成 SQL', () => {
+    const plan: CrossEngineStructurePlan = { stamp: 'a'.repeat(64), confirmation: 'b.invoice', tableSql: '`b`.`invoice`', mysql: true, fields: [
+      { kind: 'add', id: 'add:2', name: 'code', target: 'code', clause: 'ADD COLUMN `code` INT NULL' },
+      { kind: 'key', id: 'key:1', key: 'unique', name: 'code', target: 'code', columns: ['code'], requires: ['add:2'], checkNotNull: [],
+        clause: 'ADD UNIQUE INDEX `code` (`code`)' },
+    ] };
+    expect(() => crossEngineStructureStatements(plan, ['key:1'])).toThrow('依赖');
+    expect(crossEngineStructureStatements(plan, ['key:1', 'add:2'])).toEqual([
+      'ALTER TABLE `b`.`invoice`\n  ADD COLUMN `code` INT NULL,\n  ADD UNIQUE INDEX `code` (`code`),\n  ALGORITHM=INPLACE',
+    ]);
+    expect(postgresCrossEngineKeyNames('invoice', { name: 'PRIMARY', kind: 'primary' })[0]).toBe('invoice_pkey');
+    const fallback = postgresCrossEngineKeyNames('invoice', { name: '长'.repeat(32), kind: 'unique' });
+    expect(fallback).toEqual([expect.stringMatching(/^tabrelio_[a-f0-9]{24}$/)]);
   });
 
   it('按目标类型核对常量默认值，保留精确数值和文字量边界', () => {

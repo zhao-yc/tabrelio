@@ -1,4 +1,5 @@
 import { schemaColumnCapacityChange } from '../shared/schemaCompare';
+import type { CrossEngineStructureOperation } from '../shared/crossEngineStructureCompare';
 import type { ColumnTypePatch, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { assertInnoDbIndexCapacity, readInnoDbIndexCharsetWidths } from './innodbIndexCapacity';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
@@ -22,11 +23,15 @@ export function crossEngineCapacityIncrease(before: string, after: string): Colu
   return schemaColumnCapacityChange(crossEngineCapacityType(before), next) === 'increase' ? next : undefined;
 }
 
-/** 避免复制表时服务端缩短变长索引键。前缀、字符集字节数和页格式采用目标目录。 */
+/** 检查扩容影响的旧键和本批新增的键，字节预算按目标最终列定义计算。 */
 export async function assertCrossEngineCapacityIndexes(context: StructureTaskContext, document: TableColumnDefinitionDocument,
-  database: string, table: string, types: ReadonlyMap<string, string>, charsets: ReadonlyMap<string, string | null | undefined>): Promise<void> {
-  const indexes = readSchemaCompareIndexes(document).indexes.filter(index => index.method === 'BTREE' &&
+  database: string, table: string, changes: readonly CrossEngineStructureOperation[], charsets: ReadonlyMap<string, string | null | undefined>): Promise<void> {
+  const types = new Map(changes.filter(field => field.kind === 'widen').map(field => [field.target, field.type]));
+  const added = new Map(changes.filter(field => field.kind === 'add').map(field => [field.target, field]));
+  const newKeys = changes.filter(field => field.kind === 'key').map(key => ({ name: key.target, parts: key.columns.map(columnName => ({ columnName })) }));
+  const affected = readSchemaCompareIndexes(document).indexes.filter(index => index.method === 'BTREE' &&
     index.parts.some(part => part.columnName && types.has(part.columnName)));
+  const indexes = [...affected, ...newKeys];
   if (!indexes.length) return;
   const { rows } = await structureTaskQuery<{ rowFormat: string; pageSize: unknown }[]>(context,
     'SELECT ROW_FORMAT AS rowFormat, @@innodb_page_size AS pageSize FROM information_schema.TABLES ' +
@@ -36,8 +41,9 @@ export async function assertCrossEngineCapacityIndexes(context: StructureTaskCon
     throw Error('无法确认目标行格式及索引键长度上限，未发送 ALTER');
   const widths = await readInnoDbIndexCharsetWidths(context);
   assertInnoDbIndexCapacity(indexes, name => {
-    const column = document.columnsByName.get(name), next = types.get(name);
-    return column && { rawType: next ?? column.type.raw, charset: charsets.get(name) ?? null,
-      parsed: next ? crossEngineCapacityType(next) : editableColumnType(column, document.context) };
+    const column = document.columnsByName.get(name), addition = added.get(name), next = types.get(name) ?? addition?.type;
+    const charset = addition?.charset ?? charsets.get(name) ?? null;
+    if (next) return { rawType: next, charset, parsed: crossEngineCapacityType(next) };
+    return column && { rawType: column.type.raw, charset, parsed: editableColumnType(column, document.context) };
   }, pageSize, format, widths, '目标键长度上限');
 }

@@ -566,6 +566,129 @@ for (const reverse of [false, true]) {
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
   });
+
+  test(`跨库补建缺失键 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 检查存量值并合并依赖字段`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'keys_reverse' : 'keys_forward', pgTable = `"public"."${table}"`;
+    const targetKey = reverse ? table + '_pkey' : 'PRIMARY';
+    const sourceKey = reverse ? 'PRIMARY' : table + '_pkey';
+    const emailKey = table + '_email_key', slotKey = table + '_slot_group_key', occupied = table + '_occupied';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const source = 'source_id bigint PRIMARY KEY, email varchar(40), group_code int NOT NULL, slot int, tag varchar(12), ' +
+        `other_code int, CONSTRAINT ${emailKey} UNIQUE (email), CONSTRAINT ${slotKey} UNIQUE (slot,group_code), CONSTRAINT ${occupied} UNIQUE (tag)`;
+      const target = 'local_id bigint NULL, email varchar(20), group_code int NOT NULL, tag varchar(12), other_code int, ' +
+        `CONSTRAINT ${occupied} UNIQUE (other_code)`;
+      await postgres.query(`CREATE TABLE ${pgTable} (${reverse ? target : source})`);
+      await mysql.query(`CREATE TABLE ${table} (${reverse ? source : target}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci`);
+      if (reverse) {
+        await mysql.query(`ALTER TABLE ${table} ADD UNIQUE INDEX special_key (tag(2))`);
+        await postgres.query(`CREATE INDEX keep_lookup ON ${pgTable}(group_code)`);
+        await postgres.query(`CREATE TABLE public.occupied_relation(id int)`);
+        await postgres.query(`CREATE INDEX ${emailKey} ON public.occupied_relation(id)`);
+        await postgres.query(`INSERT INTO ${pgTable}(local_id,email,group_code,tag,other_code) VALUES (NULL,'same',10,'a',101),(2,'same',20,'b',102)`);
+      } else {
+        await postgres.query(`CREATE UNIQUE INDEX special_key ON ${pgTable} (tag varchar_pattern_ops)`);
+        await mysql.query(`ALTER TABLE ${table} ADD INDEX keep_lookup (group_code)`);
+        await mysql.query(`INSERT INTO ${table}(local_id,email,group_code,tag,other_code) VALUES (NULL,'Same',10,'a',101),(2,'same',20,'b',102)`);
+      }
+      const indexes = async () => reverse ? (await postgres.query(`SELECT indexname AS name FROM pg_indexes
+        WHERE schemaname='public' AND tablename=$1 ORDER BY indexname`, [table])).rows.map(row => row.name) :
+        ((await mysql!.query(`SELECT DISTINCT INDEX_NAME AS name FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME`, [mysqlDb, table]))[0] as { name: string }[]).map(row => row.name);
+      const emailLength = async () => reverse ? (await postgres.query(`SELECT character_maximum_length AS length FROM information_schema.columns
+        WHERE table_schema='public' AND table_name=$1 AND column_name='email'`, [table])).rows :
+        (await mysql!.query(`SELECT CHARACTER_MAXIMUM_LENGTH AS length FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='email'`, [mysqlDb, table]))[0];
+
+      const dialog = await open(reverse), targetName = reverse ? pgTable : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${targetName} source_id ${text.targetField}`, { exact: true }).selectOption('local_id');
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const goCompare = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
+        expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+      };
+      const pk = result.getByRole('checkbox', { name: new RegExp(`^${sourceKey}.*新增主键.*local_id`) });
+      const email = result.getByRole('checkbox', { name: new RegExp(`^${emailKey}.*新增唯一键.*email`) });
+      const slot = result.getByRole('checkbox', { name: new RegExp(`^${slotKey}.*新增唯一键.*slot、group_code`) });
+      const addedColumn = result.getByRole('checkbox', { name: 'slot', exact: true });
+      const widenedEmail = result.getByRole('checkbox', { name: /^email.*扩容至/i });
+      const sql = result.locator('pre');
+      const preview = async (fields: Locator[]) => {
+        await goCompare();
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await expect(result.getByRole('checkbox', { name: new RegExp(`^(special_key|${occupied})`) })).toHaveCount(0);
+        for (const key of fields) {
+          if (!await key.count()) await info.attach('结构候选', { body: await result.ariaSnapshot(), contentType: 'text/plain' });
+          await expect(key).toBeVisible();
+          await key.check();
+        }
+        if (fields.includes(slot)) {
+          await expect(addedColumn).toBeChecked();
+          await addedColumn.uncheck();
+          await expect(slot).not.toBeChecked();
+          await slot.check();
+        }
+        if (fields.includes(email)) await expect(widenedEmail).toBeChecked();
+        await result.getByRole('button', { name: structureText.previewSync }).click();
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const confirm = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const before = await indexes();
+      await preview([pk]);
+      await expect(sql).toContainText(reverse ? /PRIMARY KEY \("local_id"\)/ : /ALGORITHM=INPLACE/);
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText('目标字段「local_id」仍含 NULL');
+      expect(await indexes()).toEqual(before);
+
+      await preview([email, slot]);
+      await expect(sql).toContainText(/ADD COLUMN .*slot/);
+      await expect(sql).toContainText(reverse ? /ADD CONSTRAINT "tabrelio_[a-f0-9]+" UNIQUE \("email"\)/ : 'ADD UNIQUE INDEX `' + emailKey + '` (`email`)');
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText('目标数据存在重复键值');
+      expect(await indexes()).toEqual(before);
+      expect(await emailLength()).toEqual([{ length: 20 }]);
+
+      if (reverse) {
+        await postgres.query(`UPDATE ${pgTable} SET local_id=1 WHERE local_id IS NULL`);
+        await postgres.query(`UPDATE ${pgTable} SET email='fresh' WHERE local_id=2`);
+      } else {
+        await mysql.query(`UPDATE ${table} SET local_id=1 WHERE local_id IS NULL`);
+        await mysql.query(`UPDATE ${table} SET email='fresh' WHERE local_id=2`);
+      }
+      await preview([pk, email, slot]);
+      await expect(sql).toContainText(reverse ? /ADD CONSTRAINT .* PRIMARY KEY/ : /ALGORITHM=COPY/);
+      await confirm.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.addedKeys(3) });
+      await expect(status).toContainText(structureText.added(1));
+      await expect(status).toContainText(structureText.widened(1));
+      expect(await indexes()).toEqual(expect.arrayContaining([...before, targetKey, slotKey, reverse ? expect.stringMatching(/^tabrelio_[a-f0-9]+$/) : emailKey]));
+      expect(await emailLength()).toEqual([{ length: 40 }]);
+      if (reverse) {
+        await postgres.query(`INSERT INTO ${pgTable}(local_id,email,group_code,slot) VALUES (3,NULL,10,4),(4,NULL,10,NULL)`);
+        await expect(postgres.query(`INSERT INTO ${pgTable}(local_id,email,group_code) VALUES (5,'fresh',11)`)).rejects.toMatchObject({ code: '23505' });
+        await expect(postgres.query(`INSERT INTO ${pgTable}(local_id,group_code,slot) VALUES (5,10,4)`)).rejects.toMatchObject({ code: '23505' });
+      } else {
+        await mysql.query(`INSERT INTO ${table}(local_id,email,group_code,slot) VALUES (3,NULL,10,4),(4,NULL,10,NULL)`);
+        await expect(mysql.query(`INSERT INTO ${table}(local_id,email,group_code) VALUES (5,'FRESH',11)`)).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
+        await expect(mysql.query(`INSERT INTO ${table}(local_id,group_code,slot) VALUES (5,10,4)`)).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
+      }
+      await goCompare();
+      await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+      const keys = result.getByRole('table', { name: structureText.keyDifferences, exact: true });
+      await expect(keys.getByRole('row').filter({ hasText: slotKey })).toContainText(structureText.keyStatus.same);
+      await expect(keys.getByRole('row').filter({ hasText: 'special_key' })).toContainText(structureText.keyStatus.manual);
+      await expect(keys.getByRole('row').filter({ hasText: occupied })).toContainText(structureText.keyStatus.different);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */

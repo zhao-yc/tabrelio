@@ -1,9 +1,10 @@
 import type { ColumnTypePatch } from '../shared/tableColumnPatches';
-import type { ParsedIndex } from '../shared/tableIndexPatches';
+import type { ParsedIndexPart } from '../shared/tableIndexPatches';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { scalarKeyBound } from './tableIndexMetadata';
 
 export interface InnoDbIndexColumn { rawType: string; charset: string | null; parsed?: ColumnTypePatch; }
+type InnoDbIndexKey = { name: string; parts: readonly Pick<ParsedIndexPart, 'columnName' | 'prefixLength'>[] };
 
 /** 使用实际目标字符集目录的最大字节数，不能从字段排序规则名推断。 */
 export async function readInnoDbIndexCharsetWidths(context: StructureTaskContext, command: 'ALTER' | 'CREATE' = 'ALTER'): Promise<Map<string, number>> {
@@ -17,7 +18,7 @@ export async function readInnoDbIndexCharsetWidths(context: StructureTaskContext
 }
 
 /** 约束完整索引及每个前缀。压缩页的行记录容量继续由 InnoDB 严格模式核对。 */
-export function assertInnoDbIndexCapacity(indexes: readonly ParsedIndex[], columnFor: (name: string) => InnoDbIndexColumn | undefined,
+export function assertInnoDbIndexCapacity(indexes: readonly InnoDbIndexKey[], columnFor: (name: string) => InnoDbIndexColumn | undefined,
   pageSize: number, format: string, charsets: ReadonlyMap<string, number>, limitLabel: string, command: 'ALTER' | 'CREATE' = 'ALTER'): void {
   const keyLimit = Math.min(pageSize, 16384) * 3 / 16;
   const partLimit = ['COMPACT', 'REDUNDANT'].includes(format) ? 767 : keyLimit;

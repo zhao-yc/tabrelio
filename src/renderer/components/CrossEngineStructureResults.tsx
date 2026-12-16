@@ -30,10 +30,11 @@ function SyncColumns({ plan, locked, onApply }: {
   const hasNullability = plan.fields.some(field => field.kind === 'nullability');
   const hasWidening = plan.fields.some(field => field.kind === 'widen');
   const hasComments = plan.fields.some(field => field.kind === 'column-comment' || field.kind === 'table-comment');
+  const hasKeys = plan.fields.some(field => field.kind === 'key');
   const headings = [hasAddition && text.addMissing, hasDefault && text.syncDefaults,
-    hasNullability && text.syncNullability, hasWidening && text.syncCapacity, hasComments && text.syncComments].filter(Boolean);
+    hasNullability && text.syncNullability, hasWidening && text.syncCapacity, hasComments && text.syncComments, hasKeys && text.syncKeys].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasDefault || hasNullability || hasWidening || hasComments;
+  const sync = hasDefault || hasNullability || hasWidening || hasComments || hasKeys;
   return <details>
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
@@ -41,21 +42,30 @@ function SyncColumns({ plan, locked, onApply }: {
     {hasNullability && <p>{plan.mysql ? text.mysqlNullabilityScope + ' ' : ''}{text.nullabilityScope}</p>}
     {hasWidening && <p>{plan.mysql ? text.mysqlCapacityScope : text.postgresCapacityScope}</p>}
     {hasComments && plan.mysql && <p>{text.mysqlCommentScope}</p>}
+    {hasKeys && <p>{text.keyScope}</p>}
     <fieldset className="cross-compare-record" disabled={locked}>
-      <div className="cross-compare-key-fields">{plan.fields.map(field => <label key={field.id}>
-        <input type="checkbox" checked={selected.includes(field.id)}
-          disabled={!selected.includes(field.id) && selected.length >= crossEngineStructureChangeLimit}
-          onChange={event => {
-            setSelected(event.target.checked ? [...selected, field.id] : selected.filter(id => id !== field.id));
-            setReview(false); setConfirmation('');
-          }}/>
-        {field.name === field.target ? field.target : field.name + ' → ' + field.target}
-        {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}</span>}
-        {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
-        {field.kind === 'widen' && <span>· {text.widenTo} <code>{field.type}</code></span>}
-        {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
-        {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
-      </label>)}</div>
+      <div className="cross-compare-key-fields">{plan.fields.map(field => {
+        const next = new Set([...selected, field.id, ...(field.kind === 'key' ? field.requires : [])]);
+        return <label key={field.id}>
+          <input type="checkbox" checked={selected.includes(field.id)}
+            disabled={!selected.includes(field.id) && next.size > crossEngineStructureChangeLimit}
+            onChange={event => {
+              if (event.target.checked) setSelected([...next]);
+              else {
+                const deselect = new Set([field.id, ...plan.fields.filter(key => key.kind === 'key' && key.requires.includes(field.id)).map(key => key.id)]);
+                setSelected(selected.filter(id => !deselect.has(id)));
+              }
+              setReview(false); setConfirmation('');
+            }}/>
+          {field.name === field.target ? field.target : field.name + ' → ' + field.target}
+          {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}</span>}
+          {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
+          {field.kind === 'widen' && <span>· {text.widenTo} <code>{field.type}</code></span>}
+          {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
+          {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
+          {field.kind === 'key' && <span>· {field.key === 'primary' ? text.addPrimary : text.addUnique} <code>{field.columns.join('、')}</code></span>}
+        </label>;
+      })}</div>
       <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
@@ -120,7 +130,7 @@ export function CrossEngineStructureResults({ result, direction, locked, onClose
         <tbody>{keys.map(key => <tr key={key.source ? 'source/' + key.source.name : 'target/' + key.target?.name}>
           <td>{text[key.kind]}</td><td><KeyColumns value={key.source}/></td>
           <td><code>{key.expectedColumns?.join('、') ?? text.none}</code></td>
-          <td><KeyColumns value={key.target}/></td><td>{text.keyStatus[key.status]}</td>
+          <td><KeyColumns value={key.target}/></td><td>{text.keyStatus[key.status]}{key.syncUnavailable && <div>{text.keyUnavailable[key.syncUnavailable]}</div>}</td>
         </tr>)}</tbody>
       </table>}
     </div> : !showComment && <p>{text.noDifferences}</p>}
