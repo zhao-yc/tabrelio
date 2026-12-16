@@ -8,12 +8,9 @@ import { ErrorBox, Field } from './ui';
 
 export type PostgresReplacementScope = '' | 'all' | 'filtered';
 
-/** 需要逐表明确选择替换范围，只有筛选替换读目标字段。 */
-export function PostgresTransferReplacement({ endpoint, family, scope, filters, mode, disabled, onScopeChange, onFiltersChange, onModeChange }: {
-  endpoint: PostgresTableTransferEndpoint; scope: PostgresReplacementScope; filters: FilterRule[]; mode: FilterMode; disabled: boolean;
-  family?: 'postgresql' | 'mysql';
+export function PostgresTransferReplacementScope({ scope, disabled, onScopeChange }: {
+  scope: PostgresReplacementScope; disabled: boolean;
   onScopeChange(value: PostgresReplacementScope): void;
-  onFiltersChange(value: FilterRule[]): boolean; onModeChange(value: FilterMode): boolean;
 }) {
   return <>
     <Field label={text.targetScope}><select aria-label={text.targetScope} value={scope} disabled={disabled}
@@ -22,6 +19,18 @@ export function PostgresTransferReplacement({ endpoint, family, scope, filters, 
       <option value="filtered">{text.filteredTarget}</option>
     </select></Field>
     <p>{text.replaceHint}{scope === 'filtered' && ' ' + text.filteredReplaceHint}</p>
+  </>;
+}
+
+/** 需要逐表明确选择替换范围，只有筛选替换读目标字段。 */
+export function PostgresTransferReplacement({ endpoint, family, scope, filters, mode, disabled, onScopeChange, onFiltersChange, onModeChange }: {
+  endpoint: PostgresTableTransferEndpoint; scope: PostgresReplacementScope; filters: FilterRule[]; mode: FilterMode; disabled: boolean;
+  family?: 'postgresql' | 'mysql';
+  onScopeChange(value: PostgresReplacementScope): void;
+  onFiltersChange(value: FilterRule[]): boolean; onModeChange(value: FilterMode): boolean;
+}) {
+  return <>
+    <PostgresTransferReplacementScope scope={scope} disabled={disabled} onScopeChange={onScopeChange}/>
     {scope === 'filtered' && endpoint.table && <PostgresTransferFilter endpoint={endpoint} family={family} label={text.targetFilter}
       loading={text.targetFilterLoading} filters={filters} mode={mode} disabled={disabled}
       onFiltersChange={onFiltersChange} onModeChange={onModeChange}/>}

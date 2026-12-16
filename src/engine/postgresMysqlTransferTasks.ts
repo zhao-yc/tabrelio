@@ -8,7 +8,7 @@ import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferA
   type PostgresMysqlTransferApplyInput, type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, findMysqlCrossSyncKey, mysqlCompareTableStamp, stageCrossSyncRows,
   verifyFilteredCrossSyncResult, type CrossSyncSelection } from './crossEngineCompareSync';
-import { orderTransferTables, readTransferRows, transferRowsWhere, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
+import { crossEngineMysqlWhere, orderTransferTables, readTransferRows, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
   type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readTransferReferenceTarget, readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
 import { setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
@@ -115,16 +115,12 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
     const write = { name: target, dialect: table.dialect, columns };
     const result: TargetEntry = { table, write, stamp, id, referenceOnly, defaults: referenceOnly ? [] : omitted.map(column => column.name) };
     if (replacement) {
-      const where = replacement.scope === 'filtered' ? transferRowsWhere(table, {
-        table: target, filters: replacement.filter.rules, filterMode: replacement.filter.mode,
-      }) : undefined;
+      const where = replacement.scope === 'filtered' ? crossEngineMysqlWhere(table, replacement.filter) : undefined;
       result.replacement = { where };
     }
     if (byKey) {
       const selection = sync?.tables[slot];
-      if (selection?.targetFilter) result.syncWhere = transferRowsWhere(table, {
-        table: table.name, filterMode: selection.targetFilter.mode, filters: selection.targetFilter.rules,
-      });
+      if (selection?.targetFilter) result.syncWhere = crossEngineMysqlWhere(table, selection.targetFilter);
       const unique = selection && findMysqlCrossSyncKey(table, selection.keys);
       if (selection && !unique) throw Error('目标表「' + target + '」的核对键须对应完整主键或唯一索引');
       const selectedKey = unique ? { name: unique.name, columns: unique.parts.map(part => part.columnName!) } : key;

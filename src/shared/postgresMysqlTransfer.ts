@@ -24,14 +24,11 @@ const postgresTable = postgresTableTargetSchema.shape.table.refine(value => {
 }, '请选择 PostgreSQL 普通表或分区表');
 const fields = z.array(z.object({ source: column, target: column }).strict()).min(1).max(limits.columns);
 const filter = postgresAdvancedTableFilterSchema.refine(isPostgresTableFiltered, '至少启用一条筛选条件');
-const mysqlFilter = filter.refine(value => !value.group, 'MySQL／MariaDB 使用平铺筛选条件');
 const modes = ['append', 'create', 'create-structure', 'reference'] as const;
 const keyedModes = ['merge', 'update-existing', 'skip-existing'] as const;
 export type MysqlPostgresKeyMode = typeof keyedModes[number];
 export type MysqlPostgresTransferMode = typeof modes[number] | MysqlPostgresKeyMode | 'replace';
 const mode = z.enum([...modes, ...keyedModes, 'replace']).optional();
-const flatReplacement = postgresTableReplacementSchema.refine(replacement => replacement.scope === 'all' || !replacement.filter.group,
-  'MySQL／MariaDB 目标使用平铺筛选条件');
 const matchKey = z.object({ name: column, columns: z.array(column).min(1).max(limits.columns) }).strict().optional();
 const compareKey = z.array(column).min(1).max(limits.columns).optional();
 type CrossFields = z.infer<typeof fields>;
@@ -58,14 +55,14 @@ const forwardReadTable = z.object({
     new Set(fields.map(field => field.target.toLowerCase())).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: filter.optional(),
 }).strict();
-const table = forwardReadTable.extend({ mode, replacement: flatReplacement.optional(), key: matchKey, referenceWhenUsed })
+const table = forwardReadTable.extend({ mode, replacement: postgresTableReplacementSchema.optional(), key: matchKey, referenceWhenUsed })
   .refine(validReferencePurpose, referencePurposeError)
   .refine(value => crossTransferReadsRows(value.mode) || !value.filter, '仅建结构或引用父表时无需设置记录筛选')
   .refine(hasReplacementScope, replacementError).refine(mappedMatchKey, keyError);
 const reverseReadTable = z.object({ source: mysqlBackupTableName, target: postgresTable,
   fields: fields.refine(fields => new Set(fields.map(field => field.source.toLowerCase())).size === fields.length &&
     new Set(fields.map(field => field.target)).size === fields.length, '源字段和目标字段均不能重复映射'),
-  filter: mysqlFilter.optional(),
+  filter: filter.optional(),
 }).strict();
 const reverseTable = reverseReadTable.extend({ mode, replacement: postgresTableReplacementSchema.optional(), key: matchKey, referenceWhenUsed })
   .refine(validReferencePurpose, referencePurposeError)
@@ -112,10 +109,10 @@ const compareTargetScope = (pair: { mode?: MysqlPostgresTransferMode; compareTar
 const comparisonTableError = '仅已有目标表可保存核对设置';
 const compareTargetScopeError = '替换模式的核对沿用替换目标筛选';
 const compareSourceScopeError = '单独保存的来源核对筛选仅用于按需引用的表';
-const forwardProfileTable = table.safeExtend({ compareKey, compareTargetFilter: mysqlFilter.optional(), compareSourceFilter: filter.optional() })
+const forwardProfileTable = table.safeExtend({ compareKey, compareTargetFilter: filter.optional(), compareSourceFilter: filter.optional() })
   .refine(compareSourceScope, compareSourceScopeError)
   .refine(mappedCompareKey, compareKeyError).refine(existingComparison, comparisonTableError).refine(compareTargetScope, compareTargetScopeError);
-const reverseProfileTable = reverseTable.safeExtend({ compareKey, compareTargetFilter: filter.optional(), compareSourceFilter: mysqlFilter.optional() })
+const reverseProfileTable = reverseTable.safeExtend({ compareKey, compareTargetFilter: filter.optional(), compareSourceFilter: filter.optional() })
   .refine(compareSourceScope, compareSourceScopeError)
   .refine(mappedCompareKey, compareKeyError).refine(existingComparison, comparisonTableError).refine(compareTargetScope, compareTargetScopeError);
 export const crossEngineTransferSavedConfigurationSchema = z.union([
@@ -132,7 +129,7 @@ export const mysqlPostgresTransferApplySchema = reverseEndpoints.extend({ ...tas
 export const crossEngineTransferApplySchema = z.union([postgresMysqlTransferApplySchema, mysqlPostgresTransferApplySchema]);
 export const postgresMysqlTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
 
-const forwardCompareTable = forwardReadTable.extend({ targetFilter: mysqlFilter.optional(), compareKey }).refine(mappedCompareKey, compareKeyError);
+const forwardCompareTable = forwardReadTable.extend({ targetFilter: filter.optional(), compareKey }).refine(mappedCompareKey, compareKeyError);
 const reverseCompareTable = reverseReadTable.extend({ targetFilter: filter.optional(), compareKey }).refine(mappedCompareKey, compareKeyError);
 
 // 核对请求由读取范围、字段映射和可选的核对键组成。
@@ -143,11 +140,10 @@ export const crossEngineTransferCompareSchema = z.union([
 export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransferCompareSchema>;
 
 const dataCompareArea = { family: z.literal('cross-engine'), area: z.literal('data') };
-const compareProfileFilter = filter.refine(value => !value.group, '跨库数据比较方案使用平铺筛选条件');
 /** 方案只保存可由核对表单重建的表配对和筛选，不携带任务编号、差异快照或写入方式。 */
 export const crossEngineDataCompareProfileConfigurationSchema = z.union([
-  endpoints.extend({ ...dataCompareArea, tables: transferTables(forwardCompareTable.safeExtend({ filter: compareProfileFilter.optional() }), true) }),
-  reverseEndpoints.extend({ ...dataCompareArea, tables: transferTables(reverseCompareTable.safeExtend({ targetFilter: compareProfileFilter.optional() })) }),
+  endpoints.extend({ ...dataCompareArea, tables: transferTables(forwardCompareTable, true) }),
+  reverseEndpoints.extend({ ...dataCompareArea, tables: transferTables(reverseCompareTable) }),
 ]).refine(filtersInBudget, filterBudgetError);
 export type CrossEngineDataCompareProfileConfiguration = z.infer<typeof crossEngineDataCompareProfileConfigurationSchema>;
 

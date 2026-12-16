@@ -8,7 +8,7 @@ import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTar
 import { mysqlPostgresCompareValues, openPostgresCompareTarget, postgresCompareStamp } from './crossEngineTransferCompare';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceColumn, mysqlPostgresSourceKeyWhere, MysqlPostgresTargetScopeError,
   stageMysqlPostgresRows, type MysqlPostgresEnumTarget } from './mysqlPostgresTransferRows';
-import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere, withMysqlTransferEnumCatalogue,
+import { assertTransferJsonVersion, beginMysqlTransferSource, crossEngineMysqlWhere, readTransferRows, readTransferTable, withMysqlTransferEnumCatalogue,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
 import { mysqlPostgresCreationTypes, prepareMysqlPostgresCreate, type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
 import { prepareMysqlPostgresKey, prepareMysqlPostgresSyncDelete, stageMysqlPostgresKeyed, type MysqlPostgresKeyEvidence,
@@ -184,7 +184,7 @@ async function readSource(context: TransferContext, connection: PostgresConnecti
     const sourceTable = { name: table.name, dialect: table.dialect, columns: selected };
     const readsRows = crossTransferReadsRows(entry.mode);
     if (readsRows) assertTransferJsonVersion(table.version, [sourceTable]);
-    const where = entry.filter && transferRowsWhere(table, { table: entry.source, filterMode: entry.filter.mode, filters: entry.filter.rules });
+    const where = entry.filter && crossEngineMysqlWhere(table, entry.filter);
     const jsonColumns = fields.flatMap((field, index) => field.jsonInput ? [{ index, type: field.jsonInput }] : []);
     const jsonBatches = { json: { documents: [] as string[], bytes: 0 }, jsonb: { documents: [] as string[], bytes: 0 } };
     // 预览期间让目标 PostgreSQL 解析其原生类型。分开验证 json 文本和 jsonb，保留文本允许的重复成员及数值写法。

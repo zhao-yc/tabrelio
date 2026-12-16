@@ -10,7 +10,7 @@ import { countComparedRow, packCompareRow, unpackCompareHex, type CompareValueFo
   type PackedChangedRow, type PackedCompareRow } from './crossEngineCompareSnapshots';
 import { findMysqlCrossSyncKey, mysqlCompareTableStamp, type CrossSyncProof } from './crossEngineCompareSync';
 import { crossEngineJsonProof } from './crossEngineJson';
-import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
+import { assertTransferJsonVersion, beginMysqlTransferSource, crossEngineMysqlWhere, readTransferRows, readTransferTable,
   type TransferContext, type TransferTable, type TransferValues } from './mysqlDataTransfer';
 import { readTransferTableId } from './mysqlDataTransferParents';
 import { mysqlPostgresColumn, mysqlPostgresSourceColumn, type MysqlPostgresField } from './mysqlPostgresTransferRows';
@@ -57,7 +57,7 @@ function mysqlProjection(table: TransferTable, columns: string[]) {
 function mysqlReader(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferTable,
   projection: ReturnType<typeof mysqlProjection>, filter?: PostgresAdvancedTableFilter, reverse = false) {
   assertTransferJsonVersion(table.version, [projection]);
-  const where = filter && transferRowsWhere(table, { table: table.name, filterMode: filter.mode, filters: filter.rules });
+  const where = filter && crossEngineMysqlWhere(table, filter);
   const read: Reader = (budget, key, accept) => readTransferRows(context, endpoint, projection, budget, key, { where, accept });
   const formats = projection.columns.map<CompareValueFormat>(column =>
     reverse && column.typeName === 'ENUM' ? 'mysql-enum-label' : column.enumLabels ? { enumLabels: column.enumLabels } :

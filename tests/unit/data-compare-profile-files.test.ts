@@ -58,8 +58,10 @@ cases.push({ scope: crossScope, configuration: forwardStructure },
   { scope: crossScope, configuration: { ...crossScope, direction: 'mysql-to-postgres', source: mysqlEnd, target: pgEnd,
     tables: [{ source: 'inventory', target: '"public"."stock"', fields: [{ source: 'old_code', target: 'code' }] }] } });
 const crossDataScope = { family: 'cross-engine', area: 'data' } as const;
-const pgFilter = { mode: 'any', rules: [{ column: 'region', operator: '=', value: '上海' }] };
-const mysqlFilter = { mode: 'all', rules: [{ column: 'site', operator: '=', value: 'SH' }] };
+const groupedFilter = (column: string) => ({ mode: 'all', group: { mode: 'all', children: [0, { mode: 'any', children: [1, 2] }] },
+  rules: [{ column: 'active', operator: '=', value: '1' }, ...['SH', 'HZ'].map(value => ({ column, operator: '=', value }))] });
+const pgFilter = groupedFilter('region');
+const mysqlFilter = groupedFilter('site');
 const forwardData = { ...crossDataScope, source: pgEnd, target: mysqlEnd, tables: [
   { ...forwardStructure.tables[0], compareKey: ['old_code'], filter: pgFilter, targetFilter: mysqlFilter },
 ] };
@@ -120,13 +122,13 @@ it('跨库结构方案拒绝写入参数、旧计划和来源类型错误的连�
   expect(store.listDataCompareProfiles(crossScope)).toEqual([]);
 });
 
-it('跨库数据方案与结构方案隔离，拒绝运行状态、未映射核对键和不可编辑的筛选', async () => {
+it('跨库数据方案与结构方案隔离，拒绝运行状态、未映射核对键和缺少条件的分组', async () => {
   const add = (configuration: unknown) => store.mutateDataCompareProfiles({ ...crossDataScope, kind: 'add', profile: { name: '库存核对', configuration } });
   expect(() => add(forwardStructure)).toThrow('比较方案与当前入口或数据库类型不一致');
   expect(() => add({ ...forwardData, taskId: '旧任务' })).toThrow();
   expect(() => add({ ...forwardData, tables: [{ ...forwardData.tables[0], mode: 'replace' }] })).toThrow();
   expect(() => add({ ...forwardData, tables: [{ ...forwardData.tables[0], compareKey: ['缺少映射'] }] })).toThrow();
-  const filter = { ...pgFilter, group: { mode: 'any', children: [0] } };
+  const filter = { ...pgFilter, group: { mode: 'all', children: [0] } };
   expect(() => add({ ...forwardData, tables: [{ ...forwardData.tables[0], filter }] })).toThrow();
   const [selected] = add(forwardData);
   expect(store.listDataCompareProfiles(crossScope)).toEqual([]);

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { LocalStore } from '../../src/main/storage';
 import { crossEngineTransferConfigurationSchema, type CrossEngineTransferConfiguration } from '../../src/shared/postgresMysqlTransfer';
 import type { CrossEngineTransferProfileConfiguration } from '../../src/shared/crossEngineTransferProfiles';
+import type { PostgresAdvancedTableFilter } from '../../src/shared/postgresTable';
 import { validateCommand } from '../../src/shared/validation';
 
 const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
@@ -112,22 +113,29 @@ it('双向方案保留仅引用的父键映射，并拒绝单独传输或筛选�
   }
 });
 
-it('新旧方案可并存，核对复合键和两端筛选随方案重开，传输配置保持严格', async () => {
+it('新旧方案可并存，核对复合键和分组筛选随方案重开，传输配置保持严格', async () => {
   const [legacy] = store.mutateCrossEngineTransferProfiles(add);
+  const grouped: PostgresAdvancedTableFilter = { mode: 'all', rules: [{ column: '批次', operator: '=', value: '当期' },
+    { column: '区域', operator: '=', value: '南' }, { column: '区域', operator: '=', value: '北' }],
+    group: { mode: 'all', children: [0, { mode: 'any', children: [1, 2] }] } };
   const configured: CrossEngineTransferProfileConfiguration = { ...forward, tables: [
     { ...forward.tables[0], fields: [...forward.tables[0].fields, { source: '子号', target: 'line_id' }],
-      compareKey: ['reference', 'line_id'], compareTargetFilter: { mode: 'all', rules: [{ column: '阶段', operator: '=', value: '完成' }] } },
-    { ...forward.tables[2], compareKey: ['id'] },
+      compareKey: ['reference', 'line_id'], compareTargetFilter: grouped },
+    { ...forward.tables[2], compareKey: ['id'], replacement: { scope: 'filtered', filter: grouped } },
   ] };
   const [, selected] = store.mutateCrossEngineTransferProfiles({ kind: 'add', profile: { name: '核对并归档', configuration: configured } });
+  const reverseGrouped = { ...backward, tables: [{ ...backward.tables[0], filter: grouped }, backward.tables[1], backward.tables[2]] };
+  const [, , reverseSelected] = store.mutateCrossEngineTransferProfiles({ kind: 'add', profile: { name: '回写归档', configuration: reverseGrouped } });
   store.close();
   store = await LocalStore.open(file, wasm, protector);
   expect(store.readCrossEngineTransferProfile({ selected })).toEqual(configured);
+  expect(store.readCrossEngineTransferProfile({ selected: reverseSelected })).toEqual(reverseGrouped);
   expect(store.readCrossEngineTransferProfile({ selected: legacy })).toEqual(forward);
   expect(crossEngineTransferConfigurationSchema.safeParse(configured).success).toBe(false);
+  expect(crossEngineTransferConfigurationSchema.safeParse(reverseGrouped).success).toBe(true);
 });
 
-it('拒绝错向连接、凭据、运行回执、嵌套筛选和重复的混合批次目标', () => {
+it('拒绝错向连接、凭据、运行回执、错误分组和重复的混合批次目标', () => {
   const initial = readFileSync(file);
   const replacement = backward.tables[2];
   const rules = [{ column: '批次', operator: '=', value: '当期' }];
@@ -136,22 +144,22 @@ it('拒绝错向连接、凭据、运行回执、嵌套筛选和重复的混合�
     { ...forward, previewId: 'b1c30e4b-b3bd-4aac-90da-bef6532c1872', confirmed: true },
     { ...forward, source: { ...forward.source, password: '无效资料' } },
     { ...forward, tables: [forward.tables[0], { ...forward.tables[1], target: forward.tables[0].target.toUpperCase(), mode: 'create' }] },
-    { ...forward, tables: [{ ...forward.tables[0], filter: { ...forward.tables[0].filter, group: { mode: 'any', children: [0] } } }] },
+    { ...forward, tables: [{ ...forward.tables[0], filter: { ...forward.tables[0].filter, group: { mode: 'any', children: [0, 0] } } }] },
     { ...forward, tables: [{ ...forward.tables[2], replacement: undefined }] },
     { ...forward, tables: [{ ...forward.tables[2], mode: 'append' }] },
     { ...forward, tables: [{ ...forward.tables[2], replacement: { scope: 'filtered',
-      filter: { mode: 'all', rules, group: { mode: 'all', children: [0] } } } }] },
+      filter: { mode: 'all', rules, group: { mode: 'all', children: [1] } } } }] },
     { ...forward, confirmation: forward.target.database },
     { ...backward, tables: [{ ...replacement, replacement: undefined }] },
     { ...backward, tables: [{ ...replacement, mode: 'append' }] },
     { ...backward, tables: [{ ...replacement, replacement: { scope: 'filtered', filter: { mode: 'all', rules: [] } } }] },
     { ...backward, tables: [{ ...replacement, replacement: { scope: 'filtered',
-      filter: { mode: 'all', rules, group: { mode: 'all', children: [0] } } } }] },
+      filter: { mode: 'all', rules, group: { mode: 'any', children: [0] } } } }] },
     { ...forward, tables: [{ ...forward.tables[0], compareKey: ['reference', 'reference'] }] },
     { ...forward, tables: [{ ...forward.tables[0], compareKey: ['没映射'] }] },
     { ...backward, tables: [{ ...backward.tables[1], compareKey: ['编号'] }] },
     { ...forward, tables: [{ ...forward.tables[2], compareTargetFilter: { mode: 'all', rules } }] },
-    { ...backward, tables: [{ ...backward.tables[0], compareTargetFilter: { mode: 'all', rules, group: { mode: 'all', children: [0] } } }] },
+    { ...backward, tables: [{ ...backward.tables[0], compareTargetFilter: { mode: 'all', rules, group: { mode: 'all', children: [] } } }] },
     { ...forward, tables: [{ ...forward.tables[0], compareTargetFilter: { mode: 'any',
       rules: Array.from({ length: 30 }, (_, i) => ({ column: '范围' + i, operator: '=', value: '汉'.repeat(4096) })) } }] },
   ]) {

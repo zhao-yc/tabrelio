@@ -6,6 +6,8 @@ import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
   type MysqlDataTransferCollationMapping, type MysqlDataTransferPreviewInput, type MysqlDataTransferEndpoint, type MysqlDataTransferRowFilter,
   type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
 import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
+import type { FilterGroup } from '../shared/contracts';
+import type { PostgresAdvancedTableFilter } from '../shared/postgresTable';
 import { validateTableAutoIncrement } from '../shared/tableAutoIncrement';
 import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
 import { assertTableStructureExportable, isControlledJsonDefault, readControlledTimestampDefault, readControlledUtcTimestampDefault,
@@ -674,10 +676,15 @@ function transferJsonExpression(field: string, expression: string, dialect: Tran
 }
 
 /** 按当前端点的完整列目录编译。条件允许使用未投影字段，值沿用表页的精确比较规则。 */
-export function transferRowsWhere(table: TransferTable, condition: MysqlDataTransferRowFilter): string {
-  const { where } = buildTableFilterSql(table, condition.filters, condition.filterMode, undefined, tableReadTextLiteral);
+export function transferRowsWhere(table: TransferTable, condition: MysqlDataTransferRowFilter, group?: FilterGroup): string {
+  const { where } = buildTableFilterSql(table, condition.filters, condition.filterMode, group, tableReadTextLiteral);
   if (!where) throw Error('表「' + table.name + '」未启用任何筛选条件');
   return ' WHERE ' + where;
+}
+
+/** 跨库核对、同步及替换共用完整范围，避免遗漏筛选树中的括号。 */
+export function crossEngineMysqlWhere(table: TransferTable, filter: PostgresAdvancedTableFilter): string {
+  return transferRowsWhere(table, { table: table.name, filterMode: filter.mode, filters: filter.rules }, filter.group);
 }
 
 /** 在同一快照预核单行上限，再逐行消费。条件同时作用于统计及读流。 */

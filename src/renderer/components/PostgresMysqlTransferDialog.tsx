@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { crossEngineTransferProfileConfigurationSchema, type CrossEngineTransferProfileConfiguration } from '../../shared/crossEngineTransferProfiles';
 import { crossEngineCompareReportZh as reportText, type CrossEngineCompareReportInput } from '../../shared/crossEngineCompareReport';
 import { crossEngineStructureReportZh as structureReportText } from '../../shared/crossEngineStructureReport';
@@ -13,6 +12,8 @@ import { mysqlDataTransferLimits as limits } from '../../shared/mysqlDataTransfe
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { postgresNewIdentifier } from '../../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
+import { isPostgresTableFiltered, type PostgresAdvancedTableFilter } from '../../shared/postgresTable';
+import { postgresTableTransferZh as replacementText } from '../../shared/postgresTableTransfer';
 import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema, crossTransferCanCompare,
   crossEngineStructureReverseScope, crossEngineTransferConfigurationSchema, crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey,
   reverseCrossEngineCompareRequest, reverseCrossEngineStructureRequest,
@@ -36,13 +37,13 @@ import { crossEngineDataCompareProfilesZh as dataProfileText, crossEngineTransfe
 import type { NamedProfileChange } from './NamedProfiles';
 import { CompareNamedProfiles } from './CompareNamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
-import { PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
+import { PostgresTransferReplacementScope, type PostgresReplacementScope } from './PostgresTransferFilter';
+import { CrossEngineFilterPanel } from './CrossEngineFilterPanel';
 import { CrossEngineCompareBatchSelection, type CrossEngineBatchSelectionFeedback } from './CrossEngineCompareBatchSelection';
 import { CrossEngineCompareDetails } from './CrossEngineCompareDetails';
 import { CrossEngineSelectedDiffReview } from './CrossEngineSelectedDiffReview';
 import { CrossEngineStructureResults } from './CrossEngineStructureResults';
 import { CompareEndpoint } from './ServerDataCompareDialog';
-import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal } from './ui';
 import '../schemaCompare.css';
 
@@ -51,16 +52,17 @@ type Endpoint = typeof blank;
 type Connection = { id: string; name: string };
 type Key = { name: string; columns: string[] };
 type CompareKey = Key & { primary: boolean };
-type Replacement = { scope: PostgresReplacementScope; filters: FilterRule[]; mode: FilterMode };
-const emptyReplacement: Replacement = { scope: '', filters: [], mode: 'all' };
+type Replacement = { scope: PostgresReplacementScope; filter: PostgresAdvancedTableFilter };
+const emptyFilter: PostgresAdvancedTableFilter = { rules: [], mode: 'all' };
+const emptyReplacement: Replacement = { scope: '', filter: emptyFilter };
 type Pair = { source: string; target: string; fields: { source: string; target: string }[]; targets: { name: string; type: string }[]; targetColumns: string[];
-  filters: FilterRule[]; mode: FilterMode; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string; replacement: Replacement;
-  compareKeys: CompareKey[]; compareKey?: string[]; compareTargetFilter?: { rules: FilterRule[]; mode: FilterMode }; referenceWhenUsed?: true };
+  sourceFilter: PostgresAdvancedTableFilter; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string; replacement: Replacement;
+  compareKeys: CompareKey[]; compareKey?: string[]; compareTargetFilter?: PostgresAdvancedTableFilter; referenceWhenUsed?: true };
 type PairSettings = Omit<Pair, 'targets' | 'targetColumns' | 'keys' | 'selectedKey' | 'compareKeys'> & { key?: Key };
 const mappedKey = (pair: Pair, key: Key) => key.columns.every(name => pair.fields.some(field => field.target === name));
 function hasEmptyReplacementFilter(pair: Pair) {
   return pair.destination === 'replace' && pair.replacement.scope === 'filtered' &&
-    !pair.replacement.filters.some(rule => rule.enabled !== false);
+    !isPostgresTableFiltered(pair.replacement.filter);
 }
 function structurePair(pair: Pair) {
   const fields = pair.fields.filter(field => field.target);
@@ -70,11 +72,11 @@ function structurePair(pair: Pair) {
 /** 核对请求和数据方案沿用同一组实际字段、筛选与核对键。 */
 function comparePair(pair: Pair) {
   const targetFilter = pair.destination === 'replace'
-    ? (pair.replacement.scope === 'filtered' ? { mode: pair.replacement.mode, rules: pair.replacement.filters } : undefined)
-    : pair.compareTargetFilter?.rules.some(rule => rule.enabled !== false) ? pair.compareTargetFilter : undefined;
+    ? (pair.replacement.scope === 'filtered' ? pair.replacement.filter : undefined)
+    : isPostgresTableFiltered(pair.compareTargetFilter) ? pair.compareTargetFilter : undefined;
   return { source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
     ...(pair.compareKey?.length ? { compareKey: pair.compareKey } : {}),
-    ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}),
+    ...(isPostgresTableFiltered(pair.sourceFilter) ? { filter: pair.sourceFilter } : {}),
     ...(targetFilter ? { targetFilter } : {}),
   };
 }
@@ -167,7 +169,7 @@ async function readNewPair(reverse: boolean, source: Endpoint, target: Endpoint,
   structureOnly: boolean): Promise<Pair> {
   const { fields, targets, keys, compareKeys, targetColumns } = await readPairCatalogue(reverse, source, target, destination, taskId, structureOnly);
   const names = new Set(targets.map(column => column.name)), creating = crossTransferCreatesTable(destination);
-  return { source: source.table, target: target.table, targets, targetColumns, destination, mode: 'all', filters: [], keys, compareKeys, replacement: emptyReplacement,
+  return { source: source.table, target: target.table, targets, targetColumns, destination, sourceFilter: emptyFilter, keys, compareKeys, replacement: emptyReplacement,
     fields: fields.map(field => ({ source: field, target: creating || names.has(field) ? field : '' })) };
 }
 
@@ -179,7 +181,7 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
     { ...route.target, table: pair.target }, pair.destination, taskId, structureOnly);
   const mapped = new Map(pair.fields.filter(field => field.target).map(field => [field.source, field.target]));
   const available = new Set(fields);
-  const sourceFilters = crossTransferReadsRows(pair.destination) || pair.referenceWhenUsed ? pair.filters : [];
+  const sourceFilters = crossTransferReadsRows(pair.destination) || pair.referenceWhenUsed ? pair.sourceFilter.rules : [];
   for (const name of [...mapped.keys(), ...sourceFilters.map(rule => rule.column)])
     if (!available.has(name)) throw Error(profileText.sourceFieldMissing(pair.source, name));
   const selectedKey = key && keys.find(item => item.name === key.name && item.columns.length === key.columns.length &&
@@ -191,7 +193,7 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
       if (omitGeneratedTargets && generatedTargets.has(name)) mapped.delete(source);
       else throw Error(profileText.targetFieldMissing(pair.target, name));
     }
-    const targetFilters = pair.destination === 'replace' ? (pair.replacement.scope === 'filtered' ? pair.replacement.filters : []) :
+    const targetFilters = pair.destination === 'replace' ? (pair.replacement.scope === 'filtered' ? pair.replacement.filter.rules : []) :
       crossTransferCanCompare(pair.destination, pair.referenceWhenUsed) ? pair.compareTargetFilter?.rules ?? [] : [];
     for (const { column } of targetFilters)
       if (!targetColumns.includes(column)) throw Error(profileText.targetFilterFieldMissing(pair.target, column));
@@ -458,17 +460,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       ...(crossTransferUsesKey(pair.destination) && pair.selectedKey ? { key: pair.keys.find(key => key.name === pair.selectedKey) } : {}),
       ...(pair.destination === 'replace' && pair.replacement.scope === 'all' ? { replacement: { scope: 'all' } } : {}),
       ...(pair.destination === 'replace' && pair.replacement.scope === 'filtered' ? { replacement: { scope: 'filtered',
-        filter: { mode: pair.replacement.mode, rules: pair.replacement.filters } } } : {}),
-      ...(crossTransferReadsRows(pair.destination) && pair.filters.some(rule => rule.enabled !== false)
-        ? { filter: { mode: pair.mode, rules: pair.filters } } : {}) })),
+        filter: pair.replacement.filter } } : {}),
+      ...(crossTransferReadsRows(pair.destination) && isPostgresTableFiltered(pair.sourceFilter) ? { filter: pair.sourceFilter } : {}) })),
   };
   const profileConfiguration = crossEngineTransferProfileConfigurationSchema.safeParse({
     ...transferDraft, tables: transferDraft.tables.map((table, index) => {
-      const { destination, referenceWhenUsed, filters, mode, compareKey, compareTargetFilter } = pairs[index];
+      const { destination, referenceWhenUsed, sourceFilter, compareKey, compareTargetFilter } = pairs[index];
       if (!crossTransferCanCompare(destination, referenceWhenUsed)) return table;
-      return { ...table, ...(referenceWhenUsed && filters.some(rule => rule.enabled !== false) ? { compareSourceFilter: { mode, rules: filters } } : {}),
+      return { ...table, ...(referenceWhenUsed && isPostgresTableFiltered(sourceFilter) ? { compareSourceFilter: sourceFilter } : {}),
         ...(compareKey?.length ? { compareKey } : {}),
-        ...(destination !== 'replace' && compareTargetFilter?.rules.some(rule => rule.enabled !== false) ? { compareTargetFilter } : {}) };
+        ...(destination !== 'replace' && isPostgresTableFiltered(compareTargetFilter) ? { compareTargetFilter } : {}) };
     }),
   });
 
@@ -554,18 +555,18 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       let settings: PairSettings[];
       if ('family' in saved && saved.area === 'data') {
         settings = saved.tables.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields,
-          destination: 'append', replacement: emptyReplacement, mode: pair.filter?.mode ?? 'all', filters: pair.filter?.rules ?? [],
+          destination: 'append', replacement: emptyReplacement, sourceFilter: pair.filter ?? emptyFilter,
           compareKey: pair.compareKey, compareTargetFilter: pair.targetFilter }));
       } else if ('family' in saved) {
         settings = saved.tables.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields ?? [],
           destination: pair.create ? 'create-structure' : pair.referenceOnly ? 'reference' : 'append',
-          replacement: emptyReplacement, mode: 'all', filters: [] }));
+          replacement: emptyReplacement, sourceFilter: emptyFilter }));
       } else settings = saved.tables.map(pair => {
         const replacement = pair.replacement, targetFilter = replacement?.scope === 'filtered' ? replacement.filter : undefined;
         const sourceFilter = pair.compareSourceFilter ?? pair.filter;
         return { source: pair.source, target: pair.target, fields: pair.fields, key: pair.key, destination: pair.mode ?? 'append',
-          replacement: replacement ? { scope: replacement.scope, filters: targetFilter?.rules ?? [], mode: targetFilter?.mode ?? 'all' } : emptyReplacement,
-          mode: sourceFilter?.mode ?? 'all', filters: sourceFilter?.rules ?? [], compareKey: pair.compareKey,
+          replacement: replacement ? { scope: replacement.scope, filter: targetFilter ?? emptyFilter } : emptyReplacement,
+          sourceFilter: sourceFilter ?? emptyFilter, compareKey: pair.compareKey,
           compareTargetFilter: pair.compareTargetFilter, referenceWhenUsed: pair.referenceWhenUsed };
       });
       const creations = settings.filter(pair => crossTransferCreatesTable(pair.destination));
@@ -709,7 +710,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     const renames = new Map(changes.flatMap(change => change.kind === 'rename-column' ? [[change.from, change.target] as const] : []));
     const sourceName = (name: string) => swapped ? renames.get(name) ?? name : name;
     const targetName = (name: string) => swapped ? name : renames.get(name) ?? name;
-    const renameRules = (rules: FilterRule[], name: (column: string) => string) => rules.map(rule => ({ ...rule, column: name(rule.column) }));
+    const renameFilter = (filter: PostgresAdvancedTableFilter, name: (column: string) => string) =>
+      ({ ...filter, rules: filter.rules.map(rule => ({ ...rule, column: name(rule.column) })) });
     const affected = swapped && renames.size ? pairs.filter(other => other.source === pair.source) : [pair];
     const refreshed = new Map<Pair, Pair>();
     for (const current of affected) {
@@ -728,10 +730,10 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       const convertingCreation = current === pair && created;
       const updated = await readConfiguredPair(reverse, { source, target }, {
         ...current, fields: [...fields].map(([source, target]) => ({ source, target })),
-        filters: renameRules(current.filters, sourceName),
-        replacement: { ...current.replacement, filters: renameRules(current.replacement.filters, targetName) },
+        sourceFilter: renameFilter(current.sourceFilter, sourceName),
+        replacement: { ...current.replacement, filter: renameFilter(current.replacement.filter, targetName) },
         compareKey: current.compareKey?.map(targetName),
-        compareTargetFilter: compareFilter && { ...compareFilter, rules: renameRules(compareFilter.rules, targetName) },
+        compareTargetFilter: compareFilter && renameFilter(compareFilter, targetName),
         destination: convertingCreation ? 'append' : current.destination,
         key: !convertingCreation && key ? { ...key, columns: key.columns.map(targetName) } : undefined,
       }, current === pair ? taskId : uid(), structureOnly);
@@ -1243,12 +1245,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
           <option value="">{text.primary}</option>{pair.keys.map(key => <option key={key.name} value={key.name}
             disabled={key.columns.some(name => !pair.fields.some(field => field.target === name))}>{key.name} ({key.columns.join('、')})</option>)}
         </select></Field>}
-        {pair.destination === 'replace' && <PostgresTransferReplacement key={JSON.stringify(scope(target))}
-          endpoint={{ ...target, table: pair.target }} family={reverse ? 'postgresql' : 'mysql'}
-          {...pair.replacement} disabled={locked}
-          onScopeChange={scope => updatePair(pair.target, { replacement: { ...pair.replacement, scope } })}
-          onFiltersChange={filters => updatePair(pair.target, { replacement: { ...pair.replacement, filters } })}
-          onModeChange={mode => updatePair(pair.target, { replacement: { ...pair.replacement, mode } })}/>}
+        {pair.destination === 'replace' && <>
+          <PostgresTransferReplacementScope scope={pair.replacement.scope} disabled={locked}
+            onScopeChange={scope => updatePair(pair.target, { replacement: { ...pair.replacement, scope } })}/>
+          {pair.replacement.scope === 'filtered' && <details><summary>{replacementText.targetFilter}</summary>
+            <CrossEngineFilterPanel columns={pair.targetColumns} value={pair.replacement.filter} disabled={locked} applyOnInputEnter
+              onChange={filter => updatePair(pair.target, { replacement: { ...pair.replacement, filter } })}/>
+          </details>}
+        </>}
         <table><thead><tr><th>{text.sourceField}</th><th>{text.targetField}</th></tr></thead><tbody>
           {pair.fields.map(field => <tr key={field.source}><td>{field.source}</td><td>
             {crossTransferCreatesTable(pair.destination) ? <input aria-label={pair.target + ' ' + field.source + ' ' + text.targetField} value={field.target}
@@ -1282,12 +1286,13 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
             }}/>{source} → {target}
           </label>)}</div>
         </details>}
-        {!structureOnly && (crossTransferReadsRows(pair.destination) || pair.referenceWhenUsed) && <details><summary>{text.filter}</summary><TableFilterPanel columns={pair.fields.map(field => field.source)} filters={pair.filters} mode={pair.mode}
-          disabled={locked} onFiltersChange={filters => updatePair(pair.target, { filters })} onModeChange={mode => updatePair(pair.target, { mode })}/></details>}
+        {!structureOnly && (crossTransferReadsRows(pair.destination) || pair.referenceWhenUsed) && <details><summary>{text.filter}</summary>
+          <CrossEngineFilterPanel columns={pair.fields.map(field => field.source)} value={pair.sourceFilter} disabled={locked}
+            onChange={sourceFilter => updatePair(pair.target, { sourceFilter })}/>
+        </details>}
         {!structureOnly && comparablePairs.includes(pair) && pair.destination !== 'replace' && <details><summary>{text.compareTargetFilter}</summary>
-          <TableFilterPanel columns={pair.targetColumns} filters={pair.compareTargetFilter?.rules ?? []} mode={pair.compareTargetFilter?.mode ?? 'all'} disabled={locked}
-            onFiltersChange={rules => updatePair(pair.target, { compareTargetFilter: { mode: pair.compareTargetFilter?.mode ?? 'all', rules } })}
-            onModeChange={mode => updatePair(pair.target, { compareTargetFilter: { mode, rules: pair.compareTargetFilter?.rules ?? [] } })}/>
+          <CrossEngineFilterPanel columns={pair.targetColumns} value={pair.compareTargetFilter ?? emptyFilter} disabled={locked}
+            onChange={compareTargetFilter => updatePair(pair.target, { compareTargetFilter })}/>
         </details>}
         {!structureOnly && comparablePairs.length > 1 && comparablePairs.includes(pair) && <button type="button"
           aria-label={text.compareSingleTable + ' ' + pair.target} onClick={() => compare([pair])}>{text.compareSingleTable}</button>}

@@ -18,6 +18,7 @@ import { crossEngineDataCompareProfilesZh as compareProfiles, crossEngineTransfe
   postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { crossEngineStructureZh as structureText } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
+import { tableFilterGroupsZh as filterGroups } from '../../src/renderer/locales/tableFilterGroups.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -4546,8 +4547,26 @@ async function saveCrossEngineReportFile(dialog: Locator, action: Locator, info:
   return readFile(filePath, 'utf8');
 }
 
+async function addCrossEngineFilterGroup(heading: Locator, scope: [string, string], alternatives: [string, string, string]) {
+  await heading.click();
+  const editor = heading.locator('..');
+  const form = editor.locator('form.filter-rule-form');
+  for (const [column, value] of [scope, [alternatives[0], alternatives[1]], [alternatives[0], alternatives[2]]]) {
+    await form.getByLabel(zh.table.text009).selectOption(column);
+    await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+    await form.getByLabel(zh.table.text011).fill(value);
+    await form.locator('button[type="submit"]').click();
+  }
+  await editor.getByRole('button', { name: filterGroups.open, exact: true }).click();
+  const group = editor.getByRole('region', { name: filterGroups.title, exact: true });
+  await group.getByRole('button', { name: filterGroups.addGroup(), exact: true }).click();
+  for (const index of [2, 3]) await group.getByLabel(filterGroups.destination(index), { exact: true }).selectOption({ label: filterGroups.group('1') });
+  await group.getByRole('button', { name: filterGroups.apply, exact: true }).click();
+  await expect(editor.getByLabel(filterGroups.structure, { exact: true })).toContainText('条件1 且 (条件2 或 条件3)');
+}
+
 for (const reverse of [false, true]) {
-  test(`独立跨库数据比较保存所选表并同步 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
+  test(`独立跨库数据比较保存分组并反向同步 ${reverse ? 'InnoDB' : 'PostgreSQL'}`, async ({}, info) => {
     test.setTimeout(120000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);
     const postgres = pg(name), table = reverse ? 'standalone_pg_target' : 'standalone_net_target', extra = table + '_extra';
@@ -4558,12 +4577,12 @@ for (const reverse of [false, true]) {
     try {
       await postgres.connect(); mysql = await network(mysqlDb);
       for (const pair of [table, extra]) {
-        await postgres.query(`CREATE TABLE ${pgName(pair)} (code int, line int, note varchar(32), pg_scope int, PRIMARY KEY (code,line))`);
-        await mysql.query(`CREATE TABLE ${pair} (reference_code INT, line INT, memo VARCHAR(32), net_scope INT,
+        await postgres.query(`CREATE TABLE ${pgName(pair)} (code int, line int, note varchar(32), pg_scope int, pg_area int, PRIMARY KEY (code,line))`);
+        await mysql.query(`CREATE TABLE ${pair} (reference_code INT, line INT, memo VARCHAR(32), net_scope INT, net_area INT,
           PRIMARY KEY (reference_code,line)) ENGINE=InnoDB`);
       }
-      await postgres.query(`INSERT INTO ${pgName(table)} VALUES (1,2,'PG值',1),(2,2,'PG范围外',0)`);
-      await mysql.query(`INSERT INTO ${table} VALUES (1,2,'网络库值',2),(2,2,'网络库范围外',0)`);
+      await postgres.query(`INSERT INTO ${pgName(table)} VALUES (1,2,'PG一',1,11),(2,2,'PG二',1,12),(3,2,'PG停用',0,11),(4,2,'PG其他区',1,13)`);
+      await mysql.query(`INSERT INTO ${table} VALUES (1,2,'网络库一',2,21),(2,2,'网络库二',2,22),(3,2,'网络库停用',0,21),(4,2,'网络库其他区',2,23)`);
       const dialog = await open(reverse, 'data'), target = targetName(table);
       await expect(dialog.getByRole('button', { name: text.compareData, exact: true })).toBeDisabled();
       await expect(dialog.getByLabel(text.targetMode, { exact: true })).toHaveCount(0);
@@ -4580,13 +4599,8 @@ for (const reverse of [false, true]) {
       await main.getByRole('checkbox', { name: reverse ? 'reference_code → code' : 'code → reference_code', exact: true }).check();
       await main.getByRole('checkbox', { name: 'line → line', exact: true }).check();
       for (const [label, pgSide] of [[text.filter, !reverse], [text.compareTargetFilter, reverse]] as const) {
-        const heading = main.getByText(label, { exact: true });
-        await heading.click();
-        const form = heading.locator('..').locator('form.filter-rule-form');
-        await form.getByLabel(zh.table.text009).selectOption(pgSide ? 'pg_scope' : 'net_scope');
-        await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
-        await form.getByLabel(zh.table.text011).fill(pgSide ? '1' : '2');
-        await form.locator('button[type="submit"]').click();
+        await addCrossEngineFilterGroup(main.getByText(label, { exact: true }), pgSide ? ['pg_scope', '1'] : ['net_scope', '2'],
+          pgSide ? ['pg_area', '11', '12'] : ['net_area', '21', '22']);
       }
       await dialog.getByText(text.compareTableScope(2, 2), { exact: true }).click();
       await dialog.getByRole('checkbox', { name: `${sourceName(extra)} → ${targetName(extra)}`, exact: true }).uncheck();
@@ -4612,20 +4626,74 @@ for (const reverse of [false, true]) {
       await expect(dialog.getByRole('button', { name: text.preview, exact: true })).toHaveCount(0);
       const result = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
       await dialog.getByRole('button', { name: text.compareData, exact: true }).click();
-      await expect(result.getByRole('row').nth(1).getByRole('cell')).toHaveText(['0', '0', '0', '1', text.openDifferences]);
+      const counts = result.getByRole('row').nth(1).getByRole('cell');
+      await expect(counts).toHaveText(['0', '0', '0', '2', text.openDifferences]);
+      await result.getByRole('button', { name: text.reverseCompare, exact: true }).click();
+      await expect(result.getByRole('rowheader')).toContainText(`${targetName(table)} → ${sourceName(table)}`);
+      await expect(counts).toHaveText(['0', '0', '0', '2', text.openDifferences]);
+      const report = await saveCrossEngineReport(dialog, result.getByRole('button', { name: reportText.save, exact: true }), info, '反向分组');
+      const group = { mode: 'all', children: [0, { mode: 'any', children: [1, 2] }] };
+      expect(report.tables[0]).toMatchObject({ filter: { group }, targetFilter: { group } });
+      expect(report.tables[0].filter?.rules.map(rule => rule.column)).toEqual(reverse ? ['pg_scope', 'pg_area', 'pg_area'] : ['net_scope', 'net_area', 'net_area']);
       await result.getByRole('button', { name: text.openDifferences, exact: true }).click();
       const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
       await details.getByLabel(text.differenceSide, { exact: true }).selectOption('changed');
-      await details.getByRole('table', { name: text.differenceRows, exact: true }).getByRole('checkbox').check();
+      const choices = details.getByRole('table', { name: text.differenceRows, exact: true }).getByRole('checkbox');
+      await expect(choices).toHaveCount(2);
+      for (const choice of await choices.all()) await choice.check();
       await result.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
       await dialog.getByRole('button', { name: text.compareSyncApply, exact: true }).click();
-      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.written(1));
-      const rows = reverse ? (await postgres.query(`SELECT note AS observed FROM ${pgName(table)} ORDER BY code`)).rows :
-        (await mysql.query(`SELECT memo AS observed FROM ${table} ORDER BY reference_code`))[0];
-      expect(rows).toEqual(reverse ? [{ observed: '网络库值' }, { observed: 'PG范围外' }] :
-        [{ observed: 'PG值' }, { observed: '网络库范围外' }]);
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.written(2));
+      const rows = reverse ? (await mysql.query(`SELECT memo AS observed FROM ${table} ORDER BY reference_code`))[0] :
+        (await postgres.query(`SELECT note AS observed FROM ${pgName(table)} ORDER BY code`)).rows;
+      expect(rows).toEqual((reverse ? ['PG一', 'PG二', '网络库停用', '网络库其他区'] :
+        ['网络库一', '网络库二', 'PG停用', 'PG其他区']).map(observed => ({ observed })));
       await dialog.getByRole('button', { name: text.compareRemaining, exact: true }).click();
       await expect(result.getByRole('status')).toHaveText(text.comparisonEqual);
+      await expect(counts).toHaveText(['2', '0', '0', '0']);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
+for (const reverse of [false, true]) {
+  test(`跨库分组筛选替换 ${reverse ? 'PostgreSQL' : 'InnoDB'} 保留范围外记录`, async ({}, info) => {
+    test.setTimeout(100000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), suffix = reverse ? 'pg' : 'net';
+    const input = 'group_replace_source_' + suffix, output = 'group_replace_target_' + suffix;
+    const source = reverse ? input : `"public"."${input}"`, target = reverse ? `"public"."${output}"` : output;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const sourceQuery = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetQuery = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const columns = '(id INT PRIMARY KEY, enabled INT, region INT, memo VARCHAR(32))';
+      await sourceQuery(`CREATE TABLE ${source} ${columns}${reverse ? ' ENGINE=InnoDB' : ''}`);
+      await targetQuery(`CREATE TABLE ${target} ${columns}${reverse ? '' : ' ENGINE=InnoDB'}`);
+      await sourceQuery(`INSERT INTO ${source} VALUES (11,1,1,'新增一'),(12,1,2,'新增二'),(13,0,1,'跳过停用'),(14,1,3,'跳过其它区')`);
+      await targetQuery(`INSERT INTO ${target} VALUES (1,1,1,'替换一'),(2,1,2,'替换二'),(3,0,1,'保留停用'),(4,1,3,'保留其它区')`);
+      const dialog = await open(reverse);
+      await dialog.getByLabel(text.targetMode, { exact: true }).selectOption('replace');
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(replacement.targetScope, { exact: true }).selectOption('filtered');
+      for (const label of [text.filter, replacement.targetFilter])
+        await addCrossEngineFilterGroup(dialog.getByText(label, { exact: true }), ['enabled', '1'], ['region', '1', '2']);
+      await dialog.getByRole('button', { name: text.previewTransfer, exact: true }).click();
+      const preview = dialog.getByRole('region', { name: text.previewTransfer, exact: true });
+      await expect(preview.getByRole('row').nth(1).getByRole('cell').last()).toHaveText('2');
+      await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
+      await dialog.getByRole('button', { name: text.applyReplace, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.replacementRows(2, 2));
+      const select = `SELECT id,memo FROM ${target} ORDER BY id`;
+      const rows = reverse ? (await postgres.query(select)).rows : (await mysql.query(select))[0];
+      expect(rows).toEqual([{ id: 3, memo: '保留停用' }, { id: 4, memo: '保留其它区' }, { id: 11, memo: '新增一' }, { id: 12, memo: '新增二' }]);
+      await dialog.getByRole('button', { name: text.compareTarget, exact: true }).click();
+      const result = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      await expect(result.getByRole('row').nth(1).getByRole('cell')).toHaveText(['2', '0', '0']);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
