@@ -26,7 +26,7 @@ export interface PostgresMysqlCreateTarget extends MysqlTransferCreation {
 }
 
 /** 类型与长度参数来自限定的 PostgreSQL 内置类型和 typmod，不把源端类型定义直接送给目标。 */
-export function postgresMysqlCreateType(oid: string, type: string, facts: CreateTargetFacts): { sql: string; kind: string; width: number; binary?: true; note?: string } {
+export function postgresMysqlCreateType(oid: string, type: string, facts: Pick<CreateTargetFacts, 'dialect'>): { sql: string; kind: string; width: number; binary?: true; note?: string } {
   const integer = intTypes.get(oid);
   if (integer) return { sql: integer[0], kind: integer[0], width: integer[1] };
   if (oid === '16') return { sql: 'TINYINT UNSIGNED', kind: 'TINYINT', width: 1 };

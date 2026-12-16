@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStructureCompare';
+import { validateCommand } from '../../src/shared/validation';
+
+const facts = { position: 1, nullable: false, comment: '', generated: false, identity: false };
+const scope = { source: { connectionId: 'pg', database: 'a' }, target: { connectionId: 'my', database: 'b' },
+  taskId: '34cb9707-5af6-4f74-a888-c8ce5efe67cf' };
+
+describe('跨库结构比较', () => {
+  it('显式配对优先，保留来源名冲突、未配对列及键列映射', () => {
+    const pair = { source: '"public"."orders"', target: 'invoice', fields: [{ source: 'record_id', target: 'id' }] };
+    const result = compareCrossEngineStructurePair(pair, {
+      dialect: 'postgresql', comment: '订单', keys: [
+        { kind: 'primary', name: 'orders_pkey', columns: ['record_id'], portable: true },
+        { kind: 'unique', name: 'partial_price', columns: ['price'], portable: false },
+      ],
+      columns: [
+        { ...facts, name: 'record_id', type: 'integer', projection: { type: 'INT' } },
+        { ...facts, position: 2, name: 'ID', type: 'integer', projection: { type: 'INT' } },
+        { ...facts, position: 3, name: 'price', type: 'numeric(9,2)', projection: { type: 'DECIMAL(9,2)' } },
+        { ...facts, position: 4, name: 'pg_note', type: 'interval' },
+      ],
+    }, {
+      dialect: 'mysql', comment: '发票', keys: [
+        { kind: 'primary', name: 'PRIMARY', columns: ['ID'], portable: true },
+        { kind: 'unique', name: 'uq_price', columns: ['price'], portable: true },
+      ],
+      columns: [
+        { ...facts, name: 'ID', type: 'int(11)' },
+        { ...facts, position: 3, name: 'price', type: 'decimal(9,2) unsigned', nullable: true },
+        { ...facts, position: 4, name: 'my_note', type: 'text' },
+      ],
+    });
+    expect(result.columns.map(column => [column.source?.name, column.target?.name, column.changes])).toEqual([
+      ['record_id', 'ID', []],
+      ['ID', undefined, ['name-conflict']],
+      ['price', 'price', ['type', 'nullable']],
+      ['pg_note', undefined, ['source-only', 'unsupported-type']],
+      [undefined, 'my_note', ['target-only']],
+    ]);
+    expect(result.keys.map(key => [key.status, key.expectedColumns])).toEqual([
+      ['same', ['ID']], ['manual', ['price']], ['target-only', undefined],
+    ]);
+    expect(result).toMatchObject({ sourceComment: '订单', targetComment: '发票' });
+    expect(result.columns[0].source).not.toHaveProperty('projection');
+  });
+
+  it('比较默认时间精度与完整键列，拒绝结构请求中附带行筛选或写入配置', () => {
+    const pair = { source: 'invoice', target: '"public"."orders"' };
+    const result = compareCrossEngineStructurePair(pair, {
+      dialect: 'mysql', comment: '', keys: [{ kind: 'primary', name: 'PRIMARY', columns: ['start', 'end'], portable: true }],
+      columns: [
+        { ...facts, name: 'start', type: 'datetime(6)', projection: { type: 'timestamp(6) without time zone' } },
+        { ...facts, position: 2, name: 'end', type: 'datetime(6)', projection: { type: 'timestamp(6) without time zone' } },
+      ],
+    }, {
+      dialect: 'postgresql', comment: '', keys: [{ kind: 'primary', name: 'orders_pkey', columns: ['end', 'start'], portable: true }],
+      columns: [
+        { ...facts, name: 'start', type: 'timestamp without time zone' },
+        { ...facts, position: 2, name: 'end', type: 'timestamp(0) without time zone' },
+      ],
+    });
+    expect(result.columns.map(column => column.changes)).toEqual([[], ['type']]);
+    expect(result.keys).toMatchObject([{ status: 'different', expectedColumns: ['start', 'end'] }]);
+    const request = { ...scope, direction: 'mysql-to-postgres', source: scope.target, target: scope.source, tables: [pair] };
+    expect(validateCommand('mysql.dataTransfer.crossCompareStructure', request)).toEqual(request);
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareStructure',
+      { ...request, tables: [{ ...pair, filter: { mode: 'all', rules: [] } }] })).toThrow();
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareStructure',
+      { ...request, tables: [{ ...pair, mode: 'replace' }] })).toThrow();
+  });
+});

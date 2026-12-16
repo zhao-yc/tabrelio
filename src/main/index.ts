@@ -3078,7 +3078,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'schema.columns.release') return columnsMain.release(columnRequest!, input);
   const sqliteMysqlPreview = command === 'mysql.dataTransfer.sqlitePreview', sqliteMysqlApply = command === 'mysql.dataTransfer.sqliteApply';
   const sqliteMysqlTransfer = sqliteMysqlPreview || sqliteMysqlApply;
-  const crossTransferCompare = command === 'mysql.dataTransfer.crossCompare';
+  const crossTransferCompare = command === 'mysql.dataTransfer.crossCompare' || command === 'mysql.dataTransfer.crossCompareStructure';
   const crossTransferDetail = command === 'mysql.dataTransfer.crossComparePage' || command === 'mysql.dataTransfer.crossCompareRecord' ||
     command === 'mysql.dataTransfer.crossCompareFillSelection' || command === 'mysql.dataTransfer.crossCompareSelectionPage';
   const dataTransfer = sqliteMysqlTransfer || command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||

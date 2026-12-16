@@ -51,9 +51,10 @@ import { dataSyncSqlReviewSchema } from '../shared/dataSyncSqlReview';
 import { MysqlDataTransferTasks, type MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { PostgresMysqlTransferTasks } from './postgresMysqlTransferTasks';
 import { compareCrossEngineTransfer } from './crossEngineTransferCompare';
+import { compareCrossEngineStructure } from './crossEngineStructureCompare';
 import { CrossEngineCompareSnapshots } from './crossEngineCompareSnapshots';
 import { crossEngineCompareReportInputSchema } from '../shared/crossEngineCompareReport';
-import { crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineSyncPreviewSchema,
+import { crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureCompareSchema, crossEngineSyncPreviewSchema,
   crossEngineTransferCompareSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
@@ -652,23 +653,30 @@ export class Engine {
             : this.mysqlDataTransfers.apply(request, connectionRevision, owner)));
       }
       case 'mysql.dataTransfer.release': return this.mysqlDataTransfers.release(input.previewId, input.owner);
-      case 'mysql.dataTransfer.crossCompare': {
+      case 'mysql.dataTransfer.crossCompare':
+      case 'mysql.dataTransfer.crossCompareStructure': {
         const { sourceProfile, targetProfile, connectionRevision, owner, ...value } = input;
-        const request = crossEngineTransferCompareSchema.parse(value), reverse = 'direction' in request;
+        const comparison = command === 'mysql.dataTransfer.crossCompareStructure'
+          ? { kind: 'structure' as const, request: crossEngineStructureCompareSchema.parse(value) }
+          : { kind: 'data' as const, request: crossEngineTransferCompareSchema.parse(value) };
+        const { request } = comparison, reverse = 'direction' in request;
         const mysql = reverse ? sourceProfile : targetProfile, postgres = reverse ? targetProfile : sourceProfile;
         const endpoint = reverse ? request.source : request.target, pgEndpoint = reverse ? request.target : request.source;
         if (!owner || (mysql?.dialect !== 'mysql' && mysql?.dialect !== 'mariadb') || mysql.id !== endpoint.connectionId ||
-          postgres?.dialect !== 'postgresql' || postgres.id !== pgEndpoint.connectionId) throw Error('缺少可信的跨库数据核对连接');
+          postgres?.dialect !== 'postgresql' || postgres.id !== pgEndpoint.connectionId) throw Error('缺少可信的跨库核对连接');
         this.copySourceProfile({ connectionId: endpoint.connectionId, profile: mysql });
-        const label = '跨库数据核对';
+        const label = comparison.kind === 'structure' ? '跨库结构比较' : '跨库数据核对';
+        const run = <T>(read: (context: import('./mysqlDataTransfer').TransferContext) => Promise<T>) =>
+          this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId, () =>
+            this.withIndependentTask(endpoint.connectionId, request.taskId, (managed, control) =>
+              read({ managed, ...control, stopRead: () => this.stopIndependentRead(request.taskId, label, null) }),
+            undefined, label, 'no-default-database')));
+        if (comparison.kind === 'structure') return run(context => compareCrossEngineStructure(context, comparison.request, postgres));
         const pgReport = { connection: postgres.name, dialect: postgres.dialect };
         const myReport = { connection: mysql.name, dialect: mysql.dialect };
         const reportRoute = reverse ? { source: myReport, target: pgReport } : { source: pgReport, target: myReport };
         return this.crossEngineCompareSnapshots.capture(owner, connectionRevision, () =>
-          this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId, () =>
-          this.withIndependentTask(endpoint.connectionId, request.taskId, (managed, control) =>
-            compareCrossEngineTransfer({ managed, ...control, stopRead: () => this.stopIndependentRead(request.taskId, label, null) }, request, postgres),
-          undefined, label, 'no-default-database'))), reportRoute);
+          run(context => compareCrossEngineTransfer(context, comparison.request, postgres)), reportRoute);
       }
       case 'mysql.dataTransfer.crossCompareReport': {
         const { owner, connectionRevision, ...request } = input;

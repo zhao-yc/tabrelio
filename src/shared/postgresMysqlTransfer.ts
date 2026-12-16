@@ -121,6 +121,12 @@ export const crossEngineTransferCompareSchema = z.union([
 ]);
 export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransferCompareSchema>;
 
+export const crossEngineStructureCompareSchema = z.union([
+  endpoints.extend({ ...task, tables: transferTables(forwardReadTable.omit({ filter: true }).partial({ fields: true }), true) }),
+  reverseEndpoints.extend({ ...task, tables: transferTables(reverseReadTable.omit({ filter: true }).partial({ fields: true })) }),
+]);
+export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
+
 /** 按原来源的标识符规则核对新目标，允许同一来源参与原批次的多个表配对。 */
 export function canReverseCrossEngineCompareBatch(input: CrossEngineTransferCompareInput) {
   const mysqlSource = 'direction' in input;

@@ -9,6 +9,7 @@ import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTra
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
 import { postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
+import { crossEngineStructureZh as structureText } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -52,6 +53,68 @@ function fixture(info: TestInfo) {
     return dialog;
   };
   return { page, name, mysqlDb, pgAlt, mysqlAlt, pg, network, open };
+}
+
+for (const reverse of [false, true]) {
+  test(`只读比较${reverse ? ' MySQL／MariaDB → PostgreSQL' : ' PostgreSQL → MySQL／MariaDB'} 的配对表结构和键列`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'structure_compare_reverse' : 'structure_compare_forward', qualified = `"public"."${table}"`;
+    const unique = table + '_note_id', partial = table + '_partial_note';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified} (id bigint, account varchar(12), note varchar(12) NOT NULL,
+        pg_only interval, PRIMARY KEY (id, account), CONSTRAINT ${unique} UNIQUE (note, id))`);
+      await postgres.query(`CREATE UNIQUE INDEX ${partial} ON ${qualified}(note) WHERE account = '部分'`);
+      await postgres.query(`COMMENT ON TABLE ${qualified} IS 'PG表备注'`);
+      await postgres.query(`COMMENT ON COLUMN ${qualified}.note IS 'PG字段备注'`);
+      await postgres.query(`INSERT INTO ${qualified} VALUES (7,'A','原值',interval '2 days')`);
+      await mysql.query(`CREATE TABLE ${table} (account VARCHAR(12), ref BIGINT, note VARCHAR(8) NULL COMMENT 'MY字段备注',
+        my_only ENUM('甲','乙'), PRIMARY KEY (ref, account), UNIQUE KEY my_note_ref (note, ref),
+        UNIQUE KEY my_note_prefix (note(2))) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='MY表备注'`);
+      await mysql.query(`INSERT INTO ${table} VALUES ('A',7,'原值','甲')`);
+      const before = async () => [
+        (await postgres.query(`SELECT id, account, note, pg_only::text FROM ${qualified}`)).rows,
+        (await mysql!.query(`SELECT * FROM ${table}`))[0],
+      ];
+      const previous = await before();
+      const dialog = await open(reverse), target = reverse ? qualified : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : qualified);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${target} ${reverse ? 'ref' : 'id'} ${text.targetField}`, { exact: true }).selectOption(reverse ? 'id' : 'ref');
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      await expect(result.getByText(`PG表备注`, { exact: false })).toBeVisible();
+      await expect(result.getByText(`MY表备注`, { exact: false })).toBeVisible();
+      const columnTable = result.getByRole('table', { name: structureText.columnDifferences, exact: true });
+      const note = columnTable.getByRole('row').filter({ hasText: 'PG字段备注' });
+      await expect(note).toContainText('MY字段备注');
+      await expect(note).toContainText(reverse ? 'note character varying(8)' : 'note VARCHAR(12)');
+      await expect(note).toContainText(structureText.columnChanges.type);
+      await expect(note).toContainText(structureText.columnChanges.nullable);
+      await expect(note).toContainText(structureText.columnChanges.comment);
+      await expect(columnTable.getByRole('row').filter({ hasText: reverse ? 'my_only' : 'pg_only' })).toContainText(structureText.columnChanges['unsupported-type']);
+      await expect(columnTable.getByRole('row').filter({ hasText: reverse ? 'pg_only' : 'my_only' })).toContainText(structureText.columnChanges['target-only']);
+      await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+      const keys = result.getByRole('table', { name: structureText.keyDifferences, exact: true });
+      const primary = keys.getByRole('row').filter({ has: page.getByRole('cell', { name: structureText.primary, exact: true }) });
+      await expect(primary).toContainText('id、account');
+      await expect(primary).toContainText('ref、account');
+      await expect(primary).toContainText(structureText.keyStatus.same);
+      await expect(keys.getByRole('row').filter({ hasText: unique })).toContainText('my_note_ref');
+      await expect(keys.getByRole('row').filter({ hasText: partial })).toContainText(structureText.keyStatus.manual);
+      await expect(keys.getByRole('row').filter({ hasText: 'my_note_prefix' })).toContainText(structureText.keyStatus.manual);
+      expect(await before()).toEqual(previous);
+      await result.getByRole('button', { name: structureText.close, exact: true }).click();
+      await expect(result).toHaveCount(0);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */
