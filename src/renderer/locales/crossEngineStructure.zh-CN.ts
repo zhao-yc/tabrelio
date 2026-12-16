@@ -27,6 +27,9 @@ export const crossEngineStructureZh = {
   mysqlCreationBatchOrder: '先核验并发布所选新表及其外键，再逐表同步已有表。途中停止时保留已发布的新表和已核验结果。',
   missingParents: (parents: string[]) => '请在同一批次勾选补建外键父表 ' + parents.join('、'),
   fieldDefault: '默认值',
+  timestampDefault: ({ value, clock, precision }: { value: 'local' | 'utc' | 'instant'; clock: 'statement' | 'transaction'; precision: number }) =>
+    (clock === 'transaction' ? '事务开始时间' : '语句开始时间') +
+    ' · ' + (value === 'utc' ? 'UTC' : value === 'local' ? '会话时区' : '时间点') + ' · ' + precision + ' 位小数',
   manualDefault: '需手工核对',
   syncFields: '同步字段差异',
   syncDefaults: '同步默认值',
@@ -77,6 +80,7 @@ export const crossEngineStructureZh = {
   requireValue: '设为非空',
   additionScope: '逐表追加普通字段。已有记录的新增字段使用预览中的常量默认值，无默认值的可空字段填入 NULL。',
   defaultScope: '已有字段的默认值同步适用于之后使用默认值的写入。',
+  timestampDefaultScope: '时间默认值按目标语句开始时间计算，沿用预览中的字段精度和时区规则。',
   nullabilityScope: '设为非空前会锁定目标表并检查已有记录。',
   mysqlNullabilityScope: 'InnoDB 的可空性修改会重建目标表，请预留锁表时间和空间。',
   mysqlCapacityScope: 'InnoDB 扩容会在目标写锁下复制表并核对索引键长度，请预留锁表时间和空间。',

@@ -37,10 +37,12 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
       CONSTRAINT mk_supplier_fk FOREIGN KEY (supplier_id) REFERENCES mk_supplier(id) ON DELETE CASCADE) ENGINE=InnoDB`);
     await source.query(`INSERT INTO mk_shipment VALUES (91,7,b'10001',9007199254740993.01234000,X'00FF','{"count":9007199254740993}'),
       (92,8,b'00101',0,X'',NULL)`);
-    await source.query(dialect === 'mysql' ?
-      'CREATE TABLE mk_template (id INT PRIMARY KEY, label VARCHAR(64), CONSTRAINT present_label CHECK (label IS NOT NULL), CONSTRAINT inactive_id CHECK (id > 0) NOT ENFORCED) ENGINE=InnoDB' :
-      'CREATE TABLE mk_template (id INT PRIMARY KEY, label VARCHAR(64), CONSTRAINT present_label CHECK (label IS NOT NULL), CONSTRAINT manual_id CHECK (id + 1 > 0)) ENGINE=InnoDB');
-    await source.query("INSERT INTO mk_template VALUES (17,'此行不会复制')");
+    const template = 'CREATE TABLE mk_template (id INT PRIMARY KEY, label VARCHAR(64), created_at DATETIME(3) DEFAULT (UTC_TIMESTAMP(3)), ' +
+      'CONSTRAINT present_label CHECK (label IS NOT NULL), ';
+    await source.query(template + (dialect === 'mysql' ?
+      'CONSTRAINT inactive_id CHECK (id > 0) NOT ENFORCED) ENGINE=InnoDB' :
+      'CONSTRAINT manual_id CHECK (id + 1 > 0)) ENGINE=InnoDB'));
+    await source.query("INSERT INTO mk_template(id,label) VALUES (17,'此行不会复制')");
     await source.query('CREATE TABLE mk_seed (id INT PRIMARY KEY) ENGINE=InnoDB');
     await source.query('INSERT INTO mk_seed VALUES (2)');
     await source.query('CREATE TABLE mk_ref_parent (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -185,7 +187,10 @@ test('跨引擎同批建表、配对外键及追加，验证并发占名与整�
     expect((await target.query('SELECT id FROM public.mk_template_in')).rows).toEqual([]);
     await expect(target.query('INSERT INTO public.mk_shipment_in(id,supplier_id,net_amount) VALUES (93,7,-0.00000001)')).rejects.toMatchObject({ code: '23514' });
     await expect(target.query('INSERT INTO public.mk_template_in(id,label) VALUES (1,NULL)')).rejects.toMatchObject({ code: '23514' });
+    await target.query("SET TIME ZONE 'Asia/Kolkata'");
     await target.query("INSERT INTO public.mk_template_in(id,label) VALUES (-2,'需手工配置的原约束')");
+    expect((await target.query(`SELECT ABS(EXTRACT(EPOCH FROM (created_at-timezone('UTC', statement_timestamp())))) < 30 AS utc_default
+      FROM public.mk_template_in`)).rows).toEqual([{ utc_default: true }]);
     expect((await target.query('SELECT id FROM public.mk_existing ORDER BY id')).rows).toEqual([{ id: 1 }, { id: 2 }]);
     expect((await target.query("SELECT obj_description('public.mk_supplier_in'::regclass) AS comment")).rows).toEqual([{ comment: '上游供应商' }]);
     for (const table of ['mk_shipment_in', 'mk_supplier_in', 'mk_template_in', 'mk_existing'])

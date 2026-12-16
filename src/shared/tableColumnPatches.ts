@@ -39,16 +39,28 @@ export interface TableColumnDefinitionDocument {
   columnsByName: Map<string, TableColumnDefinition>;
 }
 
-/** 只识别服务器受控时间默认值及规范外括号，不接受文字量、注释或任何运算表达式。 */
-export function readControlledTimestampDefault(sql: string): { precision: number } | undefined {
+function unwrapTimeDefault(sql: string): string | undefined {
   if (sql.length > 512) return undefined;
   let value = sql.trim(), depth = 0;
   while (value.startsWith('(') && value.endsWith(')')) {
     if (++depth > 128) return undefined;
     value = value.slice(1, -1).trim();
   }
-  const match = /^(?:CURRENT_TIMESTAMP(?:\s*\(\s*([0-6]?)\s*\))?|NOW\s*\(\s*([0-6]?)\s*\))$/i.exec(value);
+  return value;
+}
+
+/** 只识别服务器受控时间默认值及规范外括号。UTC 默认值与自动更新时间使用不同规则。 */
+export function readControlledTimestampDefault(sql: string): { precision: number } | undefined {
+  const match = /^(?:CURRENT_TIMESTAMP(?:\s*\(\s*([0-6]?)\s*\))?|NOW\s*\(\s*([0-6]?)\s*\))$/i.exec(unwrapTimeDefault(sql) ?? '');
   return match ? { precision: Number(match[1] || match[2] || '0') } : undefined;
+}
+
+/** DATETIME 中的 UTC 值须沿用列精度。表达式自身保持原目录片段。 */
+export function readControlledUtcTimestampDefault(sql: string, type: string): { precision: number } | undefined {
+  const match = /^UTC_TIMESTAMP\s*\(\s*([0-6]?)\s*\)$/i.exec(unwrapTimeDefault(sql) ?? '');
+  const temporal = /^DATETIME(?:\s*\(\s*([0-6])\s*\))?$/i.exec(type.trim());
+  if (match && temporal && Number(match[1] || '0') === Number(temporal[1] ?? 0))
+    return { precision: Number(temporal[1] ?? 0) };
 }
 
 /** 二进制列的普通文本默认值可能已被 SHOW CREATE 转码损坏，不能从该文本重建原始字节。 */
@@ -59,7 +71,9 @@ export function hasUnprovenBinaryDefault(column: TableColumnDefinition): boolean
 /** MariaDB 任意 ALTER 都可能内部重述未改默认表达式，不能与仅目标列的二进制风险混为一类。 */
 function mariaDefaultRestateAccess(column: TableColumnDefinition, dialect: TableDefinitionContext['dialect']): ColumnAttributeAccess {
   const value = column.default;
-  const unsafe = dialect === 'mariadb' && (value.kind === 'opaque' || (value.kind === 'expression' && !readControlledTimestampDefault(value.sql)) || (value.kind === 'literal' && value.introducer !== undefined && !['x', 'b', '0x'].includes(value.introducer.toLowerCase())));
+  const unsafe = dialect === 'mariadb' && (value.kind === 'opaque' || (value.kind === 'expression' &&
+    !readControlledTimestampDefault(value.sql) && !readControlledUtcTimestampDefault(value.sql, column.type.raw)) ||
+    (value.kind === 'literal' && value.introducer !== undefined && !['x', 'b', '0x'].includes(value.introducer.toLowerCase())));
   return unsafe ? { editable: false, reason: 'MariaDB 非受控默认表达式或字符集引导值不能证明内部重述等价；需先显式替换或删除表中全部风险默认值，原生改名也不安全' } : { editable: true };
 }
 

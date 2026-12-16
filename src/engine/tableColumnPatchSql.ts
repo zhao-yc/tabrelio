@@ -6,6 +6,8 @@ import { generatedColumnAcknowledgement, generatedColumnMessages } from '../shar
 import { compileGeneratedColumnExpression } from './tableGeneratedColumn';
 import { planGeneratedExpressionChange, structureTokensMentionColumn as mentions, structureTailHasUnknownDependencies as tailUnknown } from './tableGeneratedExpressionPlan';
 import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
+import type { CrossEngineStructureDefault } from '../shared/crossEngineStructureCompare';
+import { timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 
 export interface ColumnPatchPlanOptions {
   database: string; serverVersion: string;
@@ -101,7 +103,8 @@ function assertDependencies(document: TableColumnDefinitionDocument, column: Tab
 
 /** 同一位置插入先合并，现有属性按精确源范围逆序替换，保留其他原始文本。 */
 export function modifiedColumnDefinitionSql(column: TableColumnDefinition, changes: Alter['changes'], document: TableColumnDefinitionDocument,
-  largeDefaultUnsupported: boolean, retainedEncoding?: TableEncodingPair): string {
+  largeDefaultUnsupported: boolean, retainedEncoding?: TableEncodingPair,
+  timestampDefault?: Extract<CrossEngineStructureDefault, { kind: 'timestamp' }>): string {
   const replacements: { range: DefinitionRange; value: string }[] = [], insertions = new Map<number, string>();
   const insert = (at: number, value: string): void => { insertions.set(at, (insertions.get(at) ?? '') + value); };
   const last = column.attributes.at(-1)?.range.end ?? column.type.range.end;
@@ -120,8 +123,11 @@ export function modifiedColumnDefinitionSql(column: TableColumnDefinition, chang
     insert(column.type.range.end, ' CHARACTER SET ' + charset + ' COLLATE ' + collation);
   }
   if (changes.nullable !== undefined) attribute('nullable', changes.nullable ? 'NULL' : 'NOT NULL');
-  if (changes.default) {
-    const sql = columnDefaultSql(changes.default, changes.type ? typeSql(changes.type, document.context.mode.noBackslashEscapes) : column.type.raw, changes.nullable ?? column.nullable, document, largeDefaultUnsupported);
+  if (changes.default || timestampDefault) {
+    const type = changes.type ? typeSql(changes.type, document.context.mode.noBackslashEscapes) : column.type.raw;
+    const sql = timestampDefault ? timestampStructureDefaultSql(timestampDefault, type, false) :
+      columnDefaultSql(changes.default!, type, changes.nullable ?? column.nullable, document, largeDefaultUnsupported);
+    if (timestampDefault && !sql) throw Error('目标列无法保持时间默认值和精度');
     attribute('default', sql === undefined ? '' : 'DEFAULT ' + sql);
   }
   if (changes.comment !== undefined) attribute('comment', 'COMMENT ' + stringLiteral(changes.comment, document.context.mode.noBackslashEscapes));

@@ -2,6 +2,7 @@ import { postgresIdentifier, postgresRelationName } from './postgresSql';
 
 export type CrossEngineStructureDefault =
   | { kind: 'number' | 'text' | 'boolean'; value: string }
+  | { kind: 'timestamp'; value: 'local' | 'instant' | 'utc'; clock: 'transaction' | 'statement'; precision: number }
   | { kind: 'manual' };
 
 export interface CrossEngineStructureColumn {
@@ -211,7 +212,8 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     const supports = new Set(foreignKeys.flatMap(field => field.support ? [field.support.clause] : []));
     clauses.push(...supports, ...foreignKeys.map(field => field.clause));
     const algorithm = changes.some(field => field.kind === 'widen' || field.kind === 'foreign' || field.kind === 'check') ? 'COPY' :
-      changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key'].includes(field.kind)) ? 'INPLACE' : 'INSTANT';
+      changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key'].includes(field.kind) ||
+        field.kind === 'default' && field.value?.kind === 'timestamp') ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
   }
   return [...changes.flatMap(field => field.kind === 'key' && field.dropIndex ? [field.dropIndex] : []),

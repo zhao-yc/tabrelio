@@ -1,6 +1,6 @@
 import type { CrossEngineStructureDefault } from '../shared/crossEngineStructureCompare';
 import { postgresDdlLiteral, postgresDdlText } from '../shared/postgresCreateTable';
-import type { ReadColumnDefault } from '../shared/tableColumnPatches';
+import { readControlledTimestampDefault, readControlledUtcTimestampDefault, type ReadColumnDefault } from '../shared/tableColumnPatches';
 import { stringLiteral } from './sql';
 
 type Default = CrossEngineStructureDefault | undefined;
@@ -10,6 +10,8 @@ const textType = /^(?:varchar|character varying|text|tinytext|mediumtext|longtex
 const exactNumber = /^([+-]?)(\d+)(?:\.(\d+))?$/;
 const standardText = /^'((?:[^']|'')*)'::(?:text|character varying)(?:\(\d+\))?$/i;
 const escapedText = /^E'((?:[^'\\]|''|\\\\)*)'::(?:text|character varying)(?:\(\d+\))?$/i;
+const postgresTimeType = /^timestamp(?:\(([0-6])\))? (with(?:out)?) time zone$/i;
+const mysqlTimeType = /^(datetime|timestamp)(?:\s*\(\s*([0-6])\s*\))?$/i;
 const intLimits = new Map<string, readonly [bigint, bigint]>([
   ['TINYINT UNSIGNED', [0n, 255n]], ['SMALLINT', [-32768n, 32767n]],
   ['INTEGER', [-2147483648n, 2147483647n]], ['INT', [-2147483648n, 2147483647n]],
@@ -29,11 +31,22 @@ function text(value: string): CrossEngineStructureDefault {
   return postgresDdlText.safeParse(value).success ? { kind: 'text', value } : manual;
 }
 
-/** 仅识别开启标准字符串后，原生目录反编译出的内置类型常量。表达式不参与执行。 */
+/** 只识别开启标准字符串后目录反编译的常量和确切的内置时钟。 */
 export function readPostgresStructureDefault(expression: string | null | undefined, type: string): Default {
   if (!expression) return;
   const raw = expression.trim();
   if (/^NULL(?:::[a-z_ ]+(?:\(\d+(?:,\s*\d+)?\))?)?$/i.test(raw)) return;
+  const temporal = postgresTimeType.exec(type);
+  if (temporal) {
+    const precision = Number(temporal[1] ?? 6), value = temporal[2].toLowerCase() === 'with' ? 'instant' : 'local';
+    const current = /^(CURRENT_TIMESTAMP|LOCALTIMESTAMP)(?:\(([0-6])\))?$/i.exec(raw);
+    if (/^now\(\)$/i.test(raw) || current && (current[2] === undefined || Number(current[2]) === precision) &&
+      (current[1].toUpperCase() === 'CURRENT_TIMESTAMP' || value === 'local'))
+      return { kind: 'timestamp', value, clock: 'transaction', precision };
+    if (/^statement_timestamp\(\)$/i.test(raw)) return { kind: 'timestamp', value, clock: 'statement', precision };
+    if (value === 'local' && /^timezone\('UTC'(?:::text)?, statement_timestamp\(\)\)$/i.test(raw))
+      return { kind: 'timestamp', value: 'utc', clock: 'statement', precision };
+  }
   if (type === 'boolean' && /^(?:true|false)$/i.test(raw)) return { kind: 'boolean', value: raw.toLowerCase() };
   if (numberType.test(type)) {
     const value = /^'([+\-0-9.]+)'::(?:smallint|integer|bigint|numeric)(?:\(\d+(?:,\s*\d+)?\))?$/i.exec(raw);
@@ -51,6 +64,15 @@ export function readPostgresStructureDefault(expression: string | null | undefin
 /** MySQL 可把数值 DEFAULT 放在引号中，仍按目录报告的列类型解析。 */
 export function readMysqlStructureDefault(value: ReadColumnDefault, type: string): Default {
   if (value.kind === 'none' || value.kind === 'null') return;
+  if (value.kind === 'expression') {
+    const temporal = mysqlTimeType.exec(type);
+    const instant = readControlledTimestampDefault(value.sql);
+    if (temporal && instant?.precision === Number(temporal[2] ?? 0))
+      return { kind: 'timestamp', value: temporal[1].toLowerCase() === 'timestamp' ? 'instant' : 'local',
+        clock: 'statement', precision: instant.precision };
+    const utc = readControlledUtcTimestampDefault(value.sql, type);
+    if (utc) return { kind: 'timestamp', value: 'utc', clock: 'statement', precision: utc.precision };
+  }
   if (value.kind !== 'literal' || value.introducer) return manual;
   if (numberType.test(type) && (value.valueType === 'number' || value.valueType === 'text')) return numeric(value.value);
   if (numberType.test(type) && value.valueType === 'boolean') return numeric(value.value === 'true' ? '1' : '0');
@@ -59,7 +81,33 @@ export function readMysqlStructureDefault(value: ReadColumnDefault, type: string
 }
 
 export function projectStructureDefault(value: Default, postgresTarget: boolean): Default {
+  if (!postgresTarget && value?.kind === 'timestamp')
+    return { ...value, value: value.value === 'instant' ? 'utc' : value.value, clock: 'statement' };
   return !postgresTarget && value?.kind === 'boolean' ? { kind: 'number', value: value.value === 'true' ? '1' : '0' } : value;
+}
+
+export function sameStructureDefault(left: Default, right: Default) {
+  if (left?.kind === 'timestamp' && right?.kind === 'timestamp')
+    return left.value === right.value && left.clock === right.clock && left.precision === right.precision;
+  return left?.kind === right?.kind && (left?.kind === 'manual' || right?.kind === 'manual' || left?.value === right?.value);
+}
+
+/** 本地时间用目标会话时区，UTC 的 DATETIME 不受会话时区影响。 */
+export function timestampStructureDefaultSql(value: Extract<CrossEngineStructureDefault, { kind: 'timestamp' }>,
+  type: string, postgres: boolean): string | undefined {
+  if (postgres) {
+    const temporal = postgresTimeType.exec(type);
+    if (!temporal || Number(temporal[1] ?? 6) !== value.precision ||
+        (value.value === 'instant') !== (temporal[2].toLowerCase() === 'with')) return;
+    if (value.value === 'utc') return "pg_catalog.timezone('UTC', pg_catalog.statement_timestamp())";
+    return value.clock === 'transaction' ? 'CURRENT_TIMESTAMP' : 'pg_catalog.statement_timestamp()';
+  }
+  const temporal = mysqlTimeType.exec(type);
+  if (!temporal || Number(temporal[2] ?? 0) !== value.precision ||
+      (value.value === 'instant') !== (temporal[1].toLowerCase() === 'timestamp')) return;
+  const precision = value.precision ? '(' + value.precision + ')' : '';
+  if (value.value === 'utc') return '(UTC_TIMESTAMP(' + (value.precision || '') + '))';
+  return 'CURRENT_TIMESTAMP' + precision;
 }
 
 /** 目标声明必须精确容纳常量，避免服务端截断或舍入后才发现与预览不同。 */

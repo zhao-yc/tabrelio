@@ -5,7 +5,8 @@ import { planCrossEngineChecks, projectCrossEngineCheck } from '../../src/engine
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment } from '../../src/engine/crossEngineStructureComments';
 import { postgresCrossEngineKeyNames } from '../../src/engine/crossEngineStructureKeys';
 import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../src/engine/crossEngineStructureForeignKeys';
-import { readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
+import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, structureDefaultSql,
+  timestampStructureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
 import { crossEngineMissingParents, crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
 import { crossEngineTransferSavedConfigurationSchema } from '../../src/shared/postgresMysqlTransfer';
 import { validateCommand } from '../../src/shared/validation';
@@ -15,6 +16,21 @@ const scope = { source: { connectionId: 'pg', database: 'a' }, target: { connect
   taskId: '34cb9707-5af6-4f74-a888-c8ce5efe67cf' };
 
 describe('跨库结构比较', () => {
+  it('保持时间默认值的时区和小数精度，区分语句与事务时钟', () => {
+    const instant = readPostgresStructureDefault('now()', 'timestamp(3) with time zone');
+    const projected = projectStructureDefault(instant, false);
+    expect(projected).toEqual({ kind: 'timestamp', clock: 'statement', value: 'utc', precision: 3 });
+    if (projected?.kind !== 'timestamp') throw Error('时间默认值未识别');
+    expect(timestampStructureDefaultSql(projected, 'DATETIME(3)', false)).toBe('(UTC_TIMESTAMP(3))');
+    expect(timestampStructureDefaultSql(projected, 'DATETIME(0)', false)).toBeUndefined();
+    expect(sameStructureDefault(projected, readMysqlStructureDefault({ kind: 'expression', sql: 'utc_timestamp(3)' }, 'datetime(3)'))).toBe(true);
+    const local = readMysqlStructureDefault({ kind: 'expression', sql: '(now(3))' }, 'datetime(3)');
+    expect(sameStructureDefault(local, readPostgresStructureDefault('statement_timestamp()', 'timestamp(3) without time zone'))).toBe(true);
+    expect(sameStructureDefault(local, readPostgresStructureDefault('LOCALTIMESTAMP(3)', 'timestamp(3) without time zone'))).toBe(false);
+    expect(readPostgresStructureDefault('public.now()', 'timestamp(3) with time zone')).toEqual({ kind: 'manual' });
+    expect(readMysqlStructureDefault({ kind: 'expression', sql: '(utc_timestamp(3))' }, 'timestamp(3)')).toEqual({ kind: 'manual' });
+  });
+
   const mysql = { dialect: 'mysql', mode: { ansiQuotes: false, noBackslashEscapes: false } } as const;
   const checkColumn = (name: string) => name === 'qty' ? { name: '库存`值', type: 'decimal(20,4)' } : undefined;
 

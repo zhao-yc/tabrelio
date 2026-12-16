@@ -16,7 +16,8 @@ import { columnRestateAccess, tableColumnDefaultRisks, type TableColumnDefinitio
 import { assertCrossEngineCapacityIndexes, crossEngineCapacityIncrease, crossEngineCapacityType } from './crossEngineStructureCapacity';
 import { nativeCrossEngineCheck, planCrossEngineChecks, type CheckDialect, type CrossEngineCheckFact } from './crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment, readCrossEngineCommentBudgets, type CrossEngineCommentBudgets } from './crossEngineStructureComments';
-import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from './crossEngineStructureDefaults';
+import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault,
+  structureDefaultSql, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import { crossEngineForeignIdentity, crossEngineForeignParent, planCrossEngineForeignKeys, postgresCrossForeignAction,
   type CrossEngineForeignFact, type CrossEngineForeignPair } from './crossEngineStructureForeignKeys';
 import { postgresCrossEngineKeyNames, readPostgresCrossEngineKeyNames, readPostgresStandardStructureKeys } from './crossEngineStructureKeys';
@@ -50,7 +51,7 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   checks?: CrossEngineCheckFact[]; checkDialect?: CheckDialect; canAddChecks?: boolean; constraintNames?: string[];
   stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean; emptyStringIsNull?: boolean; constantAddition?: boolean;
   keyNames?: string[]; namespace?: string[]; mysqlChildKeys?: string[][]; descendingIndexes?: boolean;
-  mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; commentBudgets?: CrossEngineCommentBudgets;
+  mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; commentBudgets?: CrossEngineCommentBudgets; utcDefaults: boolean;
     foreignRanges: Map<string, number> } };
 type MysqlCreation = { blueprint: MysqlTransferCreation; target: Awaited<ReturnType<typeof targetFacts>>; notes: string[] };
 type ComparedPair = { pair: Pair; source: Catalogue; target: Catalogue; table: CrossEngineStructureTableComparison;
@@ -103,7 +104,7 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
       if (left.identity !== existing.identity) changes.push('identity');
       const expectedDefault = projectStructureDefault(left.defaultValue, target.dialect === 'postgresql');
       if (expectedDefault?.kind === 'manual' || existing.defaultValue?.kind === 'manual') changes.push('unsupported-default');
-      else if (expectedDefault?.kind !== existing.defaultValue?.kind || expectedDefault?.value !== existing.defaultValue?.value) changes.push('default');
+      else if (!sameStructureDefault(expectedDefault, existing.defaultValue)) changes.push('default');
     }
     columns.push({ source: left, ...(existing ? { target: columnFacts(existing) } : {}), expectedName,
       expectedType: projection?.type, note: projection?.note, changes });
@@ -255,8 +256,10 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
       parentColumns: key.parentColumnNames, onDelete: key.onDelete, onUpdate: key.onUpdate, portable: !key.opaqueReasons.length }] : []);
   const foreignRanges = new Map(outgoing.foreignKeys.flatMap(key => key.name ? [[key.name, key.range.start] as const] : []));
   const { checks, canAddChecks } = await mysqlCrossEngineChecks(context, { ...endpoint, table: name }, document, read.serverVersion);
-  const [major, minor] = read.serverVersion.replace(/^5\.5\.5-/, '').split('.').map(Number);
+  const [major, minor, patch] = read.serverVersion.replace(/^5\.5\.5-/, '').match(/^\d+\.\d+\.\d+/)?.[0].split('.').map(Number) ?? [];
   const descendingIndexes = read.context.dialect === 'mysql' ? major >= 8 : major > 10 || major === 10 && minor >= 8;
+  const utcDefaults = read.context.dialect === 'mysql' ? major === 8 && (minor === 4 || minor === 0 && patch >= 13) :
+    major === 10 && minor === 11 || major === 11 && minor === 4;
   const keys = indexes.map((index): Key => {
     const ordinary = index.kind !== 'primary' && index.kind !== 'unique';
     const order = index.parts.map((part): CrossEngineStructureIndexOrder => {
@@ -284,7 +287,7 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     constantAddition: true, emptyStringIsNull: read.normalizedMode.split(',').includes('EMPTY_STRING_IS_NULL'),
     stamp: [read.identity, read.normalizedMode, read.tableEncoding, read.encodings, document.items, commentBudgets, meta, checks, canAddChecks],
     noBackslashEscapes: read.context.mode.noBackslashEscapes,
-    mysql: { mode: read.normalizedMode, database: endpoint.database, document, commentBudgets, foreignRanges } };
+    mysql: { mode: read.normalizedMode, database: endpoint.database, document, commentBudgets, foreignRanges, utcDefaults } };
 }
 
 /** 扩容只更新目标类型。类型一致后，可在下次比较中同步原有默认值和可空性差异。 */
@@ -501,12 +504,21 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
           if (widening) selected.push(widening);
         } else {
           if (diff.changes.includes('default')) {
-            const literal = value && structureDefaultSql(value, projection.type, pg, target.noBackslashEscapes, target.emptyStringIsNull);
+            const timestamp = value?.kind === 'timestamp' ? value : undefined;
+            const literal = timestamp ? timestampStructureDefaultSql(timestamp, existing.type, pg) :
+              value && structureDefaultSql(value, projection.type, pg, target.noBackslashEscapes, target.emptyStringIsNull);
             if (!value || literal) {
               // InnoDB 可空列显式恢复 DEFAULT NULL，保持省略该列时的 INSERT 语义。
               const action = literal ? ' SET DEFAULT ' + literal : !pg && existing.nullable ? ' SET DEFAULT NULL' : ' DROP DEFAULT';
-              selected.push({ kind: 'default', id: 'default:' + sourceColumn.position, name: sourceColumn.name,
-                target: existing.name, value, clause: 'ALTER COLUMN ' + quoted + action });
+              const change = { kind: 'default' as const, id: 'default:' + sourceColumn.position, name: sourceColumn.name,
+                target: existing.name, value, clause: 'ALTER COLUMN ' + quoted + action };
+              if (pg || !timestamp) selected.push(change);
+              else {
+                // InnoDB 用一份完整列定义同时应用时间默认值、可空性和备注。
+                const column = my?.document.columnsByName.get(existing.name);
+                if (my && canRestate && column?.access.default.editable && (timestamp.value !== 'utc' || my.utcDefaults))
+                  selected.push({ ...change, clause: mysqlStructureModifiedColumn(my.document, column, { defaultChange: change }) });
+              }
             }
           }
           const nullable = sourceColumn.nullable;
@@ -529,7 +541,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
       if (my) combinations.push(...structureCombinations(my.document, existing, selected));
       continue;
     }
-    if (!sourceColumn.plain || !projection) continue;
+    if (!sourceColumn.plain || !projection || value?.kind === 'timestamp') continue;
     const addType = projection.addType;
     if (!addType || diff.changes.length !== 1 || diff.changes[0] !== 'source-only') continue;
     const defaultSql = value && target.constantAddition &&
@@ -629,7 +641,8 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
         const selected = new Set(selection.selected);
         const changes = plan.fields.filter(operation => selected.has(operation.id));
         await verifyMysqlDefaultEncoding(context, compared.target, changes);
-        strict ||= changes.some(change => ['create', 'widen', 'key', 'foreign', 'check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind));
+        strict ||= changes.some(change => ['create', 'widen', 'key', 'foreign', 'check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
+          change.kind === 'default' && change.value?.kind === 'timestamp');
       }
     }
     const { database } = compare.target;
@@ -1043,7 +1056,8 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           const { changes, target, pair } = plan;
           await verifyMysqlDefaultEncoding(context, target, changes);
           const checkIndexes = changes.some(change => change.kind === 'widen' || change.kind === 'key' || change.kind === 'foreign');
-          if (!checkIndexes && !changes.some(change => ['check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind))) continue;
+          if (!checkIndexes && !changes.some(change => ['check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
+            change.kind === 'default' && change.value?.kind === 'timestamp')) continue;
           if (!target.mysql) throw Error('无法核对目标原生表定义');
           rebuilds.add(index);
           await assertNoNullForStructure(changes, relationSql(pair), identifier,

@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
+import type { CrossEngineStructureDefault } from '../shared/crossEngineStructureCompare';
 import type { PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { projectCrossEngineCheck } from './crossEngineStructureChecks';
+import { readMysqlStructureDefault, sameStructureDefault } from './crossEngineStructureDefaults';
 import { mysqlDataTransferServerSeries, readTransferAutoIncrement, readTransferRows, writeTransferRows,
   type TransferContext, type TransferRows, type TransferRowTable } from './mysqlDataTransfer';
 import { readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
@@ -16,7 +18,8 @@ import { structureTaskQuery as query } from './structureDefinition';
 import { tableCheckConstraintSql } from './tableCheckPlan';
 
 type WireColumn = TransferRowTable['columns'][number];
-type Field = { source: string; column: WireColumn; nullable: boolean; sql: string; identity?: string; width: number };
+type Field = { source: string; column: WireColumn; nullable: boolean; sql: string; identity?: string; width: number;
+  timestampDefault?: Extract<CrossEngineStructureDefault, { kind: 'timestamp' }> };
 type Index = { kind: 'primary' | 'unique' | 'ordinary'; name: string; columns: string[]; sql: string; descending?: boolean[] };
 const charset = ' ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin';
 
@@ -106,13 +109,19 @@ async function verifyTable(context: TransferContext, endpoint: MysqlDataTransfer
     throw Error('目标表「' + name + '」的物理身份或字段定义不一致');
   if (await tableComment(context, endpoint, name) !== (foreignInstalled ? expected.comment ?? '' : staged.marker))
     throw Error('目标表「' + name + '」的注释与建表计划不一致');
-  const full = await query<{ Field: string; Null: string; Extra: string; Collation: string | null }[]>(context,
+  const full = await query<{ Field: string; Null: string; Extra: string; Collation: string | null; Default: string | null }[]>(context,
     'SHOW FULL COLUMNS FROM ' + qualified(endpoint.database, name));
   if (full.rows.length !== expected.fields.length || full.rows.some((row, index) => {
     const field = expected.fields[index];
     return row.Field !== field.column.name || (row.Null === 'YES') !== field.nullable || /\bauto_increment\b/i.test(row.Extra) !== !!field.identity ||
       (['VARCHAR', 'LONGTEXT'].includes(field.column.typeName) && row.Collation !== 'utf8mb4_bin');
   })) throw Error('目标表「' + name + '」的可空性、自增列或编码不一致');
+  if (expected.fields.some((field, index) => {
+    if (!field.timestampDefault) return false;
+    const sql = full.rows[index].Default;
+    const actual = typeof sql === 'string' ? readMysqlStructureDefault({ kind: 'expression', sql }, table.columns[index].type) : undefined;
+    return !sameStructureDefault(field.timestampDefault, actual);
+  })) throw Error('目标表「' + name + '」的时间默认值与建表预览不一致');
   const indexes = new Map(table.indexes.map(index => [index.name, index]));
   if (expected.indexes.some(index => {
     const actual = indexes.get(index.name);

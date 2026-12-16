@@ -8,7 +8,8 @@ import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
 import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
 import { validateTableAutoIncrement } from '../shared/tableAutoIncrement';
 import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
-import { assertTableStructureExportable, readControlledTimestampDefault, type ReadColumnDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
+import { assertTableStructureExportable, readControlledTimestampDefault, readControlledUtcTimestampDefault,
+  type ReadColumnDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
 import { readTransferChecks, type TransferCheck } from './mysqlDataTransferChecks';
@@ -329,7 +330,8 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     indexes: indexes.indexes, foreignKeys: [...keysByOffset.values()], checks, columns,
     mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
     serverIdentity: read.namespace?.serverIdentity ?? '', context: read.context,
-    safeDefaults: doc.columns.every(column => column.default.kind !== 'expression' || !!readControlledTimestampDefault(column.default.sql)),
+    safeDefaults: doc.columns.every(column => column.default.kind !== 'expression' ||
+      !!readControlledTimestampDefault(column.default.sql) || !!readControlledUtcTimestampDefault(column.default.sql, column.type.raw)),
     legacyFloatingWarnings, definitionKey: digest([canonical, nonEncodingOptions, read.encodings, read.tableEncoding, read.nullability]) };
 }
 

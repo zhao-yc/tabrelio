@@ -13,8 +13,9 @@ export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocu
     type?: ColumnTypePatch; comment?: string },
   encoding?: TableEncodingPair): string {
   const { nullable, defaultChange, type, comment } = changes;
+  const timestampDefault = defaultChange?.value?.kind === 'timestamp' ? defaultChange.value : undefined;
   let nextDefault: ColumnDefaultPatch | undefined;
-  if (defaultChange) {
+  if (defaultChange && !timestampDefault) {
     const value = defaultChange.value;
     if (value && value.kind !== 'text' && value.kind !== 'number') throw Error('无法同步目标字段的默认值');
     nextDefault = value ? { kind: 'literal', valueType: value.kind, value: value.value } :
@@ -23,7 +24,8 @@ export function mysqlStructureModifiedColumn(document: TableColumnDefinitionDocu
     // 转换可空性时，默认 NULL 与省略默认值需要按目标可空性重新表达。
     nextDefault = { kind: nullable ? 'null' : 'none' };
   }
-  return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(column, { nullable, default: nextDefault, type, comment }, document, true, encoding).trimStart();
+  return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(column, { nullable, default: nextDefault, type, comment },
+    document, true, encoding, timestampDefault).trimStart();
 }
 
 /** 目标锁内只读寻找第一条不满足非空约束的记录，结果仅用于指出冲突字段。 */

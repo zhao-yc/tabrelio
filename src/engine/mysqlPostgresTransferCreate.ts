@@ -4,6 +4,7 @@ import { postgresIdentifier as quote, postgresRelationName } from '../shared/pos
 import type { ReadColumnDefault } from '../shared/tableColumnPatches';
 import type { MysqlPostgresTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import { projectCrossEngineCheck } from './crossEngineStructureChecks';
+import { readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import type { TransferTable } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
 import { preflightPostgresNewRelation } from './postgres/relationPreflight';
@@ -121,15 +122,18 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     }
     if (!definition.nullable) parts.push('NOT NULL');
     let hasDefault = !!identity;
+    const clock = !identity ? readMysqlStructureDefault(definition.default, source.type) : undefined;
     if (!identity) {
-      const value = literalDefault(definition.default, source, type);
+      const value = clock?.kind === 'timestamp' ? timestampStructureDefaultSql(clock, type.display, true) :
+        literalDefault(definition.default, source, type);
       if (value) { parts.push('DEFAULT ' + value); hasDefault = true; }
       else if (definition.default.kind !== 'none' && definition.default.kind !== 'null') notes.push('字段「' + source.name + '」的默认值需要在目标重新配置');
     }
     if (type.range) parts.push('CHECK (' + field + ' BETWEEN ' + type.range[0] + ' AND ' + type.range[1] + ')');
     if (definition.comment && postgresDdlText.safeParse(definition.comment).success)
       comments.push('COMMENT ON COLUMN ' + sql + '.' + field + ' IS ' + postgresDdlLiteral(definition.comment));
-    return { name, type, nullable: definition.nullable, identity, hasDefault, definition: parts.join(' ') };
+    return { name, type, nullable: definition.nullable, identity, hasDefault, definition: parts.join(' '),
+      timestampDefault: hasDefault && clock?.kind === 'timestamp' ? clock : undefined };
   });
   if (fields.some(field => field.type.character)) notes.push('字符字段使用目标数据库的排序规则，大小写及空格比较规则可能变化');
   const checkFields = new Map(entry.fields.map(({ source }, index) =>
@@ -218,7 +222,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
       if (catalogue.truncated || actual?.c0 !== schemaOid || actual.c1 !== '{' + expectedIndexes.join(',') + '}' ||
         JSON.stringify(actual.c2 === null ? [] : JSON.parse(String(actual.c2))) !== JSON.stringify(expectedIdentities))
         throw Error('新表「' + entry.target + '」的索引、schema 或自增序列与预览不同');
-      if (checks.length) {
+      if (checks.length || fields.some(field => field.timestampDefault)) {
         const { oid, output } = await readPostgresStructureFacts(connection, entry.target);
         const byName = new Map(output.constraints.map(constraint => [constraint.name, constraint]));
         const columns = new Map(relation.columns.map(column => [column.name, column]));
@@ -227,6 +231,9 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
           return !item?.validated || item.inherited || !item.check?.enforced || item.check.noInherit ||
             projectCrossEngineCheck(item.check.expression, 'postgresql', 'postgresql', name => columns.get(name)) !== expected.expression;
         })) throw Error('新表「' + entry.target + '」的 CHECK 与建表预览不一致');
+        if (fields.some((field, index) => field.timestampDefault && !sameStructureDefault(field.timestampDefault,
+          readPostgresStructureDefault(output.columns[index]?.defaultExpression, field.type.display))))
+          throw Error('新表「' + entry.target + '」的时间默认值与建表预览不一致');
       }
       const keys = await connection.query(`SELECT f.conname, f.confrelid::text, f.confupdtype, f.confdeltype, f.convalidated,
         (SELECT pg_catalog.jsonb_agg(a.attname ORDER BY k.ordinality)::text FROM pg_catalog.unnest(f.conkey) WITH ORDINALITY k(attnum, ordinality)

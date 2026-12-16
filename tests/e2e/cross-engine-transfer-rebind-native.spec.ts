@@ -289,6 +289,59 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库同步时间默认值 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保持本地及 UTC 时钟`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = reverse ? 'time_defaults_reverse' : 'time_defaults_forward', pgTable = `"public"."${table}"`;
+    const postgres = pg(name), target = reverse ? pgTable : table;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${reverse ?
+        'captured timestamp(3) without time zone NOT NULL, zulu timestamp(3) without time zone, instant timestamp(3) with time zone' :
+        'local_time timestamp(3) without time zone DEFAULT LOCALTIMESTAMP(3), zulu timestamp(3) with time zone DEFAULT now()'})`);
+      if (!reverse) await postgres.query(`COMMENT ON COLUMN ${pgTable}.local_time IS '采集时间'`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${reverse ?
+        "local_time DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) COMMENT '采集时间', zulu DATETIME(3) DEFAULT (UTC_TIMESTAMP(3)), instant TIMESTAMP(3) NULL DEFAULT CURRENT_TIMESTAMP(3)" :
+        'captured DATETIME(3) NOT NULL, zulu DATETIME(3)'}) ENGINE=InnoDB`);
+      const execute = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await execute(`INSERT INTO ${target}(id,captured,zulu) VALUES (1,'2020-01-01 12:00:00.000','2020-01-01 06:30:00.000')`);
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${target} local_time ${text.targetField}`, { exact: true }).selectOption('captured');
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      await result.getByText(structureText.syncFields, { exact: true }).click();
+      await result.getByRole('checkbox', { name: /^local_time → captured.*设置默认值$/ }).check();
+      await result.getByRole('checkbox', { name: /^local_time → captured.*允许 NULL$/ }).check();
+      await result.getByRole('checkbox', { name: /^local_time → captured.*更新字段备注$/ }).check();
+      await result.getByRole('checkbox', { name: /^zulu.*设置默认值$/ }).check();
+      if (reverse) await result.getByRole('checkbox', { name: /^instant.*设置默认值$/ }).check();
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      await expect(result.locator('pre')).toContainText(reverse ? /SET DEFAULT pg_catalog\.timezone\('UTC', pg_catalog\.statement_timestamp\(\)\)/ :
+        /MODIFY COLUMN `zulu` datetime\(3\).*DEFAULT \(UTC_TIMESTAMP\(3\)\)/i);
+      await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.defaultsChanged(reverse ? 3 : 2) });
+      await expect(status.or(dialog.getByRole('alert')).first()).toBeVisible();
+      expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+      await expect(status).toContainText(structureText.changedColumnComments(1));
+      await execute(reverse ? "SET TIME ZONE 'Asia/Kolkata'" : "SET SESSION time_zone='+05:30'");
+      await execute(`INSERT INTO ${target}(id) VALUES (2)`);
+      const elapsed = reverse ? (await postgres.query(`SELECT id, EXTRACT(EPOCH FROM (captured-zulu))::int AS elapsed,
+        (instant=zulu AT TIME ZONE 'UTC') AS same_instant FROM ${target} ORDER BY id`)).rows :
+        (await mysql.query(`SELECT id,TIMESTAMPDIFF(SECOND,zulu,captured) AS elapsed FROM ${target} ORDER BY id`))[0];
+      expect(elapsed).toEqual(reverse ? [{ id: 1, elapsed: 19800, same_instant: null }, { id: 2, elapsed: 19800, same_instant: true }] :
+        [{ id: 1, elapsed: 19800 }, { id: 2, elapsed: 19800 }]);
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      await expect(result.getByRole('checkbox', { name: /设置默认值/ })).toHaveCount(0);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`同步已有字段可空性 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 先拒绝存量 NULL，再合并补列与默认值`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

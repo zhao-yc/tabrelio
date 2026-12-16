@@ -13,7 +13,8 @@ function ColumnDefinition({ column }: { column?: CrossEngineStructureColumn }) {
     <div>{text.columnOrder(column.position)} · {column.nullable ? text.nullable : text.nonNull}
       {column.generated && ' · ' + text.generated}{column.identity && ' · ' + text.identity}</div>
     {column.defaultValue && <div>{text.fieldDefault} <code>{column.defaultValue.kind === 'manual' ? text.manualDefault :
-      column.defaultValue.kind === 'text' ? JSON.stringify(column.defaultValue.value) : column.defaultValue.value}</code></div>}
+      column.defaultValue.kind === 'timestamp' ? text.timestampDefault(column.defaultValue) :
+        column.defaultValue.kind === 'text' ? JSON.stringify(column.defaultValue.value) : column.defaultValue.value}</code></div>}
     {column.comment && <div>{column.comment}</div>}
   </>;
 }
@@ -49,6 +50,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
   const hasCreation = plan.fields[0]?.kind === 'create';
   const hasAddition = plan.fields.some(field => field.kind === 'add');
   const hasDefault = plan.fields.some(field => field.kind === 'default');
+  const hasTimeDefault = plan.fields.some(field => field.kind === 'default' && field.value?.kind === 'timestamp');
   const hasNullability = plan.fields.some(field => field.kind === 'nullability');
   const hasWidening = plan.fields.some(field => field.kind === 'widen');
   const hasComments = plan.fields.some(field => field.kind === 'column-comment' || field.kind === 'table-comment');
@@ -66,6 +68,7 @@ function SyncColumns({ plan, locked, selected, onSelect, onSave, onApply }: {
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
     {hasDefault && <p>{text.defaultScope}</p>}
+    {hasTimeDefault && <p>{text.timestampDefaultScope}</p>}
     {hasNullability && <p>{plan.mysql ? text.mysqlNullabilityScope + ' ' : ''}{text.nullabilityScope}</p>}
     {hasWidening && <p>{plan.mysql ? text.mysqlCapacityScope : text.postgresCapacityScope}</p>}
     {hasComments && plan.mysql && <p>{text.mysqlCommentScope}</p>}

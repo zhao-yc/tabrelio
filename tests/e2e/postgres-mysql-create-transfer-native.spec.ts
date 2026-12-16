@@ -38,8 +38,9 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
       INSERT INTO public.forward_mk_child VALUES
         (91,7,9007199254740993.01234000,B'10001',decode('00ff','hex'),'{"count":9007199254740993}','2026-12-14 12:07:06.000123+03'),
         (92,8,0,B'00101',decode('','hex'),NULL,NULL);
-      CREATE TABLE public.forward_mk_template(id int PRIMARY KEY, label varchar(32), CONSTRAINT present_label CHECK (label IS NOT NULL));
-      INSERT INTO public.forward_mk_template VALUES (1,'仅结构');`);
+      CREATE TABLE public.forward_mk_template(id int PRIMARY KEY, label varchar(32), created_at timestamp(3) with time zone DEFAULT now(),
+        CONSTRAINT present_label CHECK (label IS NOT NULL));
+      INSERT INTO public.forward_mk_template(id,label) VALUES (1,'仅结构');`);
     await source.query('ALTER TABLE public.forward_mk_template ADD CONSTRAINT positive_id CHECK (id > 0) NOT VALID');
     const profiles: ConnectionProfile[] = [
       { ...login, database: name, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
@@ -119,7 +120,10 @@ test('跨引擎批量新建 InnoDB 表，核对外键、名称占用、清理和
     const violation = { errno: dialect === 'mysql' ? 3819 : 4025 };
     await expect(target.query('INSERT INTO mk_child_in(id,parent_id,net_amount) VALUES (93,7,-0.00000001)')).rejects.toMatchObject(violation);
     await expect(target.query('INSERT INTO mk_template_mysql(id,label) VALUES (1,NULL)')).rejects.toMatchObject(violation);
+    await target.query("SET SESSION time_zone='+05:30'");
     await target.query("INSERT INTO mk_template_mysql(id,label) VALUES (-1,'需手工配置的原约束')");
+    expect((await target.query('SELECT ABS(TIMESTAMPDIFF(SECOND,created_at,UTC_TIMESTAMP(3))) < 30 AS utc_default FROM mk_template_mysql'))[0])
+      .toEqual([{ utc_default: 1 }]);
     expect((await target.query(`SELECT REFERENCED_TABLE_NAME AS parent, REFERENCED_COLUMN_NAME AS field FROM information_schema.KEY_COLUMN_USAGE
       WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='mk_child_in' AND REFERENCED_TABLE_NAME IS NOT NULL`))[0]).toEqual([{ parent: 'mk_parent_in', field: 'supplier_key' }]);
     expect(pageErrors).toEqual([]);
