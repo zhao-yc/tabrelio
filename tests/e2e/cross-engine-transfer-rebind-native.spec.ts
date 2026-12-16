@@ -286,6 +286,94 @@ for (const reverse of [false, true]) {
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
   });
+
+  test(`同步已有字段可空性 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 先拒绝存量 NULL，再合并补列与默认值`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'sync_nullable_reverse' : 'sync_nullable_forward', pgTable = `"public"."${table}"`;
+    const source = "source_code varchar(24) NOT NULL DEFAULT 'new', loosen int DEFAULT 9, wide int NOT NULL DEFAULT 0, fresh int";
+    const target = 'loosen int NOT NULL DEFAULT 9, wide bigint';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const pgColumns = reverse ? `local_code varchar(24) COLLATE "C" DEFAULT NULL, ${target}` : source;
+      const mysqlColumns = reverse ? source :
+        `local_code varchar(24) CHARACTER SET latin1 COLLATE latin1_general_ci DEFAULT NULL COMMENT 'keep', ${target}`;
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${pgColumns})`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${mysqlColumns}) ENGINE=InnoDB`);
+      if (reverse) {
+        await postgres.query(`COMMENT ON COLUMN ${pgTable}.local_code IS 'keep'`);
+        await postgres.query(`INSERT INTO ${pgTable} VALUES (1,NULL,4,NULL),(2,'old',5,8)`);
+      } else await mysql.query(`INSERT INTO ${table} VALUES (1,NULL,4,NULL),(2,'old',5,8)`);
+
+      const dialog = await open(reverse), targetName = reverse ? pgTable : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${targetName} source_code ${text.targetField}`, { exact: true }).selectOption('local_code');
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const preview = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
+        expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await result.getByRole('checkbox', { name: /^source_code → local_code.*设为非空$/ }).check();
+        await result.getByRole('checkbox', { name: /^source_code → local_code.*设置默认值$/ }).check();
+        await result.getByRole('checkbox', { name: /^loosen.*允许 NULL$/ }).check();
+        await result.getByRole('checkbox', { name: 'fresh', exact: true }).check();
+        await expect(result.getByRole('checkbox', { name: /wide/ })).toHaveCount(0);
+        await result.getByRole('button', { name: structureText.previewSync }).click();
+        const sql = result.locator('pre');
+        await expect(sql).toContainText(reverse ? /ALTER COLUMN "local_code" SET NOT NULL/ : /MODIFY COLUMN .*local_code.*NOT NULL\s+DEFAULT 'new'/);
+        await expect(sql).toContainText(reverse ? /ALTER COLUMN "local_code" SET DEFAULT/ : /ALGORITHM=INPLACE/);
+        if (!reverse) await expect(sql).not.toContainText(/ALTER COLUMN .*local_code.*SET DEFAULT/);
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const confirm = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const columns = async () => reverse ? (await postgres.query(
+        "SELECT column_name AS name,is_nullable AS nullable,collation_name AS collation FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position", [table])).rows :
+        (await mysql!.query("SELECT COLUMN_NAME AS name,IS_NULLABLE AS nullable,COLLATION_NAME AS collation FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION", [mysqlDb, table]))[0];
+      const before = await columns();
+      await preview();
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText('目标字段「local_code」仍含 NULL');
+      expect(await columns()).toEqual(before);
+      if (reverse) await postgres.query(`UPDATE ${pgTable} SET local_code='fixed' WHERE id=1`);
+      else await mysql.query(`UPDATE ${table} SET local_code='fixed' WHERE id=1`);
+
+      await preview();
+      await confirm.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.nullabilityChanged(2) });
+      await expect(status).toContainText(structureText.added(1));
+      await expect(status).toContainText(structureText.defaultsChanged(1));
+      if (reverse) {
+        await postgres.query(`INSERT INTO ${pgTable}(id,loosen) VALUES (3,NULL)`);
+        await expect(postgres.query(`INSERT INTO ${pgTable}(id,local_code) VALUES (4,NULL)`)).rejects.toMatchObject({ code: '23502' });
+      } else {
+        await mysql.query(`INSERT INTO ${table}(id,loosen) VALUES (3,NULL)`);
+        await expect(mysql.query(`INSERT INTO ${table}(id,local_code) VALUES (4,NULL)`)).rejects.toMatchObject({ code: 'ER_BAD_NULL_ERROR' });
+      }
+      const rows = reverse ? (await postgres.query(`SELECT id,local_code,loosen,CAST(wide AS int) AS wide,fresh FROM ${pgTable} ORDER BY id`)).rows :
+        (await mysql.query(`SELECT id,local_code,loosen,CAST(wide AS SIGNED) AS wide,fresh FROM ${table} ORDER BY id`))[0];
+      expect(rows).toEqual([
+        { id: 1, local_code: 'fixed', loosen: 4, wide: null, fresh: null },
+        { id: 2, local_code: 'old', loosen: 5, wide: 8, fresh: null },
+        { id: 3, local_code: 'new', loosen: null, wide: null, fresh: null },
+      ]);
+      expect(await columns()).toEqual([
+        { name: 'id', nullable: 'NO', collation: null },
+        { name: 'local_code', nullable: 'NO', collation: reverse ? 'C' : 'latin1_general_ci' },
+        { name: 'loosen', nullable: 'YES', collation: null },
+        { name: 'wide', nullable: 'YES', collation: null },
+        { name: 'fresh', nullable: 'YES', collation: null },
+      ]);
+      const remark = reverse ? (await postgres.query(`SELECT col_description($1::regclass,2) AS comment`, [pgTable])).rows :
+        (await mysql.query("SELECT COLUMN_COMMENT AS comment FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='local_code'", [mysqlDb, table]))[0];
+      expect(remark).toEqual([{ comment: 'keep' }]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */

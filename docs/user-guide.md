@@ -830,6 +830,8 @@ Linux MySQL 8.0.46 和 8.4.11 使用 `lower_case_table_names=1` 时，按键合�
 
 已有普通字段的目标类型与投影类型一致，同时出现「默认值不同」时，可以在「同步默认值」勾选要设置或清除的默认值，预览 SQL 并确认目标表。同一张表需要补列和同步已有默认值时，可以从「同步字段差异」一起确认。同步沿用已配对的异名字段并回读实际列定义，MySQL／MariaDB 目标会在执行前核对文本默认值能否按目标字段字符集完整保存。清除 InnoDB 可空字段的原默认值时，预览会显示 `SET DEFAULT NULL`。此类默认值更新适用于以后使用默认值的写入。[PostgreSQL 修改默认值](https://www.postgresql.org/docs/17/ddl-alter.html) · [MySQL 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 即时 DDL](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-instant-alter-algorithm)
 
+已有普通字段出现「可空性不同」时，可勾选「允许 NULL」或「设为非空」。默认值、补列及可空性变更可以分别勾选，并在同一张表的预览中确认。设为非空前，应用锁定目标表并检查已有记录。发现 NULL 时会指出冲突字段并拒绝整批变更。InnoDB 可空性修改采用严格模式和 `ALGORITHM=INPLACE`，执行期间会持有目标写锁并重建表。预览会列出目标表、字段与执行算法。[PostgreSQL 可空性修改](https://www.postgresql.org/docs/18/sql-altertable.html) · [MySQL InnoDB 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB InnoDB INPLACE DDL](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-inplace-alter-algorithm)
+
 展开「跨库传输方案」可将当前批次另存、更新或删除。方案保存方向、两端库、表配对、字段映射、写入方式、传输匹配键、核对匹配键和两端筛选。可另存为方案文件，在另一台电脑导入后绑定已保存的连接。应用方案时重新读取目录。连接路由变更或方案中的字段、匹配键失效时，窗口会保留当前配对和预览。成功载入后，可直接点击「核对目标数据」，或重新预览并确认传输。
 
 要在另一套库复用当前清单，点击「更换数据库并保留配对」，分别选择来源和目标，再点「核对并切换」。核对通过后保留表名、字段映射、传输与核对匹配键、写入方式及两端筛选。切换后按新连接重新核对或预览。新库缺少所需字段、匹配键或可用的建表位置时，可取消切换并继续使用原清单和预览。

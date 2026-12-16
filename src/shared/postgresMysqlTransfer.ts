@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { crossEngineStructureColumnLimit } from './crossEngineStructureCompare';
+import { crossEngineStructureChangeLimit } from './crossEngineStructureCompare';
 import type { FileImportConflictCounts } from './fileImportConflict';
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferEndpointSchema, mysqlDataTransferLimits as limits } from './mysqlDataTransfer';
@@ -130,8 +130,9 @@ export const crossEngineStructureCompareSchema = z.union([
 ]);
 export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
 const structureApply = { ...task, stamp: z.string().regex(/^[a-f0-9]{64}$/),
-  confirmation: z.string().min(1).max(2048), selected: z.array(column).min(1).max(crossEngineStructureColumnLimit)
-    .refine(names => new Set(names).size === names.length, '所选字段不能重复') };
+  confirmation: z.string().min(1).max(2048),
+  selected: z.array(z.string().regex(/^(?:add|default|nullability):[1-9]\d{0,4}$/)).min(1).max(crossEngineStructureChangeLimit)
+    .refine(ids => new Set(ids).size === ids.length, '所选字段变更不能重复') };
 export const crossEngineStructureApplySchema = z.union([
   endpoints.extend({ ...structureApply, tables: z.tuple([forwardStructurePair]) }),
   reverseEndpoints.extend({ ...structureApply, tables: z.tuple([reverseStructurePair]) }),

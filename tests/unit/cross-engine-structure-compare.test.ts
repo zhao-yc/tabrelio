@@ -74,23 +74,31 @@ describe('跨库结构比较', () => {
 
   it('补列语句按目录顺序合并，确认请求只接受不同的字段名和原计划签名', () => {
     const stamp = 'a'.repeat(64);
-    const plan: CrossEngineStructurePlan = { stamp, confirmation: 'b.invoice', tableSql: '`b`.`invoice`', instant: true, fields: [
-      { kind: 'add', name: 'first', target: 'first', clause: 'ADD COLUMN `first` INT NULL' },
-      { kind: 'add', name: 'second', target: 'second', clause: 'ADD COLUMN `second` LONGTEXT NULL' },
-      { kind: 'default', name: 'third', target: 'third', clause: 'ALTER COLUMN `third` DROP DEFAULT' },
+    const plan: CrossEngineStructurePlan = { stamp, confirmation: 'b.invoice', tableSql: '`b`.`invoice`', mysql: true, fields: [
+      { kind: 'add', id: 'add:1', name: 'first', target: 'first', clause: 'ADD COLUMN `first` INT NULL' },
+      { kind: 'add', id: 'add:2', name: 'second', target: 'second', clause: 'ADD COLUMN `second` LONGTEXT NULL' },
+      { kind: 'default', id: 'default:3', name: 'third', target: 'third', clause: 'ALTER COLUMN `third` DROP DEFAULT' },
+      { kind: 'nullability', id: 'nullability:3', name: 'third', target: 'third', nullable: false,
+        clause: 'MODIFY COLUMN `third` INT NOT NULL DEFAULT 5', withDefault: 'MODIFY COLUMN `third` INT NOT NULL' },
     ] };
-    expect(crossEngineStructureStatements(plan, ['second', 'first'])).toEqual([
+    expect(crossEngineStructureStatements(plan, ['add:2', 'add:1'])).toEqual([
       'ALTER TABLE `b`.`invoice`\n  ADD COLUMN `first` INT NULL,\n  ADD COLUMN `second` LONGTEXT NULL,\n  ALGORITHM=INSTANT',
     ]);
-    expect(crossEngineStructureStatements(plan, ['third', 'first'])).toEqual([
+    expect(crossEngineStructureStatements(plan, ['default:3', 'add:1'])).toEqual([
       'ALTER TABLE `b`.`invoice`\n  ADD COLUMN `first` INT NULL,\n  ALTER COLUMN `third` DROP DEFAULT,\n  ALGORITHM=INSTANT',
     ]);
-    expect(() => crossEngineStructureStatements(plan, ['first', 'first'])).toThrow();
+    expect(crossEngineStructureStatements(plan, ['nullability:3'])).toEqual([
+      'ALTER TABLE `b`.`invoice`\n  MODIFY COLUMN `third` INT NOT NULL DEFAULT 5,\n  ALGORITHM=INPLACE',
+    ]);
+    expect(crossEngineStructureStatements(plan, ['nullability:3', 'default:3', 'add:1'])).toEqual([
+      'ALTER TABLE `b`.`invoice`\n  ADD COLUMN `first` INT NULL,\n  MODIFY COLUMN `third` INT NOT NULL,\n  ALGORITHM=INPLACE',
+    ]);
+    expect(() => crossEngineStructureStatements(plan, ['add:1', 'add:1'])).toThrow();
     expect(() => crossEngineStructureStatements(plan, ['missing'])).toThrow();
     const input = { ...scope, stamp, confirmation: 'b.invoice',
-      tables: [{ source: '"public"."orders"', target: 'invoice' }], selected: ['first'] };
+      tables: [{ source: '"public"."orders"', target: 'invoice' }], selected: ['add:1'] };
     expect(validateCommand('mysql.dataTransfer.crossApplyStructure', input)).toEqual(input);
-    expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['first', 'first'] })).toThrow();
+    expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['add:1', 'add:1'] })).toThrow();
     expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, sql: 'ALTER TABLE a' })).toThrow();
   });
 

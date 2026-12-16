@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { crossEngineStructureColumnLimit, crossEngineStructureStatements, type CrossEngineStructurePlan,
+import { crossEngineStructureChangeLimit, crossEngineStructureStatements, type CrossEngineStructurePlan,
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureKey } from '../../shared/crossEngineStructureCompare';
 import { crossEngineStructureZh as text } from '../locales/crossEngineStructure.zh-CN';
 
@@ -27,22 +27,28 @@ function SyncColumns({ plan, locked, onApply }: {
   const [confirmation, setConfirmation] = useState('');
   const hasAddition = plan.fields.some(field => field.kind === 'add');
   const hasDefault = plan.fields.some(field => field.kind === 'default');
+  const hasNullability = plan.fields.some(field => field.kind === 'nullability');
+  const sync = hasDefault || hasNullability;
+  const heading = hasAddition && sync || hasDefault && hasNullability ? text.syncFields :
+    hasNullability ? text.syncNullability : hasDefault ? text.syncDefaults : text.addMissing;
   return <details>
-    <summary>{hasDefault ? hasAddition ? text.syncFields : text.syncDefaults : text.addMissing}</summary>
+    <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
     {hasDefault && <p>{text.defaultScope}</p>}
+    {hasNullability && <p>{plan.mysql ? text.mysqlNullabilityScope + ' ' : ''}{text.nullabilityScope}</p>}
     <fieldset className="cross-compare-record" disabled={locked}>
-      <div className="cross-compare-key-fields">{plan.fields.map(field => <label key={field.name}>
-        <input type="checkbox" checked={selected.includes(field.name)}
-          disabled={!selected.includes(field.name) && selected.length >= crossEngineStructureColumnLimit}
+      <div className="cross-compare-key-fields">{plan.fields.map(field => <label key={field.id}>
+        <input type="checkbox" checked={selected.includes(field.id)}
+          disabled={!selected.includes(field.id) && selected.length >= crossEngineStructureChangeLimit}
           onChange={event => {
-            setSelected(event.target.checked ? [...selected, field.name] : selected.filter(name => name !== field.name));
+            setSelected(event.target.checked ? [...selected, field.id] : selected.filter(id => id !== field.id));
             setReview(false); setConfirmation('');
           }}/>
         {field.name === field.target ? field.target : field.name + ' → ' + field.target}
         {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}</span>}
+        {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
       </label>)}</div>
-      <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{hasDefault ? text.previewSync : text.previewAddition}</button>
+      <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
         <label>{text.confirmTarget} <code>{plan.confirmation}</code>
@@ -50,7 +56,7 @@ function SyncColumns({ plan, locked, onApply }: {
             onChange={event => setConfirmation(event.target.value)}/>
         </label>
         <button type="button" className="primary" disabled={confirmation !== plan.confirmation}
-          onClick={() => onApply(selected, confirmation)}>{hasDefault ? text.applySync : text.applyAddition}</button>
+          onClick={() => onApply(selected, confirmation)}>{sync ? text.applySync : text.applyAddition}</button>
       </>}
     </fieldset>
   </details>;

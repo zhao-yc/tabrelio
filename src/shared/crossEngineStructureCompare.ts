@@ -54,32 +54,46 @@ export interface CrossEngineStructureComparison {
   tables: CrossEngineStructureTableComparison[];
 }
 
-export const crossEngineStructureColumnLimit = 32;
+export const crossEngineStructureChangeLimit = 32;
 
-export type CrossEngineStructureOperation =
-  | { kind: 'add'; name: string; target: string; clause: string; comment?: string }
-  | { kind: 'default'; name: string; target: string; clause: string; value?: CrossEngineStructureDefault; comment?: never };
+type StructureFieldOperation = { id: string; name: string; target: string; clause: string };
+export type CrossEngineStructureOperation = StructureFieldOperation & (
+  | { kind: 'add'; comment?: string }
+  | { kind: 'default'; value?: CrossEngineStructureDefault; comment?: never }
+  | { kind: 'nullability'; nullable: boolean; withDefault?: string; comment?: never }
+);
 
 export interface CrossEngineStructurePlan {
   stamp: string;
   confirmation: string;
   tableSql: string;
-  instant: boolean;
+  mysql: boolean;
   fields: CrossEngineStructureOperation[];
 }
 
 export interface CrossEngineStructureApplyResult {
   added: number;
   changedDefaults: number;
+  changedNullability: number;
 }
 
 /** 预览和执行共用目录生成的片段，并按来源字段顺序合并为一条 ALTER。 */
-export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, fields: readonly string[]) {
-  const selected = new Set(fields);
-  const changes = plan.fields.filter(field => selected.has(field.name));
-  if (!changes.length || changes.length !== fields.length || changes.length > crossEngineStructureColumnLimit)
+export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, ids: readonly string[]) {
+  const selected = new Set(ids);
+  const changes = plan.fields.filter(field => selected.has(field.id));
+  if (!changes.length || changes.length !== ids.length || changes.length > crossEngineStructureChangeLimit)
     throw Error('请选择仍可同步的字段');
-  return ['ALTER TABLE ' + plan.tableSql + '\n  ' +
-    changes.map(field => field.clause).join(',\n  ') + (plan.instant ? ',\n  ALGORITHM=INSTANT' : ''),
-  ...changes.flatMap(field => field.comment ? [field.comment] : [])];
+  const defaults = new Set(changes.filter(field => field.kind === 'default').map(field => field.target));
+  const combined = new Map<string, string>();
+  for (const field of changes) {
+    if (field.kind === 'nullability' && field.withDefault && defaults.has(field.target)) combined.set(field.target, field.withDefault);
+  }
+  // InnoDB 重述可空性时需在同一字段定义内携带所选默认值，避免两项操作互相覆盖。
+  const clauses = changes.flatMap(field => {
+    const joint = combined.get(field.target);
+    return joint ? field.kind === 'default' ? [] : [joint] : [field.clause];
+  });
+  if (plan.mysql) clauses.push(changes.some(field => field.kind === 'nullability') ? 'ALGORITHM=INPLACE' : 'ALGORITHM=INSTANT');
+  return ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  '),
+    ...changes.flatMap(field => field.comment ? [field.comment] : [])];
 }
