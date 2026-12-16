@@ -61,6 +61,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'add'; comment?: string }
   | { kind: 'default'; value?: CrossEngineStructureDefault; comment?: never }
   | { kind: 'nullability'; nullable: boolean; withDefault?: string; comment?: never }
+  | { kind: 'widen'; type: string; comment?: never }
 );
 
 export interface CrossEngineStructurePlan {
@@ -75,6 +76,7 @@ export interface CrossEngineStructureApplyResult {
   added: number;
   changedDefaults: number;
   changedNullability: number;
+  widened: number;
 }
 
 /** 预览和执行共用目录生成的片段，并按来源字段顺序合并为一条 ALTER。 */
@@ -93,7 +95,11 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     const joint = combined.get(field.target);
     return joint ? field.kind === 'default' ? [] : [joint] : [field.clause];
   });
-  if (plan.mysql) clauses.push(changes.some(field => field.kind === 'nullability') ? 'ALGORITHM=INPLACE' : 'ALGORITHM=INSTANT');
+  if (plan.mysql) {
+    const algorithm = changes.some(field => field.kind === 'widen') ? 'COPY' :
+      changes.some(field => field.kind === 'nullability') ? 'INPLACE' : 'INSTANT';
+    clauses.push('ALGORITHM=' + algorithm);
+  }
   return ['ALTER TABLE ' + plan.tableSql + '\n  ' + clauses.join(',\n  '),
     ...changes.flatMap(field => field.comment ? [field.comment] : [])];
 }

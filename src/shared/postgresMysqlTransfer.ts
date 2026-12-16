@@ -131,7 +131,7 @@ export const crossEngineStructureCompareSchema = z.union([
 export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
 const structureApply = { ...task, stamp: z.string().regex(/^[a-f0-9]{64}$/),
   confirmation: z.string().min(1).max(2048),
-  selected: z.array(z.string().regex(/^(?:add|default|nullability):[1-9]\d{0,4}$/)).min(1).max(crossEngineStructureChangeLimit)
+  selected: z.array(z.string().regex(/^(?:add|default|nullability|widen):[1-9]\d{0,4}$/)).min(1).max(crossEngineStructureChangeLimit)
     .refine(ids => new Set(ids).size === ids.length, '所选字段变更不能重复') };
 export const crossEngineStructureApplySchema = z.union([
   endpoints.extend({ ...structureApply, tables: z.tuple([forwardStructurePair]) }),

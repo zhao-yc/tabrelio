@@ -374,6 +374,93 @@ for (const reverse of [false, true]) {
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
   });
+
+  test(`跨库字段扩容 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留原值、编码和默认值`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'widen_reverse' : 'widen_forward', pgTable = `"public"."${table}"`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const source = "source_code varchar(90) DEFAULT 'new', amount decimal(12,4), quantity bigint, " +
+        `narrow varchar(3), rounding decimal(14,1), indexed_cap varchar(${reverse ? 48 : 280}), fresh int`;
+      const target = "amount decimal(8,2) DEFAULT 2.12, quantity int NOT NULL DEFAULT 7, narrow varchar(15), " +
+        'rounding decimal(7,3), indexed_cap varchar(48)';
+      const pgColumns = reverse ? `local_code varchar(20) COLLATE "C" NOT NULL DEFAULT '旧', ${target}, UNIQUE (local_code)` : source;
+      const mysqlColumns = reverse ? source : "local_code varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '旧' COMMENT 'keep', " +
+        target + ', UNIQUE KEY keep_index (indexed_cap), UNIQUE KEY keep_local_code (local_code)';
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${pgColumns})`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${mysqlColumns}) ENGINE=InnoDB ROW_FORMAT=COMPACT`);
+      if (reverse) {
+        await postgres.query(`COMMENT ON COLUMN ${pgTable}.local_code IS 'keep'`);
+        await postgres.query(`INSERT INTO ${pgTable}(id,local_code,amount,quantity) VALUES (1,'雪',-123456.78,-2147483648)`);
+      } else await mysql.query(`INSERT INTO ${table}(id,local_code,amount,quantity) VALUES (1,'雪',-123456.78,-2147483648)`);
+
+      const dialog = await open(reverse), targetName = reverse ? pgTable : table;
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${targetName} source_code ${text.targetField}`, { exact: true }).selectOption('local_code');
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const preview = async (fields: RegExp[]) => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
+        expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await expect(result.getByRole('checkbox', { name: /^(narrow|rounding)/ })).toHaveCount(0);
+        for (const field of fields) await result.getByRole('checkbox', { name: field }).check();
+        await result.getByRole('button', { name: structureText.previewSync }).click();
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const confirm = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const fields = [/^source_code → local_code.*扩容至/i, /^amount.*扩容至/i, /^quantity.*扩容至/i, /^fresh$/];
+      if (!reverse) {
+        await preview([/^indexed_cap.*扩容至/i, /^fresh$/]);
+        await confirm.click();
+        await expect(dialog.getByRole('alert')).toContainText('索引「keep_index」超过目标键长度上限');
+        const [unmodified] = await mysql.query(`SHOW CREATE TABLE ${table}`);
+        expect(JSON.stringify(unmodified)).not.toContain('fresh');
+        expect(JSON.stringify(unmodified)).toContain('varchar(48)');
+      }
+      await preview(fields);
+      await expect(result.locator('pre')).toContainText(reverse ? /TYPE varchar\(90\) COLLATE pg_catalog\."C"/ : /ALGORITHM=COPY/);
+      if (reverse) await postgres.query(`COMMENT ON TABLE ${pgTable} IS 'changed'`);
+      else await mysql.query(`ALTER TABLE ${table} COMMENT='changed'`);
+      await confirm.click();
+      await expect(dialog.getByRole('alert')).toContainText('两端表结构已变化');
+
+      await preview(fields);
+      await confirm.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.widened(3) });
+      await expect(status).toContainText(structureText.added(1));
+      const long = '雪'.repeat(45);
+      if (reverse) {
+        await postgres.query(`INSERT INTO ${pgTable}(id) VALUES (2)`);
+        await postgres.query(`INSERT INTO ${pgTable}(id,local_code,amount,quantity) VALUES (3,$1,12345678.1234,9223372036854775807)`, [long]);
+        await expect(postgres.query(`INSERT INTO ${pgTable}(id,local_code) VALUES (4,NULL)`)).rejects.toMatchObject({ code: '23502' });
+        await expect(postgres.query(`INSERT INTO ${pgTable}(id,local_code) VALUES (4,$1)`, [long])).rejects.toMatchObject({ code: '23505' });
+      } else {
+        await mysql.query(`INSERT INTO ${table}(id) VALUES (2)`);
+        await mysql.query(`INSERT INTO ${table}(id,local_code,amount,quantity) VALUES (3,?,12345678.1234,9223372036854775807)`, [long]);
+        await expect(mysql.query(`INSERT INTO ${table}(id,local_code) VALUES (4,NULL)`)).rejects.toMatchObject({ code: 'ER_BAD_NULL_ERROR' });
+        await expect(mysql.query(`INSERT INTO ${table}(id,local_code) VALUES (4,?)`, [long])).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
+      }
+      const rows = reverse ? (await postgres.query(`SELECT id,local_code,amount::text AS amount,quantity::text AS quantity,fresh FROM ${pgTable} ORDER BY id`)).rows :
+        (await mysql.query(`SELECT id,local_code,CAST(amount AS CHAR) AS amount,CAST(quantity AS CHAR) AS quantity,fresh FROM ${table} ORDER BY id`))[0];
+      expect(rows).toEqual([
+        { id: 1, local_code: '雪', amount: '-123456.7800', quantity: '-2147483648', fresh: null },
+        { id: 2, local_code: '旧', amount: '2.1200', quantity: '7', fresh: null },
+        { id: 3, local_code: long, amount: '12345678.1234', quantity: '9223372036854775807', fresh: null },
+      ]);
+      const metadata = reverse ? (await postgres.query(`SELECT collation_name AS collation,col_description($1::regclass,2) AS remark
+        FROM information_schema.columns WHERE table_schema='public' AND table_name=$2 AND column_name='local_code'`, [pgTable, table])).rows :
+        (await mysql.query(`SELECT COLLATION_NAME AS collation,COLUMN_COMMENT AS remark FROM information_schema.COLUMNS
+          WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='local_code'`, [mysqlDb, table]))[0];
+      expect(metadata).toEqual([{ collation: reverse ? 'C' : 'utf8mb4_bin', remark: 'keep' }]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 /** 仅替代本例的系统路径选择，报告仍经预加载、主进程和引擎真实生成。 */

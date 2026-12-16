@@ -28,14 +28,17 @@ function SyncColumns({ plan, locked, onApply }: {
   const hasAddition = plan.fields.some(field => field.kind === 'add');
   const hasDefault = plan.fields.some(field => field.kind === 'default');
   const hasNullability = plan.fields.some(field => field.kind === 'nullability');
-  const sync = hasDefault || hasNullability;
-  const heading = hasAddition && sync || hasDefault && hasNullability ? text.syncFields :
-    hasNullability ? text.syncNullability : hasDefault ? text.syncDefaults : text.addMissing;
+  const hasWidening = plan.fields.some(field => field.kind === 'widen');
+  const headings = [hasAddition && text.addMissing, hasDefault && text.syncDefaults,
+    hasNullability && text.syncNullability, hasWidening && text.syncCapacity].filter(Boolean);
+  const heading = headings.length > 1 ? text.syncFields : headings[0];
+  const sync = hasDefault || hasNullability || hasWidening;
   return <details>
     <summary>{heading}</summary>
     {hasAddition && <p>{text.additionScope}</p>}
     {hasDefault && <p>{text.defaultScope}</p>}
     {hasNullability && <p>{plan.mysql ? text.mysqlNullabilityScope + ' ' : ''}{text.nullabilityScope}</p>}
+    {hasWidening && <p>{plan.mysql ? text.mysqlCapacityScope : text.postgresCapacityScope}</p>}
     <fieldset className="cross-compare-record" disabled={locked}>
       <div className="cross-compare-key-fields">{plan.fields.map(field => <label key={field.id}>
         <input type="checkbox" checked={selected.includes(field.id)}
@@ -47,6 +50,7 @@ function SyncColumns({ plan, locked, onApply }: {
         {field.name === field.target ? field.target : field.name + ' → ' + field.target}
         {field.kind === 'default' && <span>· {field.value ? text.setDefault : text.dropDefault}</span>}
         {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
+        {field.kind === 'widen' && <span>· {text.widenTo} <code>{field.type}</code></span>}
       </label>)}</div>
       <button type="button" disabled={!selected.length} onClick={() => setReview(true)}>{sync ? text.previewSync : text.previewAddition}</button>
       {review && <>

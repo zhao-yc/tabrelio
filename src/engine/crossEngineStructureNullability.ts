@@ -40,8 +40,8 @@ export async function assertNoNullForStructure(changes: CrossEngineStructureOper
   throw Error('目标字段「' + failed.target + '」仍含 NULL，请处理已有记录后重新同步');
 }
 
-/** INPLACE 可能重建 InnoDB。严格模式与约束检查覆盖实际重建，保留原有自增零值。 */
-export async function prepareMysqlNullability(context: StructureTaskContext, document: TableColumnDefinitionDocument, mode: string): Promise<void> {
+/** 重建 InnoDB 时保持严格模式与约束检查，并保留原有自增零值。 */
+export async function prepareMysqlStructureRebuild(context: StructureTaskContext, document: TableColumnDefinitionDocument, mode: string): Promise<void> {
   if (!sameTableColumnAutoIncrementMode(mode, mode)) throw Error('无法确认目标 SQL 模式');
   const execution = [...new Set([...mode.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
   await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(execution));

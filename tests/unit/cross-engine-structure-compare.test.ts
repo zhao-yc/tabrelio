@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStructureCompare';
+import { crossEngineCapacityIncrease } from '../../src/engine/crossEngineStructureCapacity';
 import { readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
 import { crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
@@ -80,6 +81,7 @@ describe('跨库结构比较', () => {
       { kind: 'default', id: 'default:3', name: 'third', target: 'third', clause: 'ALTER COLUMN `third` DROP DEFAULT' },
       { kind: 'nullability', id: 'nullability:3', name: 'third', target: 'third', nullable: false,
         clause: 'MODIFY COLUMN `third` INT NOT NULL DEFAULT 5', withDefault: 'MODIFY COLUMN `third` INT NOT NULL' },
+      { kind: 'widen', id: 'widen:4', name: 'fourth', target: 'fourth', type: 'BIGINT', clause: 'MODIFY COLUMN `fourth` BIGINT NULL' },
     ] };
     expect(crossEngineStructureStatements(plan, ['add:2', 'add:1'])).toEqual([
       'ALTER TABLE `b`.`invoice`\n  ADD COLUMN `first` INT NULL,\n  ADD COLUMN `second` LONGTEXT NULL,\n  ALGORITHM=INSTANT',
@@ -93,13 +95,30 @@ describe('跨库结构比较', () => {
     expect(crossEngineStructureStatements(plan, ['nullability:3', 'default:3', 'add:1'])).toEqual([
       'ALTER TABLE `b`.`invoice`\n  ADD COLUMN `first` INT NULL,\n  MODIFY COLUMN `third` INT NOT NULL,\n  ALGORITHM=INPLACE',
     ]);
+    expect(crossEngineStructureStatements(plan, ['widen:4', 'nullability:3', 'default:3', 'add:1'])).toEqual([
+      'ALTER TABLE `b`.`invoice`\n  ADD COLUMN `first` INT NULL,\n  MODIFY COLUMN `third` INT NOT NULL,\n  MODIFY COLUMN `fourth` BIGINT NULL,\n  ALGORITHM=COPY',
+    ]);
     expect(() => crossEngineStructureStatements(plan, ['add:1', 'add:1'])).toThrow();
     expect(() => crossEngineStructureStatements(plan, ['missing'])).toThrow();
     const input = { ...scope, stamp, confirmation: 'b.invoice',
       tables: [{ source: '"public"."orders"', target: 'invoice' }], selected: ['add:1'] };
     expect(validateCommand('mysql.dataTransfer.crossApplyStructure', input)).toEqual(input);
+    expect(validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['widen:4'] })).toMatchObject({ selected: ['widen:4'] });
     expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['add:1', 'add:1'] })).toThrow();
     expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, sql: 'ALTER TABLE a' })).toThrow();
+  });
+
+  it('只同步字符容量及整数或定点数声明的无损增量', () => {
+    expect(crossEngineCapacityIncrease('character varying(20)', 'VARCHAR(90)')).toEqual({ kind: 'string', type: 'VARCHAR', length: 90 });
+    expect(crossEngineCapacityIncrease('int(11)', 'BIGINT')).toEqual({ kind: 'integer', type: 'BIGINT', unsigned: false });
+    expect(crossEngineCapacityIncrease('decimal(8,2)', 'numeric(12, 4)')).toEqual({ kind: 'decimal', precision: 12, scale: 4, unsigned: false });
+    expect(crossEngineCapacityIncrease('decimal(8,2)', 'numeric(10, 5)')).toBeUndefined();
+    expect(crossEngineCapacityIncrease('decimal(8,2)', 'numeric(14, 1)')).toBeUndefined();
+    expect(crossEngineCapacityIncrease('int unsigned', 'bigint')).toBeUndefined();
+    expect(crossEngineCapacityIncrease('integer', 'numeric(12, 0)')).toBeUndefined();
+    expect(crossEngineCapacityIncrease('varchar(90)', 'varchar(20)')).toBeUndefined();
+    expect(crossEngineCapacityIncrease('varchar(20)', 'text')).toBeUndefined();
+    expect(crossEngineCapacityIncrease('char(20)', 'varchar(90)')).toBeUndefined();
   });
 
   it('按目标类型核对常量默认值，保留精确数值和文字量边界', () => {

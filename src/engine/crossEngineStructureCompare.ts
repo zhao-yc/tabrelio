@@ -8,9 +8,10 @@ import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
 import type { CrossEngineStructureApplyInput, CrossEngineStructureCompareInput } from '../shared/postgresMysqlTransfer';
-import type { TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
+import { tableColumnDefaultRisks, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
+import { assertCrossEngineCapacityIndexes, crossEngineCapacityIncrease, crossEngineCapacityType } from './crossEngineStructureCapacity';
 import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, structureDefaultSql } from './crossEngineStructureDefaults';
-import { assertNoNullForStructure, mysqlStructureNullabilitySql, prepareMysqlNullability } from './crossEngineStructureNullability';
+import { assertNoNullForStructure, mysqlStructureNullabilitySql, prepareMysqlStructureRebuild } from './crossEngineStructureNullability';
 import { beginMysqlTransferSource, type TransferContext } from './mysqlDataTransfer';
 import { mysqlPostgresCreateType } from './mysqlPostgresTransferCreate';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
@@ -22,6 +23,7 @@ import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { identifier, qualified, stringLiteral } from './sql';
 import { structureDocumentOf, structureTaskQuery } from './structureDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
+import { modifiedColumnDefinitionSql } from './tableColumnPatchSql';
 
 type Pair = CrossEngineStructureCompareInput['tables'][number];
 type MysqlDialect = 'mysql' | 'mariadb';
@@ -125,7 +127,7 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     } catch { /* 不可转换的来源列仍参与结构比较。 */ }
     return { name: column.name, type: column.type, position: index + 1, nullable: column.nullable,
       comment: column.comment ?? '', generated: !!column.generation, identity: !!column.identity, projection,
-      defaultValue: readPostgresStructureDefault(column.defaultExpression, column.type),
+      defaultValue: readPostgresStructureDefault(column.defaultExpression, column.type), collation: column.collation,
       plain: !column.generation && !column.identity };
   });
   const deferrable = new Set(output.constraints.filter(item => item.deferrable).map(item => item.name));
@@ -184,6 +186,28 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
     noBackslashEscapes: read.context.mode.noBackslashEscapes, mysql: { mode: read.normalizedMode, document } };
 }
 
+/** 扩容只更新目标类型。类型一致后，可在下次比较中同步原有默认值和可空性差异。 */
+function structureWidening(target: Catalogue, existing: Column, source: Column, quoted: string,
+  canCopy: boolean): CrossEngineStructureOperation | undefined {
+  const type = source.projection?.type;
+  if (!type || source.projection?.note || !source.projection?.addType || !crossEngineCapacityType(source.type) ||
+      existing.defaultValue?.kind === 'manual') return;
+  const next = crossEngineCapacityIncrease(existing.type, type);
+  if (!next) return;
+  let clause: string;
+  if (target.dialect === 'postgresql') {
+    clause = 'ALTER COLUMN ' + quoted + ' TYPE ' + source.projection.addType + (existing.collation ? ' COLLATE ' + existing.collation : '');
+  } else {
+    const document = target.mysql?.document;
+    const column = document?.columnsByName.get(existing.name);
+    if (!canCopy || !document || !column?.access.type.editable) return;
+    const encoding = existing.charset && existing.collation ? { charset: existing.charset, collation: existing.collation } : undefined;
+    if (next.kind === 'string' && !encoding) return;
+    clause = 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(column, { type: next }, document, true, encoding).trimStart();
+  }
+  return { kind: 'widen', id: 'widen:' + source.position, name: source.name, target: existing.name, type, clause };
+}
+
 /** 以目标目录生成可选变更。可空性与默认值独立勾选，InnoDB 对同列合并重述。 */
 function structurePlan(scope: Scope, pair: Pair, source: Catalogue, target: Catalogue, table: CrossEngineStructureTableComparison,
   owner: Owner): CrossEngineStructurePlan | undefined {
@@ -196,6 +220,7 @@ function structurePlan(scope: Scope, pair: Pair, source: Catalogue, target: Cata
   const targetColumns = new Map(target.columns.map(column => [column.name, column]));
   const primary = new Set(target.keys.filter(key => key.kind === 'primary').flatMap(key => key.columns));
   const canRebuild = !target.columns.some(column => column.generated);
+  const canCopy = canRebuild && !!target.mysql && !tableColumnDefaultRisks(target.mysql.document).length;
   const fields: CrossEngineStructureOperation[] = [];
   for (const diff of table.columns) {
     if (!diff.source || !diff.expectedName) continue;
@@ -204,8 +229,13 @@ function structurePlan(scope: Scope, pair: Pair, source: Catalogue, target: Cata
     const value = projectStructureDefault(sourceColumn.defaultValue, pg);
     if (diff.target) {
       const existing = targetColumns.get(diff.target.name);
-      if (!existing?.plain || diff.changes.includes('type')) continue;
+      if (!existing?.plain) continue;
       const quoted = pg ? postgresIdentifier(existing.name) : identifier(existing.name);
+      if (diff.changes.includes('type')) {
+        const widening = structureWidening(target, existing, sourceColumn, quoted, canCopy);
+        if (widening) fields.push(widening);
+        continue;
+      }
       let defaultChange: Extract<CrossEngineStructureOperation, { kind: 'default' }> | undefined;
       if (diff.changes.includes('default')) {
         const literal = value && structureDefaultSql(value, projection.type, pg, target.noBackslashEscapes, target.emptyStringIsNull);
@@ -309,16 +339,26 @@ async function verifyMysqlDefaultEncoding(context: TransferContext, target: Cata
   if (failed) throw Error('目标字段「' + failed.name + '」的字符集无法完整保留该默认值');
 }
 
-/** 原字段的可空性与默认值只按所选变更更新，其余定义按原目录逐项核对。 */
+/** 每个所选属性回读核对，其余字段属性仍按原目录逐项核对。 */
 function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue, after: Catalogue, changes: CrossEngineStructureOperation[]) {
   const additions = changes.filter(change => change.kind === 'add');
   const defaults = new Map(changes.filter(change => change.kind === 'default').map(change => [change.target, change.value]));
   const nullability = new Map(changes.filter(change => change.kind === 'nullability').map(change => [change.target, change.nullable]));
-  const expected = before.columns.map(column => ({ ...column, nullable: nullability.get(column.name) ?? column.nullable,
-    defaultValue: defaults.has(column.name) ? defaults.get(column.name) : column.defaultValue }));
+  const widening = new Map(changes.filter(change => change.kind === 'widen').map(change => [change.target, change.type]));
+  // 反向建表投影随扩容改变。对所选字段核对等价原生类型，其余属性按原值比较。
+  const decoded = (column: Column, type: string): Column => ({ ...column, type: portableTypeKey(type, after.dialect), projection: undefined });
+  const expected = before.columns.map(column => {
+    const type = widening.get(column.name);
+    return { ...(type ? decoded(column, type) : column), nullable: nullability.get(column.name) ?? column.nullable,
+      defaultValue: defaults.has(column.name) ? defaults.get(column.name) : column.defaultValue };
+  });
+  const original = after.columns.slice(0, before.columns.length).map(column =>
+    widening.has(column.name) ? decoded(column, column.type) : column);
   const result = compareCrossEngineStructurePair(pair, source, after);
   if (after.columns.length !== before.columns.length + additions.length ||
-      JSON.stringify(after.columns.slice(0, before.columns.length)) !== JSON.stringify(expected) ||
+      JSON.stringify(original) !== JSON.stringify(expected) ||
+      widening.size && JSON.stringify(before.mysql?.document.items.filter(item => item.kind !== 'column').map(item => item.raw)) !==
+        JSON.stringify(after.mysql?.document.items.filter(item => item.kind !== 'column').map(item => item.raw)) ||
       JSON.stringify(after.keys) !== JSON.stringify(before.keys) || after.comment !== before.comment ||
       additions.some(({ target: name }, index) => {
         const actual = after.columns[before.columns.length + index];
@@ -326,7 +366,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
         return actual.name !== name || !actual.plain || !difference ||
           difference.changes.some(change => change !== 'position');
       })) throw Error('目标字段或原表定义的回读与预览不一致');
-  return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size };
+  return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: widening.size };
 }
 
 /** 锁定目标后重算同一计划。PG 回读通过才提交，InnoDB 使用单条有明确算法的 DDL。 */
@@ -383,12 +423,15 @@ export async function applyCrossEngineStructure(context: TransferContext, input:
       const source = await readPostgresCatalogue(connection, pair.source, target.dialect);
       const { sql, changes } = selectedStructurePlan(input, source, target, owner);
       await verifyMysqlDefaultEncoding(context, target, changes);
-      const rebuild = changes.some(change => change.kind === 'nullability');
+      const widened = new Map(changes.filter(change => change.kind === 'widen').map(change => [change.target, change.type]));
+      const rebuild = widened.size > 0 || changes.some(change => change.kind === 'nullability');
       if (rebuild) {
         if (!target.mysql) throw Error('无法核对目标原生表定义');
         await assertNoNullForStructure(changes, table, identifier,
           async statement => (await structureTaskQuery<Record<string, unknown>[]>(context, statement)).rows);
-        await prepareMysqlNullability(context, target.mysql.document, target.mysql.mode);
+        if (widened.size) await assertCrossEngineCapacityIndexes(context, target.mysql.document, input.target.database, pair.target,
+          widened, new Map(target.columns.map(column => [column.name, column.charset])));
+        await prepareMysqlStructureRebuild(context, target.mysql.document, target.mysql.mode);
       }
       const { rows } = await structureTaskQuery<ResultSetHeader>(context, sql[0], () => { submitted = true; submitting(); });
       if (rebuild && rows.warningStatus !== 0) throw Error('目标表重建返回未核对的警告');
