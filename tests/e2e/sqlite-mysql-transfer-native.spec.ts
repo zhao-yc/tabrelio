@@ -22,22 +22,25 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
       !/^tabrelio_js_[a-f0-9]{12}$/.test(database) || !/^[a-f0-9]{64}$/.test(password) || !['mysql', 'mariadb'].includes(dialect) ||
       !Number.isInteger(port) || port <= 1024 || port > 65535) throw Error('仅允许本轮独占 MySQL／MariaDB 与原生源码窗口');
   const sourcePath = join(runtime.dataDir, '直传来源.sqlite');
+  const firstJson = '{ "n":9007199254740993, "s":"😀" }';
+  const fourthJson = dialect === 'mariadb' ? '{ "x":1, "x":2 }' : '{}';
   function sourceSql(sql: string) {
     const db = new DatabaseSync(sourcePath);
     try { db.exec(sql); } finally { db.close(); }
   }
   sourceSql(`
-    CREATE TABLE payloads(id INTEGER PRIMARY KEY, source_label TEXT, note TEXT, payload BLOB, measure REAL, picked INTEGER) STRICT;
+    CREATE TABLE payloads(id INTEGER PRIMARY KEY, source_label TEXT, note TEXT, payload BLOB, measure REAL, picked INTEGER, doc TEXT) STRICT;
     WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<133)
     INSERT INTO payloads SELECT 9007199254740992+i, '来源 '||i, CASE WHEN i=1 THEN '' END,
-      CASE WHEN i=1 THEN X'00ff' WHEN i=2 THEN X'' END, i/2.0, 1 FROM rows;
-    INSERT INTO payloads VALUES(1,'应排除',NULL,NULL,3.5,0);
+      CASE WHEN i=1 THEN X'00ff' WHEN i=2 THEN X'' END, i/2.0, 1,
+      CASE i WHEN 1 THEN '${firstJson}' WHEN 2 THEN NULL WHEN 3 THEN 'null' WHEN 4 THEN '${fourthJson}' ELSE '{}' END FROM rows;
+    INSERT INTO payloads VALUES(1,'应排除',NULL,NULL,3.5,0,'这不是 JSON');
   `);
   const profile = { host, port, database, user: database, password };
   const reader = await createConnection({ ...profile, supportBigNumbers: true, bigNumberStrings: true });
   try {
     await reader.query(`CREATE TABLE sqlite_import_rows(id BIGINT PRIMARY KEY, memo VARCHAR(64) NOT NULL, note VARCHAR(64),
-      payload VARBINARY(16), measure DOUBLE, marker INT NOT NULL DEFAULT 17) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+      payload VARBINARY(16), measure DOUBLE, marker INT NOT NULL DEFAULT 17, doc JSON) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
     await reader.query("INSERT INTO sqlite_import_rows (id,memo) VALUES(-1,'原记录')");
     const [server] = await reader.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
     const mysqlMode1 = dialect === 'mysql' && Number(server[0].nameMode) === 1;
@@ -76,7 +79,9 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
     const modal = page.getByRole('dialog', { name: text.entry, exact: true });
     const read = async () => (await reader.query<RowDataPacket[]>(
       'SELECT id,memo,note,LOWER(HEX(payload)) AS payload,measure,marker FROM sqlite_import_rows ORDER BY id'))[0];
-    async function preview(mode: string, count: number) {
+    const readJson = async () => (await reader.query<RowDataPacket[]>(`SELECT id,CAST(doc AS CHAR) AS doc FROM sqlite_import_rows
+      WHERE id > 0 ORDER BY id LIMIT 4`))[0];
+    async function preview(mode: string, count: number, error?: string) {
       const direct = toolbar.getByRole('button', { name: text.entry, exact: true });
       const overflow = toolbar.getByRole('button', { name: '更多', exact: true });
       await expect(direct.or(overflow).first()).toBeVisible();
@@ -97,7 +102,11 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
       await filter.getByLabel(filterText.filterValue(1), { exact: true }).fill('1');
       await modal.getByLabel(text.mode, { exact: true }).selectOption(mode);
       await modal.getByRole('button', { name: text.preview, exact: true }).click();
-      await expect(modal.getByText(text.previewed(count), { exact: true })).toBeVisible({ timeout: 25000 });
+      if (error) {
+        await expect(modal.getByRole('alert')).toContainText(error, { timeout: 25000 });
+        await expect(modal.getByRole('button', { name: text.apply, exact: true })).toHaveCount(0);
+        await modal.getByRole('button', { name: text.close, exact: true }).click();
+      } else await expect(modal.getByText(text.previewed(count), { exact: true })).toBeVisible({ timeout: 25000 });
     }
     async function apply(count: number) {
       await modal.getByRole('button', { name: text.apply, exact: true }).click();
@@ -106,6 +115,13 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
       await expect(modal).toBeHidden();
     }
 
+    sourceSql("UPDATE payloads SET doc='{\"invalid\":' WHERE id=9007199254740993");
+    await preview('append', 133, 'JSON');
+    if (dialect === 'mysql') {
+      sourceSql("UPDATE payloads SET doc='{\"n\":0.123456789012345678901}' WHERE id=9007199254740993");
+      await preview('append', 133, '丢失精度或改变');
+    }
+    sourceSql(`UPDATE payloads SET doc='${firstJson}' WHERE id=9007199254740993`);
     await preview('append', 133);
     expect(await read()).toHaveLength(1);
     await apply(133);
@@ -113,19 +129,25 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
     expect(rows).toHaveLength(134);
     expect(rows[1]).toEqual({ id: '9007199254740993', memo: '来源 1', note: '', payload: '00ff', measure: 0.5, marker: 17 });
     expect(rows[2]).toMatchObject({ id: '9007199254740994', note: null, payload: '' });
-    sourceSql(`UPDATE payloads SET source_label='更新' WHERE id=9007199254740993;
-      INSERT INTO payloads VALUES(9007199254741126,'补入',NULL,NULL,67.0,1)`);
+    const documents = await readJson();
+    expect(documents[0].doc).toContain('9007199254740993');
+    expect(documents[0].doc).toContain('😀');
+    expect(documents.slice(1).map(row => row.doc)).toEqual([null, 'null', fourthJson]);
+    if (dialect === 'mariadb') expect(documents[0].doc).toBe(firstJson);
+    sourceSql(`UPDATE payloads SET source_label='更新', doc='{"n":18446744073709551615}' WHERE id=9007199254740993;
+      INSERT INTO payloads VALUES(9007199254741126,'补入',NULL,NULL,67.0,1,NULL)`);
     await preview('update-existing', 134);
     await apply(133);
     expect(await read()).toHaveLength(134);
     expect((await read())[1].memo).toBe('更新');
+    expect((await readJson())[0].doc).toContain('18446744073709551615');
     sourceSql("UPDATE payloads SET source_label='跳过已有' WHERE id=9007199254740993");
     await preview('skip-existing', 134);
     await apply(1);
     expect((await read())[1].memo).toBe('更新');
     expect((await read()).at(-1)?.memo).toBe('补入');
     sourceSql(`UPDATE payloads SET source_label='合并' WHERE id=9007199254740993;
-      INSERT INTO payloads VALUES(9007199254741127,'合并新增',NULL,NULL,67.5,1)`);
+      INSERT INTO payloads VALUES(9007199254741127,'合并新增',NULL,NULL,67.5,1,'null')`);
     await preview('merge', 135);
     await apply(135);
     const merged = await read();

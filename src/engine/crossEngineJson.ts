@@ -2,6 +2,27 @@ import { parseTransferJsonTree } from '../shared/jsonLexicalTree';
 import type { TransferRowTable, TransferValues } from './mysqlDataTransfer';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 
+/** 跨连接试转按有界批次执行。只把目标已经核验的记录交给摘要和写入暂存。 */
+export function bufferJsonTransferRows(normalize: ((rows: TransferValues[]) => Promise<void>) | undefined,
+  accept: (row: TransferValues) => Promise<void>) {
+  const batch: TransferValues[] = [];
+  let bytes = 0;
+  const flush = async () => {
+    if (!normalize || !batch.length) return;
+    await normalize(batch);
+    for (const row of batch) await accept(row);
+    batch.length = 0;
+    bytes = 0;
+  };
+  return { flush, async push(row: TransferValues) {
+    if (!normalize) return accept(row);
+    const size = row.reduce((length, value) => length + (value?.length ?? 0) + 8, 0);
+    if (batch.length >= 64 || bytes + size > 512 * 1024) await flush();
+    batch.push(row);
+    bytes += size;
+  } };
+}
+
 /** 保留数值的十进制有效位，只统一指数、补零等写法。 */
 function numberProof(raw: string, pgJsonb: boolean) {
   const match = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw);

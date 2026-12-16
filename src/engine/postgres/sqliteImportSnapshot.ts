@@ -1,6 +1,7 @@
 import { postgresIdentifier } from '../../shared/postgresSql';
 import type { SqliteValue } from '../../shared/sqliteInsertLiteral';
 import { isPostgresImportUpdateColumn, type PostgresImportConflict, type PostgresImportKey, type PostgresTableColumn } from '../../shared/postgresTable';
+import { crossEngineJsonProof, readCrossEngineJsonText } from '../crossEngineJson';
 import { mysqlPostgresProof, stageMysqlPostgresInput, verifyMysqlPostgresRows, type MysqlPostgresField } from '../mysqlPostgresTransferRows';
 import { readVerifiedImportRecords } from '../importNewTableSource';
 import type { PostgresRecordImportSource } from './recordImportFile';
@@ -47,6 +48,18 @@ export function sqlitePostgresField(source: string, target: string, oid: string)
     if (value.includes('\0')) throw invalid();
     return value;
   });
+  if (oid === '114' || oid === '3802') {
+    const jsonInput = oid === '114' ? 'json' : 'jsonb';
+    return { ...field(jsonInput, 't', value => {
+      try {
+        if (jsonInput === 'jsonb') crossEngineJsonProof(value, true);
+        else readCrossEngineJsonText(value);
+      } catch (reason) {
+        throw Error(`SQLite 字段「${source}」写入「${target}」时无法保留 JSON。${(reason as Error).message}`);
+      }
+      return value;
+    }), jsonInput };
+  }
   if (oid === '17') return field('bytea', 'b', value => {
     const bytes = Buffer.from(value, 'base64');
     if (bytes.toString('base64') !== value) throw invalid();
@@ -100,6 +113,13 @@ export async function appendSqlitePostgresRows(connection: PostgresConnection, t
   batches: ReturnType<typeof readSqlitePostgresSnapshot>, count: number, check: () => void) {
   const { stage, values, wanted } = await stageMysqlPostgresInput(connection, 0, fields, batches, count, check);
   const budget = { rows: 1, bytes: 4096 };
+  // 追加路径先在只含来源值的私有暂存中试转，避免未通过原生值域检查的记录触发目标表写入。
+  const jsonChecks = fields.flatMap((field, index) => field.jsonInput ? [`pg_catalog.count(v${index}::pg_catalog.${field.jsonInput})`] : []);
+  if (jsonChecks.length) {
+    check();
+    const validation = await connection.query('SELECT ' + jsonChecks.join(', ') + ' FROM ' + stage, undefined, budget);
+    if (validation.truncated || validation.rows.length !== 1) throw Error('未确认 SQLite 来源的全部 JSON 文档');
+  }
   const name = 'tabrelio_sqlite_inserted', identities = 'pg_temp.' + name;
   await connection.query(`CREATE TEMP TABLE ${name} (object_id pg_catalog.oid, tuple_id pg_catalog.tid) ON COMMIT DROP`, undefined, budget);
   check();

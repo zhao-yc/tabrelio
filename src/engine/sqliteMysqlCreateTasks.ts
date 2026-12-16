@@ -124,7 +124,7 @@ export class SqliteMysqlCreateTasks {
             names.some((name, index) => name !== snapshot.header[index])) throw Error('SQLite 来源快照与原预览不同');
           const check = context.checkCancelled;
           const rows = await staging.stageRows(check, accept =>
-            readSqliteMysqlRows(snapshot, names, blueprint.write, staging.digestKey, check, accept, tagged));
+            readSqliteMysqlRows(snapshot, names, blueprint.write, staging.digestKey, context, accept, tagged));
           return { plans: [blueprint], evidence: [{ rows, slot: 0 }] };
         });
       return result.status === 'committed'

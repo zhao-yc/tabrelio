@@ -9,7 +9,7 @@ import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareS
 import { canonicalCrossEngineTime, mysqlCrossEngineTime, mysqlTimePrecision } from './crossEngineTime';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import { addTransferRowDigest, assertTransferJsonVersion, type TransferContext, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
-import { mysqlJsonTransferNormalizer } from './crossEngineJson';
+import { bufferJsonTransferRows, mysqlJsonTransferNormalizer } from './crossEngineJson';
 import { PostgresConnection } from './postgres/connection';
 import { inPostgresCompareSnapshot } from './postgres/dataCompare';
 import { readPostgresScalarTransferEnums } from './postgres/tableTransferEnums';
@@ -224,23 +224,13 @@ export function streamPostgresTransferRows(connection: PostgresConnection,
     if (![expected, rawBytes, largest].every(size => Number.isSafeInteger(size) && size >= 0) || expected > budget.rows ||
         rawBytes > budget.bytes || largest > limits.rowBytes) throw Error('来源记录超过本批的行数或字节上限');
     let records = 0, bytes = 0, sum = 0n, pending = '';
-    const batch: TransferValues[] = [];
-    let batchBytes = 0;
-    const rowSize = (row: TransferValues) => row.reduce((length, value) => length + (value?.length ?? 0) + 8, 0);
-    const consume = async (values: TransferValues) => {
-      const size = rowSize(values);
+    const buffer = bufferJsonTransferRows(normalize, async values => {
+      const size = values.reduce((length, value) => length + (value?.length ?? 0) + 8, 0);
       bytes += size;
       if (size > limits.rowBytes || bytes > budget.bytes) throw Error('转换后的记录超过本批字节上限');
       sum = addTransferRowDigest(sum, key, values);
       if (accept) await accept(values, size);
-    };
-    const flush = async () => {
-      if (!normalize || !batch.length) return;
-      await normalize(batch);
-      for (const values of batch) await consume(values);
-      batch.length = 0;
-      batchBytes = 0;
-    };
+    });
     const select = 'SELECT ' + fields.map(field => field.sql).join(', ') + from;
     const copied = await connection.copyOut('COPY (' + select + ") TO STDOUT WITH (FORMAT text, ENCODING 'UTF8', NULL '-')", async chunk => {
       check();
@@ -256,18 +246,13 @@ export function streamPostgresTransferRows(connection: PostgresConnection,
           if (value.length % 2 || !/^[0-9a-f]*$/.test(value)) throw Error('来源 COPY 返回未经核对的字段编码');
           return fields[index].convert(value);
         });
-        if (normalize) {
-          const size = rowSize(values);
-          if (batch.length >= 64 || batchBytes + size > 512 * 1024) await flush();
-          batch.push(values);
-          batchBytes += size;
-        } else await consume(values);
+        await buffer.push(values);
       }
       pending = data.slice(position);
       if (pending.length > limits.rowBytes) throw Error('来源 COPY 单行超过字节上限');
     });
     if (pending || copied !== expected || records !== expected) throw Error('来源 COPY 未确认全部预期记录');
-    await flush();
+    await buffer.flush();
     return { records, bytes, digest: sum.toString(16) };
   };
 }

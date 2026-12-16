@@ -239,8 +239,8 @@ async function streamSource(context: TransferContext, input: PostgresMysqlTransf
     if (expected && stamp !== expected[0].stamp) throw Error('SQLite 来源在预览后已变化，请重新预览');
     const names = input.tables[0].fields.map(field => field.source);
     const rows = staging ? await staging.stageRows(context.checkCancelled,
-      accept => readSqliteMysqlRows(profile, names, tables[0], key, context.checkCancelled, accept)) :
-      await readSqliteMysqlRows(profile, names, tables[0], key, context.checkCancelled);
+      accept => readSqliteMysqlRows(profile, names, tables[0], key, context, accept)) :
+      await readSqliteMysqlRows(profile, names, tables[0], key, context);
     if (expected && !sameRows(rows, expected[0].rows)) throw Error('SQLite 来源记录已变化，请重新预览');
     return { evidence: [{ stamp, rows }] };
   }

@@ -25,23 +25,27 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
       !Number.isInteger(port) || port <= 1024 || port > 65535) throw Error('仅允许本轮独占 PostgreSQL 和原生源码窗口');
   const host = '127.0.0.1', reader = new Client({ host, database, user, password, port, connectionTimeoutMillis: 5000 });
   const sourcePath = join(runtime.dataDir, '直传来源.sqlite');
+  const firstJson = '{ "n":9007199254740993, "s":"😀" }';
+  const exactText = '{ "n":1, "n":9007199254740993 }';
   function sourceSql(sql: string) {
     const db = new DatabaseSync(sourcePath);
     try { db.exec(sql); } finally { db.close(); }
   }
   sourceSql(`
-    CREATE TABLE payloads(id INTEGER PRIMARY KEY,memo TEXT NOT NULL,note TEXT,payload BLOB,measure REAL,picked INTEGER) STRICT;
+    CREATE TABLE payloads(id INTEGER PRIMARY KEY,memo TEXT NOT NULL,note TEXT,payload BLOB,measure REAL,picked INTEGER,doc TEXT,raw_doc TEXT) STRICT;
     WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<133)
     INSERT INTO payloads SELECT 9007199254740992+i, '来源 '||i, CASE WHEN i=1 THEN '' END,
-      CASE WHEN i=1 THEN X'00ff' WHEN i=2 THEN X'' END, i/2.0, 1 FROM rows;
-    INSERT INTO payloads VALUES(1,'应排除','不可见',X'01',3.5,0);
+      CASE WHEN i=1 THEN X'00ff' WHEN i=2 THEN X'' END, i/2.0, 1,
+      CASE i WHEN 1 THEN '${firstJson}' WHEN 2 THEN NULL WHEN 3 THEN 'null' ELSE '{}' END,
+      CASE i WHEN 1 THEN '${exactText}' WHEN 3 THEN 'null' END FROM rows;
+    INSERT INTO payloads VALUES(1,'应排除','不可见',X'01',3.5,0,'无效 JSON',NULL);
   `);
 
   try {
     await reader.connect();
     await reader.query(`
-      CREATE TABLE public.sqlite_import_rows(id bigint PRIMARY KEY, memo text NOT NULL,note text,payload bytea,measure double precision);
-      INSERT INTO public.sqlite_import_rows VALUES(-1,'原记录',NULL,NULL,NULL);
+      CREATE TABLE public.sqlite_import_rows(id bigint PRIMARY KEY, memo text NOT NULL,note text,payload bytea,measure double precision,doc jsonb,raw_doc json);
+      INSERT INTO public.sqlite_import_rows(id,memo) VALUES(-1,'原记录');
     `);
     // 以本用例的合成文件应答一次原生选择，后续通过正式连接保存及表页入口。
     await application.evaluate(({ dialog }, filePath) => {
@@ -93,6 +97,19 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
     }
     const readTarget = async () => (await reader.query(`SELECT id::text,memo,note,encode(payload,'hex') AS payload,measure
       FROM public.sqlite_import_rows ORDER BY id`)).rows;
+    const readJson = async () => (await reader.query(`SELECT doc::text, raw_doc::text FROM public.sqlite_import_rows
+      WHERE id>0 ORDER BY id LIMIT 3`)).rows;
+    const rejectJson = async (document: string, message: RegExp) => {
+      sourceSql(`UPDATE payloads SET doc='${document}' WHERE id=9007199254740993`);
+      const invalid = await preview();
+      await invalid.getByRole('button', { name: importText.confirm, exact: true }).click();
+      await expect(table.getByText(message)).toBeVisible({ timeout: 25000 });
+      expect(await readTarget()).toHaveLength(1);
+      await table.getByRole('button', { name: postgresTableZh.refresh, exact: true }).click();
+    };
+    await rejectJson('{"x":1,"x":2}', /重复/);
+    await rejectJson('{"n":1e200000}', /22003|numeric|数值/);
+    sourceSql(`UPDATE payloads SET doc='${firstJson}' WHERE id=9007199254740993`);
     const afterAppend = await preview();
     expect(await readTarget()).toHaveLength(1);
     await afterAppend.getByRole('button', { name: importText.confirm, exact: true }).click();
@@ -102,13 +119,19 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
     expect(rows[1]).toEqual({ id: '9007199254740993', memo: '来源 1', note: '', payload: '00ff', measure: 0.5 });
     expect(rows[2]).toEqual({ id: '9007199254740994', memo: '来源 2', note: null, payload: '', measure: 1 });
     expect(rows.at(-1)).toMatchObject({ id: '9007199254741125', measure: 66.5 });
+    const documents = await readJson();
+    expect(documents[0].doc).toContain('9007199254740993');
+    expect(documents[0].doc).toContain('😀');
+    expect(documents[0].raw_doc).toBe(exactText);
+    expect(documents.slice(1)).toEqual([{ doc: null, raw_doc: null }, { doc: 'null', raw_doc: 'null' }]);
 
-    sourceSql(`UPDATE payloads SET memo='按键更新' WHERE id=9007199254740993;
-      INSERT INTO payloads VALUES(9007199254741126,'后续补入',NULL,NULL,67.0,1)`);
+    sourceSql(`UPDATE payloads SET memo='按键更新', doc='{"n":18446744073709551615}' WHERE id=9007199254740993;
+      INSERT INTO payloads VALUES(9007199254741126,'后续补入',NULL,NULL,67.0,1,NULL,NULL)`);
     await confirmKeyed(await preview(134), 'update-existing');
     const updated = await readTarget();
     expect(updated).toHaveLength(134);
     expect(updated[1].memo).toBe('按键更新');
+    expect((await readJson())[0].doc).toContain('18446744073709551615');
 
     sourceSql("UPDATE payloads SET memo='仅补入时保留目标' WHERE id=9007199254740993");
     await confirmKeyed(await preview(134), 'skip-existing');
@@ -118,7 +141,7 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
     expect(inserted.at(-1)?.memo).toBe('后续补入');
 
     sourceSql(`UPDATE payloads SET memo='合并目标行' WHERE id=9007199254740993;
-      INSERT INTO payloads VALUES(9007199254741127,'合并新行',NULL,NULL,67.5,1)`);
+      INSERT INTO payloads VALUES(9007199254741127,'合并新行',NULL,NULL,67.5,1,'null',NULL)`);
     await confirmKeyed(await preview(135), 'upsert');
     const merged = await readTarget();
     expect(merged).toHaveLength(136);
@@ -146,7 +169,7 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.rewrite_sqlite_import();
     `);
     sourceSql(`CREATE TABLE trigger_payloads AS SELECT * FROM payloads WHERE 0;
-      INSERT INTO trigger_payloads VALUES(9007199254741128,'新行',NULL,NULL,68.0,1)`);
+      INSERT INTO trigger_payloads VALUES(9007199254741128,'新行',NULL,NULL,68.0,1,'{}',NULL)`);
     await table.getByRole('button', { name: postgresTableZh.refresh, exact: true }).click();
     const rewrite = await preview(1, 'trigger_payloads');
     await expect(rewrite.getByLabel(conflictText.mode, { exact: true })).toHaveCount(0);
