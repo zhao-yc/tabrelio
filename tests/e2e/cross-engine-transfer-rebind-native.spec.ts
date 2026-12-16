@@ -167,6 +167,95 @@ for (const direction of ['文本 → PostgreSQL', 'MariaDB → PostgreSQL', 'Pos
   });
 }
 
+for (const mode of ['native-forward', 'native-reverse', 'text-forward'] as const) {
+  test(`跨库 UUID 结构同步 ${mode} 可同步常量默认值、补列和唯一键`, async ({}, info) => {
+    const reverse = mode === 'native-reverse', textTarget = mode === 'text-forward';
+    test.skip(!textTarget && process.env.DBARK_TRANSFER_TARGET_DIALECT !== 'mariadb', '需要 MariaDB 原生 UUID');
+    test.setTimeout(150000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = 'sync_uuid_' + mode.replace('-', '_'), pgTable = `"public"."${table}"`, target = reverse ? pgTable : table;
+    const indexName = table + '_ref_unique';
+    const postgres = pg(name), mysqlType = textTarget ? 'VARCHAR(36)' : 'UUID';
+    const [beforeDefault, newDefault, addedDefault, invalidNative] = [
+      'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+      'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'd0eebc99-9c0b-8ef8-0b6d-6bb9bd380a11',
+    ];
+    const sourceDefault = reverse ? newDefault.replace(/^(.{2})(.{2})/, '$1-$2-') : newDefault;
+    const copyDefault = reverse ? `X'${addedDefault.replaceAll('-', '')}'` : `'${addedDefault}'`;
+    const columns = (type: string, source: boolean) => `row_id int PRIMARY KEY,
+      reference_id ${type} NOT NULL DEFAULT '${source ? sourceDefault : beforeDefault}',
+      retired_id ${type}${source ? '' : ` DEFAULT '${beforeDefault}'`}${source ?
+        `, copy_id ${type} NOT NULL DEFAULT ${copyDefault}, CONSTRAINT ${indexName} UNIQUE (reference_id)` : ''}`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${pgTable} (${columns('uuid', !reverse)})`);
+      await mysql.query(`CREATE TABLE ${table} (${columns(mysqlType, reverse)}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await targetSql(`INSERT INTO ${target}(row_id) VALUES (1)`);
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+      const alert = dialog.getByRole('alert');
+      const preview = async () => {
+        await compare.click();
+        await expect(result.or(alert).first()).toBeVisible({ timeout: 15000 });
+        expect(await alert.allTextContents()).toEqual([]);
+        const reference = result.getByRole('table', { name: structureText.columnDifferences, exact: true })
+          .getByRole('row').filter({ hasText: 'reference_id' });
+        await expect(reference).toContainText(structureText.columnChanges.default);
+        await expect(reference).not.toContainText(structureText.columnChanges.type);
+        await result.getByText(structureText.syncFields, { exact: true }).click();
+        await result.getByRole('checkbox', { name: /^reference_id.*设置默认值$/ }).check();
+        await result.getByRole('checkbox', { name: /^retired_id.*清除默认值$/ }).check();
+        await result.getByRole('checkbox', { name: 'copy_id', exact: true }).check();
+        await result.getByRole('checkbox', { name: new RegExp(`^${indexName}.*新增唯一键`) }).check();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      if (mode === 'native-forward') {
+        const definition = async () => (await mysql!.query(`SHOW CREATE TABLE ${table}`))[0];
+        const before = await definition();
+        await postgres.query(`ALTER TABLE ${pgTable} ALTER COLUMN reference_id SET DEFAULT '${invalidNative}'::uuid`);
+        await preview();
+        await apply.click();
+        await expect(alert).toContainText(/UUID 默认值|ER_TRUNCATED_WRONG_VALUE/, { timeout: 15000 });
+        expect(await definition()).toEqual(before);
+        await postgres.query(`ALTER TABLE ${pgTable} ALTER COLUMN reference_id SET DEFAULT '${newDefault}'::uuid`);
+      }
+      await preview();
+      await expect(result.locator('pre')).toContainText(newDefault);
+      await expect(result.locator('pre')).toContainText(reverse ? /ADD COLUMN "copy_id" uuid/ : /ADD COLUMN `copy_id` VARCHAR\(36\)/i);
+      await apply.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.defaultsChanged(2) });
+      await expect(status.or(alert).first()).toBeVisible({ timeout: 15000 });
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(status).toContainText(structureText.added(1));
+      await expect(status).toContainText(structureText.addedKeys(1));
+      await targetSql(`INSERT INTO ${target}(row_id) VALUES (2)`);
+      const current = reverse ? (await postgres.query(`SELECT row_id, reference_id::text, retired_id::text, copy_id::text FROM ${target} ORDER BY row_id`)).rows :
+        (await mysql.query(`SELECT row_id, CAST(reference_id AS CHAR) AS reference_id, CAST(retired_id AS CHAR) AS retired_id,
+          CAST(copy_id AS CHAR) AS copy_id FROM ${target} ORDER BY row_id`))[0];
+      expect(current).toEqual([
+        { row_id: 1, reference_id: beforeDefault, retired_id: beforeDefault, copy_id: addedDefault },
+        { row_id: 2, reference_id: newDefault, retired_id: null, copy_id: addedDefault },
+      ]);
+      await expect(targetSql(`INSERT INTO ${target}(row_id,reference_id) VALUES (3,'${newDefault}')`))
+        .rejects.toMatchObject({ code: reverse ? '23505' : 'ER_DUP_ENTRY' });
+      await compare.click();
+      await expect(result).toBeVisible({ timeout: 15000 });
+      await expect(result.getByRole('checkbox', { name: /设置默认值|清除默认值|新增唯一键/ })).toHaveCount(0);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 for (const reverse of [false, true]) {
   test(`只读比较${reverse ? ' MySQL／MariaDB → PostgreSQL' : ' PostgreSQL → MySQL／MariaDB'} 的配对表结构和键列`, async ({}, info) => {
     test.setTimeout(120000);

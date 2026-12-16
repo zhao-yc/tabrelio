@@ -1,6 +1,7 @@
 import type { CrossEngineStructureDefault } from '../shared/crossEngineStructureCompare';
 import { postgresDdlLiteral, postgresDdlText } from '../shared/postgresCreateTable';
 import { readControlledTimestampDefault, readControlledUtcTimestampDefault, type ReadColumnDefault } from '../shared/tableColumnPatches';
+import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import { stringLiteral } from './sql';
 
 type Default = CrossEngineStructureDefault | undefined;
@@ -31,6 +32,11 @@ function text(value: string): CrossEngineStructureDefault {
   return postgresDdlText.safeParse(value).success ? { kind: 'text', value } : manual;
 }
 
+function uuid(value: string): CrossEngineStructureDefault {
+  const canonical = canonicalTransferUuid(value);
+  return canonical === undefined ? manual : { kind: 'text', value: canonical };
+}
+
 /** 只识别开启标准字符串后目录反编译的常量和确切的内置时钟。 */
 export function readPostgresStructureDefault(expression: string | null | undefined, type: string): Default {
   if (!expression) return;
@@ -48,6 +54,10 @@ export function readPostgresStructureDefault(expression: string | null | undefin
       return { kind: 'timestamp', value: 'utc', clock: 'statement', precision };
   }
   if (type === 'boolean' && /^(?:true|false)$/i.test(raw)) return { kind: 'boolean', value: raw.toLowerCase() };
+  if (type === 'uuid') {
+    const value = /^E?'([0-9a-f-]+)'::(?:pg_catalog\.)?uuid$/i.exec(raw);
+    return value ? uuid(value[1]) : manual;
+  }
   if (numberType.test(type)) {
     const value = /^'([+\-0-9.]+)'::(?:smallint|integer|bigint|numeric)(?:\(\d+(?:,\s*\d+)?\))?$/i.exec(raw);
     return numeric(value?.[1] ?? raw);
@@ -80,6 +90,7 @@ export function readMysqlStructureDefault(value: ReadColumnDefault, type: string
     return Buffer.from(decoded, 'utf8').toString('hex') === value.value.toLowerCase() ? text(decoded) : manual;
   }
   if (value.introducer && (!textType.test(type) || value.valueType !== 'text' || value.introducer.toLowerCase() !== '_utf8mb4')) return manual;
+  if (/^uuid$/i.test(type) && value.valueType === 'text') return uuid(value.value);
   if (numberType.test(type) && (value.valueType === 'number' || value.valueType === 'text')) return numeric(value.value);
   if (numberType.test(type) && value.valueType === 'boolean') return numeric(value.value === 'true' ? '1' : '0');
   if (textType.test(type) && value.valueType === 'text') return text(value.value);
@@ -120,6 +131,11 @@ export function timestampStructureDefaultSql(value: Extract<CrossEngineStructure
 export function structureDefaultSql(value: CrossEngineStructureDefault, type: string, postgresTarget: boolean,
   noBackslashEscapes = false, emptyStringIsNull = false): string | undefined {
   if (value.kind === 'text') {
+    if (/^uuid$/i.test(type)) {
+      const canonical = canonicalTransferUuid(value.value);
+      if (canonical === undefined) return;
+      return postgresTarget ? postgresDdlLiteral(canonical) + '::pg_catalog.uuid' : stringLiteral(canonical, noBackslashEscapes);
+    }
     const capacity = /^(?:varchar|character varying)\((\d+)\)$/i.exec(type)?.[1];
     if (capacity === undefined ? !postgresTarget || type !== 'text' : [...value.value].length > Number(capacity)) return;
     if (!postgresTarget && emptyStringIsNull && value.value === '') return;

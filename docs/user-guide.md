@@ -854,6 +854,8 @@ MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也
 
 在「同步缺失键」或「同步字段差异」里，可补建目标缺少的主键和普通唯一键。键列沿用表内字段配对。勾选键会同时勾选它依赖的补列或扩容，取消依赖项也会取消该键。应用在目标表锁内检查主键列的已有 `NULL`，并由数据库按目标字段的索引规则检查重复值。任何冲突都会拒绝本批变更。目标 PostgreSQL 模式内有同名对象时，预览会显示分配给新键的目标名称。已有异构键、表达式键、前缀键和可能影响外键支持索引的变更需要手工核对。[PostgreSQL 约束](https://www.postgresql.org/docs/18/ddl-constraints.html) · [MySQL InnoDB 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html)
 
+比较已有表时，PostgreSQL `uuid` 和 MariaDB 原生 `UUID` 可直接配对，也兼容已有的 `VARCHAR(36)` 映射。支持同步或清除常量 UUID 默认值，以及同步唯一键。补齐 UUID 字段时，PostgreSQL 目标使用原生 `uuid`，MySQL／MariaDB 目标使用 `VARCHAR(36)`。写入原生 MariaDB UUID 默认值前，会在目标库转换并核对原值。UUID 生成函数需按目标数据库的规则配置。[MariaDB UUID 类型](https://mariadb.com/docs/server/reference/data-types/string-data-types/uuid-data-type)
+
 在「同步普通索引」或「同步字段差异」中，可补建普通 B-tree 索引，也可重建列顺序或升降序不同的同名索引。同步沿用字段配对，并自动选中依赖的补列或扩容。PostgreSQL 目标保留来源的 `NULL` 排序位置，InnoDB 目标采用自身的 `NULL` 排序规则，比较结果会提示差异。包含表达式、谓词、前缀或专有设置的变更需查看目录后手工处理。重建期间由应用持有目标表锁并回读索引定义。[PostgreSQL 索引排序](https://www.postgresql.org/docs/18/indexes-ordering.html) · [MySQL 降序索引](https://dev.mysql.com/doc/refman/8.4/en/descending-indexes.html) · [MariaDB CREATE INDEX](https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/create-index)
 
 补建跨库外键时，先把已有的子表与父表都加到同一传输清单，设好表名和键列映射，再点击「比较两端表结构」。自引用沿用当前表配对。在「同步缺失外键」或「同步字段差异」中可逐项确认目标父表、复合键列以及更新和删除动作。父表需要相应的主键或普通唯一键。应用会锁定相关目标表，并让数据库检查子表的存量引用。InnoDB 在开启外键检查的情况下复制子表，缺少支持索引时会在预览中列出待补的索引。同名异定义和不可移植的外键会留在比较结果供核对。[PostgreSQL 外键](https://www.postgresql.org/docs/18/ddl-constraints.html) · [MySQL InnoDB 外键](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html)

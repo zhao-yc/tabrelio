@@ -70,6 +70,7 @@ function typeTokens(type: string, context: TableDefinitionContext): string {
  * https://mariadb.com/docs/server/reference/data-types/data-type-storage-requirements
  */
 export function scalarKeyBound(type: string, columnType: string): number | undefined {
+  if (type === 'UUID' && /^UUID$/i.test(columnType)) return 16;
   const integers = new Map([['TINYINT', 1], ['SMALLINT', 2], ['MEDIUMINT', 3], ['INT', 4], ['INTEGER', 4], ['BIGINT', 8]]);
   if (integers.has(type) && /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)(?:\(\d+\))?(?: UNSIGNED)?(?: ZEROFILL)?$/i.test(columnType)) return integers.get(type);
   if (/^(?:FLOAT|DOUBLE)(?:\(\d+(?:,\d+)?\))?(?: UNSIGNED)?(?: ZEROFILL)?$/i.test(columnType)) return 8;
@@ -166,7 +167,7 @@ export function deriveTrustedIndexColumn(parsed: TableColumnDefinition, metadata
     const scalar = /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|BIT|DATE|YEAR|TIME|DATETIME|TIMESTAMP)$/.test(type);
     if (scalar && (charset !== null || length !== undefined)) throw new Error('非字符字段不应具有字符目录属性');
     column.prefix = { kind: 'forbidden', reason: '数字、位、时间或其他非字符字段不接受受控前缀' };
-    const bound = scalarKeyBound(type, columnType.replace(/\s+/g, ' ').trim());
+    const bound = type === 'UUID' && mode.dialect !== 'mariadb' ? undefined : scalarKeyBound(type, columnType.replace(/\s+/g, ' ').trim());
     if (bound === undefined) reasons.push('该字段普通 BTREE 字节成本尚未证明'); else column.fullKeyBytes = bound;
   }
   if (reasons.length) { delete column.fullKeyBytes; column.prefix = { kind: 'unknown', reason: reasons.join('；') }; }

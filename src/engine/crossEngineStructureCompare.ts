@@ -75,6 +75,13 @@ class CrossEngineStructureReadbackError extends Error {}
 function columnFacts({ projection: _projection, plain: _plain, charset: _charset, collation: _collation, ...column }: Column): CrossEngineStructureColumn { return column; }
 function keyFacts({ kind: _kind, replaceable: _replaceable, constraint: _constraint, ...key }: Key): CrossEngineStructureKey { return key; }
 
+/** 已有 MariaDB 原生 UUID 与 PostgreSQL UUID 直接配对；字符存储继续使用常规投影。 */
+function pairedColumnProjection(column: Column, existing: Column | undefined, dialect: Catalogue['dialect']): Column['projection'] {
+  if (dialect === 'mariadb' && column.type === 'uuid' && column.projection?.type === 'VARCHAR(36)' &&
+      existing && portableTypeKey(existing.type, dialect) === 'uuid') return { type: 'UUID', addType: 'UUID' };
+  return column.projection;
+}
+
 /** 按两端目录顺序核对。显式映射优先，其余字段只配对到尚未使用的同名目标。 */
 export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, target: Catalogue): CrossEngineStructureTableComparison {
   const sourceName = (name: string) => source.dialect === 'postgresql' ? name : name.toLowerCase();
@@ -87,10 +94,11 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
   const mappedNames = new Map<string, string>();
   const columns: CrossEngineStructureColumnDifference[] = [];
   for (const column of source.columns) {
-    const { projection } = column, left = columnFacts(column), explicit = configured.get(sourceName(left.name));
+    const left = columnFacts(column), explicit = configured.get(sourceName(left.name));
     const expectedName = explicit ?? left.name, key = targetName(expectedName);
     const conflict = !explicit && reservedTargets.has(key);
     const existing = conflict ? undefined : targetColumns.get(key);
+    const projection = pairedColumnProjection(column, existing, target.dialect);
     const changes: CrossEngineStructureColumnChange[] = [];
     if (conflict) changes.push('name-conflict');
     else {
@@ -537,12 +545,13 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
   }
   for (const diff of table.columns) {
     if (!diff.source || !diff.expectedName) continue;
-    const sourceColumn = byName.get(diff.source.name), projection = sourceColumn?.projection;
+    const sourceColumn = byName.get(diff.source.name);
     if (!sourceColumn) continue;
     const value = projectStructureDefault(sourceColumn.defaultValue, pg);
     if (diff.target) {
       const existing = targetColumns.get(diff.target.name);
       if (!existing) continue;
+      const projection = pairedColumnProjection(sourceColumn, existing, target.dialect);
       const quoted = pg ? postgresIdentifier(existing.name) : identifier(existing.name);
       const selected: CrossEngineStructureOperation[] = [];
       if (diff.changes.includes('comment')) {
@@ -598,6 +607,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
       if (my) combinations.push(...structureCombinations(my.document, existing, selected));
       continue;
     }
+    const projection = sourceColumn.projection;
     if (!sourceColumn.plain || !projection || value?.kind === 'timestamp') continue;
     const addType = projection.addType;
     if (!addType || diff.changes.length !== 1 || diff.changes[0] !== 'source-only') continue;
@@ -859,24 +869,27 @@ function selectedStructurePlan(scope: Scope, selection: StructureSelection, boun
   return { ...child, sql: crossEngineStructureStatements(plan, selection.selected), changes };
 }
 
-/** 对目标原字符集做无副作用的往返转换，避免即时 DDL 提交后才发现文本已替换。 */
+/** 提交前按目标原生类型回读默认常量，核对字符编码及 MariaDB 实际接受的 UUID。 */
 async function verifyMysqlDefaultEncoding(context: TransferContext, target: Catalogue, changes: CrossEngineStructureOperation[]) {
-  const charsetByColumn = new Map(target.columns.map(column => [column.name, column.charset]));
+  const columns = new Map(target.columns.map(column => [column.name, column]));
   const checks = changes.flatMap(change => {
     const value = change.kind === 'default' ? change.value : change.kind === 'narrow' ? change.replacementDefault?.value : undefined;
     if (value?.kind !== 'text') return [];
-    const charset = charsetByColumn.get(change.target);
+    const column = columns.get(change.target), hex = Buffer.from(value.value, 'utf8').toString('hex').toUpperCase();
+    if (column && target.dialect === 'mariadb' && portableTypeKey(column.type, target.dialect) === 'uuid')
+      return [{ name: change.target, hex, expression: 'HEX(CAST(CAST(CONVERT(UNHEX(?) USING ascii) AS UUID) AS CHAR CHARACTER SET ascii))',
+        reason: '无法保留该 UUID 默认值' }];
+    const charset = column?.charset;
     if (!charset || !/^[a-z][a-z0-9_]*$/i.test(charset)) throw Error('无法核对目标字段「' + change.target + '」的字符集');
-    return charset === 'utf8mb4' ? [] : [{ name: change.target, charset,
-      hex: Buffer.from(value.value, 'utf8').toString('hex').toUpperCase() }];
+    return charset === 'utf8mb4' ? [] : [{ name: change.target, hex, reason: '的字符集无法完整保留该默认值',
+      expression: 'HEX(CONVERT(CONVERT(CONVERT(UNHEX(?) USING utf8mb4) USING ' + charset + ') USING utf8mb4))' }];
   });
   if (!checks.length) return;
-  const expressions = checks.map(({ charset }, index) =>
-    'HEX(CONVERT(CONVERT(CONVERT(UNHEX(?) USING utf8mb4) USING ' + charset + ') USING utf8mb4)) AS c' + index);
+  const expressions = checks.map(({ expression }, index) => expression + ' AS c' + index);
   const { rows } = await structureTaskQuery<Record<string, string>[]>(context, 'SELECT ' + expressions.join(', '),
     undefined, checks.map(check => check.hex));
   const failed = checks.find((check, index) => rows.length !== 1 || rows[0]['c' + index] !== check.hex);
-  if (failed) throw Error('目标字段「' + failed.name + '」的字符集无法完整保留该默认值');
+  if (failed) throw Error('目标字段「' + failed.name + '」' + failed.reason);
 }
 
 /** 每个所选属性回读核对，其余字段属性仍按原目录逐项核对。 */

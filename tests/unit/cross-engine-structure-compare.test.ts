@@ -18,6 +18,29 @@ const scope = { source: { connectionId: 'pg', database: 'a' }, target: { connect
   taskId: '34cb9707-5af6-4f74-a888-c8ce5efe67cf' };
 
 describe('跨库结构比较', () => {
+  it('原生 UUID 按同一类型和规范默认值比较，并兼容 MariaDB 上已有的字符映射', () => {
+    const value = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+    const pair = { source: '"public"."items"', target: 'items_copy' };
+    const pgDefault = readPostgresStructureDefault(`'${value}'::uuid`, 'uuid');
+    const nativeDefault = readMysqlStructureDefault({ kind: 'literal', valueType: 'text', value: value.toUpperCase() }, 'UUID');
+    expect(pgDefault).toEqual({ kind: 'text', value });
+    expect(nativeDefault).toEqual(pgDefault);
+    expect(readPostgresStructureDefault('gen_random_uuid()', 'uuid')).toEqual({ kind: 'manual' });
+    expect(readMysqlStructureDefault({ kind: 'expression', sql: 'uuid()' }, 'uuid')).toEqual({ kind: 'manual' });
+    const source = { dialect: 'postgresql' as const, keys: [], comment: '', columns: [{ ...facts, name: 'id', type: 'uuid',
+      projection: { type: 'VARCHAR(36)', addType: 'VARCHAR(36)' }, defaultValue: pgDefault }] };
+    const target = { dialect: 'mariadb' as const, keys: [], comment: '', columns: [{ ...facts, name: 'id', type: 'uuid', defaultValue: nativeDefault }] };
+    expect(compareCrossEngineStructurePair(pair, source, target).columns[0]).toMatchObject({ expectedType: 'UUID', changes: [] });
+    const legacy = { ...target, columns: [{ ...target.columns[0], type: 'varchar(36)' }] };
+    expect(compareCrossEngineStructurePair(pair, source, legacy).columns[0]).toMatchObject({ expectedType: 'VARCHAR(36)', changes: [] });
+    const literal = { kind: 'text', value } as const;
+    const postgresLiteral = `${postgresDdlLiteral(value)}::pg_catalog.uuid`;
+    expect(structureDefaultSql(literal, 'uuid', true)).toBe(postgresLiteral);
+    expect(readPostgresStructureDefault(postgresLiteral, 'uuid')).toEqual(literal);
+    expect(structureDefaultSql(literal, 'UUID', false)).toBe(`'${value}'`);
+    expect(structureDefaultSql({ kind: 'text', value: "'拒绝" }, 'UUID', false)).toBeUndefined();
+  });
+
   it('PostgreSQL 缩容前清除不兼容的默认值，改类型后再设置来源默认值', () => {
     const plan: CrossEngineStructurePlan = { stamp: 'stamp', confirmation: 'base.public.x', tableSql: 'ONLY "public"."x"', mysql: false,
       fields: [

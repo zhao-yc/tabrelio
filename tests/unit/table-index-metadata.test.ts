@@ -19,6 +19,15 @@ const base: IndexCapabilityMetadata = { dialect: 'mysql', serverVersion: '8.4.11
 const varchar = () => metadata('varchar(20)', { CHARACTER_SET_NAME: 'utf8mb4', COLLATION_NAME: 'utf8mb4_bin', CHARACTER_MAXIMUM_LENGTH: '20', CHARACTER_OCTET_LENGTH: '80' });
 
 describe('索引可信能力与列目录适配', () => {
+  it('MariaDB 原生 UUID 的完整键按 16 字节核对，不允许前缀', () => {
+    const definitionContext = { ...context, dialect: 'mariadb' as const };
+    const parsed = parseTableColumnDefinition('CREATE TABLE t(v UUID)', definitionContext).columns[0];
+    expect(deriveTrustedIndexColumn(parsed, metadata('uuid'), { definitionContext })).toMatchObject({
+      writable: true, column: { fullKeyBytes: 16, prefix: { kind: 'forbidden' } },
+    });
+    expect(column('v UUID', metadata('uuid')).writable).toBe(false);
+  });
+
   it.each([
     ['mysql', '5.7.44', false], ['mysql', '8.0.46', true], ['mysql', '8.4.11', true],
     ['mariadb', '10.11.19-MariaDB-ubu2204', true], ['mariadb', '11.4.13-MariaDB-ubu2404', true],
