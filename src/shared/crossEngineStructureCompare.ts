@@ -149,6 +149,7 @@ export interface CrossEngineStructureApplyResult {
   addedIndexes: number;
   replacedIndexes: number;
   replacedUniqueKeys?: number;
+  replacedPrimaryKey?: true;
   addedForeignKeys: number;
   validatedForeignKeys?: number;
   replacedForeignKeys?: number;

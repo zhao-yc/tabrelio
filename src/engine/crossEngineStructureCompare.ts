@@ -54,7 +54,7 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   checks?: CrossEngineCheckFact[]; checkDialect?: CheckDialect; canAddChecks?: boolean; constraintNames?: string[];
   stamp?: unknown; editable?: boolean; noBackslashEscapes?: boolean; emptyStringIsNull?: boolean; constantAddition?: boolean;
   keyNames?: string[]; namespace?: string[]; mysqlChildKeys?: string[][]; descendingIndexes?: boolean;
-  mysqlUniqueDrops?: ReadonlySet<string>;
+  mysqlKeyRebuilds?: ReadonlySet<string>;
   mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; commentBudgets?: CrossEngineCommentBudgets; utcDefaults: boolean;
     foreignRanges: Map<string, number> } };
 type MysqlCreation = { blueprint: MysqlTransferCreation; target: Awaited<ReturnType<typeof targetFacts>>; notes: string[] };
@@ -368,7 +368,7 @@ function structureCombinations(document: TableColumnDefinitionDocument, existing
   });
 }
 
-/** 普通索引可补建或重建同名定义。选择所需字段时保留表的原生约束。 */
+/** 保留目标键名和所需字段依赖。旧键只能按已核实的目标目录重建。 */
 function structureKeyChanges(target: Catalogue, table: CrossEngineStructureTableComparison, tableName: string,
   fields: CrossEngineStructureOperation[]): CrossEngineStructureKeyOperation[] {
   const pg = target.dialect === 'postgresql';
@@ -386,12 +386,12 @@ function structureKeyChanges(target: Catalogue, table: CrossEngineStructureTable
   const chosen: CrossEngineStructureKeyOperation[] = [];
   table.keys.forEach((diff, index) => {
     const { kind, expectedColumns: columns, expectedOrder: order, source } = diff;
-    const replacing = kind !== 'primary' && diff.status === 'different' && diff.target ? targetIndexes.get(targetName(diff.target.name)) : undefined;
+    const replacing = diff.status === 'different' && diff.target ? targetIndexes.get(targetName(diff.target.name)) : undefined;
     if (!source || !columns || diff.status !== 'source-only' && !replacing) return;
     const signature = keySignature(kind, columns, order);
     if (!replacing && keys.has(signature)) return;
-    if (replacing && !replacing.replaceable) { diff.syncUnavailable = 'definition'; return; }
-    if (replacing && !pg && kind === 'unique' && !target.mysqlUniqueDrops?.has(replacing.name)) { diff.syncUnavailable = 'dependencies'; return; }
+    if (replacing && (!replacing.replaceable || pg && kind === 'primary' && !replacing.constraint)) { diff.syncUnavailable = 'definition'; return; }
+    if (replacing && !pg && kind !== 'index' && !target.mysqlKeyRebuilds?.has(replacing.name)) { diff.syncUnavailable = 'dependencies'; return; }
     if (!pg && !target.descendingIndexes && order?.some(part => part.direction === 'desc')) { diff.syncUnavailable = 'descending'; return; }
     if (columns.length > (target.dialect === 'mysql' ? 16 : 32)) { diff.syncUnavailable = 'limit'; return; }
     const prerequisites = new Set<string>();
@@ -431,7 +431,8 @@ function structureKeyChanges(target: Catalogue, table: CrossEngineStructureTable
     } else {
       const clause = pg ? 'ADD CONSTRAINT ' + quote(name) + (kind === 'primary' ? ' PRIMARY KEY' : ' UNIQUE') :
         kind === 'primary' ? 'ADD PRIMARY KEY' : (kind === 'unique' ? 'ADD UNIQUE INDEX ' : 'ADD INDEX ') + quote(name);
-      const drop = !replacing ? '' : pg ? 'DROP CONSTRAINT ' + quote(name) + ' RESTRICT,\n  ' : 'DROP INDEX ' + quote(name) + ',\n  ';
+      const drop = !replacing ? '' : pg ? 'DROP CONSTRAINT ' + quote(name) + ' RESTRICT,\n  ' :
+        kind === 'primary' ? 'DROP PRIMARY KEY,\n  ' : 'DROP INDEX ' + quote(name) + ',\n  ';
       chosen.push({ ...common, clause: drop + clause + ' (' + specs + ')' });
     }
     localNames.add(targetName(name));
@@ -675,8 +676,9 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
   const [source, target] = reverse ? [network, postgres] : [postgres, network];
   const table = compareCrossEngineStructurePair(pair, source, target);
   if (!reverse && network.editable) {
-    const candidates = table.keys.flatMap(diff => diff.kind === 'unique' && diff.status === 'different' && diff.target ? [diff.target.name] : []);
-    const replaceable = network.keys.filter(key => key.replaceable && candidates.includes(key.name));
+    const candidates = new Map(table.keys.flatMap(diff => diff.kind !== 'index' && diff.status === 'different' && diff.target ?
+      [[diff.target.name, diff] as const] : []));
+    const replaceable = network.keys.filter(key => key.replaceable && candidates.has(key.name));
     if (replaceable.length) {
       // 复用索引编辑器的完整 InnoDB 外键依赖证明。先证明可移除旧键，再由同步计划检查新键和列变更。
       const proof = await readIndexStructure(context, { ...mysql, table: pair.target }, {
@@ -687,9 +689,17 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
       const { model, options } = proof;
       if (options) {
         const retained = [...model.indexes].map(([sourceIndexRef, key]) => ({ sourceIndexRef, definition: key.definition }));
-        network.mysqlUniqueDrops = new Set(replaceable.filter(key => planIndexDependencies(model,
-          retained.filter(index => index.sourceIndexRef !== key.name), [{ sourceIndexRef: key.name, strategy: 'drop', clauses: [] }], options).allowed)
-          .map(key => key.name));
+        network.mysqlKeyRebuilds = new Set(replaceable.filter(key => {
+          const definition = model.indexes.get(key.name)?.definition;
+          const columns = candidates.get(key.name)?.expectedColumns;
+          // 现有列组成的新主键可作为自增列的最终支持键。缺列时先证明旧键可移除，增列依赖由结构计划核对。
+          const nextPrimary = key.kind === 'primary' && definition && columns?.every(name => model.columns.has(name)) ?
+            { ...definition, keyParts: columns.map(columnRef => ({ columnRef, direction: 'asc' as const })) } : undefined;
+          const final = retained.filter(index => index.sourceIndexRef !== key.name);
+          if (nextPrimary) final.push({ sourceIndexRef: key.name, definition: nextPrimary });
+          return planIndexDependencies(model, final,
+            [{ sourceIndexRef: key.name, strategy: nextPrimary ? 'replace' : 'drop', clauses: [] }], options).allowed;
+        }).map(key => key.name));
       }
     }
   }
@@ -923,6 +933,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   const validatedForeignKeys = [...foreignKeys.values()].filter(change => change.action === 'validate').length;
   const replacedForeignKeys = [...foreignKeys.values()].filter(change => change.action === 'replace').length;
   const replacedUniqueKeys = [...keys.values()].filter(change => change.key === 'unique' && change.replace).length;
+  const replacedPrimaryKey = [...keys.values()].some(change => change.key === 'primary' && change.replace);
   return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: widening.size,
     changedColumnComments: remarks.size, changedTableComment: !!tableRemark,
     addedKeys: [...keys.values()].filter(key => key.key !== 'index' && !key.replace).length,
@@ -930,6 +941,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     replacedIndexes: [...keys.values()].filter(key => key.key === 'index' && key.replace).length,
     addedForeignKeys: foreignKeys.size - validatedForeignKeys - replacedForeignKeys,
     ...(replacedUniqueKeys ? { replacedUniqueKeys } : {}),
+    ...(replacedPrimaryKey ? { replacedPrimaryKey: true as const } : {}),
     ...(validatedForeignKeys ? { validatedForeignKeys } : {}),
     ...(replacedForeignKeys ? { replacedForeignKeys } : {}),
     ...(addedChecks ? { addedChecks } : {}), ...(changedChecks ? { changedChecks } : {}) };
