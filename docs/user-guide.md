@@ -832,6 +832,8 @@ MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也
 
 从 MySQL／MariaDB 向 PostgreSQL 传输时，`ENUM` 列可按实际标签写入已有的文本或原生枚举列，也可用于按键核对。合法空标签与 `NULL` 分开保留，来源含错误序号 `0` 时预览会指出问题。新建 PostgreSQL 表时按来源成员顺序建立枚举，并保留可确认的常量默认值。同一目标 schema 的同序成员可共用类型。来源目录无法显示完整成员时，通过连接私有临时列按序号回读。[MySQL 枚举](https://dev.mysql.com/doc/refman/8.4/en/enum.html) · [PostgreSQL 枚举](https://www.postgresql.org/docs/18/datatype-enum.html)
 
+跨库传输支持不带时区的 PostgreSQL `time`、纯时分秒的 PostgreSQL `interval` 以及 MySQL／MariaDB `TIME`。从 MySQL／MariaDB 新建 PostgreSQL 表时使用 `interval` 保留负值、超过 24 小时的时长和小数秒。写入已有 PostgreSQL `time` 列时，值须落在 00:00:00 至 24:00:00 且符合目标精度。从 PostgreSQL 向 MySQL／MariaDB 写入时，月、日分量或超出目标范围及精度的值会在预览中拦截。补列和结构同步可保留符合目标类型的常量默认值。[MySQL TIME](https://dev.mysql.com/doc/refman/8.4/en/time.html) · [MariaDB TIME](https://mariadb.com/docs/server/reference/data-types/data-and-time-data-types/time) · [PostgreSQL 日期时间类型](https://www.postgresql.org/docs/18/datatype-datetime.html)
+
 在 PostgreSQL 与 MySQL／MariaDB 双向新建表时，已启用且可等价转换的 CHECK 会随建表迁移，沿用字段配对和目标名称。建表 SQL 会展示迁移的约束，确认后回读目标定义。缺少引用字段、未验证或涉及复杂表达式的 CHECK 会在预览中提示手工配置。涉及级联外键子键的来源 CHECK 迁往 InnoDB 时也会提示手工配置。[MySQL CHECK 与外键限制](https://dev.mysql.com/doc/refman/8.4/en/create-table-check-constraints.html)
 
 在「按同名批量配对」的「配对范围」中，可以选择同时加入已有表和缺表，并为缺表选择仅建结构或同时复制数据。已有表沿用当前的写入方式，当前为新建方式时则追加到已有表。PostgreSQL 作为目标时，两类候选均在选定的目标 schema 内配对。候选逐表显示实际写入方式，勾选后可一次加入清单。如果待建名称已被占用，刷新候选后再添加。

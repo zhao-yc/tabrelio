@@ -7,6 +7,7 @@ import { mysqlCheckText, projectCrossEngineCheck } from './crossEngineStructureC
 import { readMysqlStructureDefault, readPostgresCastText, readPostgresStructureDefault, sameStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from './crossEngineStructureDefaults';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
+import { mysqlTimePrecision } from './crossEngineTime';
 import type { TransferTable } from './mysqlDataTransfer';
 import type { MysqlPostgresEnumTarget } from './mysqlPostgresTransferRows';
 import type { PostgresConnection } from './postgres/connection';
@@ -60,6 +61,10 @@ export function mysqlPostgresCreateType(column: Pick<Column, 'type' | 'typeName'
     }
   }
   if (kind === 'DATE') return plain('date', '1082');
+  if (kind === 'TIME') {
+    const precision = mysqlTimePrecision(type);
+    if (precision !== undefined) return plain('interval(' + precision + ')', '1186');
+  }
   if (kind === 'DATETIME' || kind === 'TIMESTAMP') {
     const precision = Number.isInteger(length) ? length : 0;
     if (precision <= 6) return plain((kind === 'DATETIME' ? 'timestamp' : 'timestamptz') + '(' + precision + ')',
@@ -85,7 +90,7 @@ function literalDefault(value: ReadColumnDefault, column: Column, target: Projec
     return postgresDdlLiteral('\\x' + value.value) + '::bytea';
   if (target.oid === '1560' && value.valueType === 'binary' && value.encoding === 'bits' && /^[01]+$/.test(value.value))
     return postgresDdlLiteral(value.value.padStart(Number(target.sql.slice(4, -1)), '0')) + '::' + target.sql;
-  if (['1082', '1114', '1184'].includes(target.oid)) return;
+  if (['1082', '1114', '1184', '1186'].includes(target.oid)) return;
   if (value.valueType === 'number' && defaultNumber.test(value.value)) return postgresDdlLiteral(value.value) + '::' + target.sql;
   if (value.valueType !== 'text' || column.binary || !postgresDdlText.safeParse(value.value).success) return;
   return postgresDdlLiteral(value.value) + '::' + target.sql;
@@ -105,7 +110,7 @@ export interface MysqlPostgresCreation {
   schemaOid: string; sql: string; statements: string[]; foreign: string[]; notes: string[];
   enumPlans: ImportedEnumPlan[];
   reserved: string[]; parents: string[]; verify(): Promise<void>;
-  mapped: { column: { name: string }; oid: string; enumeration?: MysqlPostgresEnumTarget }[];
+  mapped: { column: { name: string; type: string }; oid: string; enumeration?: MysqlPostgresEnumTarget }[];
   targetColumns: { name: string; type: string; nullable: boolean }[];
   parentKeys: { kind: 'primary' | 'unique'; name: string; columns: string[]; portable: true }[];
 }
@@ -177,6 +182,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
       timeDefault: hasDefault && (sourceDefault?.kind === 'timestamp' || sourceDefault?.kind === 'temporal') ? sourceDefault : undefined };
   });
   if (fields.some(field => field.type.character)) notes.push('字符字段使用目标数据库的排序规则，大小写及空格比较规则可能变化');
+  if (fields.some(field => field.type.oid === '1186')) notes.push('TIME 转换为 PostgreSQL interval，保留有符号时长和小数秒');
   if (enumPlans.length) notes.push('PostgreSQL 枚举按原成员顺序建立，写入时按大小写精确匹配标签');
   const checkFields = new Map(entry.fields.map(({ source }, index) =>
     [source.toLowerCase(), { source: sources.get(source)!, target: fields[index] }]));
@@ -245,7 +251,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
   const statements = ['CREATE TABLE ' + sql + ' (\n  ' + definitions.join(',\n  ') + '\n)', ...indexes, ...comments];
   return { schemaOid, sql, statements, foreign, notes, parentKeys, enumPlans,
     targetColumns: fields.map(field => ({ name: field.name, type: field.type.display, nullable: field.nullable })),
-    mapped: fields.map(field => ({ column: { name: field.name }, oid: field.type.oid, enumeration: field.type.enumPlan?.source })),
+    mapped: fields.map(field => ({ column: { name: field.name, type: field.type.display }, oid: field.type.oid, enumeration: field.type.enumPlan?.source })),
     reserved: [name, ...children].map(relation => quote(schema) + '.' + quote(relation)),
     parents: expectedKeys.map(key => key.target.target), async verify() {
       const relation = await readPostgresTransferRelation(connection, entry.target, { insert: true, update: false, delete: false });

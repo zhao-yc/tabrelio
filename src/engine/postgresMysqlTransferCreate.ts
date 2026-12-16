@@ -6,6 +6,7 @@ import type { PostgresStructureResult } from '../shared/postgresStructure';
 import { mysqlCheckText, projectCrossEngineCheck, readPostgresCheckText } from './crossEngineStructureChecks';
 import { projectStructureDefault, readPostgresCastText, readPostgresStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from './crossEngineStructureDefaults';
+import { postgresClockOrInterval } from './crossEngineTime';
 import { mysqlForeignColumnFamily } from './crossEngineStructureForeignKeys';
 import { transferColumnExpression, type TransferTable } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
@@ -81,6 +82,11 @@ export function postgresMysqlCreateType(oid: string, type: string,
     return { sql: 'LONGTEXT', kind: 'LONGTEXT', width: Infinity, note: '目标定点数精度无法覆盖来源声明，按精确文本保存' };
   }
   if (oid === '1082') return { sql: 'DATE', kind: 'DATE', width: 3 };
+  if (oid === '1083' || oid === '1186') {
+    const time = postgresClockOrInterval(type);
+    if (time) return { sql: 'TIME(' + time.precision + ')', kind: 'TIME', width: 6,
+      ...(time.kind === 'duration' ? { note: '仅可保存 TIME 范围内的时分秒时长' } : {}) };
+  }
   if (oid === '1114' || oid === '1184') {
     const precision = Number(/\(([0-6])\)/.exec(type)?.[1] ?? 6);
     return { sql: 'DATETIME(' + precision + ')', kind: 'DATETIME', width: 8,
@@ -145,7 +151,8 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
       const enumDefault = type.enumLabels && enumDefaultLabel(column, type.enumLabels);
       const defaultSql = enumDefault !== undefined ? stringLiteral(enumDefault, facts.noBackslashEscapes) :
         projected?.kind === 'timestamp' ? timestampStructureDefaultSql(projected, type.sql, false) :
-        projected?.kind === 'temporal' ? structureDefaultSql(projected, type.sql, false, facts.noBackslashEscapes) :
+        projected?.kind === 'temporal' ? structureDefaultSql(projected, type.sql, false,
+          facts.noBackslashEscapes, facts.emptyStringIsNull, undefined, facts.dialect) :
           portableDefault(column, type, facts);
       if (defaultSql) parts.push('DEFAULT ' + defaultSql);
       else if (column.defaultExpression && !column.identity) notes.push('字段「' + column.name + '」的默认表达式需要在目标重新配置');

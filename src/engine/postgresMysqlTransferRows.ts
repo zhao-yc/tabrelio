@@ -6,6 +6,7 @@ import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import type { PostgresMysqlTransferTable } from '../shared/postgresMysqlTransfer';
 import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareSync';
+import { canonicalCrossEngineTime, mysqlCrossEngineTime, mysqlTimePrecision } from './crossEngineTime';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import { addTransferRowDigest, type TransferContext, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
 import { PostgresConnection } from './postgres/connection';
@@ -24,7 +25,7 @@ const noRows = () => ({ rows: 0, bytes: 0 });
 
 /** 只把精确可表示的值转换为目标原生读出的形态。范围溢出、舍入及特殊值在写入前拦截。 */
 export function postgresMysqlColumn(oid: string, name: string, target: Column, creating = false,
-  sourceEnum?: readonly string[]): { sql: string; convert(raw: string): string } {
+  sourceEnum?: readonly string[], dialect: TransferRowTable['dialect'] = 'mysql'): { sql: string; convert(raw: string): string } {
   const field = quote(name), kind = target.typeName, unsigned = /\bunsigned\b/i.test(target.type);
   const asText = 'pg_catalog.convert_to(' + field + '::pg_catalog.text, \'UTF8\')';
   const output = (expression: string, convert: (raw: string) => string) => ({
@@ -70,6 +71,14 @@ export function postgresMysqlColumn(oid: string, name: string, target: Column, c
       if (sign && unsigned || whole !== '0' && whole.length > Number(decimal[1]) - scale || /[1-9]/.test(fraction.slice(scale)))
         throw incompatible();
       return sign + whole + (scale ? '.' + fraction.slice(0, scale).padEnd(scale, '0') : '');
+    });
+  }
+  if ((oid === '1083' || oid === '1186') && kind === 'TIME') {
+    const precision = mysqlTimePrecision(target.type);
+    if (precision !== undefined) return text(value => {
+      const clock = mysqlCrossEngineTime(value, oid === '1083' ? 'clock' : 'duration', precision, dialect);
+      if (clock === undefined) throw incompatible();
+      return clock;
     });
   }
   if (oid === '1082' && kind === 'DATE' || (oid === '1114' || creating && oid === '1184') && kind === 'DATETIME') {
@@ -136,7 +145,7 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
   const fields = entry.fields.map(({ source }, index) => {
     const position = columnIndexes.get(source);
     if (position === undefined) throw Error('来源字段「' + source + '」已不存在');
-    return postgresMysqlColumn(relation.typeOids[position], source, target.columns[index], creating, enumerations.get(source)?.type.labels);
+    return postgresMysqlColumn(relation.typeOids[position], source, target.columns[index], creating, enumerations.get(source)?.type.labels, target.dialect);
   });
   const filter = postgresTableCondition(entry.filter, name => {
     if (!columnIndexes.has(name)) throw Error('来源筛选字段「' + name + '」已不存在');
@@ -171,6 +180,11 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
     }
     if (oid === '1700' && /^-?\d+(?:\.\d+)?$/.test(decoded))
       return column + ' = ' + postgresDdlLiteral(decoded) + '::pg_catalog.numeric';
+    if (oid === '1083' || oid === '1186') {
+      const candidate = canonicalCrossEngineTime(decoded, oid === '1083' ? 'clock' : 'duration');
+      if (candidate) return column + ' = ' + postgresDdlLiteral(candidate) + (oid === '1083' ? '::pg_catalog.time' : '::pg_catalog.interval');
+      return 'FALSE';
+    }
     if (oid === '1082' || oid === '1114') {
       const candidate = crossSyncCivilKey(decoded, oid === '1082');
       if (candidate) return column + ' = ' + postgresDdlLiteral(candidate) + (oid === '1082' ? '::pg_catalog.date' : '::pg_catalog.timestamp');

@@ -50,7 +50,7 @@ export function mysqlTransferCreationSql(plan: MysqlTransferCreation, database: 
 type Staged = { name: string; marker: string; plan: MysqlTransferCreation; id?: string; installed: Set<string> };
 const sameRows = (a: TransferRows, b: TransferRows) => a.records === b.records && a.bytes === b.bytes && a.digest === b.digest;
 const normalizeType = (type: string) => type.toLowerCase().replace(/\b(tinyint|smallint|int|bigint)\(\d+\)/g, '$1')
-  .replace(/\b(datetime)\(0\)/g, '$1').replace(/\s+/g, '');
+  .replace(/\b(datetime|time)\(0\)/g, '$1').replace(/\s+/g, '');
 const action = (value: string) => value === 'NO ACTION' ? 'RESTRICT' : value;
 
 export async function targetFacts(context: TransferContext, target: MysqlDataTransferEndpoint) {

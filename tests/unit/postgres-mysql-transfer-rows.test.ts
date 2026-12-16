@@ -51,4 +51,18 @@ describe('PostgreSQL 到 MySQL／MariaDB 的精确字段转换', () => {
     expect(postgresMysqlColumn('17', '来源', column('VARBINARY')).convert('00ff80')).toBe('00FF80');
     expect(() => postgresMysqlColumn('1184', '来源', column('DATETIME'))).toThrow('不支持无损追加');
   });
+
+  it('将时刻和纯时分秒时长写入 TIME，并拒绝时区、日历间隔和可能舍入的值', () => {
+    const target = column('TIME', 'time(6)');
+    const clock = postgresMysqlColumn('1083', '时刻', target);
+    const duration = postgresMysqlColumn('1186', '时长', target);
+    expect(decoded(clock.convert(encoded('24:00:00')))).toBe('24:00:00.000000');
+    expect(decoded(duration.convert(encoded('-49:05:06.1234')))).toBe('-49:05:06.123400');
+    expect(() => duration.convert(encoded('1 day 01:00:00'))).toThrow('无法完整写入');
+    expect(() => duration.convert(encoded('838:59:59.000001'))).toThrow('无法完整写入');
+    expect(decoded(postgresMysqlColumn('1186', '时长', target, false, undefined, 'mariadb')
+      .convert(encoded('838:59:59.999999')))).toBe('838:59:59.999999');
+    expect(() => postgresMysqlColumn('1083', '时刻', column('TIME', 'TIME(3)')).convert(encoded('01:02:03.123456'))).toThrow('无法完整写入');
+    expect(() => postgresMysqlColumn('1266', '带时区时刻', target)).toThrow('不支持无损追加');
+  });
 });

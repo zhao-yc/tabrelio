@@ -890,6 +890,126 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库 TIME 和 interval ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留时长、默认值与匹配键`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = reverse ? 'time_duration_reverse' : 'time_duration_forward';
+    const pgTable = `"public"."${table}"`, target = reverse ? pgTable : table, copyName = table + '_copy';
+    const copyTable = reverse ? `"public"."${copyName}"` : copyName;
+    const postgres = pg(name), time = '09:12:13.123456', span = '-33:10:22.654321', pause = '-02:10:03';
+    const firstSpan = '-35:12:07.987654';
+    const limit = process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mariadb' ? '838:59:59.999999' : '838:59:59.000000';
+    const source = reverse ? table : pgTable;
+    const sourceLabel = (reverse ? text.mysqlSource : text.source) + endpoint.table;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query("SET IntervalStyle = 'postgres'");
+      const oldDefaults = "moment TIME(6) NOT NULL DEFAULT '00:00:00', elapsed INTERVAL(6) NOT NULL UNIQUE";
+      const newDefaults = `moment TIME(6) NOT NULL DEFAULT '${time}', elapsed INTERVAL(6) NOT NULL DEFAULT '${span}' UNIQUE,
+        break_span INTERVAL(0) DEFAULT '${pause}'`;
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${reverse ? oldDefaults : newDefaults})`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${(reverse ? newDefaults : oldDefaults).replaceAll('INTERVAL(', 'TIME(')}) ENGINE=InnoDB`);
+      const sourceSql = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await sourceSql(`INSERT INTO ${source}(id,moment,elapsed) VALUES
+        (1, '${time}', '${firstSpan}'), (2, '24:00:00', '${limit}'),
+        (3, '${reverse ? '-01:02:03.123456' : '01:02:03.123456'}', '${reverse ? '48:05:00' : '1 day'}')`);
+      const existing = async () => {
+        const dialog = await open(reverse);
+        await dialog.getByLabel(sourceLabel, { exact: true }).selectOption(source);
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+        return dialog;
+      };
+      const blocked = await existing();
+      await blocked.getByRole('button', { name: text.preview, exact: true }).click();
+      await expect(blocked.getByRole('alert')).toContainText(reverse ? '来源字段「moment」' : '来源字段「elapsed」');
+      await expect(blocked.getByRole('button', { name: text.apply, exact: true })).toHaveCount(0);
+      if (!reverse && process.env.DBARK_TRANSFER_TARGET_DIALECT === 'mysql') {
+        await sourceSql(`UPDATE ${source} SET elapsed=INTERVAL '838:59:59.000001' WHERE id=3`);
+        const bounded = await existing();
+        await bounded.getByRole('button', { name: text.preview, exact: true }).click();
+        await expect(bounded.getByRole('alert')).toContainText('来源字段「elapsed」');
+      }
+      if (!reverse) await sourceSql(`DELETE FROM ${source} WHERE id=3`);
+
+      const copy = await open(reverse);
+      await copy.getByLabel(text.targetMode, { exact: true }).selectOption('create');
+      await copy.getByLabel(sourceLabel, { exact: true }).selectOption(source);
+      if (reverse) await copy.getByLabel(text.targetSchema, { exact: true }).selectOption('public');
+      await copy.getByLabel(text.targetTableName, { exact: true }).fill(copyName);
+      await copy.getByRole('button', { name: text.add, exact: true }).click();
+      await copy.getByRole('button', { name: text.previewTransfer, exact: true }).click();
+      await copy.getByRole('button', { name: text.applyTransfer, exact: true }).click();
+      const copied = copy.getByRole('status').filter({ hasText: text.created(1, reverse ? 3 : 2) });
+      await expect(copied.or(copy.getByRole('alert')).first()).toBeVisible();
+      expect(await copy.getByRole('alert').allTextContents()).toEqual([]);
+      const read = async (relation: string) => {
+        const selection = ['moment', 'elapsed', 'break_span'].map(column => reverse ?
+          `${column}::text AS ${column}` : `CAST(${column} AS CHAR) AS ${column}`).join(', ');
+        const result = await targetSql(`SELECT id,${selection} FROM ${relation} ORDER BY id`);
+        return 'rows' in result ? result.rows : result[0];
+      };
+      const expected = [
+        { id: 1, moment: time, elapsed: firstSpan, break_span: pause },
+        { id: 2, moment: reverse ? '24:00:00' : '24:00:00.000000',
+          elapsed: reverse ? limit.replace(/\.0+$/, '') : limit, break_span: pause },
+      ];
+      await targetSql(`INSERT INTO ${copyTable}(id) VALUES (10)`);
+      expect(await read(copyTable)).toEqual([...expected,
+        ...(reverse ? [{ id: 3, moment: '-01:02:03.123456', elapsed: '48:05:00', break_span: pause }] : []),
+        { id: 10, moment: time, elapsed: span, break_span: pause },
+      ]);
+      if (reverse) await sourceSql(`DELETE FROM ${source} WHERE id=3`);
+
+      const dialog = await existing();
+      const alert = dialog.getByRole('alert');
+      await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+      await dialog.getByRole('button', { name: text.apply, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed }).or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      await expect(result.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await result.getByText(structureText.syncFields, { exact: true }).click();
+      for (const field of [/^moment.*设置默认值$/, /^elapsed.*设置默认值$/, /^break_span$/])
+        await result.getByRole('checkbox', { name: field }).check();
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+      const synced = dialog.getByRole('status').filter({ hasText: structureText.defaultsChanged(2) });
+      await expect(synced.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(synced).toContainText(structureText.added(1));
+      expect(await read(target)).toEqual(expected);
+
+      await targetSql(`INSERT INTO ${target}(id,moment,elapsed) VALUES (4,'04:00:00','-24:00:00.777777')`);
+      await dialog.getByText(text.compareKey, { exact: true }).click();
+      await dialog.getByRole('checkbox', { name: 'elapsed → elapsed', exact: true }).check();
+      await dialog.getByRole('button', { name: text.compareTarget, exact: true }).click();
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      await comparison.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      await details.getByLabel(text.differenceSide).selectOption('target');
+      const rows = details.getByRole('table', { name: text.differenceRows, exact: true }).locator('tbody tr');
+      await expect(rows).toHaveCount(1);
+      await rows.getByRole('checkbox').check();
+      await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+      const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+      await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
+      await dialog.getByRole('button', { name: text.compareSyncApply, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.compareSyncWritten(0, 1) }).or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      expect(await read(target)).toEqual(expected);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库同步时间精度 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 核对存量和默认值`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

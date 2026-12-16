@@ -3,6 +3,7 @@ import { isCivilDate, readCivilClock, splitCivilDatetime } from '../shared/civil
 import { postgresDdlLiteral, postgresDdlText } from '../shared/postgresCreateTable';
 import { readControlledTimestampDefault, readControlledUtcTimestampDefault, type ReadColumnDefault } from '../shared/tableColumnPatches';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
+import { canonicalCrossEngineTime, mysqlCrossEngineTime, mysqlTimePrecision, postgresClockOrInterval } from './crossEngineTime';
 import { stringLiteral } from './sql';
 
 type Default = CrossEngineStructureDefault | undefined;
@@ -53,6 +54,10 @@ function uuid(value: string): CrossEngineStructureDefault {
 
 /** 目录须以 ISO 和 UTC 反编译。按日历及小数位校验，保留完整微秒。 */
 function temporalLiteral(value: string, type: TemporalLiteral['type'], precision: number, utcSuffix = false): CrossEngineStructureDefault {
+  if (type === 'clock' || type === 'duration') {
+    const normalized = canonicalCrossEngineTime(value, type, precision);
+    return normalized === undefined ? manual : { kind: 'temporal', type, value: normalized };
+  }
   if (type === 'date') return isCivilDate(value) ? { kind: 'temporal', type, value } : manual;
   const parts = splitCivilDatetime(value, 1);
   const clock = parts && readCivilClock(parts.time, utcSuffix);
@@ -68,6 +73,12 @@ export function readPostgresStructureDefault(expression: string | null | undefin
   if (!expression) return;
   const raw = expression.trim();
   if (/^NULL(?:::[a-z_ ]+(?:\(\d+(?:,\s*\d+)?\))?)?$/i.test(raw)) return;
+  const time = postgresClockOrInterval(type);
+  if (time) {
+    const constant = /^'([^']+)'::(.+)$/.exec(raw);
+    return constant && postgresClockOrInterval(constant[2])?.kind === time.kind ?
+      temporalLiteral(constant[1], time.kind, time.precision) : manual;
+  }
   const temporal = postgresTimeType.exec(type);
   if (type === 'date') {
     const constant = /^'([^']+)'::(?:pg_catalog\.)?date$/i.exec(raw);
@@ -125,6 +136,9 @@ export function readMysqlStructureDefault(value: ReadColumnDefault, type: string
     if (utc) return { kind: 'timestamp', value: 'utc', clock: 'statement', precision: utc.precision };
   }
   if (value.kind !== 'literal') return manual;
+  const precision = mysqlTimePrecision(type);
+  if (precision !== undefined) return value.valueType === 'text' && !value.introducer ?
+    temporalLiteral(value.value, 'duration', precision) : manual;
   const temporal = mysqlTimeType.exec(type);
   if (/^date$/i.test(type) || temporal) {
     if (value.valueType !== 'text' || value.introducer) return manual;
@@ -144,10 +158,15 @@ export function readMysqlStructureDefault(value: ReadColumnDefault, type: string
   return manual;
 }
 
-export function projectStructureDefault(value: Default, postgresTarget: boolean): Default {
+export function projectStructureDefault(value: Default, postgresTarget: boolean, targetType?: string): Default {
   if (!postgresTarget && value?.kind === 'timestamp')
     return { ...value, value: value.value === 'instant' ? 'utc' : value.value, clock: 'statement' };
   if (!postgresTarget && value?.kind === 'temporal' && value.type === 'instant') return { ...value, type: 'local' };
+  if (!postgresTarget && value?.kind === 'temporal' && value.type === 'clock') return { ...value, type: 'duration' };
+  if (postgresTarget && value?.kind === 'temporal' && value.type === 'duration' && targetType) {
+    const clock = postgresClockOrInterval(targetType);
+    if (clock?.kind === 'clock') return temporalLiteral(value.value, 'clock', clock.precision);
+  }
   return !postgresTarget && value?.kind === 'boolean' ? { kind: 'number', value: value.value === 'true' ? '1' : '0' } : value;
 }
 
@@ -174,9 +193,20 @@ export function timestampStructureDefaultSql(value: Extract<CrossEngineStructure
 
 /** 目标声明必须精确容纳常量，避免服务端截断或舍入后才发现与预览不同。 */
 export function structureDefaultSql(value: CrossEngineStructureDefault, type: string, postgresTarget: boolean,
-  noBackslashEscapes = false, emptyStringIsNull = false, enumLabels?: readonly string[]): string | undefined {
+  noBackslashEscapes = false, emptyStringIsNull = false, enumLabels?: readonly string[], mysqlDialect: 'mysql' | 'mariadb' = 'mysql'): string | undefined {
   if (value.kind === 'temporal') {
     if (enumLabels) return;
+    if (value.type === 'clock' || value.type === 'duration') {
+      if (postgresTarget) {
+        const spec = postgresClockOrInterval(type);
+        if (spec?.kind !== value.type) return;
+        const normalized = canonicalCrossEngineTime(value.value, spec.kind, spec.precision);
+        return normalized && postgresDdlLiteral(normalized) + (spec.kind === 'clock' ? '::pg_catalog.time' : '::pg_catalog.interval');
+      }
+      const precision = mysqlTimePrecision(type);
+      const normalized = precision === undefined ? undefined : mysqlCrossEngineTime(value.value, value.type, precision, mysqlDialect);
+      return normalized && stringLiteral(normalized, noBackslashEscapes);
+    }
     const date = /^date$/i.test(type);
     const timestamp = crossEngineTimestampType(type, postgresTarget);
     const kind = date ? 'date' : timestamp?.zone;

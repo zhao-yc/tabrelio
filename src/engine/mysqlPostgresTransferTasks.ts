@@ -39,7 +39,7 @@ const noRows = () => ({ rows: 0, bytes: 0 });
 
 interface TargetPlan {
   sql: string; stamp: string; members: string[]; defaults: string[];
-  mapped: { column: { name: string }; oid: string; enumeration?: MysqlPostgresEnumTarget }[]; creation?: MysqlPostgresCreation; keyed?: MysqlPostgresKeyPlan;
+  mapped: { column: { name: string; type: string }; oid: string; enumeration?: MysqlPostgresEnumTarget }[]; creation?: MysqlPostgresCreation; keyed?: MysqlPostgresKeyPlan;
   replacement?: Awaited<ReturnType<typeof preparePostgresTransferReplacement>>;
 }
 

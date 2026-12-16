@@ -42,6 +42,20 @@ const pg: PostgresTableColumn = { name: '目标值', type: 'text', key: 'c0', nu
 const hex = (value: string) => Buffer.from(value).toString('hex');
 
 describe('MySQL／MariaDB 到 PostgreSQL 的原值投影', () => {
+  it('保留有符号 TIME 时长，已有时刻列须满足范围及精度', () => {
+    const source = { ...mysql('TIME'), type: 'TIME(6)' };
+    const duration = mysqlPostgresColumn(source, { ...pg, type: 'interval(6)' }, '1186');
+    expect(duration.convert(hex('-49:05:06.123400')).input).toBe('-49:05:06.1234');
+    expect(duration.convert(hex('838:59:59.999999')).input).toBe('838:59:59.999999');
+    const clock = mysqlPostgresColumn(source, { ...pg, type: 'time(3) without time zone' }, '1083');
+    expect(clock.convert(hex('24:00:00.000000')).input).toBe('24:00:00');
+    for (const value of ['-00:00:00.001000', '24:00:00.001000', '12:00:00.123456'])
+      expect(() => clock.convert(hex(value))).toThrow('无法完整写入');
+    expect(mysqlPostgresSourceKeyWhere([source], [clock], [[hex('24:00:00')]])).toContain('AS TIME(6)');
+    expect(postgresSyncDeletePredicate([duration])).toContain('::pg_catalog.interval');
+    expect(() => mysqlPostgresColumn(source, { ...pg, type: 'interval day' }, '1186')).toThrow('不支持无损传输');
+  });
+
   it('回读真实枚举标签，区分合法空串、NULL 和错误序号 0', () => {
     const source = mysqlPostgresSourceColumn(mysql('ENUM'));
     const destination = { schema: '项目', name: '状态"值', labels: ['1', '', '😀'] };

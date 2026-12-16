@@ -101,8 +101,10 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
     if (index === undefined) throw Error('PostgreSQL 字段「' + name + '」已不存在');
     return index;
   };
-  const fields = pair.fields.map(({ target }, index) => mysqlPostgresColumn(mysqlColumns[index], { name: target },
-    relation.typeOids[pgField(target)], enums.get(target)?.type));
+  const fields = pair.fields.map(({ target }, index) => {
+    const position = pgField(target);
+    return mysqlPostgresColumn(mysqlColumns[index], relation.columns[position], relation.typeOids[position], enums.get(target)?.type);
+  });
   const target = openPostgresCompareTarget(connection, relation, fields, context.checkCancelled, pair.targetFilter);
   const normalize = (values: TransferValues) => mysqlPostgresCompareValues(fields, values);
   const source: CompareReader = (budget, key, accept) => mysql.read(budget, key, async values => accept(normalize(values), values));

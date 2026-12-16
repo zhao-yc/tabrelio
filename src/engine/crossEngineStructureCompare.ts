@@ -24,6 +24,7 @@ import { crossEngineForeignIdentity, crossEngineForeignParent, planCrossEngineFo
   type CrossEngineForeignFact, type CrossEngineForeignPair } from './crossEngineStructureForeignKeys';
 import { postgresCrossEngineKeyNames, readPostgresCrossEngineKeyNames, readPostgresStandardStructureKeys } from './crossEngineStructureKeys';
 import { assertNoNullForStructure, mysqlStructureModifiedColumn, prepareMysqlStructureRebuild } from './crossEngineStructureNullability';
+import { mysqlTimePrecision, postgresClockOrInterval } from './crossEngineTime';
 import { beginMysqlTransferSource, readTransferTable, withMysqlTransferEnumCatalogue, type TransferContext } from './mysqlDataTransfer';
 import { readTransferChecks } from './mysqlDataTransferChecks';
 import { readTransferTableId } from './mysqlDataTransferParents';
@@ -106,6 +107,13 @@ function structureEnumSql(creations: readonly MysqlPostgresCreation[], additions
 
 /** 枚举类型名称可以不同，但只有每个位置的标签一致才能同步现有属性。 */
 function pairedColumnProjection(column: Column, existing: Column | undefined, target: Catalogue): Column['projection'] {
+  if (target.dialect === 'postgresql' && existing && postgresClockOrInterval(existing.type)?.kind === 'clock') {
+    const precision = mysqlTimePrecision(column.type);
+    if (precision !== undefined) {
+      const type = 'time(' + precision + ') without time zone';
+      return { type, addType: type };
+    }
+  }
   if (column.enumLabels) {
     if (existing && sameEnumLabels(column.enumLabels, existing.enumLabels)) return { type: existing.type };
     if (target.dialect === 'postgresql') {
@@ -162,7 +170,7 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
       if (left.comment !== existing.comment) changes.push('comment');
       if (left.generated !== existing.generated) changes.push('generated');
       if (left.identity !== existing.identity) changes.push('identity');
-      const expectedDefault = projectStructureDefault(left.defaultValue, target.dialect === 'postgresql');
+      const expectedDefault = projectStructureDefault(left.defaultValue, target.dialect === 'postgresql', projection?.type);
       if (expectedDefault?.kind === 'manual' || existing.defaultValue?.kind === 'manual') changes.push('unsupported-default');
       else if (!sameStructureDefault(expectedDefault, existing.defaultValue)) changes.push('default');
     }
@@ -205,11 +213,12 @@ export function compareCrossEngineStructurePair(pair: Pair, source: Catalogue, t
 function portableTypeKey(type: string, dialect: Catalogue['dialect']) {
   const value = type.trim().toLowerCase().replace(/\s+/g, ' ');
   if (dialect === 'postgresql') {
-    return value.replace(/^timestamp (with(?:out)? time zone)$/, 'timestamp(6) $1').replace(/\s+/g, '');
+    return value.replace(/^timestamp (with(?:out)? time zone)$/, 'timestamp(6) $1')
+      .replace(/^time without time zone$/, 'time(6) without time zone').replace(/^interval$/, 'interval(6)').replace(/\s+/g, '');
   }
   // 整数显示宽度不是取值范围。仍保留 UNSIGNED 和 ZEROFILL。
   return value.replace(/^integer\b/, 'int').replace(/^numeric\b/, 'decimal')
-    .replace(/^(tinyint|smallint|mediumint|int|bigint)\(\d+\)/, '$1').replace(/^datetime\(0\)$/, 'datetime').replace(/\s+/g, '');
+    .replace(/^(tinyint|smallint|mediumint|int|bigint)\(\d+\)/, '$1').replace(/^(datetime|time)\(0\)$/, '$1').replace(/\s+/g, '');
 }
 
 async function readPostgresCatalogue(connection: PostgresConnection, name: string, mysql: MysqlDialect, keySource?: Catalogue): Promise<Catalogue> {
@@ -408,7 +417,8 @@ function targetStructureDefaultSql(target: Catalogue, value: CrossEngineStructur
     if (!pg && value.value === 'utc' && !target.mysql?.utcDefaults) return;
     return timestampStructureDefaultSql(value, type, pg);
   }
-  return structureDefaultSql(value, type, pg, target.noBackslashEscapes, target.emptyStringIsNull, labels);
+  return structureDefaultSql(value, type, pg, target.noBackslashEscapes, target.emptyStringIsNull, labels,
+    target.dialect === 'postgresql' ? undefined : target.dialect);
 }
 
 /** 原默认值无法随新类型保留时，将已校验的来源默认值和精度变更列为同一项。 */
@@ -635,7 +645,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
     if (!diff.source || !diff.expectedName) continue;
     const sourceColumn = byName.get(diff.source.name);
     if (!sourceColumn) continue;
-    const value = projectStructureDefault(sourceColumn.defaultValue, pg);
+    const value = projectStructureDefault(sourceColumn.defaultValue, pg, diff.expectedType);
     if (diff.target) {
       const existing = targetColumns.get(diff.target.name);
       if (!existing) continue;
@@ -701,7 +711,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
     const addType = projection.addType;
     if (!addType || diff.changes.length !== 1 || diff.changes[0] !== 'source-only') continue;
     const defaultSql = value && target.constantAddition &&
-      structureDefaultSql(value, addType, pg, target.noBackslashEscapes, target.emptyStringIsNull, sourceColumn.enumLabels);
+      targetStructureDefaultSql(target, value, addType, sourceColumn.enumLabels);
     if (value ? !defaultSql : !sourceColumn.nullable) continue;
     const name = diff.expectedName, remark = sourceColumn.comment;
     if (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(name).success || !postgresDdlText.safeParse(remark).success ||
@@ -1258,6 +1268,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           // 与预览快照使用同一套时间输出规则，避免服务器时区和日期格式制造目录漂移。
           await connection.query("SET LOCAL TIME ZONE 'UTC'", undefined, noRows);
           await connection.query("SET LOCAL DateStyle = 'ISO, YMD'", undefined, noRows);
+          await connection.query("SET LOCAL IntervalStyle = 'postgres'", undefined, noRows);
           for (const pair of needed) {
             if ('create' in pair && pair.create) continue;
             await connection.query('LOCK TABLE ONLY ' + relationSql(pair) + ' IN ' +

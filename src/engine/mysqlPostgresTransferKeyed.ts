@@ -10,7 +10,7 @@ import type { readPostgresTransferRelation } from './postgres/tableTransfer';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
 const nativeDeleteKeyCasts = new Set(['pg_catalog.text', 'pg_catalog.bytea', 'pg_catalog.uuid', 'pg_catalog.int2', 'pg_catalog.int4', 'pg_catalog.int8',
-  'pg_catalog.numeric', 'pg_catalog.bool', 'pg_catalog.date', 'pg_catalog.timestamp', 'pg_catalog.timestamptz']);
+  'pg_catalog.numeric', 'pg_catalog.bool', 'pg_catalog.date', 'pg_catalog.timestamp', 'pg_catalog.timestamptz', 'pg_catalog.time', 'pg_catalog.interval']);
 
 export interface MysqlPostgresKeyPlan {
   id: string; name: string; keys: string[]; mode: MysqlPostgresKeyMode; range: string;

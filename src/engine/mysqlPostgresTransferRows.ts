@@ -2,6 +2,7 @@ import { Readable } from 'node:stream';
 import type { PostgresTableColumn } from '../shared/postgresTable';
 import { postgresIdentifier as quote } from '../shared/postgresSql';
 import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareSync';
+import { canonicalCrossEngineTime, postgresClockOrInterval } from './crossEngineTime';
 import { canonicalTransferUuid } from './crossEngineTransferUuid';
 import type { TransferRowTable, TransferValues } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
@@ -51,6 +52,10 @@ export function mysqlPostgresSourceKeyWhere(columns: MysqlColumn[], fields: Mysq
     if (integerTypes.has(typeName) || typeName === 'DECIMAL' || typeName === 'NUMERIC') {
       if (/^-?\d+(?:\.\d+)?$/.test(decoded) && decoded.replace(/[-.]/g, '').length <= 65) return column + ' = ' + decoded;
     }
+    if (typeName === 'TIME' && (field.cast === 'pg_catalog.time' || field.cast === 'pg_catalog.interval')) {
+      const candidate = canonicalCrossEngineTime(decoded, field.cast === 'pg_catalog.time' ? 'clock' : 'duration');
+      return candidate ? column + " = CAST(CONVERT(UNHEX('" + Buffer.from(candidate, 'ascii').toString('hex') + "') USING ascii) AS TIME(6))" : 'FALSE';
+    }
     if (typeName === 'DATE' || typeName === 'DATETIME' || typeName === 'TIMESTAMP') {
       const dateOnly = typeName === 'DATE';
       const candidate = crossSyncCivilKey(typeName === 'TIMESTAMP' ? decoded.replace(/\+00(?::00)?$/, '') : decoded, dateOnly);
@@ -77,7 +82,7 @@ export interface MysqlPostgresField {
 export interface MysqlPostgresEnumTarget { schema: string; name: string; labels: readonly string[]; }
 
 /** 转换读取到的原生值，同时构造与 PostgreSQL 实际存储值比较的标量表示。 */
-export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTableColumn, 'name'>, oid: string,
+export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTableColumn, 'name'> & Partial<Pick<PostgresTableColumn, 'type'>>, oid: string,
   enumeration?: MysqlPostgresEnumTarget): MysqlPostgresField {
   const name = quote(target.name), kind = source.typeName;
   const incompatible = () => Error('来源字段「' + source.name + '」的值无法完整写入目标字段「' + target.name + '」');
@@ -145,6 +150,14 @@ export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTa
       if (value === '0') return 'false';
       throw incompatible();
     });
+  if (kind === 'TIME' && (oid === '1083' || oid === '1186')) {
+    const spec = target.type && postgresClockOrInterval(target.type);
+    if (spec && spec.kind === (oid === '1083' ? 'clock' : 'duration')) return field(oid === '1083' ? 'time' : 'interval', value => {
+      const normalized = canonicalCrossEngineTime(value, spec.kind, spec.precision);
+      if (normalized === undefined) throw incompatible();
+      return normalized;
+    });
+  }
   const temporal = kind === 'DATE' && oid === '1082' ? 'date' : kind === 'DATETIME' && oid === '1114' ? 'timestamp' :
     kind === 'TIMESTAMP' && oid === '1184' ? 'timestamptz' : undefined;
   if (temporal) return field(temporal, value => {
