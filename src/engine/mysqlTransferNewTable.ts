@@ -3,6 +3,7 @@ import type { ResultSetHeader } from 'mysql2';
 import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import type { CrossEngineStructureDefault } from '../shared/crossEngineStructureCompare';
 import type { PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
+import { readMysqlHexJsonDefault } from './crossEngineJsonDefaults';
 import { mysqlCheckText, projectCrossEngineCheck } from './crossEngineStructureChecks';
 import { readMysqlStructureDefault, sameStructureDefault } from './crossEngineStructureDefaults';
 import { mysqlDataTransferServerSeries, readTransferAutoIncrement, readTransferRows, writeTransferRows,
@@ -20,7 +21,7 @@ import { tableCheckConstraintSql } from './tableCheckPlan';
 
 type WireColumn = TransferRowTable['columns'][number];
 type Field = { source: string; column: WireColumn; nullable: boolean; sql: string; identity?: string; width: number;
-  enumDefault?: string;
+  enumDefault?: string; jsonDefault?: string;
   timeDefault?: Extract<CrossEngineStructureDefault, { kind: 'timestamp' | 'temporal' }> };
 type Index = { kind: 'primary' | 'unique' | 'ordinary'; name: string; columns: string[]; sql: string; descending?: boolean[] };
 const charset = ' ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin';
@@ -144,6 +145,10 @@ async function verifyTable(context: TransferContext, endpoint: MysqlDataTransfer
       { kind: 'literal' as const, valueType: 'text' as const, value: /^'([^']+)'$/.exec(sql)?.[1] ?? sql };
     return !sameStructureDefault(field.timeDefault, readMysqlStructureDefault(defaultValue, table.columns[index].type));
   })) throw Error('目标表「' + name + '」的时间默认值与建表预览不一致');
+  if (expected.fields.some((field, index) => {
+    const sql = full.rows[index].Default;
+    return field.jsonDefault !== undefined && (typeof sql !== 'string' || readMysqlHexJsonDefault(sql) !== field.jsonDefault);
+  })) throw Error('目标表「' + name + '」的 JSON 默认值与建表预览不一致');
   const indexes = new Map(table.indexes.map(index => [index.name, index]));
   if (expected.indexes.some(index => {
     const actual = indexes.get(index.name);

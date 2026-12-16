@@ -3,6 +3,7 @@ import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../s
 import { postgresIdentifier as quote, postgresRelationName } from '../shared/postgresSql';
 import type { ReadColumnDefault } from '../shared/tableColumnPatches';
 import type { MysqlPostgresTransferPreviewInput } from '../shared/postgresMysqlTransfer';
+import { nativeMysqlJsonDefaults, readMysqlJsonDefault, readPostgresJsonDefault } from './crossEngineJsonDefaults';
 import { mysqlCheckText, projectCrossEngineCheck } from './crossEngineStructureChecks';
 import { readMysqlStructureDefault, readPostgresCastText, readPostgresStructureDefault, sameStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from './crossEngineStructureDefaults';
@@ -17,6 +18,7 @@ import { readPostgresTransferRelation } from './postgres/tableTransfer';
 import { postgresEnumMatchesPlan, postgresTransferEnumSql, preparePostgresEnumDefinitions, readPostgresScalarTransferEnums,
   type PostgresEnumDefinition, type TransferEnumPlan } from './postgres/tableTransferEnums';
 import { readRelation } from './postgres/tableWorkspace';
+import type { StructureTaskContext } from './structureDefinition';
 
 type Column = TransferTable['columns'][number];
 type Entry = MysqlPostgresTransferPreviewInput['tables'][number];
@@ -81,7 +83,7 @@ export function mysqlPostgresCreateType(column: Pick<Column, 'type' | 'typeName'
 }
 
 function literalDefault(value: ReadColumnDefault, column: Column, target: ProjectedType): string | undefined {
-  if (value.kind !== 'literal') return;
+  if (value.kind !== 'literal' || target.oid === '114') return;
   if (target.oid === '2950') {
     const uuid = value.valueType === 'text' ? canonicalTransferUuid(value.value) : undefined;
     return uuid === undefined ? undefined : postgresDdlLiteral(uuid) + '::uuid';
@@ -120,7 +122,8 @@ export function mysqlPostgresCreationTypes(creations: readonly MysqlPostgresCrea
 }
 
 /** 在只读预览或执行事务中构造同一份建表计划，外键只重绑到本批明确配对的父表。 */
-export async function prepareMysqlPostgresCreate(connection: PostgresConnection, input: Pick<MysqlPostgresTransferPreviewInput, 'source' | 'target' | 'tables'>,
+export async function prepareMysqlPostgresCreate(context: StructureTaskContext, connection: PostgresConnection,
+  input: Pick<MysqlPostgresTransferPreviewInput, 'source' | 'target' | 'tables'>,
   entry: Entry, table: TransferTable): Promise<MysqlPostgresCreation> {
   const origin = table.creationSource;
   if (!origin) throw Error('新表的来源字段目录不完整');
@@ -130,12 +133,21 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
   const sources = new Map(table.columns.map(column => [column.name, column]));
   const native = new Map(origin.columns.map(column => [column.name, column]));
   const names = new Map(entry.fields.map(field => [field.source, field.target]));
+  const jsonConstants = entry.fields.flatMap(({ source }) => {
+    const definition = native.get(source);
+    if (!definition || sources.get(source)?.typeName !== 'JSON') return [];
+    const value = readMysqlJsonDefault(definition.default, table.context);
+    return value === undefined ? [] : [{ name: source, value }];
+  });
+  const normalizedJson = await nativeMysqlJsonDefaults(context, table.dialect, jsonConstants);
+  const jsonDefaults = new Map(jsonConstants.flatMap(({ name }, index) => postgresDdlText.safeParse(normalizedJson[index]).success ?
+    [[name, normalizedJson[index]] as const] : []));
   const enumDefinitions = new Map(entry.fields.flatMap(({ source }) => {
     const column = sources.get(source);
     const definition = column && mysqlPostgresEnumDefinition(column, schema);
     return definition ? [[source, definition] as const] : [];
   }));
-  if (enumDefinitions.size) await connection.query('SET LOCAL standard_conforming_strings = on', undefined, { rows: 0, bytes: 0 });
+  if (enumDefinitions.size || jsonDefaults.size) await connection.query('SET LOCAL standard_conforming_strings = on', undefined, { rows: 0, bytes: 0 });
   const enumPlans = await preparePostgresEnumDefinitions(connection,
     [...new Map([...enumDefinitions.values()].map(type => [type.name, type])).values()]);
   const enums = new Map(enumPlans.map(plan => [plan.source.name, plan]));
@@ -165,11 +177,13 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     }
     if (!definition.nullable) parts.push('NOT NULL');
     let hasDefault = !!identity;
+    const jsonDefault = jsonDefaults.get(source.name);
     const sourceDefault = !identity ? readMysqlStructureDefault(definition.default, source.type) : undefined;
     const enumDefault = enumPlan && definition.default.kind === 'literal' && definition.default.valueType === 'text' &&
       enumPlan.source.labels.includes(definition.default.value) ? definition.default.value : undefined;
     if (!identity) {
-      const value = enumPlan ? enumDefault !== undefined ? postgresDdlLiteral(enumDefault) + '::' + type.sql : undefined :
+      const value = jsonDefault !== undefined ? postgresDdlLiteral(jsonDefault) + '::pg_catalog.json' :
+        enumPlan ? enumDefault !== undefined ? postgresDdlLiteral(enumDefault) + '::' + type.sql : undefined :
         sourceDefault?.kind === 'timestamp' ? timestampStructureDefaultSql(sourceDefault, type.display, true) :
           sourceDefault?.kind === 'temporal' ? structureDefaultSql(sourceDefault, type.display, true) : literalDefault(definition.default, source, type);
       if (value) { parts.push('DEFAULT ' + value); hasDefault = true; }
@@ -178,9 +192,15 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
     if (type.range) parts.push('CHECK (' + field + ' BETWEEN ' + type.range[0] + ' AND ' + type.range[1] + ')');
     if (definition.comment && postgresDdlText.safeParse(definition.comment).success)
       comments.push('COMMENT ON COLUMN ' + sql + '.' + field + ' IS ' + postgresDdlLiteral(definition.comment));
-    return { name, type, nullable: definition.nullable, identity, hasDefault, enumDefault, definition: parts.join(' '),
+    return { name, type, nullable: definition.nullable, identity, hasDefault, enumDefault, jsonDefault, definition: parts.join(' '),
       timeDefault: hasDefault && (sourceDefault?.kind === 'timestamp' || sourceDefault?.kind === 'temporal') ? sourceDefault : undefined };
   });
+  if (jsonDefaults.size) {
+    const validated = await connection.query('SELECT pg_catalog.count(input.value::pg_catalog.json) ' +
+      'FROM pg_catalog.json_array_elements_text($1::pg_catalog.json) AS input(value)',
+      [JSON.stringify([...jsonDefaults.values()])], { rows: 1, bytes: 256 });
+    if (validated.truncated || validated.rows[0]?.c0 !== String(jsonDefaults.size)) throw Error('无法核对目标 PostgreSQL 的 JSON 默认值');
+  }
   if (fields.some(field => field.type.character)) notes.push('字符字段使用目标数据库的排序规则，大小写及空格比较规则可能变化');
   if (fields.some(field => field.type.oid === '1186')) notes.push('TIME 转换为 PostgreSQL interval，保留有符号时长和小数秒');
   if (enumPlans.length) notes.push('PostgreSQL 枚举按原成员顺序建立，写入时按大小写精确匹配标签');
@@ -278,7 +298,7 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
       if (catalogue.truncated || actual?.c0 !== schemaOid || actual.c1 !== '{' + expectedIndexes.join(',') + '}' ||
         JSON.stringify(actual.c2 === null ? [] : JSON.parse(String(actual.c2))) !== JSON.stringify(expectedIdentities))
         throw Error('新表「' + entry.target + '」的索引、schema 或自增序列与预览不同');
-      if (checks.length || fields.some(field => field.timeDefault || field.enumDefault !== undefined)) {
+      if (checks.length || fields.some(field => field.timeDefault || field.enumDefault !== undefined || field.jsonDefault !== undefined)) {
         const { oid, output } = await readPostgresStructureFacts(connection, entry.target);
         const byName = new Map(output.constraints.map(constraint => [constraint.name, constraint]));
         const columns = new Map(relation.columns.map((column, index) => [column.name, {
@@ -295,6 +315,9 @@ export async function prepareMysqlPostgresCreate(connection: PostgresConnection,
         if (fields.some((field, index) => field.enumDefault !== undefined &&
           readPostgresCastText(output.columns[index]?.defaultExpression, output.columns[index]?.type ?? '') !== field.enumDefault))
           throw Error('新表「' + entry.target + '」的枚举默认值与建表预览不一致');
+        if (fields.some((field, index) => field.jsonDefault !== undefined &&
+          readPostgresJsonDefault(output.columns[index]?.defaultExpression, field.type.display) !== field.jsonDefault))
+          throw Error('新表「' + entry.target + '」的 JSON 默认值与建表预览不一致');
       }
       const keys = await connection.query(`SELECT f.conname, f.confrelid::text, f.confupdtype, f.confdeltype, f.convalidated,
         (SELECT pg_catalog.jsonb_agg(a.attname ORDER BY k.ordinality)::text FROM pg_catalog.unnest(f.conkey) WITH ORDINALITY k(attnum, ordinality)

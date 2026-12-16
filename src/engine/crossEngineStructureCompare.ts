@@ -927,7 +927,7 @@ async function readStructurePairs(context: TransferContext, connection: Postgres
     context.checkCancelled();
     if (pair.create && environment) {
       const { facts } = environment;
-      const [blueprint] = await preparePostgresMysqlCreations(connection, { tables: [{ source: pair.source, target: pair.target,
+      const [blueprint] = await preparePostgresMysqlCreations(context, connection, { tables: [{ source: pair.source, target: pair.target,
         fields: pair.fields!, mode: 'create-structure' }] }, facts, false);
       if (!environment.identityStep && blueprint.fields.some(field => field.identity))
         throw Error('目标会话的自增步长及偏移须为 1，才能按来源定位下一编号');
@@ -964,7 +964,7 @@ async function readStructurePairs(context: TransferContext, connection: Postgres
     if (bytes > 4 * resultBytes) throw Error('跨库结构快照超过预算，请分批比较');
   }
   if (!creations.size) return output;
-  type CreateEntry = Parameters<typeof prepareMysqlPostgresCreate>[2];
+  type CreateEntry = Parameters<typeof prepareMysqlPostgresCreate>[3];
   const configurations = new Map<Pair, CreateEntry>(output.map(({ pair, table }) => [pair, {
     source: pair.source, target: pair.target, mode: creations.has(pair) ? 'create-structure' : 'append',
     fields: creations.has(pair) ? pair.fields ?? [] : table.columns.flatMap(column => column.source && column.target ?
@@ -977,7 +977,7 @@ async function readStructurePairs(context: TransferContext, connection: Postgres
     context.checkCancelled();
     const entry = configurations.get(bound.pair)!;
     const related = boundReferences ? (boundReferences.get(bound.pair) ?? []).map(pair => configurations.get(pair)!) : [...configurations.values()];
-    const creation = await prepareMysqlPostgresCreate(connection, { source: scope.source, target: scope.target, tables: related }, entry, original);
+    const creation = await prepareMysqlPostgresCreate(context, connection, { source: scope.source, target: scope.target, tables: related }, entry, original);
     for (const relation of creation.reserved) {
       if (reserved.has(relation)) throw Error('本批补建表、索引或自增序列存在重名 ' + relation);
       reserved.add(relation);

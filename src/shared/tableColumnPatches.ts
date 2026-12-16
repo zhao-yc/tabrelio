@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { columnEncodingSchema, columnEncodingMessages } from './tableColumnEncoding';
+import { parseTransferJsonTree } from './jsonLexicalTree';
 import { inspectStructurePatchInput } from './structurePatchInput';
 import type { SqlLexicalMode } from './queryParameters';
 import type { TableEncodingPair } from './tableDefaultEncoding';
@@ -39,7 +40,7 @@ export interface TableColumnDefinitionDocument {
   columnsByName: Map<string, TableColumnDefinition>;
 }
 
-function unwrapTimeDefault(sql: string): string | undefined {
+function unwrapSmallDefaultExpression(sql: string): string | undefined {
   if (sql.length > 512) return undefined;
   let value = sql.trim(), depth = 0;
   while (value.startsWith('(') && value.endsWith(')')) {
@@ -51,16 +52,42 @@ function unwrapTimeDefault(sql: string): string | undefined {
 
 /** 只识别服务器受控时间默认值及规范外括号。UTC 默认值与自动更新时间使用不同规则。 */
 export function readControlledTimestampDefault(sql: string): { precision: number } | undefined {
-  const match = /^(?:CURRENT_TIMESTAMP(?:\s*\(\s*([0-6]?)\s*\))?|NOW\s*\(\s*([0-6]?)\s*\))$/i.exec(unwrapTimeDefault(sql) ?? '');
+  const match = /^(?:CURRENT_TIMESTAMP(?:\s*\(\s*([0-6]?)\s*\))?|NOW\s*\(\s*([0-6]?)\s*\))$/i.exec(unwrapSmallDefaultExpression(sql) ?? '');
   return match ? { precision: Number(match[1] || match[2] || '0') } : undefined;
 }
 
 /** DATETIME 中的 UTC 值须沿用列精度。表达式自身保持原目录片段。 */
 export function readControlledUtcTimestampDefault(sql: string, type: string): { precision: number } | undefined {
-  const match = /^UTC_TIMESTAMP\s*\(\s*([0-6]?)\s*\)$/i.exec(unwrapTimeDefault(sql) ?? '');
+  const match = /^UTC_TIMESTAMP\s*\(\s*([0-6]?)\s*\)$/i.exec(unwrapSmallDefaultExpression(sql) ?? '');
   const temporal = /^DATETIME(?:\s*\(\s*([0-6])\s*\))?$/i.exec(type.trim());
   if (match && temporal && Number(match[1] || '0') === Number(temporal[1] ?? 0))
     return { precision: Number(temporal[1] ?? 0) };
+}
+
+/** 仅识别明确采用 UTF-8 的有界十六进制常量。表达式不依赖连接字符集或字符串模式。 */
+export function readControlledUtf8HexDefault(sql: string): string | undefined {
+  if (sql.length > 33024) return;
+  const raw = sql.trim(), body = raw.startsWith('(') && raw.endsWith(')') ? raw.slice(1, -1).trim() : raw;
+  const hex = /^convert\s*\(\s*0x((?:[0-9a-f]{2})+)\s+using\s+utf8mb4\s*\)$/i.exec(body)?.[1];
+  if (!hex || hex.length > 32768) return;
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let index = 0; index < bytes.length; index++) bytes[index] = Number.parseInt(hex.slice(2 * index, 2 * index + 2), 16);
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch { return undefined; }
+}
+
+/** 空容器是与连接配置和记录内容无关的内置 JSON 常量。 */
+export function readControlledEmptyJsonDefault(sql: string): '{}' | '[]' | undefined {
+  const expression = unwrapSmallDefaultExpression(sql);
+  if (expression && /^json_object\s*\(\s*\)$/i.test(expression)) return '{}';
+  if (expression && /^json_array\s*\(\s*\)$/i.test(expression)) return '[]';
+}
+
+export function isControlledJsonDefault(column: TableColumnDefinition): boolean {
+  const value = column.default;
+  if (value.kind !== 'expression' || !/^(?:JSON|LONGTEXT)$/i.test(column.type.raw.trim())) return false;
+  const constant = readControlledUtf8HexDefault(value.sql) ?? readControlledEmptyJsonDefault(value.sql);
+  return constant !== undefined && parseTransferJsonTree(constant).status === 'ready';
 }
 
 /** 二进制列的普通文本默认值可能已被 SHOW CREATE 转码损坏，不能从该文本重建原始字节。 */
@@ -72,7 +99,7 @@ export function hasUnprovenBinaryDefault(column: TableColumnDefinition): boolean
 function mariaDefaultRestateAccess(column: TableColumnDefinition, dialect: TableDefinitionContext['dialect']): ColumnAttributeAccess {
   const value = column.default;
   const unsafe = dialect === 'mariadb' && (value.kind === 'opaque' || (value.kind === 'expression' &&
-    !readControlledTimestampDefault(value.sql) && !readControlledUtcTimestampDefault(value.sql, column.type.raw)) ||
+    !readControlledTimestampDefault(value.sql) && !readControlledUtcTimestampDefault(value.sql, column.type.raw) && !isControlledJsonDefault(column)) ||
     (value.kind === 'literal' && value.introducer !== undefined && !['x', 'b', '0x'].includes(value.introducer.toLowerCase())));
   return unsafe ? { editable: false, reason: 'MariaDB 非受控默认表达式或字符集引导值不能证明内部重述等价；需先显式替换或删除表中全部风险默认值，原生改名也不安全' } : { editable: true };
 }

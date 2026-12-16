@@ -8,7 +8,7 @@ import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
 import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
 import { validateTableAutoIncrement } from '../shared/tableAutoIncrement';
 import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
-import { assertTableStructureExportable, readControlledTimestampDefault, readControlledUtcTimestampDefault,
+import { assertTableStructureExportable, isControlledJsonDefault, readControlledTimestampDefault, readControlledUtcTimestampDefault,
   type ReadColumnDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
@@ -189,7 +189,10 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   const uuidDefaults = new Set(doc.columns.filter(column => !preserveTableOptions && read.context.dialect === 'mariadb' &&
     /^uuid$/i.test(column.type.raw) && column.default.kind === 'expression' &&
     /^(?:uuid\(\s*\)|\(\s*uuid\(\s*\)\s*\))$/i.test(column.default.sql)));
-  assertTableStructureExportable({ ...doc, columns: doc.columns.filter(column => !uuidDefaults.has(column)) }, read.normalizedMode);
+  // 跨库建表只从 JSON 目录提取可确认的常量，复杂表达式会列为手工项。原结构导出仍核对全部定义。
+  const readsJsonDefaults = creationSource && !preserveTableOptions;
+  assertTableStructureExportable({ ...doc, columns: doc.columns.filter(column => !uuidDefaults.has(column) &&
+    !(readsJsonDefaults && (jsonAliases.has(column.name) || /^JSON$/i.test(column.type.raw)))) }, read.normalizedMode);
   const generated = new Map((await readVerifiedGeneratedColumns(context, { ...endpoint, table: name }, doc, read.columnExtras)).map(column => {
     if (doc.context.dialect === 'mariadb' && !isPortableMariaExpression(tableDefinitionTokens(column.expression, doc.context)))
       throw Error('生成列「' + column.name + '」依赖无法验证可重复计算的表达式');
@@ -365,7 +368,8 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
     serverIdentity: read.namespace?.serverIdentity ?? '', context: read.context,
     safeDefaults: doc.columns.every(column => column.default.kind !== 'expression' || uuidDefaults.has(column) ||
-      !!readControlledTimestampDefault(column.default.sql) || !!readControlledUtcTimestampDefault(column.default.sql, column.type.raw)),
+      !!readControlledTimestampDefault(column.default.sql) || !!readControlledUtcTimestampDefault(column.default.sql, column.type.raw) ||
+      isControlledJsonDefault(column)),
     legacyFloatingWarnings, definitionKey: digest([canonical, nonEncodingOptions, read.encodings, read.tableEncoding, read.nullability,
       ...(enumProofs.length ? [enumProofs] : [])]) };
 }

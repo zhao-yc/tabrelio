@@ -249,7 +249,7 @@ async function streamSource(context: TransferContext, input: PostgresMysqlTransf
     const evidence: Evidence[] = [];
     let creation: MixedCreation | undefined;
     if (mixed) {
-      const blueprints = await preparePostgresMysqlCreations(connection, { tables: input.tables.slice(tables.length) }, mixed.environment.facts,
+      const blueprints = await preparePostgresMysqlCreations(context, connection, { tables: input.tables.slice(tables.length) }, mixed.environment.facts,
         true, mixed.existing.map((entry, index) => postgresMysqlExistingParent(input.tables[index], entry.table)));
       const parents = new Set(blueprints.flatMap(plan => plan.foreign.map(key => key.parent)));
       const unused = mixed.existing.find(entry => entry.referenceOnly && !parents.has(entry.table.name));

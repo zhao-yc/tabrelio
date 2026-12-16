@@ -51,7 +51,9 @@ export function crossEngineJsonProof(source: string, pgJsonb = false): string {
 }
 
 /** 在目标连接上只读试转。MySQL 使用其原生序列化结果，MariaDB 核对 JSON_VALID 后保留原文。 */
-export function mysqlJsonTransferNormalizer(context: StructureTaskContext, table: TransferRowTable) {
+export function mysqlJsonTransferNormalizer(context: StructureTaskContext, table: Pick<TransferRowTable, 'dialect'> & {
+  columns: readonly Pick<TransferRowTable['columns'][number], 'name' | 'typeName'>[];
+}) {
   const indexes = table.columns.flatMap((column, index) => column.typeName === 'JSON' ? [index] : []);
   if (!indexes.length) return;
   const native = table.dialect === 'mysql';

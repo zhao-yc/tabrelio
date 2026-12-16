@@ -6,6 +6,7 @@ import type { PostgresStructureResult } from '../shared/postgresStructure';
 import { mysqlCheckText, projectCrossEngineCheck, readPostgresCheckText } from './crossEngineStructureChecks';
 import { projectStructureDefault, readPostgresCastText, readPostgresStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from './crossEngineStructureDefaults';
+import { mysqlJsonDefaultSql, nativeMysqlJsonDefaults, readPostgresJsonDefault } from './crossEngineJsonDefaults';
 import { postgresClockOrInterval } from './crossEngineTime';
 import { mysqlForeignColumnFamily } from './crossEngineStructureForeignKeys';
 import { transferColumnExpression, type TransferTable } from './mysqlDataTransfer';
@@ -15,6 +16,7 @@ import { readPostgresTransferRelation } from './postgres/tableTransfer';
 import { readPostgresScalarTransferEnums } from './postgres/tableTransferEnums';
 import { readPostgresOwnedSequences } from './postgres/tableBackup';
 import { identifier, stringLiteral } from './sql';
+import type { StructureTaskContext } from './structureDefinition';
 import type { CreateTargetFacts, MysqlTransferCreation } from './mysqlTransferNewTable';
 
 type Entry = PostgresMysqlTransferPreviewInput['tables'][number];
@@ -124,7 +126,7 @@ function enumDefaultLabel(column: Column, labels: readonly string[]): string | u
 }
 
 /** 源端结构、主键顺序、索引和外键都从原生目录读取，DDL 只从验证后的模型生成。 */
-export async function preparePostgresMysqlCreations(connection: PostgresConnection, input: Pick<PostgresMysqlTransferPreviewInput, 'tables'>,
+export async function preparePostgresMysqlCreations(context: StructureTaskContext, connection: PostgresConnection, input: Pick<PostgresMysqlTransferPreviewInput, 'tables'>,
   facts: CreateTargetFacts, planForeign = true, existingParents: readonly Parent[] = []) {
   await connection.query('SET LOCAL standard_conforming_strings = on', undefined, { rows: 0, bytes: 0 });
   const output: PostgresMysqlCreateTarget[] = [];
@@ -151,7 +153,9 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
       const sourceDefault = readPostgresStructureDefault(column.defaultExpression, column.type);
       const projected = projectStructureDefault(sourceDefault, false);
       const enumDefault = type.enumLabels && enumDefaultLabel(column, type.enumLabels);
-      const defaultSql = enumDefault !== undefined ? stringLiteral(enumDefault, facts.noBackslashEscapes) :
+      const jsonDefault = oid === '114' || oid === '3802' ? readPostgresJsonDefault(column.defaultExpression, column.type) : undefined;
+      const defaultSql = jsonDefault !== undefined ? mysqlJsonDefaultSql(jsonDefault) :
+        enumDefault !== undefined ? stringLiteral(enumDefault, facts.noBackslashEscapes) :
         projected?.kind === 'timestamp' ? timestampStructureDefaultSql(projected, type.sql, false) :
         projected?.kind === 'temporal' ? structureDefaultSql(projected, type.sql, false,
           facts.noBackslashEscapes, facts.emptyStringIsNull, undefined, facts.dialect) :
@@ -168,11 +172,14 @@ export async function preparePostgresMysqlCreations(connection: PostgresConnecti
       return { source: field.source, nullable: column.nullable, width: type.width, sql: parts.join(' '),
         ...(defaultSql && (projected?.kind === 'timestamp' || projected?.kind === 'temporal') ? { timeDefault: projected } : {}),
         ...(enumDefault !== undefined ? { enumDefault } : {}),
+        ...(jsonDefault !== undefined ? { jsonDefault } : {}),
         column: { name, type: type.sql, typeName: type.kind, binary: !!type.binary, allowsOmission: column.nullable || !!defaultSql,
           expression: transferColumnExpression(identifier(name), type.kind, !!type.binary), typeSignature: type.sql,
           ...(type.enumLabels ? { enumLabels: type.enumLabels } : {}),
           ...(['VARCHAR', 'LONGTEXT', 'ENUM'].includes(type.kind) ? { characterEncoding: { charset: 'utf8mb4', collation: 'utf8mb4_bin' } } : {}) } };
     });
+    await nativeMysqlJsonDefaults(context, facts.dialect, fields.flatMap(({ column, jsonDefault }) =>
+      column.typeName === 'JSON' && jsonDefault !== undefined ? [{ name: column.name, value: jsonDefault }] : []));
     const mapped = new Map(fields.map(field => [field.column.name, field]));
     const constraints = new Map(structure.constraints.map(item => [item.name, item]));
     const indexes: Index[] = [];

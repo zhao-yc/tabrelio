@@ -834,7 +834,9 @@ MySQL／MariaDB 的文本 UUID 可映射到已有 PostgreSQL `uuid` 字段，也
 
 跨库传输支持不带时区的 PostgreSQL `time`、纯时分秒的 PostgreSQL `interval` 以及 MySQL／MariaDB `TIME`。从 MySQL／MariaDB 新建 PostgreSQL 表时使用 `interval` 保留负值、超过 24 小时的时长和小数秒。写入已有 PostgreSQL `time` 列时，值须落在 00:00:00 至 24:00:00 且符合目标精度。从 PostgreSQL 向 MySQL／MariaDB 写入时，月、日分量或超出目标范围及精度的值会在预览中拦截。补列和结构同步可保留符合目标类型的常量默认值。[MySQL TIME](https://dev.mysql.com/doc/refman/8.4/en/time.html) · [MariaDB TIME](https://mariadb.com/docs/server/reference/data-types/data-and-time-data-types/time) · [PostgreSQL 日期时间类型](https://www.postgresql.org/docs/18/datatype-datetime.html)
 
-PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` 列，MySQL／MariaDB 的 `JSON` 也可以写入已有 PostgreSQL `jsonb` 列。写入二进制 JSON 前会核对重复对象成员、目标能保存的字符和精确数值。MySQL 的转换结果若改变数值或内容，应用会在预览中指出字段。新建 MySQL 表时，PostgreSQL `jsonb` 使用原生 `JSON`，PostgreSQL `json` 使用 `LONGTEXT` 保留原文。新建 MariaDB 表时使用保留文本的 `JSON` 别名。JSON 常量或表达式默认值可在目标表中另行配置。[MySQL JSON](https://dev.mysql.com/doc/refman/8.4/en/json.html) · [PostgreSQL JSON 类型](https://www.postgresql.org/docs/18/datatype-json.html)
+PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` 列，MySQL／MariaDB 的 `JSON` 也可以写入已有 PostgreSQL `jsonb` 列。写入二进制 JSON 前会核对重复对象成员、目标能保存的字符和精确数值。MySQL 的转换结果若改变数值或内容，应用会在预览中指出字段。新建 MySQL 表时，PostgreSQL `jsonb` 使用原生 `JSON`，PostgreSQL `json` 使用 `LONGTEXT` 保留原文。新建 MariaDB 表时使用保留文本的 `JSON` 别名。[MySQL JSON](https://dev.mysql.com/doc/refman/8.4/en/json.html) · [PostgreSQL JSON 类型](https://www.postgresql.org/docs/18/datatype-json.html)
+
+双向新建表和结构同步补建缺表时，可迁移从来源目录确认的 JSON 常量默认值，包括 JSON `null`。MySQL／MariaDB 的 `JSON_OBJECT()` 和 `JSON_ARRAY()` 空容器也可以迁移。预览核对常量在目标端的表示，建表后回读默认值定义。涉及列引用、复杂表达式或目录无法确认原文时，预览会提示在目标重新配置。已有字段的 JSON 默认值仍通过目标表单独配置。[MySQL 默认值](https://dev.mysql.com/doc/refman/8.4/en/data-type-defaults.html) · [MariaDB JSON](https://mariadb.com/docs/server/reference/data-types/string-data-types/json)
 
 已有表的字段映射也可将文本列中保存的 JSON 文档写入原生 JSON 列，或将原生 JSON 列写入文本列。预览会指出不符合目标类型的文档，整批确认前不写入记录。MariaDB `JSON` 和 PostgreSQL `json` 接收合法原文，保留空白和重复成员。MySQL `JSON` 和 PostgreSQL `jsonb` 采用各自的原生表示，预览会拦截重复成员丢失或数字精度变化。SQL `NULL` 与 JSON `null` 分开保留。数据核对及按键同步使用相同的转换规则。
 

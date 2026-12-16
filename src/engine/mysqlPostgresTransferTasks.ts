@@ -45,8 +45,9 @@ interface TargetPlan {
 
 
 /** 核对 PostgreSQL 批次的持久表、分区树及外键状态，再把已选字段绑定到真实目录。 */
-async function prepareTargets(connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput, source: TransferTable[],
-  writing: boolean, check: () => void, sync?: CrossSyncSelection) {
+async function prepareTargets(context: TransferContext, connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput, source: TransferTable[],
+  writing: boolean, sync?: CrossSyncSelection) {
+  const check = context.checkCancelled;
   if (!connection.serverIdentity || connection.database !== input.target.database) throw Error('无法核对实际 PostgreSQL 目标库');
   const hasKeys = input.tables.some(entry => crossTransferUsesKey(entry.mode));
   await beginPostgresTransferTransaction(connection, writing ? 'BEGIN ISOLATION LEVEL READ COMMITTED' :
@@ -59,7 +60,7 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
   for (const [index, entry] of input.tables.entries()) {
     check();
     if (crossTransferCreatesTable(entry.mode)) {
-      const creation = await prepareMysqlPostgresCreate(connection, input, entry, source[index]);
+      const creation = await prepareMysqlPostgresCreate(context, connection, input, entry, source[index]);
       ddlBytes += Buffer.byteLength(JSON.stringify([creation.enumPlans, creation.statements, creation.foreign, creation.notes]));
       if (ddlBytes > limits.definitionBytes) throw Error('目标建表计划超过数据传输上限');
       for (const name of creation.reserved) {
@@ -303,7 +304,7 @@ export class MysqlPostgresTransferTasks {
       const { targets, order, observed } = await this.ports.source(input.source, input.taskId, context =>
         this.ports.target(profile, input.target.database, context.managed.signal, async connection => {
           const source = await readDefinitions(context, input);
-          const { targets, order } = await prepareTargets(connection, input, source, false, context.checkCancelled, sync);
+          const { targets, order } = await prepareTargets(context, connection, input, source, false, sync);
           const staging = targets.some(target => target.keyed) ? new MysqlDataTransferStaging(key) : undefined;
           try {
             const observed = await readSource(context, connection, input, source, targets, key, undefined, staging, sync);
@@ -357,7 +358,7 @@ export class MysqlPostgresTransferTasks {
           let stage = '准备目标事务';
           try {
             const source = await readDefinitions(context, plan.input);
-            const { targets, order, enumSql } = await prepareTargets(connection, plan.input, source, true, context.checkCancelled, plan.sync);
+            const { targets, order, enumSql } = await prepareTargets(context, connection, plan.input, source, true, plan.sync);
             if (order.some((index, position) => index !== plan.order[position])) throw Error('目标外键顺序已变化，请重新预览');
             const observed = await readSource(context, connection, plan.input, source, targets, staging.digestKey, plan, staging, plan.sync);
             const { commands, deletes, verifyScopes } = await prepareWrites(connection, plan.input, targets, observed, staging, context.checkCancelled, plan, plan.sync);

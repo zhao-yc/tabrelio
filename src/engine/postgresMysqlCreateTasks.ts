@@ -17,7 +17,7 @@ const sameEndpoint = (a: MysqlDataTransferEndpoint, b: MysqlDataTransferEndpoint
 async function prepare(context: TransferContext, input: PostgresMysqlTransferPreviewInput, source: PostgresConnectionProfile,
   target: Awaited<ReturnType<typeof targetFacts>>, key: Buffer, staging?: MysqlDataTransferStaging, previous?: Evidence[]) {
   return withPostgresMysqlSource(context, input.source, source, async connection => {
-    const plans = await preparePostgresMysqlCreations(connection, input, target.facts);
+    const plans = await preparePostgresMysqlCreations(context, connection, input, target.facts);
     if (!target.identityStep && plans.some(plan => plan.fields.some(field => field.identity)))
       throw Error('目标会话的自增步长及偏移须为 1，才能按来源定位下一编号');
     const budget = { rows: limits.rows as number, bytes: limits.bytes as number };

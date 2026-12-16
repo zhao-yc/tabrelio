@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { crossEngineJsonProof } from '../../src/engine/crossEngineJson';
+import { mysqlJsonDefaultSql, readMysqlHexJsonDefault, readMysqlJsonDefault, readPostgresJsonDefault } from '../../src/engine/crossEngineJsonDefaults';
 import type { TransferRowTable } from '../../src/engine/mysqlDataTransfer';
 import { mysqlPostgresColumn } from '../../src/engine/mysqlPostgresTransferRows';
 import { postgresMysqlColumn } from '../../src/engine/postgresMysqlTransferRows';
@@ -27,5 +28,24 @@ describe('跨引擎 JSON 原值核对', () => {
     expect(() => jsonb.convert(hex('[-0.0]'))).toThrow('负零');
     expect(mysqlPostgresColumn(json, { name: '目标' }, '114').convert(hex(withDuplicates)).input).toBe(withDuplicates);
     expect(postgresMysqlColumn('114', '来源', json).convert(hex(withDuplicates))).toBe(hex(withDuplicates).toUpperCase());
+  });
+});
+
+describe('跨引擎 JSON 常量默认值', () => {
+  const context = { dialect: 'mysql', mode: { noBackslashEscapes: false, ansiQuotes: false } } as const;
+  it('按确定的字面量还原 Unicode、反斜杠和 SQL 引号，区分 JSON null 与 SQL NULL', () => {
+    const source = '{ "s":"a\'😀\\\\b", "key":9007199254740993 }';
+    expect(readMysqlHexJsonDefault(mysqlJsonDefaultSql(source))).toBe(source);
+    expect(readPostgresJsonDefault("'" + source.replaceAll("'", "''") + "'::json", 'json')).toBe(source);
+    expect(readPostgresJsonDefault("'null'::jsonb", 'jsonb')).toBe('null');
+    expect(readPostgresJsonDefault('NULL::jsonb', 'jsonb')).toBeUndefined();
+    expect(readMysqlJsonDefault({ kind: 'expression', sql: '(JSON_OBJECT())' }, context)).toBe('{}');
+  });
+
+  it('只接受完整常量语法和有效字节，保留目录转码不确定的默认值供手工核对', () => {
+    expect(readMysqlHexJsonDefault('(CONVERT(0xff USING utf8mb4))')).toBeUndefined();
+    expect(readMysqlJsonDefault({ kind: 'expression', sql: "(JSON_OBJECT('a', NOW()))" }, context)).toBeUndefined();
+    expect(readMysqlJsonDefault({ kind: 'expression', sql: "(_utf8mb4'{\"s\":\"????\"}')" }, context)).toBeUndefined();
+    expect(readMysqlJsonDefault({ kind: 'expression', sql: "('_utf8mb4' '{}')" }, context)).toBeUndefined();
   });
 });
