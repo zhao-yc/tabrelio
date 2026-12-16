@@ -54,7 +54,7 @@ import { compareCrossEngineTransfer } from './crossEngineTransferCompare';
 import { applyCrossEngineStructure, applyCrossEngineStructureBatch, compareCrossEngineStructure, exportCrossEngineStructureScript } from './crossEngineStructureCompare';
 import { CrossEngineCompareSnapshots } from './crossEngineCompareSnapshots';
 import { crossEngineCompareReportInputSchema } from '../shared/crossEngineCompareReport';
-import { crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineStructureExportSchema, crossEngineSyncPreviewSchema,
+import { crossEngineCompareBatchSelectionSchema, crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineStructureExportSchema, crossEngineSyncPreviewSchema,
   crossEngineTransferCompareSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
@@ -724,6 +724,7 @@ export class Engine {
       case 'mysql.dataTransfer.crossComparePage':
       case 'mysql.dataTransfer.crossCompareRecord':
       case 'mysql.dataTransfer.crossCompareFillSelection':
+      case 'mysql.dataTransfer.crossCompareBatchSelection':
       case 'mysql.dataTransfer.crossCompareSelectionPage':
       case 'mysql.dataTransfer.crossCompareRelease': {
         const { owner, connectionRevision, ...request } = input;
@@ -733,6 +734,8 @@ export class Engine {
           return this.crossEngineCompareSnapshots.page(crossEngineComparePageSchema.parse(request), owner, connectionRevision);
         if (command === 'mysql.dataTransfer.crossCompareFillSelection')
           return this.crossEngineCompareSnapshots.fillSelection(crossEngineCompareFillSchema.parse(request), owner, connectionRevision);
+        if (command === 'mysql.dataTransfer.crossCompareBatchSelection')
+          return this.crossEngineCompareSnapshots.batchSelection(crossEngineCompareBatchSelectionSchema.parse(request), owner, connectionRevision);
         if (command === 'mysql.dataTransfer.crossCompareSelectionPage')
           return this.crossEngineCompareSnapshots.selectionPage(crossEngineCompareSelectionPageSchema.parse(request), owner, connectionRevision);
         return this.crossEngineCompareSnapshots.record(crossEngineCompareRecordSchema.parse(request), owner, connectionRevision);

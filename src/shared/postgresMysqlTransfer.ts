@@ -269,6 +269,16 @@ const crossEngineSyncSelection = crossEngineCompareReleaseSchema.extend({
   rows: crossEngineSyncRows.min(1),
 });
 export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows, keySearch });
+const crossEngineBatchCategories = ['writes', 'source', 'changed', 'target'] as const;
+export type CrossEngineBatchCategory = typeof crossEngineBatchCategories[number];
+export function crossEngineBatchSides(category: CrossEngineBatchCategory): readonly CrossEngineSyncRow['side'][] {
+  return category === 'writes' ? ['source', 'changed'] : [category];
+}
+export const crossEngineCompareBatchSelectionSchema = crossEngineCompareReleaseSchema.extend({
+  tableIndexes: z.array(crossEngineCompareDetailSchema.shape.tableIndex).min(1).max(limits.tables)
+    .refine(indexes => new Set(indexes).size === indexes.length, '表配对不能重复'),
+  category: z.enum(crossEngineBatchCategories), mode: z.enum(['add', 'remove']), selected: crossEngineSyncRows, keySearch,
+});
 export const crossEngineCompareSelectionPageSchema = crossEngineSyncSelection.extend({
   page: z.number().int().nonnegative().max(Math.ceil(crossEngineSyncLimit / crossEngineComparePageSize) - 1),
 });
@@ -285,6 +295,11 @@ export type CrossEngineCompareSelectionPageInput = z.infer<typeof crossEngineCom
 export interface CrossEngineCompareFillResult {
   added: CrossEngineSyncRow[];
   remaining: number;
+}
+export type CrossEngineCompareBatchSelectionInput = z.infer<typeof crossEngineCompareBatchSelectionSchema>;
+export interface CrossEngineCompareBatchSelectionResult extends CrossEngineCompareFillResult {
+  removed: CrossEngineSyncRow[];
+  matched: number;
 }
 export type CrossEngineComparePageInput = z.infer<typeof crossEngineComparePageSchema>;
 export type CrossEngineCompareRecordInput = z.infer<typeof crossEngineCompareRecordSchema>;

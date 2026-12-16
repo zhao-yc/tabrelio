@@ -3123,7 +3123,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   const crossStructureApply = command === 'mysql.dataTransfer.crossApplyStructure' || crossStructureBatchApply;
   const crossTransferCompare = command === 'mysql.dataTransfer.crossCompare' || command === 'mysql.dataTransfer.crossCompareStructure';
   const crossTransferDetail = command === 'mysql.dataTransfer.crossComparePage' || command === 'mysql.dataTransfer.crossCompareRecord' ||
-    command === 'mysql.dataTransfer.crossCompareFillSelection' || command === 'mysql.dataTransfer.crossCompareSelectionPage';
+    command === 'mysql.dataTransfer.crossCompareFillSelection' || command === 'mysql.dataTransfer.crossCompareBatchSelection' ||
+    command === 'mysql.dataTransfer.crossCompareSelectionPage';
   const dataTransfer = sqliteMysqlTransfer || command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||
     command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply' || crossTransferCompare || crossStructureApply;
   const transferApply = sqliteMysqlApply || command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply';

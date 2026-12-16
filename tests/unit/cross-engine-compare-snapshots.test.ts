@@ -3,7 +3,7 @@ import { countComparedRow, CrossEngineCompareSnapshots, packCompareRow, type Com
 import { verifyFilteredCrossSyncResult, type CrossSyncTable } from '../../src/engine/crossEngineCompareSync';
 import { addTransferRowDigest } from '../../src/engine/transferRowDigest';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
-import { canReverseCrossEngineCompareBatch, crossEngineCompareFillSchema, crossEngineComparePageSize, crossEngineCompareSelectionPageSchema,
+import { canReverseCrossEngineCompareBatch, crossEngineCompareBatchSelectionSchema, crossEngineCompareFillSchema, crossEngineComparePageSize, crossEngineCompareSelectionPageSchema,
   crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema,
   reverseCrossEngineCompareRequest } from '../../src/shared/postgresMysqlTransfer';
 import { validateCommand } from '../../src/shared/validation';
@@ -298,7 +298,7 @@ describe('跨库数据核对快照', () => {
     const formats = ['text', 'text'] as const;
     const { snapshotId } = await store.capture('窗口一', 4, async () => ({
       tables: [{ ...input.tables[0], equal: 0, sourceOnly: 110, targetOnly: 1, changed: 2 },
-        { ...input.tables[1], equal: 0, sourceOnly: 1, targetOnly: 0, changed: 0 }],
+        { ...input.tables[1], equal: 0, sourceOnly: 2, targetOnly: 0, changed: 0 }],
       details: [{
         source: { formats: [...formats], rows: Array.from({ length: 110 }, (_, index) => packCompareRow([hex(String(index + 10)), null])) },
         target: { formats: [...formats], rows: [packCompareRow([hex('5'), ''])] },
@@ -308,7 +308,7 @@ describe('跨库数据核对快照', () => {
         ],
         sync: { ...proof, targetFilter: filter },
       }, {
-        source: { formats: [...formats], rows: [packCompareRow([hex('1'), '63'.repeat(32 * 1024)])] },
+        source: { formats: [...formats], rows: [packCompareRow([hex('1'), '63'.repeat(32 * 1024)]), packCompareRow([hex('12'), null])] },
         target: { formats: [...formats], rows: [] }, sync: proof,
       }],
       sync: { input, targetKey: '证明密钥' },
@@ -343,18 +343,38 @@ describe('跨库数据核对快照', () => {
     expect(() => validateCommand('mysql.dataTransfer.crossCompareSelectionPage', { ...review, rows: [far, far] })).toThrow();
 
     const changed = { ...request, side: 'changed' as const, selected: [other, deleteOne] };
-    const small = { tableIndex: 0, side: 'changed', rowIndex: 1 };
+    const small = { tableIndex: 0, side: 'changed' as const, rowIndex: 1 };
     const large = { ...small, rowIndex: 0 };
     expect(store.fillSelection(changed, '窗口一', 4)).toEqual({ added: [small], remaining: 1 });
     const preview = (rows: unknown[]) => crossEngineSyncPreviewSchema.parse({ ...route, selection: { snapshotId, rows } });
     expect(store.syncSelection(preview([...changed.selected, small]), '窗口一', 4).selection.tables[1].before).toEqual([['32', hex('原').toUpperCase()]]);
     expect(() => store.syncSelection(preview([...changed.selected, large]), '窗口一', 4)).toThrow('所选差异超过 1 MiB');
-    expect(() => store.fillSelection({ ...changed, selected: [...changed.selected, { ...other, rowIndex: 1 }] }, '窗口一', 4)).toThrow('所选差异记录不存在');
+    expect(() => store.fillSelection({ ...changed, selected: [...changed.selected, { ...other, rowIndex: 2 }] }, '窗口一', 4)).toThrow('所选差异记录不存在');
     expect(() => store.fillSelection(changed, '窗口二', 4)).toThrow('快照已失效');
     expect(validateCommand('mysql.dataTransfer.crossCompareFillSelection', request)).toEqual(request);
     expect(() => validateCommand('mysql.dataTransfer.crossCompareFillSelection', { ...request, selected: [other, other] })).toThrow();
     expect(() => validateCommand('mysql.dataTransfer.crossCompareFillSelection', { ...request, selected: [{ ...other, bytes: 0 }] })).toThrow();
+    const batch = crossEngineCompareBatchSelectionSchema.parse({ snapshotId, tableIndexes: [1, 0], category: 'writes',
+      mode: 'add', selected: [deleteOne, far], keySearch: '12' });
+    expect(validateCommand('mysql.dataTransfer.crossCompareBatchSelection', batch)).toEqual(batch);
+    const added = [{ tableIndex: 0, side: 'source', rowIndex: 2 }, { tableIndex: 0, side: 'source', rowIndex: 102 },
+      { tableIndex: 1, side: 'source', rowIndex: 1 }];
+    expect(store.batchSelection(batch, '窗口一', 4)).toEqual({ added, removed: [], matched: 3, remaining: 0 });
+    const full = store.batchSelection({ ...batch, keySearch: undefined, selected: [deleteOne] }, '窗口一', 4);
+    expect(full).toEqual({ added: Array.from({ length: 99 }, (_, rowIndex) => ({ tableIndex: 0, side: 'source', rowIndex })),
+      removed: [], matched: 114, remaining: 15 });
+    const selectedAcross = crossEngineCompareBatchSelectionSchema.parse({ ...batch, mode: 'remove', tableIndexes: [0],
+      selected: [...batch.selected, ...added] });
+    expect(store.batchSelection(selectedAcross, '窗口一', 4)).toEqual({ added: [], removed: added.slice(0, 2), matched: 2, remaining: 2 });
+    const overBudget = { ...selectedAcross, selected: [other, large], keySearch: '1' };
+    expect(store.batchSelection(overBudget, '窗口一', 4).removed).toEqual([large]);
+    expect(() => store.batchSelection({ ...overBudget, mode: 'add' }, '窗口一', 4)).toThrow('所选差异超过 1 MiB');
+    expect(() => store.batchSelection({ ...batch, tableIndexes: [0, 2] }, '窗口一', 4)).toThrow('须按键核对');
+    expect(() => store.batchSelection(batch, '窗口二', 4)).toThrow('快照已失效');
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareBatchSelection', { ...batch, tableIndexes: [0, 0] })).toThrow();
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareBatchSelection', { ...batch, category: 'all' })).toThrow();
     expect(() => store.fillSelection(changed, '窗口一', 5)).toThrow('快照已失效');
+    expect(() => store.batchSelection(batch, '窗口一', 4)).toThrow('快照已失效');
     store.clear();
   });
 });

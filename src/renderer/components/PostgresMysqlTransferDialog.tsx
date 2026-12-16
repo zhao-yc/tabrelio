@@ -16,7 +16,7 @@ import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, cro
   crossEngineStructureReverseScope, crossEngineTransferConfigurationSchema, crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey,
   reverseCrossEngineCompareRequest, reverseCrossEngineStructureRequest,
   crossEngineStructureMenu, crossEngineStructureProfileConfigurationSchema, mysqlPostgresTransferTitle, postgresMysqlTransferTitle,
-  type CrossEngineStructureProfileConfiguration, type CrossEngineCompareFillResult, type CrossEngineSyncRow,
+  type CrossEngineStructureProfileConfiguration, type CrossEngineCompareBatchSelectionInput, type CrossEngineCompareFillResult, type CrossEngineSyncRow,
   type CrossEngineStructureCompareInput, type CrossEngineStructureTableSelection, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareResult,
   type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
@@ -33,6 +33,7 @@ import type { NamedProfileChange } from './NamedProfiles';
 import { CompareNamedProfiles } from './CompareNamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
+import { CrossEngineCompareBatchSelection, type CrossEngineBatchSelectionFeedback } from './CrossEngineCompareBatchSelection';
 import { CrossEngineCompareDetails } from './CrossEngineCompareDetails';
 import { CrossEngineSelectedDiffReview } from './CrossEngineSelectedDiffReview';
 import { CrossEngineStructureResults } from './CrossEngineStructureResults';
@@ -179,6 +180,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const [selectedChanges, setSelectedChanges] = useState<ReadonlyMap<string, CrossEngineSyncRow>>(new Map());
   const [reviewingSelection, setReviewingSelection] = useState(false);
   const [fillResult, setFillResult] = useState<CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side' | 'tableIndex'> & { keySearch?: string }>();
+  const [batchSelectionFeedback, setBatchSelectionFeedback] = useState<CrossEngineBatchSelectionFeedback>();
   const [comparisonRun, setComparisonRun] = useState<{ request: CrossEngineTransferCompareInput; result: CrossEngineTransferCompareResult }>();
   const [structureRun, setStructureRun] = useState<{
     request: CrossEngineStructureCompareInput; result: CrossEngineStructureComparison; derived: boolean;
@@ -207,7 +209,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
   function clearComparison() {
     releaseComparison(); setComparisonRun(undefined); setComparisonTable(undefined); setSelectedChanges(new Map()); setFillResult(undefined); setReportStatus('');
-    setReviewingSelection(false);
+    setReviewingSelection(false); setBatchSelectionFeedback(undefined);
   }
   useEffect(() => {
     alive.current = true;
@@ -777,6 +779,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   function updateSelectedChanges(update: (current: ReadonlyMap<string, CrossEngineSyncRow>) => ReadonlyMap<string, CrossEngineSyncRow>) {
     if (syncRoute) { release(); setPreview(undefined); setSyncRoute(undefined); setConfirmation(''); }
     setFillResult(undefined);
+    setBatchSelectionFeedback(undefined);
     setSelectedChanges(update);
   }
 
@@ -809,6 +812,24 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   function clearChanges(tableIndex: number, side: CrossEngineSyncRow['side']) {
     if (active.current || routeDraft) return;
     updateSelectedChanges(current => new Map([...current].filter(([, row]) => row.tableIndex !== tableIndex || row.side !== side)));
+  }
+
+  /** 批选只增删当前快照中的行位置，实际改动勾选后才释放旧预览。 */
+  function adjustBatchChanges(input: Omit<CrossEngineCompareBatchSelectionInput, 'snapshotId' | 'selected'>) {
+    const snapshotId = comparisonRun?.result.snapshotId;
+    if (active.current || routeDraft || !snapshotId) return;
+    setBatchSelectionFeedback(undefined);
+    void run(async () => {
+      const response = await invoke('mysql.dataTransfer.crossCompareBatchSelection', { ...input, snapshotId, selected: [...selectedChanges.values()] });
+      if (!alive.current) return;
+      if (response.added.length || response.removed.length) updateSelectedChanges(current => {
+        const next = new Map(current);
+        for (const row of response.added) next.set(crossEngineSyncRowId(row), row);
+        for (const row of response.removed) next.delete(crossEngineSyncRowId(row));
+        return next;
+      });
+      setBatchSelectionFeedback({ ...response, mode: input.mode });
+    }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
   function reviewChanges() {
@@ -903,7 +924,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
   const comparisonHasKeys = comparison?.tables.some(table => table.compareKey);
   const comparisonHasDifferences = comparison?.tables.some(table => table.sourceOnly || table.targetOnly || table.changed);
-  const comparisonCanSync = comparison?.tables.some(table => table.canSync && (table.sourceOnly || table.changed || table.targetOnly));
+  const syncableTableCount = comparison?.tables.filter(table => table.canSync && (table.sourceOnly || table.changed || table.targetOnly)).length ?? 0;
   const syncDeletes = !!syncPreview && !!preview?.tables.some(table => table.deleted);
   const showDeletionCount = syncDeletes || hasReplacement && !syncPreview;
   const resultDeleted = result?.status === 'committed' ? result.tables.reduce((sum, table) => sum + (table.deleted ?? 0), 0) : 0;
@@ -1123,7 +1144,11 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         <button type="button" disabled={locked || !comparison.snapshotId} onClick={() => exportComparisonReport()}>{reportText.save}</button>
       </div>
       {!canReverseBatch && <p>{text.reverseCompareSingle}</p>}
-      {comparisonCanSync && <><p>{text.compareSyncHint}</p>
+      {syncableTableCount > 0 && <><p>{text.compareSyncHint}</p>
+        {syncableTableCount > 1 && comparison.snapshotId && <div hidden={reviewingSelection}>
+          <CrossEngineCompareBatchSelection key={comparison.snapshotId} tables={comparison.tables} selected={selectedChanges} locked={locked}
+            feedback={batchSelectionFeedback} onAdjust={adjustBatchChanges} onScopeChange={() => setBatchSelectionFeedback(undefined)}/>
+        </div>}
         <div className="schema-compare-pair-actions">
           <span>{text.compareSyncSelected(selectedChanges.size, crossEngineSyncLimit)}</span>
           <button type="button" disabled={locked || !reviewingSelection && !selectedChanges.size}

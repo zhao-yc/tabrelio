@@ -91,6 +91,12 @@ export const postgresMysqlTransferZh = {
   compareMatchSelectionFilled: (added: number, remaining: number) => `已补选 ${added} 条，搜索结果还有 ${remaining} 条未选。`,
   allCompareMatchesSelected: '搜索结果已全部勾选。',
   compareSelectionFull: '当前批次无法再加入此类差异。可先取消部分勾选，或缩小字段映射后重新核对。',
+  batchCompareSelection: '跨表勾选差异', batchCompareTables: '筛选表配对名称', batchCompareKeys: '搜索跨表匹配键',
+  batchCompareWrites: '新增和更新', batchCompareSelect: '按预算跨表勾选差异', batchCompareSelectDeletes: '按预算跨表勾选待删除记录',
+  batchCompareClear: '取消范围内勾选', batchCompareScope: (count: number) => `当前范围包含 ${count} 对可同步的表。`,
+  batchCompareAdded: (added: number, matched: number, remaining: number) =>
+    `匹配 ${matched} 条差异，已补选 ${added} 条，还有 ${remaining} 条未选。`,
+  batchCompareRemoved: (removed: number, matched: number) => `匹配 ${matched} 条差异，已取消 ${removed} 条勾选。`,
   compareSyncScope: (target: string) => `将本次核对保存的来源值写入目标「${target}」。`,
   compareSyncDeleteScope: (target: string) => `将在目标「${target}」执行所选新增、更新和删除。`,
   compareSyncWritten: (written: number, deleted: number) => `共新增或更新 ${written} 条，删除 ${deleted} 条`,

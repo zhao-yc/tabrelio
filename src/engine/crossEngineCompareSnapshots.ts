@@ -3,7 +3,8 @@ import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossE
   type CrossEngineCompareReportInput } from '../shared/crossEngineCompareReport';
 import { dataCompareReportBytes } from '../shared/dataCompareReport';
 import { createDataCompareKeyMatcher } from '../shared/dataCompareValues';
-import { crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLimit, type CrossEngineCompareFillInput,
+import { crossEngineBatchSides, crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLimit,
+  type CrossEngineCompareBatchSelectionInput, type CrossEngineCompareBatchSelectionResult, type CrossEngineCompareFillInput,
   type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
   type CrossEngineCompareRecord, type CrossEngineCompareRecordInput, type CrossEngineCompareSelectedRow, type CrossEngineCompareSelectionPageInput,
   type CrossEngineTransferCompareResult,
@@ -98,6 +99,8 @@ function previewDifference(row: PackedCompareRow | PackedChangedRow, table: Comp
 }
 
 type CompareReportRoute = { source: CrossEngineCompareReportConnection; target: CrossEngineCompareReportConnection };
+type SelectionScope = Pick<CrossEngineCompareFillInput, 'tableIndex' | 'side' | 'keySearch'>;
+const scopeId = ({ tableIndex, side }: SelectionScope) => `${tableIndex}/${side}`;
 interface Snapshot extends CompletedCrossEngineCompare {
   owner: string;
   revision: number;
@@ -265,31 +268,59 @@ export class CrossEngineCompareSnapshots {
 
   /** 跨页补选当前表和类别的匹配项，仍按原始序号计量并保留范围外的勾选。 */
   fillSelection(input: CrossEngineCompareFillInput, owner: string, revision: number): CrossEngineCompareFillResult {
-    const { snapshotId, tableIndex, side, selected } = input;
-    const snapshot = this.get(snapshotId, owner, revision);
-    const { proof, table, rows } = syncScope(snapshot, input);
-    const formats = (side === 'target' ? table.target : table.source).formats;
-    const indexes = this.matchingIndexes(snapshot, input, rows, formats);
-    const groups = indexes?.length ?? rows.length;
-    const marked = new Set<number>();
+    const snapshot = this.get(input.snapshotId, owner, revision);
+    const { added, remaining } = this.adjustSelection(snapshot, [input], input.selected, 'add');
+    return { added, remaining };
+  }
+
+  /** 先按核对表对顺序，再按原有差异行顺序处理。各表共享原有的行数和原值预算。 */
+  batchSelection(input: CrossEngineCompareBatchSelectionInput, owner: string, revision: number): CrossEngineCompareBatchSelectionResult {
+    const snapshot = this.get(input.snapshotId, owner, revision);
+    const sides = crossEngineBatchSides(input.category);
+    const scopes = [...input.tableIndexes].sort((left, right) => left - right).flatMap(tableIndex =>
+      sides.map(side => ({ tableIndex, side, keySearch: input.keySearch })));
+    return this.adjustSelection(snapshot, scopes, input.selected, input.mode);
+  }
+
+  /** 先核对所有旧勾选的快照位置。取消时允许先解除人工选入的超额记录。 */
+  private adjustSelection(snapshot: Snapshot, scopes: readonly SelectionScope[], selected: readonly CrossEngineSyncRow[],
+    mode: CrossEngineCompareBatchSelectionInput['mode']): CrossEngineCompareBatchSelectionResult {
+    const markedByScope = new Map<string, Set<number>>();
     let bytes = 0;
     for (const entry of selected) {
-      const scope = syncScope(snapshot, entry);
-      bytes += syncRow(scope.rows[entry.rowIndex], scope.proof).bytes;
-      if (bytes > crossEngineSyncByteLimit) throw Error(selectionTooLarge);
-      if (entry.tableIndex === tableIndex && entry.side === side) marked.add(entry.rowIndex);
+      const { proof, rows } = syncScope(snapshot, entry);
+      bytes += syncRow(rows[entry.rowIndex], proof).bytes;
+      if (mode === 'add' && bytes > crossEngineSyncByteLimit) throw Error(selectionTooLarge);
+      const id = scopeId(entry), marked = markedByScope.get(id) ?? new Set<number>();
+      marked.add(entry.rowIndex);
+      markedByScope.set(id, marked);
     }
-    const added: CrossEngineSyncRow[] = [];
-    for (let index = 0; index < groups && selected.length + added.length < crossEngineSyncLimit; index++) {
-      const rowIndex = indexes?.[index] ?? index;
-      if (marked.has(rowIndex)) continue;
-      const size = syncRow(rows[rowIndex], proof).bytes;
-      if (bytes + size > crossEngineSyncByteLimit) continue;
-      bytes += size;
-      added.push({ tableIndex, side, rowIndex });
+    const added: CrossEngineSyncRow[] = [], removed: CrossEngineSyncRow[] = [];
+    let matched = 0, alreadySelected = 0;
+    for (const scope of scopes) {
+      const { tableIndex, side } = scope;
+      const { proof, table, rows } = syncScope(snapshot, scope);
+      const formats = (side === 'target' ? table.target : table.source).formats;
+      const indexes = this.matchingIndexes(snapshot, scope, rows, formats);
+      const groups = indexes?.length ?? rows.length;
+      const marked = markedByScope.get(scopeId(scope));
+      const selectedMatches = marked ? indexes ? indexes.filter(index => marked.has(index)) : [...marked] : [];
+      matched += groups;
+      alreadySelected += selectedMatches.length;
+      if (mode === 'remove') {
+        for (const rowIndex of selectedMatches) removed.push({ tableIndex, side, rowIndex });
+        continue;
+      }
+      for (let index = 0; index < groups && selected.length + added.length < crossEngineSyncLimit; index++) {
+        const rowIndex = indexes?.[index] ?? index;
+        if (marked?.has(rowIndex)) continue;
+        const size = syncRow(rows[rowIndex], proof).bytes;
+        if (bytes + size > crossEngineSyncByteLimit) continue;
+        bytes += size;
+        added.push({ tableIndex, side, rowIndex });
+      }
     }
-    const alreadySelected = indexes ? indexes.filter(index => marked.has(index)).length : marked.size;
-    return { added, remaining: groups - alreadySelected - added.length };
+    return { added, removed, matched, remaining: matched - alreadySelected - added.length + removed.length };
   }
 
   /** 将行位置解析为引擎保存的原值，不从界面接收字段、匹配键或写入内容。 */

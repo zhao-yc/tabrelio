@@ -114,6 +114,7 @@ export const publicCommands: Record<Command, true> = {
   'mysql.dataTransfer.crossApplyStructureBatch': true,
   'mysql.dataTransfer.crossComparePage': true, 'mysql.dataTransfer.crossCompareRecord': true, 'mysql.dataTransfer.crossCompareRelease': true,
   'mysql.dataTransfer.crossCompareFillSelection': true,
+  'mysql.dataTransfer.crossCompareBatchSelection': true,
   'mysql.dataTransfer.crossCompareSelectionPage': true,
   'mysql.dataTransfer.sqlitePreview': true, 'mysql.dataTransfer.sqliteApply': true,
   'mysql.stagedTable.preview': true, 'mysql.stagedTable.apply': true, 'mysql.stagedTable.release': true,
