@@ -5,7 +5,7 @@ import { postgresDdlLiteral } from '../shared/postgresCreateTable';
 import { postgresIdentifier as quote } from '../shared/postgresSql';
 import type { PostgresAdvancedTableFilter } from '../shared/postgresTable';
 import { postgresTableCondition } from '../shared/postgresTableReadSql';
-import type { CrossEngineTransferCompareInput, CrossEngineTransferCompareTable } from '../shared/postgresMysqlTransfer';
+import { crossEngineCanSyncChangedFields, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareTable } from '../shared/postgresMysqlTransfer';
 import { countComparedRow, packCompareRow, unpackCompareHex, type CompareValueFormat, type CompletedCrossEngineCompare,
   type PackedChangedRow, type PackedCompareRow } from './crossEngineCompareSnapshots';
 import { findMysqlCrossSyncKey, mysqlCompareTableStamp, type CrossSyncProof } from './crossEngineCompareSync';
@@ -20,7 +20,7 @@ import type { PostgresConnection } from './postgres/connection';
 import { openPostgresMysqlRows, readLockedPostgresTransferRelation, streamPostgresTransferRows, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { qualified } from './sql';
 import { structureTaskQuery } from './structureDefinition';
-import { transferRowFingerprint } from './transferRowDigest';
+import { addTransferRowDigest, transferRowFingerprint } from './transferRowDigest';
 
 type Reader = ReturnType<typeof streamPostgresTransferRows>;
 type Pair = CrossEngineTransferCompareInput['tables'][number];
@@ -36,6 +36,8 @@ const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex');
 const sameValues = (reader: Reader, formats: CompareValueFormat[]): CompareSide => ({
   formats, normalize: values => values, read: (budget, key, accept) => reader(budget, key, async values => accept(values, values)),
 });
+const generatedKey = (pair: Pair, readOnlyFields: readonly number[]) => readOnlyFields.some(index =>
+  pair.compareKey?.includes(pair.fields[index].target));
 
 async function lockedMysqlTable(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: string) {
   // 固定 InnoDB 表的元数据后，再按同一只读事务读取定义和原始值。
@@ -109,6 +111,10 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
     const position = pgField(target);
     return mysqlPostgresColumn(mysqlColumns[index], relation.columns[position], relation.typeOids[position], enums.get(target)?.type);
   });
+  const readOnlyFields = pair.fields.flatMap(({ target }, index) => {
+    const column = relation.columns[pgField(target)];
+    return column.generated && !column.identityAlways ? [index] : [];
+  });
   const target = openPostgresCompareTarget(connection, relation, fields, context.checkCancelled, pair.targetFilter);
   let syncUnavailable: SyncUnavailable;
   if (pair.compareKey) {
@@ -116,25 +122,23 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
     const candidates = await readPostgresCompareKeys(connection, relation, [...enums.values()].map(field => field.typeOid));
     if (!candidates.some(candidate => candidate.columns.length === keys.size && candidate.columns.every(column => keys.has(column))))
       syncUnavailable = 'target-key';
-    else if (pair.fields.some(({ target }) => {
-      const column = relation.columns[pgField(target)];
-      return column.generated && !column.identityAlways;
-    })) syncUnavailable = 'target-fields';
+    else if (generatedKey(pair, readOnlyFields)) syncUnavailable = 'target-fields';
   }
   const normalize = (values: TransferValues) => mysqlPostgresCompareValues(fields, values);
   const source: CompareReader = (budget, key, accept) => mysql.read(budget, key, async values => accept(normalize(values), values));
   const from: CompareSide = { read: source, formats: mysql.formats, normalize };
   return { from, to: sameValues(target, fields.map(field => field.floating ? 'postgres-float' : 'text')),
-    stamp: postgresCompareStamp(connection, relation, enums), mysqlId: undefined, sourceStamp: undefined, syncUnavailable };
+    stamp: postgresCompareStamp(connection, relation, enums), mysqlId: undefined, sourceStamp: undefined, syncUnavailable, readOnlyFields };
 }
 
 async function mysqlTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair, endpoint: MysqlDataTransferEndpoint,
   table: TransferTable, projection: ReturnType<typeof mysqlProjection>, mysql: ReturnType<typeof mysqlReader>) {
   let mysqlId: string | undefined;
   let syncUnavailable: SyncUnavailable;
+  const readOnlyFields = projection.columns.flatMap((column, index) => column.generated ? [index] : []);
   if (pair.compareKey) {
     if (!findMysqlCrossSyncKey(table, pair.compareKey)) syncUnavailable = 'target-key';
-    else if (projection.columns.some(column => column.generated)) syncUnavailable = 'target-fields';
+    else if (generatedKey(pair, readOnlyFields)) syncUnavailable = 'target-fields';
     else {
       // InnoDB 物理目录权限只用于同步。权限不足时仍可取得只读核对结果。
       try { mysqlId = await readTransferTableId(context, endpoint, table.name); }
@@ -143,7 +147,7 @@ async function mysqlTargetReaders(connection: PostgresConnection, context: Trans
   }
   const source = await openPostgresMysqlRows(connection, pair, projection, context);
   return { from: sameValues(source.read, mysql.formats), to: sameValues(mysql.read, mysql.formats),
-    stamp: mysqlCompareTableStamp(table), mysqlId, sourceStamp: source.stamp, syncUnavailable };
+    stamp: mysqlCompareTableStamp(table), mysqlId, sourceStamp: source.stamp, syncUnavailable, readOnlyFields };
 }
 
 function matchWholeRows(key: Buffer): MatchRows {
@@ -213,22 +217,35 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
         const mysql = mysqlReader(context, my, table, projection, reverse ? pair.filter : pair.targetFilter, reverse);
         const readers = reverse ? await postgresTargetReaders(connection, context, pair, mysql, projection.columns) :
           await mysqlTargetReaders(connection, context, pair, my, table, projection, mysql);
-        const { from, to, stamp, mysqlId } = readers;
+        const { from, to, stamp, mysqlId, readOnlyFields } = readers;
         const matching = pair.compareKey ? matchKeyedRows(pair, pair.compareKey, from, key) : matchWholeRows(key);
+        const writable = pair.compareKey && !readers.syncUnavailable && readOnlyFields.length ?
+          pair.fields.flatMap((_, index) => readOnlyFields.includes(index) ? [] : [index]) : undefined;
+        let writableDigest = 0n, writableBytes = 0;
         const source = await from.read(remaining, key, matching.source);
         remaining.rows -= source.records;
         remaining.bytes -= source.bytes;
-        const target = await to.read(remaining, key, matching.target);
+        // 同一目标快照保留两种摘要。写入前验证全部映射，写入后按可写值核对筛选范围。
+        const target = await to.read(remaining, key, writable ? (values, view) => {
+          const projected = writable.map(index => values[index]);
+          writableDigest = addTransferRowDigest(writableDigest, key, projected);
+          writableBytes += projected.reduce((total, value) => total + (value?.length ?? 0) + 8, 0);
+          matching.target(values, view);
+        } : matching.target);
         remaining.rows -= target.records;
         remaining.bytes -= target.bytes;
         const { equal, source: sourceRows, target: targetRows, changed } = matching.finish();
         const paired = equal + (changed?.length ?? 0);
         const sync: CrossSyncProof | undefined = pair.compareKey && !readers.syncUnavailable ? {
-          stamp, mysqlId, target, targetFilter: pair.targetFilter, sourceStamp: readers.sourceStamp ?? mysqlCompareTableStamp(table),
+          stamp, mysqlId, targetFilter: pair.targetFilter, sourceStamp: readers.sourceStamp ?? mysqlCompareTableStamp(table),
+          ...(writable ? { target: { records: target.records, digest: writableDigest.toString(16), bytes: writableBytes },
+            comparison: { fields: pair.fields, target, writable } } : { target }),
         } : undefined;
         result.tables.push({ source: pair.source, target: pair.target, fields: pair.fields, equal,
           sourceOnly: source.records - paired, targetOnly: target.records - paired,
+          ...(readOnlyFields.length ? { readOnlyFields } : {}),
           ...(pair.compareKey ? { compareKey: pair.compareKey, changed: changed?.length ?? 0,
+            ...(writable ? { syncableChanged: changed?.filter(row => crossEngineCanSyncChangedFields(row.fieldIndexes, readOnlyFields)).length ?? 0 } : {}),
             ...(sync ? { canSync: true } : { syncUnavailable: readers.syncUnavailable }) } : {}) });
         result.details.push({ source: { formats: from.formats, rows: sourceRows }, target: { formats: to.formats, rows: targetRows }, changed, sync });
       }

@@ -12,6 +12,7 @@ export interface CrossSyncProof {
   sourceStamp: string;
   target: TransferRows;
   targetFilter?: PostgresAdvancedTableFilter;
+  comparison?: { fields: { source: string; target: string }[]; target: TransferRows; writable: number[] };
 }
 
 export interface CrossSyncTable extends CrossSyncProof {
@@ -141,7 +142,7 @@ async function verifyTargetRows(keyHex: string, read: CrossSyncTargetRead, expec
 export async function assertCrossSyncTarget(table: CrossSyncTable, stamp: string, keyHex: string, read: CrossSyncTargetRead, mysqlId?: string) {
   const message = '目标表或核对范围内的原值已变化，请重新核对';
   if (table.stamp !== stamp || table.mysqlId !== mysqlId) throw Error(message);
-  await verifyTargetRows(keyHex, read, () => table.target, message);
+  await verifyTargetRows(keyHex, read, () => table.comparison?.target ?? table.target, message);
 }
 
 /** 在同一目标事务中核对筛选后的最终集合。预计范围仅移除旧行、加入所选的完整映射值。 */

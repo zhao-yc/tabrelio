@@ -271,8 +271,15 @@ export interface CrossEngineTransferCompareTable {
   targetOnly: number;
   compareKey?: string[];
   changed?: number;
+  readOnlyFields?: number[];
+  syncableChanged?: number;
   canSync?: boolean;
   syncUnavailable?: 'target-key' | 'target-fields' | 'target-identity';
+}
+
+/** 核对结果保留生成值，用于写入选择时才排除目标只读字段。 */
+export function crossEngineCanSyncChangedFields(indexes: readonly number[] | Uint8Array, readOnlyFields?: readonly number[]) {
+  return !readOnlyFields?.length || indexes.some(index => !readOnlyFields.includes(index));
 }
 export interface CrossEngineTransferCompareResult {
   snapshotId?: string;

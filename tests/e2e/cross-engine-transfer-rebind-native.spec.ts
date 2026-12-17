@@ -6639,6 +6639,105 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库数据同步含生成列 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 仅写入普通字段`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'generated_readonly_pg' : 'generated_readonly_mysql';
+    const pgTable = `"public"."${table}"`;
+    const source = reverse ? table : pgTable, target = reverse ? pgTable : table;
+    const columns = `id INT PRIMARY KEY, qty INT, factor INT NOT NULL DEFAULT 2,
+      total INT GENERATED ALWAYS AS (qty * factor) STORED, note VARCHAR(30)`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${pgTable} (${columns})`);
+      await mysql.query(`CREATE TABLE ${table} (${columns}) ENGINE=InnoDB`);
+      const sourceSql = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const read = async () => {
+        const result = await targetSql(`SELECT id,qty,factor,total,note FROM ${target} ORDER BY id`);
+        return 'rows' in result ? result.rows : result[0];
+      };
+      await sourceSql(`INSERT INTO ${source}(id,qty,factor,note) VALUES (1,20,3,'新备注'),(2,10,3,'相同'),(3,7,2,'新增')`);
+      await targetSql(`INSERT INTO ${target}(id,qty,factor,note) VALUES (1,10,2,'旧备注'),(2,10,2,'相同'),(4,9,2,'删除')`);
+      const dialog = await open(reverse, 'data');
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await expect(dialog.getByLabel(`${target} total ${text.targetField}`, { exact: true })).toHaveValue('total');
+      await dialog.getByLabel(`${target} factor ${text.targetField}`, { exact: true }).selectOption('');
+      await dialog.getByText(text.compareKey, { exact: true }).click();
+      await dialog.getByRole('checkbox', { name: 'id → id', exact: true }).check();
+      const filter = dialog.getByText(text.compareTargetFilter, { exact: true });
+      await filter.click();
+      const form = filter.locator('..').locator('form.filter-rule-form');
+      await form.getByLabel(zh.table.text009).selectOption('total');
+      await form.getByLabel(zh.table.filterOperatorLabel).selectOption('>=');
+      await form.getByLabel(zh.table.text011).fill('0');
+      await form.locator('button[type="submit"]').click();
+
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const compare = dialog.getByRole('button', { name: text.compareData, exact: true });
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      const grid = details.getByRole('table', { name: text.differenceRows, exact: true });
+      const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+      const review = comparison.getByRole('button', { name: text.compareSyncPreview, exact: true });
+      const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+      const alert = dialog.getByRole('alert');
+      const openDifferences = async () => {
+        await compare.click();
+        await comparison.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      };
+      const rowOf = (id: number) => grid.locator('tbody tr').filter({ has: page.getByRole('cell', { name: String(id), exact: true }) });
+      await openDifferences();
+      await expect(grid.getByRole('columnheader', { name: /total.*生成列，仅核对/ })).toBeVisible();
+      await expect(rowOf(2)).toContainText(text.generatedCompareDifference);
+      await expect(rowOf(2).getByRole('checkbox')).toHaveCount(0);
+      await details.getByRole('button', { name: text.fillCompareSelection, exact: true }).click();
+      await expect(details.getByText(text.compareSelectionFilled(1, 0), { exact: true })).toBeVisible();
+      await details.getByLabel(text.differenceSide).selectOption('source');
+      await rowOf(3).getByRole('checkbox').check();
+      await details.getByLabel(text.differenceSide).selectOption('target');
+      await rowOf(4).getByRole('checkbox').check();
+
+      // 未映射的输入改变了生成值，旧比较快照仍应过期。
+      await targetSql(`UPDATE ${target} SET factor=4 WHERE id=2`);
+      await review.click();
+      await expect(alert).toContainText('目标表或核对范围内的原值已变化');
+      await targetSql(`UPDATE ${target} SET factor=2 WHERE id=2`);
+      await review.click();
+      await expect(preview).toContainText(text.keyCounts({ inserted: 1, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }));
+      const reviewFile = info.outputPath('生成列仅核对.sql');
+      await stubCrossEngineSqlSave(info, reviewFile, false, true);
+      await preview.getByRole('button', { name: sqlReviewText.exportSql, exact: true }).click();
+      await expect(preview.getByRole('status')).toContainText(sqlReviewText.exportedSql('生成列仅核对.sql'));
+      const reviewSql = await readFile(reviewFile, 'utf8');
+      expect(reviewSql).toMatch(/(?:"qty"|`qty`)\s*=/);
+      expect(reviewSql).toMatch(/(?:"note"|`note`)\s*=/);
+      expect(reviewSql).not.toMatch(/(?:"total"|`total`)/);
+      await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
+      await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(2, 1));
+      const committed = [
+        { id: 1, qty: 20, factor: 2, total: 40, note: '新备注' },
+        { id: 2, qty: 10, factor: 2, total: 20, note: '相同' },
+        { id: 3, qty: 7, factor: 2, total: 14, note: '新增' },
+      ];
+      expect(await read()).toEqual(committed);
+
+      await sourceSql(`UPDATE ${source} SET qty=-1 WHERE id=1`);
+      await openDifferences();
+      await rowOf(1).getByRole('checkbox').check();
+      await review.click();
+      await expect(preview).toBeVisible();
+      await apply.click();
+      await expect(alert).toContainText(/筛选范围失败.*本批记录均已回滚/);
+      expect(await read()).toEqual(committed);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨页补选差异并同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，保留其它表与待删除勾选`, async ({}, info) => {
     test.setTimeout(120000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);

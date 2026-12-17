@@ -66,6 +66,33 @@ describe('跨库反向核对请求', () => {
 });
 
 describe('跨库数据核对快照', () => {
+  it('只生成普通列写入计划，并拒绝提交只含生成值差异的行号', async () => {
+    const fields = ['id', 'total', 'qty'].map(name => ({ source: name, target: name }));
+    const pair = { source: '"public"."items"', target: 'items', fields, compareKey: ['id'] };
+    const input = crossEngineTransferCompareSchema.parse({ source: { connectionId: 'pg', database: 'left' },
+      target: { connectionId: 'my', database: 'right' }, taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd', tables: [pair] });
+    const row = (...values: string[]) => packCompareRow(values.map(hex));
+    const store = new CrossEngineCompareSnapshots();
+    const { snapshotId } = await store.capture('窗口', 1, async () => ({
+      tables: [{ ...pair, equal: 0, sourceOnly: 0, targetOnly: 0, changed: 2, syncableChanged: 1, canSync: true, readOnlyFields: [1] }],
+      details: [{ source: { rows: [], formats: ['text', 'text', 'text'] }, target: { rows: [], formats: ['text', 'text', 'text'] }, changed: [
+        { source: row('1', '60', '20'), target: row('1', '20', '10'), fieldIndexes: Uint8Array.from([1, 2]) },
+        { source: row('2', '30', '10'), target: row('2', '20', '10'), fieldIndexes: Uint8Array.from([1]) },
+      ], sync: { stamp: '目标', sourceStamp: '来源', target: { records: 2, bytes: 40, digest: '0' },
+        comparison: { fields, writable: [0, 2], target: { records: 2, bytes: 60, digest: '1' } } } }],
+      sync: { input, targetKey: '00'.repeat(32) },
+    }));
+    const picked = { tableIndex: 0, side: 'changed' as const, rowIndex: 0 };
+    const request = crossEngineSyncPreviewSchema.parse({ source: input.source, target: input.target, taskId: input.taskId,
+      selection: { snapshotId, rows: [picked] } });
+    expect(store.syncSelection(request, '窗口', 1)).toMatchObject({ input: { tables: [{ fields: [fields[0], fields[2]] }] },
+      selection: { tables: [{ rows: [['31', '3230']], updates: [{ fields: [1], records: [{ source: ['31', '3230'], targetKey: ['31'] }] }],
+        comparison: { fields, writable: [0, 2] } }] } });
+    expect(() => store.syncSelection({ ...request, selection: { ...request.selection, rows: [{ ...picked, rowIndex: 1 }] } }, '窗口', 1))
+      .toThrow('只有目标生成列存在差异');
+    store.clear();
+  });
+
   it('刷新按完整差异重新定位，原行号被占用、完整旧值变化及类别切换均不会误选', async () => {
     const fields = [{ source: 'id', target: 'serial' }, { source: 'note', target: 'memo' }];
     const request = crossEngineTransferCompareSchema.parse({

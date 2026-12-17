@@ -21,7 +21,7 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
   const [category, setCategory] = useState<CrossEngineBatchCategory>('writes');
   const needle = tableSearch.trim().toLowerCase(), sides = crossEngineBatchSides(category);
   const tableIndexes = tables.flatMap((table, index) => {
-    const counts = { source: table.sourceOnly, changed: table.changed ?? 0, target: table.targetOnly };
+    const counts = { source: table.sourceOnly, changed: table.syncableChanged ?? table.changed ?? 0, target: table.targetOnly };
     return table.canSync && sides.some(side => counts[side] > 0) &&
       [table.source, table.target].some(name => name.toLowerCase().includes(needle)) ? [index] : [];
   });

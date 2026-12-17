@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { crossEngineCompareReportZh as reportText } from '../../shared/crossEngineCompareReport';
 import { dataCompareKeySearchLimit } from '../../shared/dataCompareValues';
-import { crossEngineComparePageSize, crossEngineSyncLimit, crossEngineSyncRowId, type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
+import { crossEngineCanSyncChangedFields, crossEngineComparePageSize, crossEngineSyncLimit, crossEngineSyncRowId, type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
   type CrossEngineCompareRecord, type CrossEngineCompareSearch, type CrossEngineCompareValueSearch, type CrossEngineSyncRow,
   type CrossEngineTransferCompareTable } from '../../shared/postgresMysqlTransfer';
 import { errorMessage, invoke } from '../lib';
@@ -187,22 +187,25 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
         {hasSearch ? text.clearCompareCategory : text.clearCompareSelection}</button>
     </div>}
     {feedback && <p role="status">{feedback.added.length ? (hasSearch ? text.compareMatchSelectionFilled : text.compareSelectionFilled)(feedback.added.length, feedback.remaining) :
-      hasSearch && !feedback.remaining ? text.allCompareMatchesSelected : text.compareSelectionFull}</p>}
+      !feedback.remaining && table.readOnlyFields?.length ? text.noMoreSyncableRows :
+        hasSearch && !feedback.remaining ? text.allCompareMatchesSelected : text.compareSelectionFull}</p>}
     <ErrorBox message={error}/>
     {!page && !error && <p role="status">{text.working}</p>}
     {page && (!page.records.length ? <p>{hasFieldFilter ? text.noCompareFilteredMatches : keySearch ? text.noCompareKeyMatches : text.noDifferencesOnSide}</p> : <>
       <div className="schema-compare-results cross-compare-grid">
         <table aria-label={text.differenceRows}><thead><tr><th>{text.rowNumber}</th><th>{text.occurrences}</th>
           {selectable && <th>{deleting ? text.compareSyncDeleteSelection : text.compareSyncSelection}</th>}
-          {table.fields.map(field => <th key={field.target}>{field.source} → {field.target}</th>)}<th>{text.fieldValues}</th>
+          {table.fields.map((field, index) => <th key={field.target}>{field.source} → {field.target}
+            {table.readOnlyFields?.includes(index) && <div><small>{text.generatedCompareField}</small></div>}</th>)}<th>{text.fieldValues}</th>
         </tr></thead><tbody>{page.records.map(row => {
-          const choice = selectable ? { tableIndex, side, rowIndex: row.rowIndex } : undefined;
+          const choice = selectable && (side !== 'changed' || crossEngineCanSyncChangedFields(row.fieldIndexes ?? [], table.readOnlyFields)) ?
+            { tableIndex, side, rowIndex: row.rowIndex } : undefined;
           const checked = !!choice && selected.has(crossEngineSyncRowId(choice));
           return <tr key={row.rowIndex} data-selected={rowIndex === row.rowIndex}>
             <th scope="row">{row.rowIndex + 1}</th><td>{row.copies}</td>
-            {choice && <td><input type="checkbox" aria-label={deleting ? text.compareSyncDeleteRow(row.rowIndex + 1) : text.compareSyncRow(row.rowIndex + 1)} checked={checked}
+            {selectable && <td>{choice ? <input type="checkbox" aria-label={deleting ? text.compareSyncDeleteRow(row.rowIndex + 1) : text.compareSyncRow(row.rowIndex + 1)} checked={checked}
               disabled={locked || !checked && selected.size >= crossEngineSyncLimit}
-              onChange={event => onSelect(choice, event.target.checked)}/></td>}
+              onChange={event => onSelect(choice, event.target.checked)}/> : <small>{text.generatedCompareDifference}</small>}</td>}
             {row.values.map((value, index) => <td key={table.fields[index].target} data-changed={row.fieldIndexes?.includes(index)}>
               <CompareValue value={value} shortened={row.shortened.includes(index)}/>
             </td>)}

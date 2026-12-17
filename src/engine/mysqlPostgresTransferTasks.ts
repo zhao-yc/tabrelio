@@ -43,6 +43,7 @@ const noRows = () => ({ rows: 0, bytes: 0 });
 interface TargetPlan {
   sql: string; stamp: string; members: string[]; defaults: string[];
   mapped: { column: { name: string; type: string }; oid: string; enumeration?: MysqlPostgresEnumTarget }[]; creation?: MysqlPostgresCreation; keyed?: MysqlPostgresKeyPlan;
+  compared?: TargetPlan['mapped'];
   replacement?: Awaited<ReturnType<typeof preparePostgresTransferReplacement>>;
 }
 
@@ -98,6 +99,11 @@ async function prepareTargets(context: TransferContext, connection: PostgresConn
     const available = new Map(relation.columns.map((column, i) => [column.name, {
       column, oid: relation.typeOids[i], enumeration: enums.get(column.name)?.type,
     }]));
+    const compared = selection?.comparison?.fields.map(({ target }) => {
+      const field = available.get(target);
+      if (!field) throw Error('目标核对字段「' + target + '」已不存在');
+      return field;
+    });
     const mapped = entry.fields.map(({ target }) => {
       const field = available.get(target);
       if (!field || !referenceOnly && field.column.generated && !field.column.identityAlways) throw Error('目标字段「' + target + '」不存在或由服务器生成');
@@ -121,7 +127,7 @@ async function prepareTargets(context: TransferContext, connection: PostgresConn
     deleted += replacement?.deleted ?? 0;
     if (deleted > limits.rows) throw Error('同一批次最多替换 100,000 条目标记录');
     targets.push({ sql: relation.sql, stamp: JSON.stringify([connection.serverIdentity, connection.version, relation.stamp, keyed?.id, [...enums]]),
-      members, mapped, keyed, replacement, defaults: referenceOnly ? [] : omitted.filter(column => column !== required).map(column => column.name) });
+      members, mapped, compared, keyed, replacement, defaults: referenceOnly ? [] : omitted.filter(column => column !== required).map(column => column.name) });
   }
   const referenced = new Set(targets.flatMap(target => target.creation?.parents ?? []));
   const unused = input.tables.find(entry => entry.mode === 'reference' && !entry.referenceWhenUsed && !referenced.has(entry.target));
@@ -140,17 +146,17 @@ async function prepareTargets(context: TransferContext, connection: PostgresConn
 }
 
 /** 先固定全批来源目录，后续类型推导及记录读取共用这一只读快照。 */
-async function readDefinitions(context: TransferContext, input: MysqlPostgresTransferPreviewInput) {
+async function readDefinitions(context: TransferContext, input: MysqlPostgresTransferPreviewInput, sync?: CrossSyncSelection) {
   await beginMysqlTransferSource(context);
   return withMysqlTransferEnumCatalogue(context, async probe => {
     let definitionsBytes = 0;
     const tables: TransferTable[] = [];
-    for (const entry of input.tables) {
+    for (const [index, entry] of input.tables.entries()) {
       const tableSql = qualified(input.source.database, entry.source);
       await structureTaskQuery(context, 'SELECT 1 FROM ' + tableSql + ' LIMIT 0');
       const table = await readTransferTable(context, input.source, entry.source, {
         lockedForeignKeys: true, creationSource: crossTransferCreatesTable(entry.mode),
-        nativeEnumFields: entry.fields.map(field => field.source), probeEnums: probe,
+        nativeEnumFields: (sync?.tables[index].comparison?.fields ?? entry.fields).map(field => field.source), probeEnums: probe,
       });
       if (!table.serverIdentity) throw Error('无法核对来源表「' + entry.source + '」所在的实例');
       definitionsBytes += Buffer.byteLength(JSON.stringify([table.items, table.options, table.creationSource,
@@ -171,11 +177,12 @@ async function readSource(context: TransferContext, connection: PostgresConnecti
   for (const [index, entry] of input.tables.entries()) {
     const table = tables[index];
     const columns = new Map(table.columns.map(column => [column.name, column]));
-    const selected = entry.fields.map(field => {
-      const column = columns.get(field.source);
-      if (!column) throw Error('来源字段「' + field.source + '」已不存在');
+    const sourceColumn = (name: string) => {
+      const column = columns.get(name);
+      if (!column) throw Error('来源字段「' + name + '」已不存在');
       return mysqlPostgresSourceColumn(column);
-    });
+    };
+    const selected = entry.fields.map(field => sourceColumn(field.source));
     const stamp = JSON.stringify([table.serverIdentity, table.definitionKey, table.version, table.mode, table.foreignKeys, table.checks, table.creationSource]);
     const target = targets[index];
     const selection = sync?.tables[index];
@@ -188,6 +195,11 @@ async function readSource(context: TransferContext, connection: PostgresConnecti
       throw Error('目标表「' + entry.target + '」的待替换记录已变化，请重新预览');
     const fields = entry.mode === 'reference' ? [] : selected.map((column, i) =>
       mysqlPostgresColumn(column, target.mapped[i].column, target.mapped[i].oid, target.mapped[i].enumeration));
+    const compared = target.compared;
+    const compareFields = compared && selection?.comparison?.fields.map((field, index) => {
+      const { column, oid, enumeration } = compared[index];
+      return mysqlPostgresColumn(sourceColumn(field.source), column, oid, enumeration);
+    });
     const sourceTable = { name: table.name, dialect: table.dialect, columns: selected };
     const readsRows = crossTransferReadsRows(entry.mode);
     if (readsRows) assertTransferJsonVersion(table.version, [sourceTable]);
@@ -243,7 +255,7 @@ async function readSource(context: TransferContext, connection: PostgresConnecti
     budget.rows -= rows.records;
     budget.bytes -= rows.bytes;
     const evidence: Evidence = { source: stamp, target: target.stamp, rows, replacementStamp: target.replacement?.stamp };
-    result.push({ evidence, fields, sourceTable });
+    result.push({ evidence, fields, compareFields, sourceTable });
   }
   await structureTaskQuery(context, 'ROLLBACK');
   return result;
@@ -270,7 +282,8 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
         const relation = await readLockedPostgresTransferRelation(connection, input.tables[index].target);
         const readScope = openPostgresCompareTarget(connection, relation, entry.fields, check, selection.targetFilter);
         const enums = await readPostgresScalarTransferEnums(connection, relation.oid);
-        await assertCrossSyncTarget(selection, postgresCompareStamp(connection, relation, enums), sync.targetKey, readScope);
+        const compareScope = entry.compareFields ? openPostgresCompareTarget(connection, relation, entry.compareFields, check, selection.targetFilter) : readScope;
+        await assertCrossSyncTarget(selection, postgresCompareStamp(connection, relation, enums), sync.targetKey, compareScope);
         if (plan && selection.targetFilter) verifyScopes[index] = () => verifyFilteredCrossSyncResult(selection, sync.targetKey, readScope,
           row => mysqlPostgresCompareValues(entry.fields, row));
         if (selection.deletions.length) {
@@ -327,7 +340,7 @@ export class MysqlPostgresTransferTasks {
     try {
       const { targets, order, observed, review } = await this.ports.source(input.source, input.taskId, context =>
         this.ports.target(profile, input.target.database, context.managed.signal, async connection => {
-          const source = await readDefinitions(context, input);
+          const source = await readDefinitions(context, input, sync);
           const { targets, order } = await prepareTargets(context, connection, input, source, false, sync);
           const staging = targets.some(target => target.keyed) ? new MysqlDataTransferStaging(key) : undefined;
           try {
@@ -383,7 +396,7 @@ export class MysqlPostgresTransferTasks {
         this.ports.target(profile, input.target.database, context.managed.signal, async connection => {
           let stage = '准备目标事务';
           try {
-            const source = await readDefinitions(context, plan.input);
+            const source = await readDefinitions(context, plan.input, plan.sync);
             const { targets, order, enumSql } = await prepareTargets(context, connection, plan.input, source, true, plan.sync);
             if (order.some((index, position) => index !== plan.order[position])) throw Error('目标外键顺序已变化，请重新预览');
             const observed = await readSource(context, connection, plan.input, source, targets, staging.digestKey, plan, staging, plan.sync);

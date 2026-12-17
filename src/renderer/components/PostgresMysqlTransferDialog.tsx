@@ -144,15 +144,15 @@ function matchingKeys(table: PostgresStructureResult): Key[] {
 
 /** 添加配对和恢复方案共用实际目录；只有目标新表可以暂时没有字段目录。 */
 async function readPairCatalogue(reverse: boolean, source: Endpoint, target: Endpoint, destination: MysqlPostgresTransferMode, taskId: string,
-  structureOnly: boolean) {
+  purpose: 'transfer' | 'structure' | 'data') {
   const creating = crossTransferCreatesTable(destination);
-  // 结构比较也可以对照生成列，数据传输的映射仍限于可写字段。
-  const includeGenerated = structureOnly || destination === 'reference';
+  // 比较可读取目标生成值，直接传输只映射可写字段。
+  const includeGenerated = purpose !== 'transfer' || destination === 'reference';
   const network = reverse ? source : target, postgres = reverse ? target : source;
   const [networkResult, postgresResult] = await Promise.allSettled([
     creating && !reverse ? Promise.resolve(undefined) : invoke('mysql.dataTransfer.fields', { ...network, taskId }),
     creating && reverse ? Promise.resolve(undefined) : reverse ? invoke('postgres.structure.read', {
-      ...postgres, ...(structureOnly ? {} : { includeCompareKeys: true }),
+      ...postgres, ...(purpose === 'structure' ? {} : { includeCompareKeys: true }),
     }) :
       invoke('postgres.compareData.catalogue', postgres),
   ]);
@@ -171,25 +171,26 @@ async function readPairCatalogue(reverse: boolean, source: Endpoint, target: End
   const targetStructure = postgresTable && !Array.isArray(postgresTable) ? postgresTable : undefined;
   const keys = reverse ? targetStructure ? matchingKeys(targetStructure) : [] : mysqlTable?.transferMatchKeys ?? [];
   const primaryName = reverse ? targetStructure?.indexes.find(index => index.primary)?.name : 'PRIMARY';
-  const compareKeys = (reverse ? targetStructure?.compareKeys ?? [] : keys).map(key => ({ ...key, primary: key.name === primaryName }));
+  const compareKeys = (reverse ? targetStructure?.compareKeys ?? [] : keys).filter(key => key.columns.every(name => !generatedTargets.has(name)))
+    .map(key => ({ ...key, primary: key.name === primaryName }));
   return { fields, targets, keys, compareKeys, targetColumns, generatedTargets };
 }
 
 /** 单张添加和同名批量添加使用同一份字段目录及默认同名映射。 */
 async function readNewPair(reverse: boolean, source: Endpoint, target: Endpoint, destination: MysqlPostgresTransferMode, taskId: string,
-  structureOnly: boolean): Promise<Pair> {
-  const { fields, targets, keys, compareKeys, targetColumns } = await readPairCatalogue(reverse, source, target, destination, taskId, structureOnly);
+  purpose: 'transfer' | 'structure' | 'data'): Promise<Pair> {
+  const { fields, targets, keys, compareKeys, targetColumns } = await readPairCatalogue(reverse, source, target, destination, taskId, purpose);
   const names = new Set(targets.map(column => column.name)), creating = crossTransferCreatesTable(destination);
   return { source: source.table, target: target.table, targets, targetColumns, destination, sourceFilter: emptyFilter, keys, compareKeys, replacement: emptyReplacement,
     fields: fields.map(field => ({ source: field, target: creating || names.has(field) ? field : '' })) };
 }
 
 /** 恢复方案和换库共用目录校验。新出现的来源字段留空，已有映射继续按明确的原字段名绑定。 */
-async function readConfiguredPair(reverse: boolean, route: Route, settings: PairSettings, taskId: string, structureOnly: boolean,
+async function readConfiguredPair(reverse: boolean, route: Route, settings: PairSettings, taskId: string, purpose: 'transfer' | 'structure' | 'data',
   { omitGeneratedTargets = false } = {}): Promise<Pair> {
   const { key, ...pair } = settings;
   const { fields, targets, keys, compareKeys, targetColumns, generatedTargets } = await readPairCatalogue(reverse, { ...route.source, table: pair.source },
-    { ...route.target, table: pair.target }, pair.destination, taskId, structureOnly);
+    { ...route.target, table: pair.target }, pair.destination, taskId, purpose);
   const mapped = new Map(pair.fields.filter(field => field.target).map(field => [field.source, field.target]));
   const available = new Set(fields);
   const sourceFilters = crossTransferReadsRows(pair.destination) || pair.referenceWhenUsed ? pair.sourceFilter.rules : [];
@@ -370,7 +371,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         const draft = { ...pair, destination, replacement, referenceWhenUsed: undefined };
         if (pair.destination === 'reference' || destination === 'reference') {
           const key = pair.keys.find(item => item.name === pair.selectedKey);
-          const checked = await readConfiguredPair(reverse, { source, target }, { ...draft, key }, nextTaskId(), false);
+          const checked = await readConfiguredPair(reverse, { source, target }, { ...draft, key }, nextTaskId(), 'transfer');
           if (!current()) return false;
           updated.set(pair, checked);
         } else updated.set(pair, draft);
@@ -385,7 +386,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
   function addPair() {
     void runPairRead(async (nextTaskId, current) => {
-      const next = await readNewPair(reverse, source, { ...target, table: selectedTarget }, destination, nextTaskId(), structureOnly);
+      const next = await readNewPair(reverse, source, { ...target, table: selectedTarget }, destination, nextTaskId(), purpose);
       if (!current()) return false;
       invalidate();
       setPairs(items => [...items, next]);
@@ -441,7 +442,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       if (!await checkNewTargets(reverse, { source, target }, names, nextTaskId, current, text.suggestionOccupied)) return false;
       const next: Pair[] = [];
       for (const pair of selectedSuggestions) {
-        next.push(await readNewPair(reverse, { ...source, table: pair.source }, { ...target, table: pair.target }, pair.destination, nextTaskId(), structureOnly));
+        next.push(await readNewPair(reverse, { ...source, table: pair.source }, { ...target, table: pair.target }, pair.destination, nextTaskId(), purpose));
         if (!current()) return false;
       }
       invalidate(); setPairs(items => [...items, ...next]); resetSuggestions();
@@ -459,7 +460,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       if (!additions.length) { setPairNotice(text.parentsSatisfied); return; }
       const next: Pair[] = [];
       for (const parent of additions) {
-        const pair = await readNewPair(reverse, { ...source, table: parent.source }, { ...target, table: parent.target }, parent.destination, nextTask(), structureOnly);
+        const pair = await readNewPair(reverse, { ...source, table: parent.source }, { ...target, table: parent.target }, parent.destination, nextTask(), purpose);
         check();
         const mapped = new Set(pair.fields.filter(field => field.target).map(field => field.source));
         const missing = [...parent.requiredColumns].filter(name => !mapped.has(name));
@@ -548,7 +549,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       const next: Pair[] = [];
       for (const { selectedKey, keys, targets: _targets, targetColumns: _targetColumns, ...pair } of pairs) {
         const key = keys.find(item => item.name === selectedKey);
-        next.push(await readConfiguredPair(reverse, route, { ...pair, key }, nextTaskId(), structureOnly));
+        next.push(await readConfiguredPair(reverse, route, { ...pair, key }, nextTaskId(), purpose));
         if (!current()) return false;
       }
       invalidate(); resetSuggestions(); setNewName(undefined);
@@ -607,7 +608,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         const destination = !occupied.has(pair.target) ? pair.destination : structureOnly ? 'append' :
           pair.destination === 'create-structure' ? 'reference' : reuse?.mode || 'append';
         const referenceWhenUsed = pair.referenceWhenUsed || (destination === 'reference' && pair.destination === 'create-structure' ? true : undefined);
-        next.push(await readConfiguredPair(reversed, route, { ...pair, destination, referenceWhenUsed }, nextTaskId(), structureOnly));
+        next.push(await readConfiguredPair(reversed, route, { ...pair, destination, referenceWhenUsed }, nextTaskId(), purpose));
         if (!current()) return false;
       }
       await read();
@@ -645,7 +646,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       const next: Pair[] = [];
       let omitted = 0, clearedKeys = 0;
       for (const pair of pending) {
-        const updated = await readConfiguredPair(direction, route, pair, nextTaskId(), false, { omitGeneratedTargets: true });
+        const updated = await readConfiguredPair(direction, route, pair, nextTaskId(), 'transfer', { omitGeneratedTargets: true });
         if (!current()) return false;
         const mappedFields = updated.fields.filter(field => field.target);
         if (comparison && !mappedFields.length) throw Error(text.comparisonTransferNoWritableFields(pair.target));
@@ -795,7 +796,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     const affected = swapped && renames.length ? pairs.filter(other => other.source === pair.source) : [pair];
     const refreshed = new Map<Pair, Pair>();
     for (const current of affected) {
-      const { fields, sourceName, targetName } = appliedCrossEngineStructureFields(current.fields, current === pair ? changes : renames, swapped, structureOnly);
+      const { fields, sourceName, targetName } = appliedCrossEngineStructureFields(current.fields, current === pair ? changes : renames, swapped, !transferOnly);
       const key = current.keys.find(key => key.name === current.selectedKey);
       const compareFilter = current.compareTargetFilter;
       const convertingCreation = current === pair && created;
@@ -807,7 +808,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         compareTargetFilter: compareFilter && renameFilter(compareFilter, targetName),
         destination: convertingCreation ? 'append' : current.destination,
         key: !convertingCreation && key ? { ...key, columns: key.columns.map(targetName) } : undefined,
-      }, current === pair ? taskId : uid(), structureOnly);
+      }, current === pair ? taskId : uid(), purpose);
       refreshed.set(current, updated);
     }
     if (alive.current) setPairs(current => current.map(value => refreshed.get(value) ?? value));
@@ -1119,7 +1120,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       try {
         refreshed.set(pair, await readConfiguredPair(reverse, { source, target }, {
           ...pair, destination, referenceWhenUsed: destination === 'reference' ? true : undefined,
-        }, nextTaskId(), false));
+        }, nextTaskId(), 'transfer'));
       } catch { failed.push(pair.target); }
       if (!current()) return false;
     }
@@ -1170,7 +1171,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
   const comparisonHasKeys = comparison?.tables.some(table => table.compareKey);
   const comparisonHasDifferences = comparison?.tables.some(table => table.sourceOnly || table.targetOnly || table.changed);
-  const syncableTableCount = comparison?.tables.filter(table => table.canSync && (table.sourceOnly || table.changed || table.targetOnly)).length ?? 0;
+  const syncableTableCount = comparison?.tables.filter(table => table.canSync && (table.sourceOnly || (table.syncableChanged ?? table.changed) || table.targetOnly)).length ?? 0;
   const syncDeletes = !!syncPreview && !!preview?.tables.some(table => table.deleted);
   const showDeletionCount = syncDeletes || hasReplacement && !syncPreview;
   const resultDeleted = result?.status === 'committed' ? result.tables.reduce((sum, table) => sum + (table.deleted ?? 0), 0) : 0;
@@ -1504,6 +1505,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         {comparisonHasDifferences && <th>{text.differenceDetails}</th>}</tr></thead><tbody>
         {comparison.tables.map((table, index) => <tr key={table.target}><th scope="row">{table.source} → {table.target}
           {table.compareKey && <div>{text.selectedCompareKey(table.compareKey)}</div>}
+          {table.canSync && !!table.readOnlyFields?.length && <small>{text.generatedCompareScope}</small>}
           {table.compareKey && !table.canSync && <small>{text.compareSyncUnavailable[table.syncUnavailable ?? 'target-identity']}</small>}</th>
           <td>{table.equal}</td><td>{table.sourceOnly}</td><td>{table.targetOnly}</td>
           {comparisonHasKeys && <td>{table.changed ?? '—'}</td>}

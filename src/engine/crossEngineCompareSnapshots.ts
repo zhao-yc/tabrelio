@@ -203,14 +203,26 @@ function syncScope(snapshot: Snapshot, { tableIndex, side }: Pick<CrossEngineSyn
   return { table, proof: table.sync, pair, keys: pair.compareKey, rows: differenceRows(table, side) };
 }
 
+function syncableDifference(entry: PackedCompareRow | PackedChangedRow, proof: CrossSyncProof) {
+  const writable = proof.comparison?.writable;
+  return !writable || !('fieldIndexes' in entry) || entry.fieldIndexes.some(index => writable.includes(index));
+}
+
 /** 批选和预览按同一规则计量。筛选更新同时计入需要复核的目标原值。 */
 function syncRow(entry: PackedCompareRow | PackedChangedRow | undefined, proof: CrossSyncProof) {
   if (!entry) throw Error('所选差异记录不存在，请重新核对');
+  if (!syncableDifference(entry, proof)) throw Error('这条记录只有目标生成列存在差异，生成值由目标库计算');
+  const comparison = proof.comparison;
+  const size = (row: PackedCompareRow) => {
+    if (!comparison) return row.bytes.length;
+    const cells = packedCells(row, comparison.fields.length);
+    return comparison.writable.reduce((total, index) => total + 4 + (cells[index]?.length ?? 0), 0);
+  };
   if ('fieldIndexes' in entry) {
     const before = proof.targetFilter ? entry.target : undefined;
-    return { row: entry.source, before, change: entry, bytes: entry.source.bytes.length + (before?.bytes.length ?? 0) };
+    return { row: entry.source, before, change: entry, bytes: size(entry.source) + (before ? size(before) : 0) };
   }
-  return { row: entry, bytes: entry.bytes.length };
+  return { row: entry, bytes: size(entry) };
 }
 
 /** 仅在当前引擎会话保留比较快照。翻页需绑定原窗口和连接修订，编辑、关闭及空闲均可释放。 */
@@ -388,7 +400,9 @@ export class CrossEngineCompareSnapshots {
     for (const scope of scopes) {
       const { tableIndex, side } = scope;
       const { proof, table, rows } = syncScope(snapshot, scope);
-      const indexes = this.matchingIndexes(snapshot, scope, rows, table);
+      let indexes = this.matchingIndexes(snapshot, scope, rows, table);
+      if (proof.comparison && side === 'changed') indexes = indexes ? indexes.filter(index => syncableDifference(rows[index], proof)) :
+        rows.flatMap((row, index) => syncableDifference(row, proof) ? [index] : []);
       const groups = indexes?.length ?? rows.length;
       const marked = markedByScope.get(scopeId(scope));
       const selectedMatches = marked ? indexes ? indexes.filter(index => marked.has(index)) : [...marked] : [];
@@ -429,22 +443,32 @@ export class CrossEngineCompareSnapshots {
         choice = { ...proof, keys, updates: [], inserted: 0, rows: [], before: [], deletions: [] };
         choices.set(tableIndex, choice);
       }
-      const values = unpackCompareHex(row, pair.fields.length).map(value => value?.toUpperCase() ?? null);
+      const writable = proof.comparison?.writable;
+      const mapped = writable ? writable.map(index => pair.fields[index]) : pair.fields;
+      const project = (packed: PackedCompareRow) => {
+        const values = unpackCompareHex(packed, pair.fields.length);
+        return (writable ? writable.map(index => values[index]) : values).map(value => value?.toUpperCase() ?? null);
+      };
+      const values = project(row);
       (side === 'target' ? choice.deletions : choice.rows).push(values);
       if (change) {
         // 按同一组变化列合并语句。复用快照中的目标键原值，避免目标排序规则扩大更新范围。
-        const fields = [...change.fieldIndexes];
+        const fields = writable ? [...change.fieldIndexes].flatMap(index => {
+          const position = writable.indexOf(index);
+          return position < 0 ? [] : [position];
+        }) : [...change.fieldIndexes];
         let group = choice.updates.find(update => update.fields.length === fields.length && update.fields.every((field, index) => field === fields[index]));
         if (!group) { group = { fields, records: [] }; choice.updates.push(group); }
-        const original = unpackCompareHex(change.target, pair.fields.length).map(value => value?.toUpperCase() ?? null);
-        group.records.push({ source: values, targetKey: keys.map(name => original[pair.fields.findIndex(field => field.target === name)]) });
+        const original = project(change.target);
+        group.records.push({ source: values, targetKey: keys.map(name => original[mapped.findIndex(field => field.target === name)]) });
         if (before) choice.before.push(original);
       } else if (side === 'source') choice.inserted++;
     }
     const selection: CrossSyncSelection = { targetKey: sync.targetKey, tables: [...choices.values()] };
     const tables = [...choices.keys()].map(index => {
       const { source, target, fields } = sync.input.tables[index], table = choices.get(index)!;
-      return { source, target, fields, mode: table.updates.length ? 'merge' as const : 'skip-existing' as const };
+      return { source, target, fields: table.comparison?.writable.map(index => fields[index]) ?? fields,
+        mode: table.updates.length ? 'merge' as const : 'skip-existing' as const };
     });
     return { selection, input: { source: sync.input.source, target: sync.input.target, taskId: request.taskId, tables,
       ...('direction' in sync.input ? { direction: sync.input.direction } : {}) } };

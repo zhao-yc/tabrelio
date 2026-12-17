@@ -48,6 +48,7 @@ interface TargetEntry {
   table: TransferTable; write: TransferRowTable; stamp: string; defaults: string[];
   id: string; referenceOnly: boolean;
   syncWhere?: string;
+  syncComparison?: TransferRowTable;
   keyed?: { columns: MergeColumns; name: string; required?: string };
   replacement?: { where?: string };
 }
@@ -126,6 +127,14 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
     if (byKey) {
       const selection = sync?.tables[slot];
       if (selection?.targetFilter) result.syncWhere = crossEngineMysqlWhere(table, selection.targetFilter);
+      if (selection?.comparison) {
+        const byName = new Map(table.columns.map(column => [column.name, column]));
+        result.syncComparison = { ...write, columns: selection.comparison.fields.map(({ target: name }) => {
+          const column = byName.get(name);
+          if (!column) throw Error('目标核对字段「' + name + '」已不存在');
+          return column;
+        }) };
+      }
       const unique = selection && findMysqlCrossSyncKey(table, selection.keys);
       if (selection && !unique) throw Error('目标表「' + target + '」的核对键须对应完整主键或唯一索引');
       const selectedKey = unique ? { name: unique.name, columns: unique.parts.map(part => part.columnName!) } : key;
@@ -159,12 +168,12 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
   if (deleting.length) await assertTransferReplacementActions(context, endpoint, deleting.map(entry => entry.table));
   const observed = [];
   const plans: MergeColumns[] = [], facts: ReturnType<typeof transferMergeFacts>[] = [];
-  for (const [index, { keyed, table, write, replacement, id, syncWhere, referenceOnly }] of entries.entries()) {
+  for (const [index, { keyed, table, write, replacement, id, syncWhere, syncComparison, referenceOnly }] of entries.entries()) {
     if (keyed) {
       const rows = evidence[index].rows;
       const selection = sync?.tables[index];
       if (selection) await assertCrossSyncTarget(selection, mysqlCompareTableStamp(table), sync.targetKey,
-        (budget, key) => readTransferRows(context, endpoint, write, budget, key, { lock: expected ? 'update' : undefined, where: syncWhere }), id);
+        (budget, key) => readTransferRows(context, endpoint, syncComparison ?? write, budget, key, { lock: expected ? 'update' : undefined, where: syncWhere }), id);
       const matched = await readPostgresMysqlMatches(context, endpoint, keyed.columns,
         staging.read(index, write, rows, context.checkCancelled), rows.records, staging.digestKey, budget, !!expected,
         selection ? { index: keyed.name, deletions: selection.deletions } : undefined);
