@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
-import { dataSyncFieldSelection, validDataSyncFieldSelection } from './dataCompareSyncSelection';
+import { dataComparePreviousSelectionSchema, dataSyncFieldSelection, validDataSyncFieldSelection,
+  type RestoredDataCompareSelection } from './dataCompareSyncSelection';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from './dataCompareFilterScope';
 import { sqliteTableBrowseLimits, sqliteTableFilterSchema, sqliteTablePageSchema } from './sqliteTableBrowse';
 import type { SqliteValue } from '../engine/sqlite/protocol';
@@ -13,6 +14,7 @@ export const sqliteDataCompareSchema = z.object({
   taskId: fields.taskId, summaryOnly: z.literal(true).optional(), readOnly: z.literal(true).optional(),
   mapping: dataCompareMappingSchema.optional(), filters: fields.filters, mode: fields.mode,
   targetFilterColumns: z.array(sqliteTableFilterSchema.shape.column).min(1).max(sqliteTableBrowseLimits.filters).optional(),
+  previousSelection: dataComparePreviousSelectionSchema.optional(),
 }).strict().superRefine((input, context) => {
   if (!sqliteTablePageSchema.safeParse({ ...input.source, taskId: input.taskId, filters: input.filters, mode: input.mode, sort: [], limit: 1, offset: 0 }).success)
     context.addIssue({ code: 'custom', message: 'SQLite 比较筛选条件无效或超过预算' });
@@ -31,6 +33,7 @@ export interface SqliteDataCompareOutput {
   snapshot: 'one-file' | 'two-files';
   syncSnapshotId?: string;
   syncUpdateFields?: number[];
+  restoredSelection?: RestoredDataCompareSelection;
   filterScope?: DataCompareFilterScope;
   keyColumns: string[];
   columns: string[];

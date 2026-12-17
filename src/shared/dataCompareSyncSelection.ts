@@ -13,6 +13,14 @@ export function validDataSyncFieldSelection({ selected, updateFields }: { select
   return updateFields?.every(row => selected?.includes(row.rowIndex)) ?? true;
 }
 
+export const dataComparePreviousSelectionSchema = z.object({
+  snapshotId: z.uuid(), selected: z.array(z.number().int().min(0).max(19999)).min(1).max(100),
+  updateFields: dataSyncFieldSelection,
+}).strict().refine(({ selected }) => new Set(selected).size === selected.length, '同步选择不能重复')
+  .refine(validDataSyncFieldSelection, '只能为已勾选的差异指定更新字段');
+export type DataComparePreviousSelection = z.infer<typeof dataComparePreviousSelectionSchema>;
+export type RestoredDataCompareSelection = Pick<DataComparePreviousSelection, 'selected' | 'updateFields'>;
+
 export interface DataSyncFieldLayout {
   columns: readonly string[];
   originalColumns?: readonly string[];

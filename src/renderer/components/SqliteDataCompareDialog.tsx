@@ -86,9 +86,9 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
     return () => { mounted.current = false; };
   }, []);
   const version = configurationVersion.current;
-  const clear = () => {
+  const clear = (keepFilters = false) => {
     configurationVersion.current++;
-    setOutput(undefined); setError(''); view.reset(); reportSave.clear();
+    setOutput(undefined); setError(''); view.reset(keepFilters); reportSave.clear();
     setPreview(undefined); setConfirmation(''); setSyncStatus(''); setReceiptTaskId(undefined);
   };
   const available = (side: Selection) => !!side.table && connections.some(profile => profile.id === side.connectionId);
@@ -123,9 +123,15 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   async function compare() {
     if (!ready || !canConfigure()) return;
     const taskId = uid();
-    running.current = taskId; setBusy(true); clear();
-    try { setOutput(await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
-      ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}) })); }
+    const previousSelection = output?.syncSnapshotId && marked.size ? { snapshotId: output.syncSnapshotId, ...view.selectionForSync() } : undefined;
+    running.current = taskId; setBusy(true); clear(!!output);
+    try {
+      const next = await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
+        ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}),
+        ...(previousSelection ? { previousSelection } : {}) });
+      view.finishRefresh(output, next);
+      setOutput(next);
+    }
     catch (reason) { setError(errorMessage(reason)); }
     finally { running.current = undefined; setBusy(false); }
   }
@@ -184,6 +190,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
       {syncStatus && <p role="status">{syncStatus}</p>}
       <DataSyncReceiptSummary receipt={receipt}/>
       {output && <>
+        {view.refreshStatus && <p role="status">{view.refreshStatus}</p>}
         <p>{output.snapshot === 'one-file' ? text.singleSnapshot : text.splitSnapshot}</p>
         {output.filterScope && <p>{output.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}
         <p role="status">{keyTitle}　{output.keyColumns.join('，')}　{[[text.sourceRows, output.sourceRows], [text.targetRows, output.targetRows], [text.equal, output.equal], ...kinds.map(item => [text[item], output.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>

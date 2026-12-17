@@ -27,6 +27,7 @@ import { postgresDataCompareZh, postgresDataSyncZh, postgresDataSyncLimits,
   type PostgresDataCompareInput, type PostgresDataSyncApplyInput, type PostgresDataSyncPreview, type PostgresDataSyncPreviewInput } from '../shared/postgresDataCompare';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
 import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, sqliteSyncFieldLayout, type buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
+import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from '../engine/dataCompareSelectionEvidence';
 import type { SqliteEditClaim } from './sqliteTableEdit';
 import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
 import { sameConnectionFamily } from '../shared/connectionDialect';
@@ -258,7 +259,7 @@ interface SqliteSyncScope {
   owner: MainInvocation; expires: number; revision: number; targetConnectionId: string;
 }
 interface SqliteSynchronization extends SqliteSyncScope {
-  id: string; evidence: SqliteSyncEvidence; preview?: { id: string; claim: SqliteEditClaim };
+  id: string; evidence: SqliteSyncEvidence; selectionStamp: string; preview?: { id: string; claim: SqliteEditClaim };
 }
 let sqliteSynchronization: SqliteSynchronization | undefined;
 let sqliteBatchSync: (SqliteSyncScope & { id: string; groups: SqliteSyncEvidence[]; tables: SqliteBatchSyncPreview['tables'] }) | undefined;
@@ -1832,6 +1833,11 @@ async function withSqliteComparison<T>(taskId: string, sourceId: string, targetI
 }
 
 async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvocation | undefined) {
+  const { previousSelection, source: left, target: right, mapping, filters, mode, targetFilterColumns } = input;
+  const prior = sqliteSynchronization;
+  const previous = previousSelection && prior?.id === previousSelection.snapshotId && owner &&
+    columnsMain.sharesDocumentOwner(prior.owner, owner) && prior.revision === store.connectionRevision() && prior.expires > Date.now()
+    ? captureDataCompareSelection(previousSelection, prior.selectionStamp, prior.evidence.rows, sqliteSyncFieldLayout(prior.evidence)) : undefined;
   return withSqliteComparison(input.taskId, input.source.connectionId, input.target.connectionId, owner, async ({ signal, assertOwner, revision }) => {
     const profile = store.connections().find(value => value.id === input.target.connectionId);
     let evidence: SqliteSyncEvidence | undefined;
@@ -1840,11 +1846,16 @@ async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvoc
     const output = await broker.request('sqlite.compareData', { source: input, signal, assertOwner, capture });
     assertOwner();
     if (!evidence) return output;
-    const record = { id: randomUUID(), owner: owner!, expires: Date.now() + sqliteDataSyncLimits.lifetimeMs, revision, targetConnectionId: input.target.connectionId, evidence };
+    const layout = sqliteSyncFieldLayout(evidence);
+    const selectionStamp = dataCompareSelectionStamp(JSON.stringify([left, right, mapping, filters, mode, targetFilterColumns]), layout,
+      [evidence.identity, evidence.schemaVersion]);
+    const record = { id: randomUUID(), owner: owner!, expires: Date.now() + sqliteDataSyncLimits.lifetimeMs, revision,
+      targetConnectionId: input.target.connectionId, evidence, selectionStamp };
     sqliteSynchronization = record;
     const snapshotId = record.id;
     setTimeout(() => { if (sqliteSynchronization?.id === snapshotId) sqliteSynchronization = undefined; }, sqliteDataSyncLimits.lifetimeMs).unref();
-    return { ...output, syncSnapshotId: snapshotId, syncUpdateFields: sqliteSyncFieldLayout(evidence).writableFields };
+    return { ...output, syncSnapshotId: snapshotId, syncUpdateFields: layout.writableFields,
+      ...(previousSelection ? { restoredSelection: restoreDataCompareSelection(previous, selectionStamp, evidence.rows) } : {}) };
   });
 }
 

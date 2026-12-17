@@ -2,7 +2,7 @@ import { useMemo, useState, type ReactNode } from 'react';
 import { createDataCompareDifferenceMatcher, dataCompareDifferenceKinds, dataCompareValueSearchLimit, hasDataCompareDifferenceFilter,
   type DataCompareDifferenceFilter, type DataCompareResultRow, type DataCompareValueCondition } from '../../shared/dataCompareDifferenceFilter';
 import { dataCompareKeySearchLimit } from '../../shared/dataCompareValues';
-import type { DataSyncFieldSelection } from '../../shared/dataCompareSyncSelection';
+import type { DataSyncFieldSelection, RestoredDataCompareSelection } from '../../shared/dataCompareSyncSelection';
 import { dataCompareResultZh as text } from '../locales/dataCompareResult.zh-CN';
 import { Field } from './ui';
 
@@ -11,6 +11,7 @@ type DifferenceKind = typeof dataCompareDifferenceKinds[number];
 type DifferenceFilter = Omit<DataCompareDifferenceFilter, 'valueSearch'>;
 export type DataCompareValueDraft = DataCompareValueCondition & { query: string };
 type ValueDraft = DataCompareValueDraft & { column?: number };
+type CompareLayout = { columns: readonly unknown[]; keyColumns: readonly string[] };
 const emptyFilter: DifferenceFilter = { kind: 'all', key: '' };
 export const emptyDataCompareValueDraft: DataCompareValueDraft = { mode: 'contains', side: 'either', query: '' };
 const emptyValueFilter: ValueDraft = emptyDataCompareValueDraft;
@@ -73,6 +74,7 @@ export function useDataCompareResultView<Row extends DataCompareResultRow>(
   const [rowFilter, setFilter] = useState(emptyFilter);
   const [valueDraft, setValueDraft] = useState(emptyValueFilter);
   const [fieldSelectionStatus, setFieldSelectionStatus] = useState('');
+  const [refreshStatus, setRefreshStatus] = useState('');
   const [marked, setMarked] = useState<ReadonlySet<Row>>(() => new Set());
   const [updateFields, setUpdateFields] = useState<ReadonlyMap<Row, number[]>>(() => new Map());
   const [review, setReview] = useState(false);
@@ -116,7 +118,25 @@ export function useDataCompareResultView<Row extends DataCompareResultRow>(
     });
   }
   function clearSelection() { setMarked(new Set()); setUpdateFields(new Map()); setFieldSelectionStatus(''); if (review) changeReview(false); }
-  function reset() { clearSelection(); clearFilter(); }
+  function reset(keepFilters = false) {
+    clearSelection();
+    goToPage(0);
+    if (!keepFilters) clearFilter();
+    setRefreshStatus('');
+  }
+
+  /** 重新比较用新快照序号恢复勾选。旧字段序号只在列和匹配键仍相同时用于浏览筛选。 */
+  function finishRefresh(previous: CompareLayout | undefined, next: CompareLayout & {
+    differences: readonly Row[]; restoredSelection?: RestoredDataCompareSelection;
+  }) {
+    if (!previous) return;
+    if (JSON.stringify([previous.columns, previous.keyColumns]) !== JSON.stringify([next.columns, next.keyColumns])) clearFilter();
+    const selection = next.restoredSelection;
+    const restored = new Set(selection?.selected.map(index => next.differences[index]));
+    setMarked(restored);
+    setUpdateFields(new Map(selection?.updateFields?.map(({ rowIndex, fields }) => [next.differences[rowIndex], fields])));
+    if (marked.size) setRefreshStatus(text.refreshedSelection(restored.size, marked.size - restored.size));
+  }
   const matchingUpdateField = rowFilter.changedColumn !== undefined && writableFields?.includes(rowFilter.changedColumn)
     ? rowFilter.changedColumn : undefined;
   function selectMatchingField() {
@@ -155,6 +175,7 @@ export function useDataCompareResultView<Row extends DataCompareResultRow>(
     filter, filterActive, review, marked, matches, hidden, page, pages, visible, pageRows, unmarked, pageUnmarked,
     detail, setDetail, goToPage, changeFilter, changeReview, mark, clearSelection, reset, selectionLimit, fieldChoice, updateFields, selectionForSync,
     rowFilter, valueDraft, changeValueFilter, clearFilter, matchingUpdateField, selectMatchingField, fieldSelectionStatus,
+    refreshStatus, finishRefresh,
   };
 }
 

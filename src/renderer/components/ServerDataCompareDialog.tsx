@@ -123,9 +123,9 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     return () => { mounted.current = false; };
   }, []);
   const version = configurationVersion.current;
-  const clear = () => {
+  const clear = (keepFilters = false) => {
     configurationVersion.current++;
-    setReport(undefined); setError(''); view.reset(); reportSave.clear();
+    setReport(undefined); setError(''); view.reset(keepFilters); reportSave.clear();
     setPreview(undefined); setConfirmation(''); setSyncStatus(''); setReceiptTaskId(undefined);
   };
   const distinct = [source, target].every(side => side.table && connections.some(profile => profile.id === side.connectionId)) &&
@@ -157,13 +157,18 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   async function compare() {
     if (!ready || !canConfigure()) return;
     if (filter.targetColumn && !filter.text) { setError(batchText.invalidFilter); return; }
-    const parsed = (postgres ? postgresDataCompareSchema : mysqlDataCompareSchema).safeParse({ ...options, taskId: uid() });
+    const previousSelection = report?.syncSnapshotId && marked.size ? { snapshotId: report.syncSnapshotId, ...view.selectionForSync() } : undefined;
+    const parsed = (postgres ? postgresDataCompareSchema : mysqlDataCompareSchema).safeParse({ ...options, taskId: uid(),
+      ...(previousSelection ? { previousSelection } : {}) });
     if (!parsed.success) { setError(errorMessage(parsed.error)); return; }
     const active = { id: parsed.data.taskId, cancelled: false };
-    task.current = active; setBusy(true); clear();
+    task.current = active; setBusy(true); clear(!!report);
     try {
       const result = await invoke(postgres ? 'postgres.compareData' : 'mysql.compareData', parsed.data);
-      if (!active.cancelled) setReport(result); else setError(text.cancelled);
+      if (!active.cancelled) {
+        view.finishRefresh(report, result);
+        setReport(result);
+      } else setError(text.cancelled);
     } catch (reason) { setError(errorMessage(reason)); }
     finally { task.current = undefined; setBusy(false); }
   }
@@ -233,6 +238,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
       {syncStatus && <p role="status">{syncStatus}</p>}
       <DataSyncReceiptSummary receipt={receipt}/>
       {report && <>
+        {view.refreshStatus && <p role="status">{view.refreshStatus}</p>}
         <p>{report.sharedSnapshot ? text.shared : text.split}</p>
         {report.filterScope && <p>{report.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}
         <p role="status">{keyTitle}　{report.keyColumns.join('，')}　{[[text.sourceRows, report.sourceRows], [text.targetRows, report.targetRows], [text.equal, report.equal], ...kinds.map(item => [text[item], report.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>

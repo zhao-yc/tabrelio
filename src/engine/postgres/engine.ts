@@ -84,6 +84,7 @@ import { parsePostgresAnalyze, parsePostgresExplain, postgresAnalyzeSql, postgre
 import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, postgresSyncFieldLayout, readPostgresCompareTable,
   type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
 import { selectDataSyncRows } from '../../shared/dataCompareSyncSelection';
+import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from '../dataCompareSelectionEvidence';
 import { postgresCompareKeyScope } from './compareKeys';
 import { applyPostgresTransfer, preparePostgresTransfer, preparePostgresTransferBatch, stagePostgresTransfer } from './tableTransfer';
 import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
@@ -144,6 +145,7 @@ interface Task {
 interface SyncSnapshot {
   id: string; owner: string; revision: number; expires: number;
   source: PostgresDataCompareEndpoint; target: PostgresDataCompareEndpoint; evidence: PostgresSyncEvidence;
+  selectionStamp: string;
   preview?: { report: PostgresDataSyncPreview; rows: PostgresSyncRow[] };
 }
 interface Lease {
@@ -1027,22 +1029,31 @@ export class PostgresEngine {
 
   /** 同库共用一次只读事务。跨库筛选保留两个原快照，核对命中键后释放各自的租约。 */
   private async compareData(raw: Input) {
-    const { source, target, taskId, filter, summaryOnly, readOnly, mapping } = postgresDataCompareSchema.parse({
+    const { source, target, taskId, filter, summaryOnly, readOnly, mapping, previousSelection } = postgresDataCompareSchema.parse({
       source: raw.source, target: raw.target, taskId: raw.taskId, filter: raw.filter, summaryOnly: raw.summaryOnly, readOnly: raw.readOnly, mapping: raw.mapping,
+      previousSelection: raw.previousSelection,
     });
     const left = raw.sourceProfile as PostgresConnectionProfile, right = raw.targetProfile as PostgresConnectionProfile;
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== source.connectionId || right.id !== target.connectionId)
       throw Error('比较需要两条准确的已保存 PostgreSQL 连接配置');
     const capture = typeof raw.owner === 'string' && Number.isSafeInteger(raw.connectionRevision) && !summaryOnly && !readOnly;
+    const prior = this.syncSnapshot;
+    const previous = capture && previousSelection && prior && prior.id === previousSelection.snapshotId && prior.owner === raw.owner &&
+      prior.revision === raw.connectionRevision && prior.expires > Date.now()
+      ? captureDataCompareSelection(previousSelection, prior.selectionStamp, prior.evidence.rows, postgresSyncFieldLayout(prior.evidence)) : undefined;
     const { report, evidence } = await this.withCompareTask(taskId, left, right, { source, target }, compare =>
       compare({ source, target, filter, mapping }, capture));
     // 两侧只读事务均已正常结束，才能发布同步证据。
     if (summaryOnly) return { ...report, differences: [] };
     if (!evidence) return report;
     const id = randomUUID(), expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
-    this.syncSnapshot = { id, owner: raw.owner, revision: raw.connectionRevision, source, target, evidence, expires };
+    const layout = postgresSyncFieldLayout(evidence);
+    const selectionStamp = dataCompareSelectionStamp(JSON.stringify([source, target, filter, mapping]), layout,
+      [evidence.relation.fingerprint, evidence.relation.syncCapabilities, evidence.partition?.stamp]);
+    this.syncSnapshot = { id, owner: raw.owner, revision: raw.connectionRevision, source, target, evidence, expires, selectionStamp };
     setTimeout(() => { if (this.syncSnapshot?.id === id) this.syncSnapshot = undefined; }, postgresDataSyncLimits.lifetimeMs).unref();
-    return { ...report, syncSnapshotId: id, syncUpdateFields: postgresSyncFieldLayout(evidence).writableFields };
+    return { ...report, syncSnapshotId: id, syncUpdateFields: layout.writableFields,
+      ...(previousSelection ? { restoredSelection: restoreDataCompareSelection(previous, selectionStamp, evidence.rows) } : {}) };
   }
 
   private async previewBatchSync(raw: Input) {

@@ -1,6 +1,7 @@
 import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataCompareMapping';
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { selectDataSyncRows } from '../shared/dataCompareSyncSelection';
+import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from './dataCompareSelectionEvidence';
 import { randomUUID } from 'node:crypto';
 import type { CellValue, TaskEvent } from '../shared/contracts';
 import { batchSyncActionsForPair, batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, selectBatchSyncGroups, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
@@ -35,6 +36,7 @@ interface ReadSnapshot {
 type Scope = { owner: string; connectionRevision: number };
 interface SyncRecord extends Scope {
   id: string; expires: number; source: Endpoint; target: Endpoint; evidence: MysqlSyncEvidence;
+  selectionStamp: string;
   preview?: { report: PostgresDataSyncPreview; rows: MysqlSyncRow[] };
 }
 interface BatchRecord extends Scope {
@@ -237,14 +239,24 @@ export class MysqlDataCompareTasks {
 
   async compare(raw: Input, scope?: Scope) {
     const input = mysqlDataCompareSchema.parse(raw);
+    const { previousSelection } = input;
+    const prior = this.sync;
+    const previous = previousSelection && prior && scope && prior.id === previousSelection.snapshotId &&
+      prior.owner === scope.owner && prior.connectionRevision === scope.connectionRevision && prior.expires > Date.now()
+      ? captureDataCompareSelection(previousSelection, prior.selectionStamp, prior.evidence.rows, mysqlSyncFieldLayout(prior.evidence)) : undefined;
     const { result, evidence } = await this.withCompareTask(input, (work, check) =>
       this.withCompareSnapshots(work, check, compare => compare(input, !!scope && !input.readOnly)));
     if (input.summaryOnly) return { ...result, differences: [] };
     if (!scope || !evidence) return result;
     const id = randomUUID();
-    this.sync = { ...scope, id, expires: Date.now() + syncLimits.lifetimeMs, source: input.source, target: input.target, evidence };
+    const layout = mysqlSyncFieldLayout(evidence);
+    const { metadata } = evidence;
+    const selectionStamp = dataCompareSelectionStamp(JSON.stringify([input.source, input.target, input.filter, input.mapping]), layout,
+      [metadata.serverIdentity, metadata.definitionDigest]);
+    this.sync = { ...scope, id, expires: Date.now() + syncLimits.lifetimeMs, source: input.source, target: input.target, evidence, selectionStamp };
     setTimeout(() => { if (this.sync?.id === id) this.sync = undefined; }, syncLimits.lifetimeMs).unref();
-    return { ...result, syncSnapshotId: id, syncUpdateFields: mysqlSyncFieldLayout(evidence).writableFields };
+    return { ...result, syncSnapshotId: id, syncUpdateFields: layout.writableFields,
+      ...(previousSelection ? { restoredSelection: restoreDataCompareSelection(previous, selectionStamp, evidence.rows) } : {}) };
   }
 
   async previewBatch(raw: unknown, scope: Scope): Promise<BatchSyncPreview<CellValue> | null> {

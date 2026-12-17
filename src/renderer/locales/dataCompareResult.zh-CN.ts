@@ -14,6 +14,7 @@ export const dataCompareResultZh = {
     `已补选 ${added} 条，调整 ${adjusted} 条已选记录，还有 ${remaining} 条匹配记录未选。`,
   matches: (count: number) => `匹配 ${count} 条差异`,
   hidden: (count: number) => `${count} 条已选差异不在筛选结果中`,
+  refreshedSelection: (kept: number, cleared: number) => `重新比较后保留 ${kept} 条勾选，解除 ${cleared} 条勾选。`,
   clearFilter: '清除差异筛选',
   selectPage: '选中本页差异',
   selectMatches: '选中全部匹配项',

@@ -632,6 +632,16 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await keySearch.fill('23000');
     await expect(single.getByText(resultText.matches(1) + ' · ' + resultText.hidden(10), { exact: true })).toBeVisible();
     await expect(checked).toHaveCount(0);
+    // 添加更靠前的差异会改变预览行号，改动一条原选记录只应解除该条勾选。
+    await left.exec("INSERT INTO beta VALUES(19999,73,'刷新后新增候选')");
+    await left.exec("UPDATE beta SET note='刷新后变化' WHERE id=21999");
+    await single.getByRole('button', { name: text.run, exact: true }).click();
+    await expect(single.getByRole('status').filter({ hasText: resultText.refreshedSelection(9, 1) })).toBeVisible();
+    await expect(keySearch).toHaveValue('23000');
+    await keySearch.fill('21999');
+    await expect(checked).toHaveCount(0);
+    await selectMatches.click();
+    await keySearch.fill('23000');
     await single.getByRole('button', { name: singleSync.preview, exact: true }).click();
     const singlePreview = single.getByRole('group', { name: singleSync.preview, exact: true });
     await expect(singlePreview.getByRole('listitem')).toHaveCount(10);
@@ -657,6 +667,24 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       tables: [{ table: relation('beta'), counts: { insert: 10, update: 0, delete: 0 } }] });
     await single.getByText(receiptText.singleDetail, { exact: true }).click();
     await expect(single.getByRole('table', { name: receiptText.committedScope })).toContainText('beta');
+
+    await left.exec("UPDATE beta SET region=74,note='刷新后只更新备注' WHERE id=22000");
+    await single.getByRole('button', { name: text.run, exact: true }).click();
+    await expect(keySearch).toBeVisible();
+    await keySearch.fill('22000');
+    await single.getByLabel(resultText.changedField, { exact: true }).selectOption({ label: 'note' });
+    await single.getByRole('button', { name: resultText.selectOnlyChangedField('note'), exact: true }).click();
+    await single.getByRole('button', { name: text.run, exact: true }).click();
+    await expect(single.getByRole('status').filter({ hasText: resultText.refreshedSelection(1, 0) })).toBeVisible();
+    await expect(keySearch).toHaveValue('22000');
+    await single.getByRole('button', { name: singleSync.preview, exact: true }).click();
+    await expect(singlePreview.getByRole('listitem')).toContainText(resultText.updateFieldSummary(['note']));
+    await singlePreview.getByLabel(singleSync.confirm, { exact: true }).fill(betaTarget);
+    await single.getByRole('button', { name: singleSync.apply, exact: true }).click();
+    await expect(singlePreview).toBeHidden();
+    expect(await right.read('SELECT region,note FROM beta WHERE id=22000')).toEqual([{ region: 73, note: '刷新后只更新备注' }]);
+    await left.exec('UPDATE beta SET region=73 WHERE id=22000');
+    await left.exec('DELETE FROM beta WHERE id=19999');
     await single.getByRole('button', { name: text.close, exact: true }).click();
     if (mysqlFamily) {
       // 网络同步已支持对外键表写入，使用缺失父键触发第二条写入失败。

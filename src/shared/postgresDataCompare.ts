@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
-import { dataSyncFieldSelection, validDataSyncFieldSelection } from './dataCompareSyncSelection';
+import { dataComparePreviousSelectionSchema, dataSyncFieldSelection, validDataSyncFieldSelection,
+  type RestoredDataCompareSelection } from './dataCompareSyncSelection';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from './dataCompareFilterScope';
 import { networkCompareRequestFilterSchema } from './dataComparePairFilter';
 import type { CellValue } from './contracts';
@@ -10,7 +11,7 @@ import { postgresTableTargetSchema } from './postgresTable';
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
 export const tableDataCompareRequestSchema = z.object({
   source: endpoint, target: endpoint, taskId: z.uuid(), summaryOnly: z.literal(true).optional(), readOnly: z.literal(true).optional(),
-  mapping: dataCompareMappingSchema.optional(), filter: networkCompareRequestFilterSchema.optional(),
+  mapping: dataCompareMappingSchema.optional(), filter: networkCompareRequestFilterSchema.optional(), previousSelection: dataComparePreviousSelectionSchema.optional(),
 }).strict();
 export const postgresDataCompareSchema = tableDataCompareRequestSchema.refine(({ source, target }) =>
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table,
@@ -40,6 +41,7 @@ export interface PostgresDataCompareOutput {
   sharedSnapshot: boolean;
   syncSnapshotId?: string;
   syncUpdateFields?: number[];
+  restoredSelection?: RestoredDataCompareSelection;
   filterScope?: DataCompareFilterScope;
   columns: { name: string; type: string }[];
   keyColumns: string[];
