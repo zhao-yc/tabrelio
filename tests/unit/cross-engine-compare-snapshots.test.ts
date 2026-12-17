@@ -66,6 +66,38 @@ describe('跨库反向核对请求', () => {
 });
 
 describe('跨库数据核对快照', () => {
+  it('按单字段跨页补选时限制已选匹配项，并按保留的目标旧值计量', async () => {
+    const store = new CrossEngineCompareSnapshots();
+    const fields = ['id', 'note', 'title', 'generated'].map(name => ({ source: name, target: name }));
+    const pair = { source: '"public"."items"', target: 'items', fields, compareKey: ['id'] };
+    const input = crossEngineTransferCompareSchema.parse({ source: { connectionId: 'pg', database: 'left' },
+      target: { connectionId: 'my', database: 'right' }, taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd', tables: [pair] });
+    const target = { records: 24, bytes: 60, digest: '0' };
+    const firstMatch = crossEngineComparePageSize + 1;
+    const changes = Array.from({ length: firstMatch + 3 }, (_, index) => ({
+      source: packCompareRow([hex(String(index)), hex('新备注'), hex('新标题'), hex('新生成值')]),
+      target: packCompareRow([hex(String(index)), hex(index < firstMatch ? '新备注' : '旧备注'),
+        index === firstMatch ? '78'.repeat(1024 * 1024) : hex('旧标题'), hex('旧生成值')]),
+      fieldIndexes: index < firstMatch ? Uint8Array.of(2, 3) : Uint8Array.of(1, 2, 3),
+    }));
+    const { snapshotId } = await store.capture('窗口', 1, async () => ({
+      tables: [{ ...pair, equal: 0, sourceOnly: 0, targetOnly: 0, changed: changes.length, canSync: true, readOnlyFields: [3] }],
+      details: [{ source: { rows: [], formats: ['text', 'text', 'text', 'text'] }, target: { rows: [], formats: ['text', 'text', 'text', 'text'] },
+        changed: changes, sync: { stamp: '目标', sourceStamp: '来源', target, comparison: { fields, writable: [0, 1, 2], target } } }],
+      sync: { input, targetKey: '00'.repeat(32) },
+    }));
+    const row = (rowIndex: number) => ({ tableIndex: 0, side: 'changed' as const, rowIndex });
+    const request = crossEngineCompareFillSchema.parse({ snapshotId, tableIndex: 0, side: 'changed', changedFieldIndex: 1,
+      onlyChangedField: true, selected: [row(0), row(firstMatch + 1)] });
+    expect(store.fillSelection(request, '窗口', 1)).toEqual({
+      added: [{ ...row(firstMatch + 2), updateFields: [1] }], updated: [{ ...row(firstMatch + 1), updateFields: [1] }], remaining: 1,
+    });
+    expect(() => store.fillSelection({ ...request, selected: [row(firstMatch)] }, '窗口', 1)).toThrow('所选差异超过 1 MiB');
+    expect(() => store.fillSelection({ ...request, changedFieldIndex: 3 }, '窗口', 1)).toThrow('所筛选的字段不可写入');
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareFillSelection', { ...request, changedFieldIndex: undefined })).toThrow();
+    store.clear();
+  });
+
   it('只生成普通列写入计划，并拒绝提交只含生成值差异的行号', async () => {
     const fields = ['id', 'total', 'qty', 'note'].map(name => ({ source: name, target: name }));
     const pair = { source: '"public"."items"', target: 'items', fields, compareKey: ['id'] };

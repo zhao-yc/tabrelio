@@ -53,8 +53,9 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
   snapshotId: string; tableIndex: number; table: CrossEngineTransferCompareTable; locked: boolean; onExport(): void; onClose(): void;
   onCompareStructure(): void;
   onExportFiltered(side: CrossEngineSyncRow['side'], search: CrossEngineCompareSearch): void;
-  fillResult?: CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side'> & CrossEngineCompareSearch;
-  onFill(side: CrossEngineSyncRow['side'], search: CrossEngineCompareSearch): void; onClear(side: CrossEngineSyncRow['side']): void;
+  fillResult?: CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side'> & CrossEngineCompareSearch & { onlyChangedField?: true };
+  onFill(side: CrossEngineSyncRow['side'], search: CrossEngineCompareSearch, onlyChangedField?: true): void;
+  onClear(side: CrossEngineSyncRow['side']): void;
   selected: ReadonlyMap<string, CrossEngineSyncRow>; onSelect(row: CrossEngineSyncRow, value: boolean): void;
 }) {
   const [side, setSide] = useState<CrossEngineComparePageInput['side']>(table.changed ? 'changed' : table.sourceOnly ? 'source' : 'target');
@@ -112,6 +113,8 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
   const pendingValue = !sameValueSearch(nextValueSearch, valueSearch);
   const pendingSearch = pendingKey || pendingValue;
   const search = { keySearch: keySearch || undefined, valueSearch, changedFieldIndex };
+  const updateField = changedFieldIndex !== undefined && !table.readOnlyFields?.includes(changedFieldIndex)
+    ? table.fields[changedFieldIndex]?.target : undefined;
   const hasFieldFilter = !!valueSearch || changedFieldIndex !== undefined;
   const hasSearch = !!keySearch || hasFieldFilter;
   const updating = rowIndex !== undefined && side === 'changed' ? selected.get(crossEngineSyncRowId({ tableIndex, side, rowIndex })) : undefined;
@@ -201,10 +204,16 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
         selected.size >= crossEngineSyncLimit || feedback?.remaining === 0}
         onClick={() => onFill(side, search)}>{hasSearch ? (deleting ? text.fillCompareMatchedDeletes : text.fillCompareMatches) :
           deleting ? text.fillCompareDeletes : text.fillCompareSelection}</button>
+      {updateField && <button type="button" disabled={locked || pendingSearch || !page?.groups ||
+        feedback?.onlyChangedField && feedback.remaining === 0} onClick={() => onFill(side, search, true)}>
+        {text.fillCompareOnlyField(updateField)}
+      </button>}
       <button type="button" disabled={locked || !selectedHere} onClick={() => onClear(side)}>
         {hasSearch ? text.clearCompareCategory : text.clearCompareSelection}</button>
     </div>}
-    {feedback && <p role="status">{feedback.added.length ? (hasSearch ? text.compareMatchSelectionFilled : text.compareSelectionFilled)(feedback.added.length, feedback.remaining) :
+    {feedback && <p role="status">{feedback.onlyChangedField && updateField
+      ? text.compareOnlyFieldFilled(updateField, feedback.added.length, feedback.updated?.length ?? 0, feedback.remaining)
+      : feedback.added.length ? (hasSearch ? text.compareMatchSelectionFilled : text.compareSelectionFilled)(feedback.added.length, feedback.remaining) :
       !feedback.remaining && table.readOnlyFields?.length ? text.noMoreSyncableRows :
         hasSearch && !feedback.remaining ? text.allCompareMatchesSelected : text.compareSelectionFull}</p>}
     <ErrorBox message={error}/>

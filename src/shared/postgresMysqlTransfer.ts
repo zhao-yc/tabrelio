@@ -323,7 +323,10 @@ export const crossEngineTransferCompareCommandSchema = z.union([
 ]);
 export type CrossEngineTransferCompareCommand = z.infer<typeof crossEngineTransferCompareCommandSchema>;
 export type CrossEngineComparePreviousSelection = z.infer<typeof crossEngineSyncSelection>;
-export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows, keySearch, valueSearch, changedFieldIndex });
+export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({
+  selected: crossEngineSyncRows, keySearch, valueSearch, changedFieldIndex, onlyChangedField: z.literal(true).optional(),
+}).refine(input => !input.onlyChangedField || input.side === 'changed' && input.changedFieldIndex !== undefined,
+  '仅更新筛选字段时须指定发生变化的字段');
 const crossEngineBatchCategories = ['writes', 'source', 'changed', 'target'] as const;
 export type CrossEngineBatchCategory = typeof crossEngineBatchCategories[number];
 export function crossEngineBatchSides(category: CrossEngineBatchCategory): readonly CrossEngineSyncRow['side'][] {
@@ -352,6 +355,7 @@ export type CrossEngineCompareSelectionPageInput = z.infer<typeof crossEngineCom
 export interface CrossEngineCompareFillResult {
   added: CrossEngineSyncRow[];
   remaining: number;
+  updated?: CrossEngineSyncRow[];
 }
 export type CrossEngineCompareBatchSelectionInput = z.infer<typeof crossEngineCompareBatchSelectionSchema>;
 export interface CrossEngineCompareBatchSelectionResult extends CrossEngineCompareFillResult {

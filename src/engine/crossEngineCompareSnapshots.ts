@@ -209,6 +209,15 @@ function syncableDifference(entry: PackedCompareRow | PackedChangedRow, proof: C
   return !writable || !('fieldIndexes' in entry) || entry.fieldIndexes.some(index => writable.includes(index));
 }
 
+/** 仅在还有其它可写差异时保存字段选择，单字段更新继续使用默认的行选择及预算。 */
+function selectUpdateField(entry: CrossEngineSyncRow, row: PackedCompareRow | PackedChangedRow, proof: CrossSyncProof, field: number) {
+  const writable = proof.comparison?.writable;
+  const restricted = 'fieldIndexes' in row && row.fieldIndexes.some(index => index !== field && (!writable || writable.includes(index)));
+  const selected = entry.updateFields;
+  if (restricted ? selected?.length === 1 && selected[0] === field : !selected) return entry;
+  return { ...entry, updateFields: restricted ? [field] : undefined };
+}
+
 /** 批选和预览按同一规则计量。筛选更新同时计入需要复核的目标原值。 */
 function syncRow(entry: PackedCompareRow | PackedChangedRow | undefined, proof: CrossSyncProof, keepTarget = false) {
   if (!entry) throw Error('所选差异记录不存在，请重新核对');
@@ -368,8 +377,25 @@ export class CrossEngineCompareSnapshots {
   /** 跨页补选当前表和类别的匹配项，仍按原始序号计量并保留范围外的勾选。 */
   fillSelection(input: CrossEngineCompareFillInput, owner: string, revision: number): CrossEngineCompareFillResult {
     const snapshot = this.get(input.snapshotId, owner, revision);
-    const { added, remaining } = this.adjustSelection(snapshot, [input], input.selected, 'add');
-    return { added, remaining };
+    if (!input.onlyChangedField) {
+      const { added, remaining } = this.adjustSelection(snapshot, [input], input.selected, 'add');
+      return { added, remaining };
+    }
+    const { tableIndex, changedFieldIndex: field } = input;
+    const { proof, table, rows } = syncScope(snapshot, input);
+    if (field === undefined || snapshot.tables[tableIndex].readOnlyFields?.includes(field) ||
+      proof.comparison && !proof.comparison.writable.includes(field)) throw Error('所筛选的字段不可写入，请重新选择');
+    const matched = new Set(this.matchingIndexes(snapshot, input, rows, table));
+    const updated: CrossEngineSyncRow[] = [];
+    // 先计算已选匹配项的新范围，再用余下预算补选。超出预算时不返回任何改动。
+    const selected = input.selected.map(entry => {
+      if (entry.tableIndex !== tableIndex || entry.side !== input.side || !matched.has(entry.rowIndex)) return entry;
+      const next = selectUpdateField(entry, rows[entry.rowIndex], proof, field);
+      if (next !== entry) updated.push(next);
+      return next;
+    });
+    const { added, remaining } = this.adjustSelection(snapshot, [input], selected, 'add', field);
+    return { added, updated, remaining };
   }
 
   /** 先按核对表对顺序，再按原有差异行顺序处理。各表共享原有的行数和原值预算。 */
@@ -385,7 +411,7 @@ export class CrossEngineCompareSnapshots {
 
   /** 先核对所有旧勾选的快照位置。取消时允许先解除人工选入的超额记录。 */
   private adjustSelection(snapshot: Snapshot, scopes: readonly SelectionScope[], selected: readonly CrossEngineSyncRow[],
-    mode: CrossEngineCompareBatchSelectionInput['mode']): CrossEngineCompareBatchSelectionResult {
+    mode: CrossEngineCompareBatchSelectionInput['mode'], onlyUpdateField?: number): CrossEngineCompareBatchSelectionResult {
     const markedByScope = new Map<string, Set<number>>();
     let bytes = 0;
     for (const entry of selected) {
@@ -416,10 +442,12 @@ export class CrossEngineCompareSnapshots {
       for (let index = 0; index < groups && selected.length + added.length < crossEngineSyncLimit; index++) {
         const rowIndex = indexes?.[index] ?? index;
         if (marked?.has(rowIndex)) continue;
-        const size = syncRow(rows[rowIndex], proof).bytes;
+        const row = rows[rowIndex], entry: CrossEngineSyncRow = { tableIndex, side, rowIndex };
+        const next = onlyUpdateField === undefined ? entry : selectUpdateField(entry, row, proof, onlyUpdateField);
+        const size = syncRow(row, proof, !!next.updateFields).bytes;
         if (bytes + size > crossEngineSyncByteLimit) continue;
         bytes += size;
-        added.push({ tableIndex, side, rowIndex });
+        added.push(next);
       }
     }
     return { added, removed, matched, remaining: matched - alreadySelected - added.length + removed.length };

@@ -6522,7 +6522,7 @@ for (const reverse of [false, true]) {
 
   test(`跨库按变化字段筛选并核对写入列 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
     test.setTimeout(120000);
-    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
     const postgres = pg(name), prefix = reverse ? 'changed_fields_rev' : 'changed_fields_fwd';
     const pairs = [prefix, prefix + '_other'].map(table => {
       const pgTable = `"public"."${table}"`;
@@ -6563,6 +6563,8 @@ for (const reverse of [false, true]) {
       const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
       await comparison.getByRole('button', { name: text.openDifferences, exact: true }).first().click();
       const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      const grid = details.getByRole('table', { name: text.differenceRows, exact: true });
+      await grid.locator('tbody tr').filter({ has: page.getByRole('cell', { name: '共同备注', exact: true }) }).getByRole('checkbox').check();
       await details.getByLabel(text.compareChangedField, { exact: true }).selectOption({ label: 'note → note' });
       await expect(details.getByText(text.compareFilteredMatches(3), { exact: true })).toBeVisible();
       await details.getByText(text.compareValueFilter, { exact: true }).click();
@@ -6582,11 +6584,15 @@ for (const reverse of [false, true]) {
       ]);
       await details.getByRole('button', { name: text.fillCompareMatches, exact: true }).click();
       await expect(details.getByText(text.compareMatchSelectionFilled(1, 0), { exact: true })).toBeVisible();
+      await details.getByRole('button', { name: text.clearCompareValueSearch, exact: true }).click();
+      await expect(details.getByText(text.compareFilteredMatches(3), { exact: true })).toBeVisible();
+      await details.getByRole('button', { name: text.fillCompareOnlyField('note'), exact: true }).click();
+      await expect(details.getByText(text.compareOnlyFieldFilled('note', 2, 1, 0), { exact: true })).toBeVisible();
       const batch = comparison.getByRole('group', { name: text.batchCompareSelection, exact: true });
       await batch.getByLabel(text.differenceSide, { exact: true }).selectOption('changed');
       await batch.getByRole('searchbox', { name: text.batchCompareChangedFields, exact: true }).fill('NOTE');
       await batch.getByRole('button', { name: text.batchCompareSelect, exact: true }).click();
-      await expect(batch.getByText(text.batchCompareAdded(3, 4, 0), { exact: true })).toBeVisible();
+      await expect(batch.getByText(text.batchCompareAdded(1, 4, 0), { exact: true })).toBeVisible();
       await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
       const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
       const targetRow = preview.getByRole('cell', { name: `${primary.source} → ${primary.target}`, exact: true }).locator('..');
@@ -6604,7 +6610,7 @@ for (const reverse of [false, true]) {
           return assignments ? [[...assignments.matchAll(/(?:"([^"]+)"|`([^`]+)`)\s*=/g)].map(match => match[1] ?? match[2]).join(',')] : [];
         }).sort();
       };
-      expect(writeFields(primary.target)).toEqual([targetTitle + ',note', 'note'].sort());
+      expect(writeFields(primary.target)).toEqual([targetTitle, 'note'].sort());
       expect(writeFields(secondary.target)).toEqual(['note']);
       await dialog.getByRole('button', { name: text.compareSyncApply, exact: true }).click();
       await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toBeVisible();
@@ -6613,9 +6619,9 @@ for (const reverse of [false, true]) {
         return Array.isArray(result) ? result[0] : result.rows;
       };
       const expectedPrimary = [
-        { id: 1, title: '旧标题一', note: '共同备注', mark: 11 },
+        { id: 1, title: '新标题一', note: '共同备注', mark: 11 },
         { id: 2, title: '共同标题', note: null, mark: 22 },
-        { id: 3, title: '新标题三', note: '新备注', mark: 33 },
+        { id: 3, title: '旧标题三', note: '新备注', mark: 33 },
         { id: 5, title: '空备注', note: '', mark: 55 },
       ];
       expect(await read(primary.target)).toEqual(expectedPrimary);

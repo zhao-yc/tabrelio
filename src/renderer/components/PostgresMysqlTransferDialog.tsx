@@ -240,7 +240,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const [syncRoute, setSyncRoute] = useState<TransferRoute>();
   const [selectedChanges, setSelectedChanges] = useState<ReadonlyMap<string, CrossEngineSyncRow>>(new Map());
   const [reviewingSelection, setReviewingSelection] = useState(false);
-  const [fillResult, setFillResult] = useState<CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side' | 'tableIndex'> & CrossEngineCompareSearch>();
+  const [fillResult, setFillResult] = useState<CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side' | 'tableIndex'> &
+    CrossEngineCompareSearch & { onlyChangedField?: true }>();
   const [batchSelectionFeedback, setBatchSelectionFeedback] = useState<CrossEngineBatchSelectionFeedback>();
   const [comparisonRun, setComparisonRun] = useState<{ request: CrossEngineTransferCompareInput; result: CrossEngineTransferCompareResult }>();
   const [structureRun, setStructureRun] = useState<StructureRun>();
@@ -1014,21 +1015,22 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     });
   }
 
-  function fillChanges(tableIndex: number, side: CrossEngineSyncRow['side'], search: CrossEngineCompareSearch) {
+  function fillChanges(tableIndex: number, side: CrossEngineSyncRow['side'], search: CrossEngineCompareSearch, onlyChangedField?: true) {
     const snapshotId = comparisonRun?.result.snapshotId;
     if (active.current || routeDraft || !snapshotId) return;
     setFillResult(undefined);
     void run(async () => {
       const response = await invoke('mysql.dataTransfer.crossCompareFillSelection', {
-        snapshotId, tableIndex, side, ...search, selected: [...selectedChanges.values()],
+        snapshotId, tableIndex, side, ...search, onlyChangedField, selected: [...selectedChanges.values()],
       });
       if (!alive.current) return;
-      if (response.added.length) updateSelectedChanges(current => {
+      const changed = [...response.added, ...(response.updated ?? [])];
+      if (changed.length) updateSelectedChanges(current => {
         const next = new Map(current);
-        for (const row of response.added) next.set(crossEngineSyncRowId(row), row);
+        for (const row of changed) next.set(crossEngineSyncRowId(row), row);
         return next;
       });
-      setFillResult({ ...response, tableIndex, side, ...search });
+      setFillResult({ ...response, tableIndex, side, ...search, onlyChangedField });
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
@@ -1517,7 +1519,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     {comparison?.snapshotId && comparisonTable !== undefined && <div hidden={reviewingSelection}><CrossEngineCompareDetails key={`${comparison.snapshotId}/${comparisonTable}`}
       snapshotId={comparison.snapshotId} tableIndex={comparisonTable} table={comparison.tables[comparisonTable]} locked={locked}
       selected={selectedChanges} fillResult={fillResult?.tableIndex === comparisonTable ? fillResult : undefined} onSelect={selectChange}
-      onFill={(side, search) => fillChanges(comparisonTable, side, search)} onClear={side => clearChanges(comparisonTable, side)}
+      onFill={(side, search, onlyChangedField) => fillChanges(comparisonTable, side, search, onlyChangedField)}
+      onClear={side => clearChanges(comparisonTable, side)}
       onExport={() => exportComparisonReport({ tableIndex: comparisonTable })}
       onExportFiltered={(side, search) => exportComparisonReport({ tableIndex: comparisonTable, scope: { mode: 'filtered', side, ...search } })}
       onCompareStructure={() => compareStructureFromData(comparisonTable)}
