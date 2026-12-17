@@ -132,6 +132,8 @@ export const crossEngineStructureZh = {
   setTableComment: '更新表备注',
   clearTableComment: '清除表备注',
   widenTo: '扩容至',
+  syncEnums: '同步枚举成员',
+  appendEnum: '追加枚举成员',
   narrowTo: '缩容至',
   convertTo: '数值类型转换为',
   resizeSetSourceDefault: '并同步来源默认值',

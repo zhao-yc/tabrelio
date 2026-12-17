@@ -112,8 +112,9 @@ export const crossEngineStructureChangeLimit = 32;
 
 type StructureFieldOperation = { id: string; name: string; target: string; copyTable?: true };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
-type StructureTypeOperation = ({ kind: 'widen' } | { kind: 'narrow' } | { kind: 'convert' }) & { clause: string; type: string;
-  replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string }; comment?: never };
+type StructureTypeOperation = ({ kind: 'widen'; enumAppend?: { labels: string[]; previousCount: number; sql?: string[] } } |
+  (({ kind: 'narrow' } | { kind: 'convert' }) & { enumAppend?: never })) & { clause: string; type: string;
+  replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string; retain?: true }; comment?: never };
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[] }
@@ -150,10 +151,13 @@ export function needsCrossEngineStructureValueCheck(field: CrossEngineStructureO
   return field.kind === 'narrow' || field.kind === 'convert';
 }
 
-/** 改名、重排、删除、缩容和数值转换依赖应用内持锁复核，写盘时生成注释版审阅稿。 */
+/** 需要应用内持锁复核的变更，写盘时生成注释版审阅稿。 */
 export function crossEngineStructureReviewOnly(selected: readonly string[]) {
-  return selected.some(id => /^(?:narrow|convert|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign|rewire-foreign):/.test(id));
+  return selected.some(id => /^(?:append-enum|narrow|convert|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign|rewire-foreign):/.test(id));
 }
+
+export const crossEngineStructureEnumSql = (field: CrossEngineStructureOperation): readonly string[] =>
+  field.kind === 'add' ? field.enumSql ?? [] : field.kind === 'widen' ? field.enumAppend?.sql ?? [] : [];
 
 export interface CrossEngineStructurePlan {
   stamp: string;
@@ -317,7 +321,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const setDefaults = [...defaults.flatMap(({ column, literal }) => literal ? ['ALTER COLUMN ' + column + ' SET DEFAULT ' + literal] : []),
     ...[...newDefaults].map(field => field.clause)];
   // PostgreSQL 会按内部阶段重排同一条 ALTER。旧默认值须在类型转换前移除，新默认值随后安装。
-  const enumSql = new Set(changes.flatMap(field => field.kind === 'add' ? field.enumSql ?? [] : []));
+  const enumSql = new Set(changes.flatMap(crossEngineStructureEnumSql));
   return [...enumSql, ...(defaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' +
     defaults.map(({ column }) => 'ALTER COLUMN ' + column + ' DROP DEFAULT').join(',\n  ')] : []),
     ...changes.flatMap(field => (field.kind === 'key' || field.kind === 'drop-index') && field.dropIndex ? [field.dropIndex] : []),

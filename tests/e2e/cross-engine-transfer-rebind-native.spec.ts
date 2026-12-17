@@ -1555,6 +1555,93 @@ for (const reverse of [false, true]) {
   });
 }
 
+for (const reverse of [false, true]) {
+  test(`跨库追加枚举成员 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留旧成员和列绑定`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = 'append_enum_' + (reverse ? 'pg' : 'net'), pgTable = `"public"."${table}"`;
+    const old = "'待办','完成'", extended = old + ",'复验🚀'", ordered = "'完成','待办','复验🚀'";
+    const oldType = 'public.' + table + '_old', newType = 'public.' + table + '_new', orderedType = 'public.' + table + '_ordered';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TYPE ${oldType} AS ENUM (${old}); CREATE TYPE ${newType} AS ENUM (${extended});
+        CREATE TYPE ${orderedType} AS ENUM (${ordered});
+        CREATE TABLE ${pgTable} (id INT PRIMARY KEY, progress ${reverse ? oldType : newType} NOT NULL DEFAULT '${reverse ? '完成' : '待办'}',
+          stable ${oldType} DEFAULT '待办', ordered ${reverse ? oldType : orderedType});`);
+      await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, state ENUM(${reverse ? extended : old}) NOT NULL DEFAULT '${reverse ? '待办' : '完成'}',
+        stable ENUM(${old}) DEFAULT '待办', ordered ENUM(${reverse ? ordered : old})${reverse ? '' : ', INDEX state_usage(state)'})
+        ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+      const target = reverse ? pgTable : table, field = reverse ? 'progress' : 'state', sourceField = reverse ? 'state' : 'progress';
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await targetSql(`INSERT INTO ${target} (id,${field}) VALUES (1,'待办'),(2,'完成')`);
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${target} ${sourceField} ${text.targetField}`, { exact: true }).selectOption(field);
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true }), alert = dialog.getByRole('alert');
+      const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+      const preview = async () => {
+        await compare.click();
+        await expect(compare).toBeEnabled();
+        const heading = result.getByText(structureText.syncEnums, { exact: true }).or(result.getByText(structureText.syncFields, { exact: true })).first();
+        if (await heading.locator('..').getAttribute('open') === null) await heading.click();
+        const append = result.getByRole('checkbox', { name: new RegExp(`${sourceField} → ${field}.*追加枚举成员.*复验🚀`) });
+        await expect(result.getByRole('checkbox', { name: /^ordered.*追加枚举成员/ })).toHaveCount(0);
+        await append.check();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        await expect(result.locator('pre')).toContainText(reverse ? 'USING (' : 'ALGORITHM=COPY');
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      await preview();
+      const file = info.outputPath('追加枚举审阅.sql');
+      await stubCrossEngineSqlSave(info, file);
+      await result.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+      await expect(dialog.getByText(structureText.exportedReview('追加枚举审阅.sql'), { exact: true })).toBeVisible();
+      const contents = await readFile(file, 'utf8');
+      expect(contents).toContain('追加枚举成员须在应用内持锁');
+      expect(contents).toContain('复验🚀');
+      expect(contents.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      if (!reverse) {
+        const original = (await mysql.query(`SHOW CREATE TABLE ${table}`))[0];
+        // 非严格写入留下的序号 0 必须在复制表之前被发现。
+        await mysql.query(`INSERT IGNORE INTO ${table} (id,state) VALUES (9,'不存在')`);
+        await apply.click();
+        await expect(alert).toContainText('存在无法无损存入新类型的值');
+        expect((await mysql.query(`SHOW CREATE TABLE ${table}`))[0]).toEqual(original);
+        await mysql.query(`DELETE FROM ${table} WHERE id=9`);
+        await preview();
+      }
+      await apply.click();
+      const success = dialog.getByRole('status').filter({ hasText: structureText.widened(1) });
+      await expect(success.or(alert).first()).toBeVisible({ timeout: 15000 });
+      expect(await alert.allTextContents()).toEqual([]);
+      await targetSql(`INSERT INTO ${target} (id) VALUES (3)`);
+      await targetSql(`INSERT INTO ${target} (id,${field}) VALUES (4,'复验🚀')`);
+      const cast = reverse ? `${field}::text` : `CAST(${field} AS CHAR CHARACTER SET utf8mb4)`;
+      const read = await targetSql(`SELECT id, ${cast} AS value FROM ${target} ORDER BY id`);
+      expect('rows' in read ? read.rows : read[0]).toEqual([
+        { id: 1, value: '待办' }, { id: 2, value: '完成' }, { id: 3, value: '完成' }, { id: 4, value: '复验🚀' },
+      ]);
+      if (reverse) {
+        const types = await postgres.query(`SELECT pg_typeof(progress)=pg_typeof(stable) AS shared,
+          enum_range(NULL::${oldType})::text AS old FROM ${pgTable} LIMIT 1`);
+        expect(types.rows).toEqual([{ shared: false, old: '{待办,完成}' }]);
+      } else {
+        const ordinals = await mysql.query(`SELECT state + 0 AS ordinal FROM ${table} ORDER BY id`);
+        expect(ordinals[0]).toEqual([{ ordinal: 1 }, { ordinal: 2 }, { ordinal: 2 }, { ordinal: 3 }]);
+        expect(JSON.stringify((await mysql.query(`SHOW CREATE TABLE ${table}`))[0])).toContain('state_usage');
+      }
+      await compare.click();
+      await expect(result.getByRole('checkbox', { name: /追加枚举成员/ })).toHaveCount(0);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 test('跨库 ENUM 匹配键按目标成员序号同步，按标签核对和复查删除', async ({}, info) => {
   test.setTimeout(120000);
   const { name, mysqlDb, pg, network, open } = fixture(info);
@@ -2876,10 +2963,16 @@ for (const reverse of [false, true]) {
       await dialog.getByLabel(`${targetName} source_code ${text.targetField}`, { exact: true }).selectOption('local_code');
       const result = dialog.getByRole('region', { name: structureText.title, exact: true });
       const preview = async (fields: RegExp[]) => {
-        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+        await compare.click();
+        await expect(compare).toBeEnabled();
         await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
         expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
-        await result.getByText(structureText.syncFields, { exact: true }).click();
+        const heading = result.getByText(structureText.syncFields, { exact: true });
+        const panel = heading.locator('..');
+        if (await panel.getAttribute('open') === null) await heading.click();
+        // 刷新会保留有效勾选。各预览场景只选择自己需要验证的字段。
+        for (const option of await panel.getByRole('checkbox').all()) if (await option.isChecked()) await option.uncheck();
         await expect(result.getByRole('checkbox', { name: /^(narrow|rounding).*缩容至/ })).toHaveCount(2);
         for (const field of fields) await result.getByRole('checkbox', { name: field }).check();
         await result.getByRole('button', { name: structureText.previewSync }).click();

@@ -882,7 +882,9 @@ PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` �
 
 已有普通字段的目标类型与投影类型一致，同时出现「默认值不同」时，可以在「同步默认值」勾选要设置或清除的默认值，预览 SQL 并确认目标表。同一张表需要补列和同步已有默认值时，可以从「同步字段差异」一起确认。同步沿用已配对的异名字段并回读实际列定义，MySQL／MariaDB 目标会在执行前核对文本默认值能否按目标字段字符集完整保存。清除 InnoDB 可空字段的原默认值时，预览会显示 `SET DEFAULT NULL`。此类默认值更新适用于以后使用默认值的写入。[PostgreSQL 修改默认值](https://www.postgresql.org/docs/17/ddl-alter.html) · [MySQL 在线 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 即时 DDL](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-instant-alter-algorithm)
 
-比较原生标量枚举时，按声明顺序逐项核对成员。成员和顺序一致的已有字段可以同步可确认的常量默认值。成员内容或顺序有差异时需手工核对类型。补列保留原生成员顺序，PostgreSQL 会先建立或复用目标 schema 内的枚举类型，MySQL／MariaDB 使用 `utf8mb4_bin`。MySQL／MariaDB 目录无法完整显示标签，或目标默认值需要按列的排序规则预检时，连接需要有创建临时表的权限。
+比较原生标量枚举时，按声明顺序逐项核对成员。成员和顺序一致的已有字段可以同步可确认的常量默认值。若来源只在目标原有成员末尾增加标签，可选择「追加枚举成员」，保留原值、成员顺序及目标默认值。PostgreSQL 将无其它依赖的所选列绑定到兼容的新枚举，原类型及其其它字段引用继续可用。MySQL／MariaDB 支持 `utf8mb4_bin` 的普通字段，在目标锁内检查错误序号并回读新成员。删除成员、调整原有顺序及其它编码的变更须手工核对。[PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html) · [MySQL 枚举列 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html#online-ddl-column-operations)
+
+补列保留原生成员顺序，PostgreSQL 会先建立或复用目标 schema 内的枚举类型，MySQL／MariaDB 使用 `utf8mb4_bin`。MySQL／MariaDB 目录无法完整显示标签，或目标默认值需要按列的排序规则预检时，连接需要有创建临时表的权限。
 
 跨库新建表和同步已有字段时，受支持的当前时间默认值会按字段精度转换。本地时间沿用目标会话的时区。PostgreSQL 带时区时间戳转换到 InnoDB 的 `DATETIME` 后，默认值和已复制记录都使用 UTC。MySQL／MariaDB 的语句时间默认值在 PostgreSQL 使用 `statement_timestamp()`；PostgreSQL 的事务时间默认值迁往 InnoDB 后按目标语句开始时间计算。同步已有字段的默认值只影响后续写入。[PostgreSQL 日期和时间函数](https://www.postgresql.org/docs/18/functions-datetime.html) · [MySQL 日期和时间函数](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html)
 

@@ -53,15 +53,18 @@ export function crossEngineCapacityPlan(before: string, after: string) {
 export async function assertCrossEngineCapacityValues(changes: readonly CrossEngineStructureOperation[],
   columns: readonly CrossEngineStructureColumn[], table: string, pg: boolean,
   read: (sql: string) => Promise<readonly Record<string, unknown>[]>): Promise<void> {
-  const edits = changes.filter(needsCrossEngineStructureValueCheck);
+  const edits = changes.filter(field => needsCrossEngineStructureValueCheck(field) || !pg && field.kind === 'widen' && field.enumAppend);
   if (!edits.length) return;
   const types = new Map(columns.map(column => [column.name, column.type]));
   const predicates = edits.map(field => {
     const oldType = types.get(field.target);
+    const column = (pg ? postgresIdentifier : identifier)(field.target);
+    // 非严格模式可能留下错误序号 0。禁止重建时把它当作合法空标签。
+    if (field.kind === 'widen' && field.enumAppend) return `${column} + 0 = 0`;
+    if (!needsCrossEngineStructureValueCheck(field)) throw Error('无法核对目标字段的值域');
     const plan = oldType ? crossEngineCapacityPlan(oldType, field.type) : undefined;
     if (plan?.kind !== field.kind) throw Error('目标字段容量已变化，请重新比较');
     const after = plan.type;
-    const column = (pg ? postgresIdentifier : identifier)(field.target);
     if (after.kind === 'timestamp') {
       const divisor = 10 ** (6 - after.precision);
       // 缩减的小数位必须全为零。PostgreSQL 的无穷时间按原值保留，旧版本的 EXTRACT 结果先转成整微秒。
@@ -92,6 +95,7 @@ export async function assertCrossEngineCapacityValues(changes: readonly CrossEng
 export async function assertCrossEngineCapacityIndexes(context: StructureTaskContext, document: TableColumnDefinitionDocument,
   database: string, table: string, changes: readonly CrossEngineStructureOperation[], charsets: ReadonlyMap<string, string | null | undefined>): Promise<void> {
   const types = new Map(changes.filter(isCrossEngineStructureTypeChange).map(field => [field.target, field.type]));
+  const enums = new Map(changes.flatMap(field => field.kind === 'widen' && field.enumAppend ? [[field.target, field.enumAppend.labels] as const] : []));
   const added = new Map(changes.filter(field => field.kind === 'add').map(field => [field.target, field]));
   const newKeys = changes.filter(field => field.kind === 'key').map(key => ({ name: key.target, parts: key.columns.map(columnName => ({ columnName })) }));
   const supports = new Map(changes.flatMap(change => change.kind === 'foreign' && change.support ? [[change.support.name, change.support]] : []));
@@ -112,7 +116,8 @@ export async function assertCrossEngineCapacityIndexes(context: StructureTaskCon
   assertInnoDbIndexCapacity(indexes, name => {
     const column = document.columnsByName.get(name), addition = added.get(name), next = types.get(name) ?? addition?.type;
     const charset = addition?.charset ?? charsets.get(name) ?? null;
-    if (next) return { rawType: next, charset, parsed: crossEngineMysqlCapacityType(next) };
+    const labels = enums.get(name);
+    if (next) return { rawType: next, charset, parsed: labels ? { kind: 'enumeration', type: 'ENUM', values: labels } : crossEngineMysqlCapacityType(next) };
     return column && { rawType: column.type.raw, charset, parsed: editableColumnType(column, document.context) };
   }, pageSize, format, widths, '目标键长度上限');
 }

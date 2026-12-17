@@ -51,6 +51,25 @@ describe('跨库结构比较', () => {
     expect(structureDefaultSql({ kind: 'text', value: '?' }, target.columns[0].type, false, false, false, labels)).toBeUndefined();
   });
 
+  it('枚举追加先准备新类型并保留目标默认值，InnoDB 复制表前拦截错误序号', async () => {
+    const create = `CREATE TYPE "public"."extended" AS ENUM ('旧', '新')`;
+    const append = { kind: 'widen' as const, id: 'append-enum:1', name: 'state', target: 'state', type: '"public"."extended"',
+      clause: 'ALTER COLUMN "state" TYPE "public"."extended" USING ("state"::pg_catalog.text::"public"."extended")',
+      enumAppend: { labels: ['旧', '新'], previousCount: 1, sql: [create] },
+      replacementDefault: { value: { kind: 'text' as const, value: '旧' }, literal: `'旧'::"public"."extended"`, retain: true as const } };
+    const plan: CrossEngineStructurePlan = { stamp: 'stamp', confirmation: 'base.public.x', tableSql: 'ONLY "public"."x"', mysql: false, fields: [append] };
+    expect(crossEngineStructureReviewOnly([append.id])).toBe(true);
+    expect(crossEngineStructureStatements(plan, [append.id])).toEqual([
+      create, 'ALTER TABLE ONLY "public"."x"\n  ALTER COLUMN "state" DROP DEFAULT',
+      'ALTER TABLE ONLY "public"."x"\n  ' + append.clause,
+      'ALTER TABLE ONLY "public"."x"\n  ALTER COLUMN "state" SET DEFAULT ' + append.replacementDefault.literal,
+    ]);
+    await expect(assertCrossEngineCapacityValues([append], [{ ...facts, name: 'state', type: "enum('旧')" }], 'x', false, async sql => {
+      expect(sql).toContain('`state` + 0 = 0');
+      return [{ c0: '1' }];
+    })).rejects.toThrow('目标字段「state」存在无法无损存入新类型的值');
+  });
+
   it('原生 UUID 按同一类型和规范默认值比较，并兼容 MariaDB 上已有的字符映射', () => {
     const value = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
     const pair = { source: '"public"."items"', target: 'items_copy' };
