@@ -208,7 +208,7 @@ function syncRow(entry: PackedCompareRow | PackedChangedRow | undefined, proof: 
   if (!entry) throw Error('所选差异记录不存在，请重新核对');
   if ('fieldIndexes' in entry) {
     const before = proof.targetFilter ? entry.target : undefined;
-    return { row: entry.source, before, changedFields: entry.fieldIndexes, bytes: entry.source.bytes.length + (before?.bytes.length ?? 0) };
+    return { row: entry.source, before, change: entry, bytes: entry.source.bytes.length + (before?.bytes.length ?? 0) };
   }
   return { row: entry, bytes: entry.bytes.length };
 }
@@ -421,28 +421,30 @@ export class CrossEngineCompareSnapshots {
     for (const entry of request.selection.rows) {
       const { tableIndex, side, rowIndex } = entry;
       const { proof, pair, keys, rows } = syncScope(snapshot, entry);
-      const { row, before, changedFields, bytes: size } = syncRow(rows[rowIndex], proof);
+      const { row, before, change, bytes: size } = syncRow(rows[rowIndex], proof);
       bytes += size;
       if (bytes > crossEngineSyncByteLimit) throw Error(selectionTooLarge);
       let choice = choices.get(tableIndex);
       if (!choice) {
-        choice = { ...proof, keys, changedFields: [], inserted: 0, rows: [], before: [], deletions: [] };
+        choice = { ...proof, keys, updates: [], inserted: 0, rows: [], before: [], deletions: [] };
         choices.set(tableIndex, choice);
       }
-      if (changedFields) {
-        for (const index of changedFields) {
-          const name = pair.fields[index].target;
-          if (!choice.changedFields.includes(name)) choice.changedFields.push(name);
-        }
-      } else if (side === 'source') choice.inserted++;
       const values = unpackCompareHex(row, pair.fields.length).map(value => value?.toUpperCase() ?? null);
       (side === 'target' ? choice.deletions : choice.rows).push(values);
-      if (before) choice.before.push(unpackCompareHex(before, pair.fields.length).map(value => value?.toUpperCase() ?? null));
+      if (change) {
+        // 按同一组变化列合并语句。复用快照中的目标键原值，避免目标排序规则扩大更新范围。
+        const fields = [...change.fieldIndexes];
+        let group = choice.updates.find(update => update.fields.length === fields.length && update.fields.every((field, index) => field === fields[index]));
+        if (!group) { group = { fields, records: [] }; choice.updates.push(group); }
+        const original = unpackCompareHex(change.target, pair.fields.length).map(value => value?.toUpperCase() ?? null);
+        group.records.push({ source: values, targetKey: keys.map(name => original[pair.fields.findIndex(field => field.target === name)]) });
+        if (before) choice.before.push(original);
+      } else if (side === 'source') choice.inserted++;
     }
     const selection: CrossSyncSelection = { targetKey: sync.targetKey, tables: [...choices.values()] };
     const tables = [...choices.keys()].map(index => {
       const { source, target, fields } = sync.input.tables[index], table = choices.get(index)!;
-      return { source, target, fields, mode: table.changedFields.length ? 'merge' as const : 'skip-existing' as const };
+      return { source, target, fields, mode: table.updates.length ? 'merge' as const : 'skip-existing' as const };
     });
     return { selection, input: { source: sync.input.source, target: sync.input.target, taskId: request.taskId, tables,
       ...('direction' in sync.input ? { direction: sync.input.direction } : {}) } };

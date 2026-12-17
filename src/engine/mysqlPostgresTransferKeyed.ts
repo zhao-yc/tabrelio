@@ -3,6 +3,7 @@ import type { DataSyncSqlReviewStatement } from '../shared/dataSyncSqlReviewText
 import { isPostgresImportUpdateColumn, type PostgresTableColumn } from '../shared/postgresTable';
 import type { MysqlPostgresKeyMode } from '../shared/postgresMysqlTransfer';
 import { postgresIdentifier as quote } from '../shared/postgresSql';
+import type { CrossSyncUpdate } from './crossEngineCompareSync';
 import type { TransferValues } from './mysqlDataTransfer';
 import { mysqlPostgresCopyLine, mysqlPostgresProof, mysqlPostgresVerifyRowsSql, stageMysqlPostgresInput, verifyMysqlPostgresRows,
   type MysqlPostgresField } from './mysqlPostgresTransferRows';
@@ -44,8 +45,10 @@ export async function prepareMysqlPostgresKey(connection: PostgresConnection,
     range: (relation.kind === 'p' ? '' : 'ONLY ') + relation.sql };
 }
 
-/** 匹配目标比较流中的原值。以字节相等核对键，避免目标排序规则合并不同的待删除键。 */
-export function postgresSyncDeletePredicate(fields: readonly MysqlPostgresField[], collations?: ReadonlyMap<string, string>) {
+const selectedKeys = 'pg_catalog.jsonb_array_elements($1::pg_catalog.jsonb) AS selected(encoded)';
+
+/** 匹配目标比较流中的原值。原生条件负责定位，字节相等负责认定记录身份。 */
+export function postgresSyncKeyPredicate(fields: readonly MysqlPostgresField[], collations?: ReadonlyMap<string, string>) {
   return fields.flatMap((field, slot) => {
     const raw = `pg_catalog.decode(selected.encoded ->> ${slot}, 'hex')`;
     const proof = `pg_catalog.convert_to((${field.actual('destination')}), 'UTF8') = ${raw}`;
@@ -63,14 +66,14 @@ export async function prepareMysqlPostgresSyncDelete(connection: PostgresConnect
   fields: MysqlPostgresField[], rows: TransferValues[], check: () => void) {
   const indexes = plan.keys.map(name => fields.findIndex(field => field.target === name));
   const keys = rows.map(row => indexes.map(index => row[index]));
-  const predicate = postgresSyncDeletePredicate(indexes.map(index => fields[index]), plan.collations);
+  const predicate = postgresSyncKeyPredicate(indexes.map(index => fields[index]), plan.collations);
   const params = [JSON.stringify(keys)];
-  const target = plan.range + ' AS destination', selected = 'pg_catalog.jsonb_array_elements($1::pg_catalog.jsonb) AS selected(encoded)';
+  const target = plan.range + ' AS destination';
   check();
-  const found = await connection.query(`SELECT pg_catalog.count(*) FROM ${target} JOIN ${selected} ON ${predicate}`, params, budget());
+  const found = await connection.query(`SELECT pg_catalog.count(*) FROM ${target} JOIN ${selectedKeys} ON ${predicate}`, params, budget());
   if (found.truncated || found.rows[0]?.c0 !== String(rows.length)) throw Error('待删除记录的原始匹配键已变化，请重新核对');
   const sql = `WITH deleted AS (
-      DELETE FROM ${target} USING ${selected} WHERE ${predicate} RETURNING 1
+      DELETE FROM ${target} USING ${selectedKeys} WHERE ${predicate} RETURNING 1
     ) SELECT pg_catalog.count(*) FROM deleted`;
   return { statement: { sql, parameters: params }, async write() {
     check();
@@ -81,7 +84,9 @@ export async function prepareMysqlPostgresSyncDelete(connection: PostgresConnect
 
 /** 以带目标类型及排序规则的临时主键拒绝重复或 NULL，再绑定匹配目标的行版本。 */
 export async function stageMysqlPostgresKeyed(connection: PostgresConnection, slot: number, target: string, plan: MysqlPostgresKeyPlan,
-  fields: MysqlPostgresField[], batches: AsyncIterable<TransferValues[]>, rows: number, check: () => void, reviewRows?: TransferValues[]) {
+  fields: MysqlPostgresField[], batches: AsyncIterable<TransferValues[]>, rows: number, check: () => void,
+  sync?: { updates: CrossSyncUpdate[]; reviewRows?: TransferValues[] }) {
+  const reviewRows = sync?.reviewRows;
   const raw = await stageMysqlPostgresInput(connection, slot, fields, batches, rows, check);
   const preparation: DataSyncSqlReviewStatement[] = reviewRows ? [
     { sql: raw.create, parameters: [] }, { sql: raw.copy, parameters: [], copyText: reviewRows.map(row => mysqlPostgresCopyLine(fields, row)) },
@@ -120,29 +125,36 @@ export async function stageMysqlPostgresKeyed(connection: PostgresConnection, sl
   const evidence: MysqlPostgresKeyEvidence = { stamp: row.c1, counts };
   // 普通表仅补入可使用只有 SELECT 和 INSERT 的账号。在真正插入的同一语句快照内再次核对匹配范围。
   const matchGate = plan.mode === 'skip-existing' ? `(SELECT matched = ${matched} AND stamp = '${evidence.stamp}' FROM (${scope}) AS current_scope)` : undefined;
-  const updateSql = counts.matchedUpdates ? (() => {
-    const updates = new Set(plan.updates);
-    const projection = fields.filter(field => updates.has(field.target));
+  const selected = sync?.updates;
+  const keyFields = selected?.length ? plan.keys.map(name => fields.find(field => field.target === name)!) : [];
+  const update = (projection: MysqlPostgresField[], expected: number, keys?: TransferValues[]) => {
     const assignments = projection.map(field => `${quote(field.target)} = source.${quote(field.target)}`).join(', ');
-    const equal = projection.map(field => `(${mysqlPostgresProof([field], 'destination')} IS NOT DISTINCT FROM ${mysqlPostgresProof([field], 'source')})`).join(' AND ');
-    return `WITH written AS (
-        UPDATE ${plan.range} AS destination SET ${assignments} FROM ${stage} AS source WHERE ${match}
+    // 差异同步保留完整映射值的回读校验。每条语句只绑定同一组变化列对应的原始键。
+    const verified = keys ? fields : projection;
+    const equal = verified.map(field => `(${mysqlPostgresProof([field], 'destination')} IS NOT DISTINCT FROM ${mysqlPostgresProof([field], 'source')})`).join(' AND ');
+    const bound = keys ? `, ${selectedKeys} WHERE ${match} AND ${postgresSyncKeyPredicate(keyFields, plan.collations)}` : ` WHERE ${match}`;
+    return { sql: `WITH written AS (
+        UPDATE ${plan.range} AS destination SET ${assignments} FROM ${stage} AS source${bound}
         RETURNING (${equal}) AS verified
-      ) SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE verified) FROM written`;
-  })() : undefined;
+      ) SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE verified) FROM written`, parameters: keys ? [JSON.stringify(keys)] : [], expected };
+  };
+  const updateStatements = !counts.matchedUpdates ? [] : selected
+    ? selected.map(group => update(group.fields.map(index => fields[index]), group.records.length, group.records.map(record => record.targetKey)))
+    : [update(fields.filter(field => plan.updates.includes(field.target)), counts.matchedUpdates)];
   // 同一语句的插入和期望投影读取同一目标快照。更新已匹配行时保留匹配键。
   const missing = `FROM ${stage} AS source WHERE NOT EXISTS (SELECT FROM ${plan.range} AS destination WHERE ${match})`;
   const insert = `INSERT INTO ${target} (${names.join(', ')}) OVERRIDING SYSTEM VALUE
         SELECT ${names.map(name => 'source.' + name).join(', ')} ${missing}${matchGate ? ' AND (TABLE match_gate)' : ''} RETURNING ${mysqlPostgresProof(fields)}`;
   const wanted = `SELECT ${mysqlPostgresProof(fields, 'source')} ${missing}`;
   const review: DataSyncSqlReviewStatement[] = [];
-  if (reviewRows && updateSql) review.push({ sql: updateSql, parameters: [] });
+  if (reviewRows) review.push(...updateStatements.map(({ sql, parameters }) => ({ sql, parameters })));
   if (reviewRows && counts.inserted) review.push({ sql: mysqlPostgresVerifyRowsSql(insert, wanted, { matchGate }), parameters: [] });
   return { evidence, review, preparation, async write() {
     check();
-    if (updateSql) {
-      const updated = await connection.query(updateSql, undefined, budget());
-      if (updated.truncated || updated.rows[0]?.c0 !== String(counts.matchedUpdates) || updated.rows[0]?.c1 !== String(counts.matchedUpdates))
+    for (const { sql, parameters, expected } of updateStatements) {
+      check();
+      const updated = await connection.query(sql, parameters, budget());
+      if (updated.truncated || updated.rows[0]?.c0 !== String(expected) || updated.rows[0]?.c1 !== String(expected))
         throw Error('目标实际更新的字段值或行数与来源不一致');
     }
     if (counts.inserted) {

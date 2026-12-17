@@ -268,7 +268,8 @@ describe('跨库数据核对快照', () => {
       digest: rows.reduce((sum, values) => addTransferRowDigest(sum, key, values), 0n).toString(16),
     });
     const table: CrossSyncTable = { stamp: '目标身份', sourceStamp: '来源身份', target: summary([old, removed, kept]),
-      keys: ['id'], inserted: 1, changedFields: ['memo'], rows: [updated, inserted], before: [old], deletions: [removed] };
+      keys: ['id'], inserted: 1, updates: [{ fields: [1], records: [{ source: updated, targetKey: ['31'] }] }],
+      rows: [updated, inserted], before: [old], deletions: [removed] };
     const valid = summary([kept, inserted, updated]), invalid = summary([kept, unexpected, updated]);
     expect(invalid.records).toBe(valid.records);
     expect(invalid.bytes).toBe(valid.bytes);
@@ -349,7 +350,8 @@ describe('跨库数据核对快照', () => {
     expect(store.syncSelection(request, '窗口一', 4)).toEqual({
       input: { ...route, tables: [{ source: 'feed', target: '"public"."archive"', fields, mode: 'merge' }] },
       selection: { targetKey: '证明密钥', tables: [{ ...targetProof, keys: ['id'], rows: [['32', '00FF'], ['31', null]],
-        before: [], deletions: [['33', hex('旧').toUpperCase()]], inserted: 1, changedFields: ['memo'] }] },
+        before: [], deletions: [['33', hex('旧').toUpperCase()]], inserted: 1,
+        updates: [{ fields: [1], records: [{ source: ['31', null], targetKey: ['31'] }] }] }] },
     });
     expect(() => store.syncSelection(request, '窗口二', 4)).toThrow('快照已失效');
     expect(() => store.syncSelection({ ...request, target: { ...request.target, database: '另一目标' } }, '窗口一', 4)).toThrow('快照已失效');

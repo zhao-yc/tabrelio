@@ -1,7 +1,7 @@
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { Client } from 'pg';
 import mysql from 'mysql2/promise';
-import { postgresSyncDeletePredicate } from '../../src/engine/mysqlPostgresTransferKeyed';
+import { postgresSyncKeyPredicate } from '../../src/engine/mysqlPostgresTransferKeyed';
 import { mysqlPostgresColumn } from '../../src/engine/mysqlPostgresTransferRows';
 import { schemaForeignKeyTemporaryName } from '../../src/engine/schemaCompareForeignKeys';
 import type { Locator, TestInfo } from '@playwright/test';
@@ -6018,7 +6018,7 @@ for (const reverse of [false, true]) {
       if (reverse) {
         const field = (type: string, name: string, oid: string) => mysqlPostgresColumn({ name, type, typeName: type, binary: false,
           expression: '', typeSignature: '', allowsOmission: false }, { name }, oid);
-        const predicate = postgresSyncDeletePredicate([field('VARCHAR', 'account', '25'), field('BIGINT', 'id', '20')],
+        const predicate = postgresSyncKeyPredicate([field('VARCHAR', 'account', '25'), field('BIGINT', 'id', '20')],
           new Map([['account', '"public"."sync_folded_key"']]));
         const native = await postgres.query(`SELECT count(*)::int AS matched FROM ${qualified} WHERE account='e' AND id=10`);
         expect(native.rows).toEqual([{ matched: 1 }]);
@@ -6133,10 +6133,17 @@ for (const reverse of [false, true]) {
       }
       const sourceSql = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
       const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
-      await sourceSql(`INSERT INTO ${primary.source} VALUES (1,'新标题一','共同备注',1),(2,'共同标题',NULL,1),(3,'新标题三','新备注',1)`);
-      await targetSql(`INSERT INTO ${primary.target} VALUES (1,'旧标题一','共同备注',1),(2,'共同标题','旧说明',1),(3,'旧标题三','旧备注',1)`);
-      await sourceSql(`INSERT INTO ${secondary.source} VALUES (4,'另一表',NULL,1)`);
-      await targetSql(`INSERT INTO ${secondary.target} VALUES (4,'另一表','另一表旧备注',1)`);
+      await sourceSql(`INSERT INTO ${primary.source} VALUES (1,'新标题一','共同备注',11),(2,'共同标题',NULL,22),(3,'新标题三','新备注',33),(5,'空备注','',55)`);
+      await targetSql(`INSERT INTO ${primary.target} VALUES (1,'旧标题一','共同备注',11),(2,'共同标题','旧说明',22),(3,'旧标题三','旧备注',33),(5,'空备注','旧说明',55)`);
+      await sourceSql(`INSERT INTO ${secondary.source} VALUES (4,'另一表',NULL,44)`);
+      await targetSql(`INSERT INTO ${secondary.target} VALUES (4,'另一表','另一表旧备注',44)`);
+      const markReferences = prefix + '_references';
+      if (!reverse) {
+        await mysql.query(`ALTER TABLE ${primary.target} ADD UNIQUE INDEX changed_mark (mark)`);
+        await mysql.query(`CREATE TABLE ${markReferences} (id INT PRIMARY KEY, mark INT,
+          FOREIGN KEY (mark) REFERENCES ${primary.target}(mark) ON UPDATE CASCADE) ENGINE=InnoDB`);
+        await mysql.query(`INSERT INTO ${markReferences} VALUES (1,22)`);
+      }
       const dialog = await open(reverse, 'data');
       for (const { source, target } of pairs) {
         await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source);
@@ -6151,7 +6158,7 @@ for (const reverse of [false, true]) {
       await comparison.getByRole('button', { name: text.openDifferences, exact: true }).first().click();
       const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
       await details.getByLabel(text.compareChangedField, { exact: true }).selectOption({ label: 'note → note' });
-      await expect(details.getByText(text.compareFilteredMatches(2), { exact: true })).toBeVisible();
+      await expect(details.getByText(text.compareFilteredMatches(3), { exact: true })).toBeVisible();
       await details.getByText(text.compareValueFilter, { exact: true }).click();
       await details.getByLabel(text.compareValueField, { exact: true }).selectOption({ label: `${sourceTitle} → ${targetTitle}` });
       await details.getByLabel(text.compareValueEndpoint, { exact: true }).selectOption('source');
@@ -6164,7 +6171,7 @@ for (const reverse of [false, true]) {
       expect(report.scope).toEqual({ mode: 'filtered', side: 'changed', changedFieldIndex: note, groups: 1,
         valueSearch: { query: '标题三', fieldIndex: title, endpoint: 'source' } });
       expect(report.tables[0].differences).toEqual([
-        { side: 'changed', source: ['3', '新标题三', '新备注', '1'], target: ['3', '旧标题三', '旧备注', '1'],
+        { side: 'changed', source: ['3', '新标题三', '新备注', '33'], target: ['3', '旧标题三', '旧备注', '33'],
           changedFields: [title, note].sort((left, right) => left - right), copies: 1 },
       ]);
       await details.getByRole('button', { name: text.fillCompareMatches, exact: true }).click();
@@ -6173,24 +6180,54 @@ for (const reverse of [false, true]) {
       await batch.getByLabel(text.differenceSide, { exact: true }).selectOption('changed');
       await batch.getByRole('searchbox', { name: text.batchCompareChangedFields, exact: true }).fill('NOTE');
       await batch.getByRole('button', { name: text.batchCompareSelect, exact: true }).click();
-      await expect(batch.getByText(text.batchCompareAdded(2, 3, 0), { exact: true })).toBeVisible();
+      await expect(batch.getByText(text.batchCompareAdded(3, 4, 0), { exact: true })).toBeVisible();
       await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
       const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
       const targetRow = preview.getByRole('cell', { name: `${primary.source} → ${primary.target}`, exact: true }).locator('..');
-      await targetRow.getByText(text.syncUpdateFields(3), { exact: true }).click();
-      await expect(targetRow.locator('code')).toHaveText([targetTitle, 'note', 'mark']);
+      await targetRow.getByText(text.syncUpdateFields(2), { exact: true }).click();
+      await expect(targetRow.locator('code')).toHaveText([targetTitle, 'note']);
+      const reviewFile = info.outputPath('按变化字段同步.sql');
+      await stubCrossEngineSqlSave(info, reviewFile, false, true);
+      await preview.getByRole('button', { name: sqlReviewText.exportSql, exact: true }).click();
+      await expect(preview.getByRole('status')).toContainText(sqlReviewText.exportedSql('按变化字段同步.sql'));
+      const reviewSql = await readFile(reviewFile, 'utf8');
+      const writeFields = (table: string) => {
+        const section = reviewSql.split('-- 目标 写入 · ' + table + '\n')[1].split('\n-- 目标 ')[0];
+        return section.split('\n').flatMap(line => {
+          const assignments = /^--\s+UPDATE .+ SET (.+?)(?: FROM |$)/.exec(line)?.[1];
+          return assignments ? [[...assignments.matchAll(/(?:"([^"]+)"|`([^`]+)`)\s*=/g)].map(match => match[1] ?? match[2]).join(',')] : [];
+        }).sort();
+      };
+      expect(writeFields(primary.target)).toEqual([targetTitle + ',note', 'note'].sort());
+      expect(writeFields(secondary.target)).toEqual(['note']);
       await dialog.getByRole('button', { name: text.compareSyncApply, exact: true }).click();
       await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toBeVisible();
       const read = async (table: string) => {
         const result = await targetSql(`SELECT id,${targetTitle} AS title,note,mark FROM ${table} ORDER BY id`);
         return Array.isArray(result) ? result[0] : result.rows;
       };
-      expect(await read(primary.target)).toEqual([
-        { id: 1, title: '旧标题一', note: '共同备注', mark: 1 },
-        { id: 2, title: '共同标题', note: null, mark: 1 },
-        { id: 3, title: '新标题三', note: '新备注', mark: 1 },
-      ]);
-      expect(await read(secondary.target)).toEqual([{ id: 4, title: '另一表', note: null, mark: 1 }]);
+      const expectedPrimary = [
+        { id: 1, title: '旧标题一', note: '共同备注', mark: 11 },
+        { id: 2, title: '共同标题', note: null, mark: 22 },
+        { id: 3, title: '新标题三', note: '新备注', mark: 33 },
+        { id: 5, title: '空备注', note: '', mark: 55 },
+      ];
+      expect(await read(primary.target)).toEqual(expectedPrimary);
+      expect(await read(secondary.target)).toEqual([{ id: 4, title: '另一表', note: null, mark: 44 }]);
+      if (!reverse) {
+        const references = await mysql.query(`SELECT id,mark FROM ${markReferences}`);
+        expect(references[0]).toEqual([{ id: 1, mark: 22 }]);
+        // 同一列真正发生变化时仍须拦截，避免同步级联改写未选择的子表记录。
+        await sourceSql(`UPDATE ${primary.source} SET mark = 23 WHERE id = 2`);
+        await dialog.getByRole('button', { name: text.compareData, exact: true }).click();
+        await comparison.getByRole('button', { name: text.openDifferences, exact: true }).first().click();
+        await details.getByLabel(text.compareChangedField, { exact: true }).selectOption({ label: 'mark → mark' });
+        await expect(details.getByText(text.compareFilteredMatches(1), { exact: true })).toBeVisible();
+        await details.getByRole('button', { name: text.fillCompareMatches, exact: true }).click();
+        await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+        await expect(dialog.getByRole('alert')).toContainText('引用的目标字段，未写入数据');
+        expect(await read(primary.target)).toEqual(expectedPrimary);
+      }
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);
@@ -6450,7 +6487,7 @@ for (const reverse of [false, true]) {
         await postgres.query(`ANALYZE ${qualified}`);
         const key = mysqlPostgresColumn({ name: 'id', type: 'BIGINT', typeName: 'BIGINT', binary: false,
           expression: '', typeSignature: '', allowsOmission: false }, { name: 'id' }, '20');
-        const predicate = postgresSyncDeletePredicate([key]);
+        const predicate = postgresSyncKeyPredicate([key]);
         const selected = 'pg_catalog.jsonb_array_elements($1::pg_catalog.jsonb) AS selected(encoded)';
         const from = `ONLY ${qualified} AS destination`;
         for (const statement of [`SELECT pg_catalog.count(*) FROM ${from} JOIN ${selected} ON ${predicate}`,

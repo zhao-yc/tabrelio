@@ -207,8 +207,8 @@ function mergeKeyCondition(keyColumns: TransferRowTable['columns'], target: stri
   }).join(' AND ');
 }
 
-function mergeUpdate(plan: MergeColumns, endpoint: MysqlDataTransferEndpoint, rows: number) {
-  const { target, keys, update } = plan;
+function mergeUpdate(plan: MergeColumns, endpoint: MysqlDataTransferEndpoint, rows: number, update = plan.update) {
+  const { target, keys } = plan;
   const keyColumns = keys.map(index => target.write.columns[index]);
   const fields = update.map(index => target.write.columns[index]);
   const setters = fields.map((column, index) => 'dest.' + identifier(column.name) + ' = incoming.v' + index);
@@ -233,10 +233,26 @@ function mergeKeyParameters(plan: MergeColumns, row: TransferValues) {
   });
 }
 
-function mergeUpdateStatement(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, updates: TransferValues[]) {
-  return { sql: mergeUpdate(plan, endpoint, updates.length),
+function mergeUpdateStatement(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, updates: TransferValues[], columns = plan.update) {
+  return { sql: mergeUpdate(plan, endpoint, updates.length, columns),
     parameters: updates.flatMap(row => [...mergeKeyParameters(plan, row),
-      ...plan.update.map(index => transferParameter(plan.target.write.columns[index], row[index]))]) };
+      ...columns.map(index => transferParameter(plan.target.write.columns[index], row[index]))]) };
+}
+
+/** 所选差异按实际变化列生成独立语句。普通按键传输仍使用预先确定的整组映射列。 */
+function transferMergeUpdates(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, rows: TransferValues[], key: Buffer,
+  selected?: ReadonlyMap<string, number[]>) {
+  if (!rows.length) return [];
+  if (!selected) return [{ ...mergeUpdateStatement(endpoint, plan, rows), records: rows.length }];
+  const groups = new Map<number[], TransferValues[]>();
+  for (const row of rows) {
+    const columns = selected.get(transferMergeKey(key, row, plan.keys)!);
+    if (!columns?.length) throw Error('所选记录的更新字段与预览不一致');
+    const group = groups.get(columns);
+    if (group) group.push(row);
+    else groups.set(columns, [row]);
+  }
+  return [...groups].map(([columns, group]) => ({ ...mergeUpdateStatement(endpoint, plan, group, columns), records: group.length }));
 }
 
 export function transferMergeDeleteStatement(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, deletions: TransferValues[]) {
@@ -249,7 +265,7 @@ export function transferMergeDeleteStatement(endpoint: MysqlDataTransferEndpoint
 
 /** 从预览已核对的原生键拆分批次，沿用正式写入的参数及转换，同时保留原匹配证据。 */
 export function transferMergeReviewBatch(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, state: MergeTargetState,
-  batch: TransferValues[], key: Buffer) {
+  batch: TransferValues[], key: Buffer, selected?: ReadonlyMap<string, number[]>) {
   const inserts: TransferValues[] = [], updates: TransferValues[] = [];
   for (const row of batch) {
     const id = transferMergeKey(key, row, plan.keys);
@@ -258,7 +274,7 @@ export function transferMergeReviewBatch(endpoint: MysqlDataTransferEndpoint, pl
       if (plan.update.length) updates.push(row);
     } else if (plan.mode !== 'updateExisting') inserts.push(row);
   }
-  return [...(updates.length ? [mergeUpdateStatement(endpoint, plan, updates)] : []),
+  return [...transferMergeUpdates(endpoint, plan, updates, key, selected).map(({ sql, parameters }) => ({ sql, parameters })),
     ...[...transferInsertBatches(endpoint, plan.target.write, inserts)].map(({ sql, parameters }) => ({ sql, parameters }))];
 }
 
@@ -284,7 +300,8 @@ export async function deleteTransferMergeRows(context: StructureTaskContext, end
 
 /** 先按已锁定的主键拆分 UPDATE 和 INSERT。其他唯一索引冲突由服务器拒绝。 */
 export async function writeTransferMergeRows(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
-  state: MergeTargetState, batch: readonly TransferValues[], key: Buffer, writing: () => void): Promise<void> {
+  state: MergeTargetState, batch: readonly TransferValues[], key: Buffer, writing: () => void,
+  selected?: ReadonlyMap<string, number[]>): Promise<void> {
   const inserts: TransferValues[] = [], updates: TransferValues[] = [];
   for (const row of batch) {
     const id = transferMergeKey(key, row, plan.keys);
@@ -297,10 +314,9 @@ export async function writeTransferMergeRows(context: StructureTaskContext, endp
     before.projected = projected;
     if (plan.update.length) updates.push(row);
   }
-  if (updates.length) {
-    const { sql, parameters } = mergeUpdateStatement(endpoint, plan, updates);
+  for (const { sql, parameters, records } of transferMergeUpdates(endpoint, plan, updates, key, selected)) {
     const { rows } = await completionQuery<ResultSetHeader>(context.managed, context, sql, parameters, writing);
-    if (rows.warningStatus !== 0 || !Number.isSafeInteger(rows.affectedRows) || rows.affectedRows < 0 || rows.affectedRows > updates.length)
+    if (rows.warningStatus !== 0 || !Number.isSafeInteger(rows.affectedRows) || rows.affectedRows < 0 || rows.affectedRows > records)
       throw Error('按主键更新返回警告或记录数异常');
   }
   if (inserts.length) {

@@ -16,11 +16,20 @@ export interface CrossSyncProof {
 
 export interface CrossSyncTable extends CrossSyncProof {
   keys: string[];
-  changedFields: string[];
+  updates: CrossSyncUpdate[];
   inserted: number;
   rows: TransferValues[];
   before: TransferValues[];
   deletions: TransferValues[];
+}
+
+export interface CrossSyncUpdate {
+  fields: number[];
+  records: { source: TransferValues; targetKey: TransferValues }[];
+}
+
+export function crossSyncUpdateIndexes(table: CrossSyncTable) {
+  return new Set(table.updates.flatMap(update => update.fields));
 }
 
 export interface CrossSyncSelection { targetKey: string; tables: CrossSyncTable[]; }

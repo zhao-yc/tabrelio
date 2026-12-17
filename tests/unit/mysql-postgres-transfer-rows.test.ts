@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceColumn, mysqlPostgresSourceKeyWhere } from '../../src/engine/mysqlPostgresTransferRows';
-import { postgresSyncDeletePredicate } from '../../src/engine/mysqlPostgresTransferKeyed';
+import { postgresSyncKeyPredicate } from '../../src/engine/mysqlPostgresTransferKeyed';
 import { crossSyncKeyCandidates } from '../../src/engine/crossEngineCompareSync';
 import type { TransferRowTable } from '../../src/engine/mysqlDataTransfer';
 import type { PostgresTableColumn } from '../../src/shared/postgresTable';
@@ -52,7 +52,7 @@ describe('MySQL／MariaDB 到 PostgreSQL 的原值投影', () => {
     for (const value of ['-00:00:00.001000', '24:00:00.001000', '12:00:00.123456'])
       expect(() => clock.convert(hex(value))).toThrow('无法完整写入');
     expect(mysqlPostgresSourceKeyWhere([source], [clock], [[hex('24:00:00')]])).toContain('AS TIME(6)');
-    expect(postgresSyncDeletePredicate([duration])).toContain('::pg_catalog.interval');
+    expect(postgresSyncKeyPredicate([duration])).toContain('::pg_catalog.interval');
     expect(() => mysqlPostgresColumn(source, { ...pg, type: 'interval day' }, '1186')).toThrow('不支持无损传输');
   });
 
@@ -67,7 +67,7 @@ describe('MySQL／MariaDB 到 PostgreSQL 的原值投影', () => {
     expect(() => field.convert(hex('1其它'))).toThrow('未声明的成员');
     expect(mysqlPostgresColumn(source, pg, '25').convert(hex('1其它')).input).toBe('其它');
     expect(mysqlPostgresSourceKeyWhere([source], [field], [[hex('😀')]])).toContain("HEX(CONVERT(`来源值` USING utf8mb4)) = 'F09F9880'");
-    expect(postgresSyncDeletePredicate([field])).toContain('::"项目"."状态""值")');
+    expect(postgresSyncKeyPredicate([field])).toContain('::"项目"."状态""值")');
   });
 
   it('以 PostgreSQL 回读的 UUID 作为匹配键，文本格式差异不改变键值', () => {
@@ -85,7 +85,7 @@ describe('MySQL／MariaDB 到 PostgreSQL 的原值投影', () => {
     expect(mysqlPostgresSourceKeyWhere([native], [nativeField], [[hex(uuid)]]))
       .toContain("`来源值` = CAST('" + uuid + "' AS UUID)");
     expect(mysqlPostgresSourceKeyWhere([source], [textField], [[hex("'非法")]])).toBeUndefined();
-    const predicate = postgresSyncDeletePredicate([textField]);
+    const predicate = postgresSyncKeyPredicate([textField]);
     expect(predicate).toContain('::pg_catalog.uuid)');
     expect(predicate).toContain(`pg_catalog.convert_to((destination."目标值"::pg_catalog.text), 'UTF8') =`);
   });
@@ -97,7 +97,7 @@ describe('MySQL／MariaDB 到 PostgreSQL 的原值投影', () => {
       mysqlPostgresColumn(mysql('DOUBLE'), { name: 'floating' }, '701'),
       mysqlPostgresColumn(mysql('VARCHAR'), { name: 'account' }, '25'),
     ];
-    const predicate = postgresSyncDeletePredicate(fields, new Map([['account', '"public"."case_insensitive"']]));
+    const predicate = postgresSyncKeyPredicate(fields, new Map([['account', '"public"."case_insensitive"']]));
     expect(predicate).toContain(`destination."原""编号" OPERATOR(pg_catalog.=) (pg_catalog.convert_from(pg_catalog.decode(selected.encoded ->> 0, 'hex'), 'UTF8')::pg_catalog.numeric)`);
     expect(predicate).toContain(`destination."payload" OPERATOR(pg_catalog.=) (pg_catalog.convert_from(pg_catalog.decode(selected.encoded ->> 1, 'hex'), 'UTF8')::pg_catalog.bytea)`);
     expect(predicate).toContain(`pg_catalog.convert_to((destination."payload"::pg_catalog.text), 'UTF8') = pg_catalog.decode(selected.encoded ->> 1, 'hex')`);

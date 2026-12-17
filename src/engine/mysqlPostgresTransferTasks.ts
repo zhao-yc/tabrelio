@@ -5,7 +5,7 @@ import type { DataSyncSqlReviewGroup } from '../shared/dataSyncSqlReviewText';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
   type PostgresMysqlTransferPreview, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
-import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, crossSyncReviewGroups,
+import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, crossSyncReviewGroups, crossSyncUpdateIndexes,
   mysqlCompareTableStamp, stageCrossSyncRows, verifyFilteredCrossSyncResult, type CrossSyncReviewTable, type CrossSyncSelection } from './crossEngineCompareSync';
 import { mysqlPostgresCompareValues, openPostgresCompareTarget, postgresCompareStamp } from './crossEngineTransferCompare';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceColumn, mysqlPostgresSourceKeyWhere, MysqlPostgresTargetScopeError,
@@ -111,8 +111,12 @@ async function prepareTargets(context: TransferContext, connection: PostgresConn
       source[index].columns.some(column => column.name === entry.fields[slot].source && column.typeName === 'ENUM') ? [field.oid] : []);
     const keyed = keyMode ? await prepareMysqlPostgresKey(connection, relation, mapped.map(field => field.column), keyMode, entry.key, required?.name,
       selection?.keys, deleteOnly, enumKeys) : undefined;
-    if (selection?.changedFields.some(name => !keyed?.updates.includes(name)))
-      throw Error('目标表「' + entry.target + '」的差异含受保护的身份或键字段');
+    if (selection && keyed) {
+      const changed = crossSyncUpdateIndexes(selection);
+      if ([...changed].some(index => !keyed.updates.includes(mapped[index].column.name)))
+        throw Error('目标表「' + entry.target + '」的差异含受保护的身份或键字段');
+      keyed.updates = mapped.flatMap(({ column }, index) => changed.has(index) ? [column.name] : []);
+    }
     const replacement = entry.replacement ? await preparePostgresTransferReplacement(connection, relation, entry.replacement) : undefined;
     deleted += replacement?.deleted ?? 0;
     if (deleted > limits.rows) throw Error('同一批次最多替换 100,000 条目标记录');
@@ -276,7 +280,8 @@ async function prepareWrites(connection: PostgresConnection, input: MysqlPostgre
         }
         if (!rows.records) continue;
       }
-      const command = await stageMysqlPostgresKeyed(connection, index, sql, keyed, entry.fields, batches, rows.records, check, review && selection?.rows);
+      const command = await stageMysqlPostgresKeyed(connection, index, sql, keyed, entry.fields, batches, rows.records, check,
+        selection && { updates: selection.updates, reviewRows: review ? selection.rows : undefined });
       if (review) {
         review[index].preparation = command.preparation;
         review[index].writes.push(...command.review);

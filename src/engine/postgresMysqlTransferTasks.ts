@@ -8,7 +8,7 @@ import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } fro
 import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema,
   sqliteMysqlTransferApplySchema, sqliteMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferApplyInput, type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
-import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, crossSyncReviewGroups,
+import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, crossSyncReviewGroups, crossSyncUpdateIndexes,
   findMysqlCrossSyncKey, mysqlCompareTableStamp, stageCrossSyncRows, verifyFilteredCrossSyncResult,
   type CrossSyncReviewTable, type CrossSyncSelection } from './crossEngineCompareSync';
 import { crossEngineMysqlWhere, orderTransferTables, readTransferRows, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
@@ -17,7 +17,7 @@ import { appendTransferSummary, readTransferReferenceTarget, readTransferTargetG
 import { setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
 import { bindTransferBatchParentAliases } from './mysqlDataTransferParents';
 import { assertTransferReplacementActions, readReplacementTargetRows, transferDeleteSql } from './mysqlDataTransferReplace';
-import { assertTransferMergeBoundary, deleteTransferMergeRows, planTransferMergeTarget, transferMergeDeleteStatement, transferMergeFacts,
+import { assertTransferMergeBoundary, deleteTransferMergeRows, planTransferMergeTarget, transferMergeDeleteStatement, transferMergeFacts, transferMergeKey,
   transferMergeReviewBatch, verifyTransferMergeDeleteKeys,
   verifyTransferMergeTarget, writeTransferMergeRows,
   type MergeColumns } from './mysqlDataTransferMerge';
@@ -131,8 +131,11 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
       const selectedKey = unique ? { name: unique.name, columns: unique.parts.map(part => part.columnName!) } : key;
       const columns = planTransferMergeTarget({ id, table, write, mapping: { table: source, fields, defaultFields: result.defaults } },
         mode === 'merge' ? 'merge' : mode === 'update-existing' ? 'updateExisting' : 'insertMissing', selectedKey);
-      if (selection?.changedFields.some(name => !columns.update.some(index => write.columns[index].name === name)))
-        throw Error('目标表「' + target + '」的差异含受保护的主键或自增字段');
+      if (selection) {
+        const changed = crossSyncUpdateIndexes(selection);
+        if ([...changed].some(index => !columns.update.includes(index))) throw Error('目标表「' + target + '」的差异含受保护的主键或自增字段');
+        columns.update = columns.update.filter(index => changed.has(index));
+      }
       result.keyed = { columns, name: selectedKey?.name ?? 'PRIMARY', required: required?.name };
     }
     output.push(result);
@@ -174,11 +177,18 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
       plans.push(keyed.columns);
       facts.push(match);
       const counts = postgresMysqlMatchCounts(keyed.columns, matched.state);
+      let selectedUpdates: Map<string, number[]> | undefined;
       if (selection) {
         assertCrossSyncCounts(selection, counts);
         verifyTransferMergeDeleteKeys(keyed.columns, matched.state, selection.deletions, staging.digestKey);
+        selectedUpdates = new Map();
+        for (const { fields, records } of selection.updates) for (const { source } of records) {
+          const id = transferMergeKey(staging.digestKey, matched.normalize(source), keyed.columns.keys);
+          if (!id || !matched.state.rows.has(id) || selectedUpdates.has(id)) throw Error('所选记录的更新键与目标匹配结果不一致');
+          selectedUpdates.set(id, fields);
+        }
       }
-      observed.push({ baseline: undefined, matched, facts: match, counts });
+      observed.push({ baseline: undefined, matched, facts: match, counts, selectedUpdates });
       continue;
     }
     let baseline: TransferRows | undefined;
@@ -190,7 +200,7 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
       budget.rows -= full.records;
       budget.bytes -= full.bytes;
     }
-    observed.push({ baseline, matched: undefined, facts: undefined, counts: undefined });
+    observed.push({ baseline, matched: undefined, facts: undefined, counts: undefined, selectedUpdates: undefined });
   }
   await assertTransferMergeBoundary(context, endpoint, plans, facts);
   return observed;
@@ -201,13 +211,13 @@ async function mysqlSyncReview(context: TransferContext, endpoint: MysqlDataTran
   evidence: Evidence[], observed: Awaited<ReturnType<typeof observeTargets>>, staging: MysqlDataTransferStaging, sync: CrossSyncSelection) {
   const tables: CrossSyncReviewTable[] = [];
   for (const [index, { write, keyed }] of targets.entries.entries()) {
-    const matched = observed[index].matched;
+    const { matched, selectedUpdates } = observed[index];
     if (!keyed || !matched) throw Error(crossEngineSyncPreviewExpired);
     const { deletions } = sync.tables[index];
     const review: CrossSyncReviewTable = { table: write.name, writes: [],
       deletes: deletions.length ? [transferMergeDeleteStatement(endpoint, keyed.columns, deletions)] : [] };
     for await (const batch of staging.read(index, write, evidence[index].rows, context.checkCancelled)) {
-      review.writes.push(...transferMergeReviewBatch(endpoint, keyed.columns, matched.state, batch.map(matched.normalize), staging.digestKey));
+      review.writes.push(...transferMergeReviewBatch(endpoint, keyed.columns, matched.state, batch.map(matched.normalize), staging.digestKey, selectedUpdates));
     }
     tables.push(review);
   }
@@ -524,12 +534,12 @@ export class PostgresMysqlTransferTasks {
             if (rows.warningStatus !== 0 || rows.affectedRows !== before.records) throw Error('删除记录数与替换预览不一致');
           }
           for (const index of targets.order) {
-            const { write, keyed, referenceOnly } = targets.entries[index], { matched } = observed[index];
+            const { write, keyed, referenceOnly } = targets.entries[index], { matched, selectedUpdates } = observed[index];
             if (referenceOnly) continue;
             stage = '写入目标表「' + write.name + '」失败';
             for await (const batch of staging.read(index, write, current[index].rows, context.checkCancelled)) {
               if (keyed && matched) await writeTransferMergeRows(context, input.target, keyed.columns, matched.state,
-                batch.map(matched.normalize), staging.digestKey, () => { writeStarted = true; });
+                batch.map(matched.normalize), staging.digestKey, () => { writeStarted = true; }, selectedUpdates);
               else {
                 writeStarted = true;
                 await writeTransferRows(context, input.target, write, batch);
