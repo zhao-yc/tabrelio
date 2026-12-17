@@ -265,8 +265,8 @@ export class SqliteWorkerCore {
         if (action === constants.SQLITE_ATTACH || action === constants.SQLITE_DETACH) return constants.SQLITE_DENY;
         if (action === constants.SQLITE_PRAGMA) {
           const restoring = this.restoringRebuildFlags && rebuild && source === null && (first === 'foreign_keys' && second === 'ON' || first === 'legacy_alter_table' && second === 'OFF');
-          // 附加来源只由私有复制会话打开。只允许在原目标事务内把当前外键检查延后到提交。
-          const deferCopy = options.mode === 'table-copy' && !!copySourceIdentity && !options.readOnly && source === null &&
+          // 同文件传输和私有只读附件使用同一写入计划。仅可在复制事务内把外键检查延后至提交。
+          const deferCopy = options.mode === 'table-copy' && !options.readOnly && source === null &&
             first === 'defer_foreign_keys' && second === 'ON' && this.transaction();
           return restoring || deferCopy || readableSqlitePragma(first, second) ? constants.SQLITE_OK : constants.SQLITE_DENY;
         }

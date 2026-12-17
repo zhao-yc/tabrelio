@@ -82,7 +82,7 @@ export class SqliteTableCreateMain {
     const sourceId = copy?.sourceConnectionId;
     let attachment: Source['attachment'];
     let sourceName = profile.name;
-    if (sourceId) {
+    if (sourceId && sourceId !== input.connectionId) {
       this.ports.available(sourceId);
       const original = this.ports.profile(sourceId);
       if (!original || original.pendingFiles?.length || !original.sqlite.filePath) throw Error('请先保存并授权 SQLite 复制来源文件');

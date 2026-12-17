@@ -177,7 +177,8 @@ export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, i
   if ('design' in input && (input.design.strict && versionNumber < 3037000 || input.design.withoutRowid && versionNumber < 3008002)) throw Error('当前SQLite版本不支持设计使用的表选项');
   if ('staged' in input && versionNumber < 3037000) throw Error('暂存新表需要支持 STRICT 的 SQLite 版本');
   const context = { profile: structuredClone(profile), identity: driver.identity };
-  const sourceId = 'copy' in input ? input.copy.sourceConnectionId : undefined, sourceIdentity = driver.copySourceIdentity;
+  const copySource = 'copy' in input ? input.copy.sourceConnectionId : undefined;
+  const sourceId = copySource === profile.id ? undefined : copySource, sourceIdentity = driver.copySourceIdentity;
   if (sourceId ? sourceProfile?.id !== sourceId || !sourceIdentity : !!sourceProfile || !!sourceIdentity) throw Error('SQLite 复制源连接与实际文件不一致');
   const attachment = sourceProfile && sourceIdentity ? { profile: structuredClone(sourceProfile), identity: sourceIdentity } : undefined;
   let snapshot: SqliteCreateSnapshot | undefined;
@@ -240,6 +241,7 @@ export class SqliteTableCreates {
     const value = { ...snapshot, id: randomUUID(), confirmation: sqliteTableCreateConfirmation(names, existing?.action), expires: Date.now() + limits.previewLifetimeMs, bytes }; this.previews.set(value.id, value); this.bytes += bytes;
     const mixed = existing?.action === 'mixed' || existing?.action === 'mixed-replace';
     const warnings = existing ? [existingTransferHints[existing.action],
+      ...(!value.copy?.attachment ? ['同文件传输会在同一事务内重新核对来源及目标。来源表不会作为写入目标。'] : []),
       ...existing.tables.flatMap(table => [
         `${table.source} → ${table.target} · ${mixed ? sqliteExistingTransferAction[table.mode] + ' · ' : ''}${existingTransferCounts(table)}`,
         ...existingTransferKeyNotice(table),
@@ -345,7 +347,8 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
           throw new SqliteExistingTransferMismatch('来源记录、父键配对结果或两端定义已变化，请重新预览');
         if (existing) throw new SqliteExistingTransferMismatch(existing.tables.some(table => table.matchKey) ?
           '来源记录、唯一键匹配范围、目标原值或两端定义已变化，请重新预览' :
-          existingTransferScopeChanged[existing.action] ?? '来源记录数、匹配数量、字段映射或两端定义已变化');
+          existingTransferScopeChanged[existing.action] ?? (attachment ? '来源记录数、匹配数量、字段映射或两端定义已变化'
+            : '来源记录、匹配数量、字段映射或两端定义已变化'));
         throw Error('SQLite复制来源定义已变化');
       }
     }

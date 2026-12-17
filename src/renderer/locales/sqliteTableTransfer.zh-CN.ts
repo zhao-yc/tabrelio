@@ -4,6 +4,7 @@ import { fullQueryExportProfilesZh as common } from './fullQueryExportProfiles.z
 export const sqliteTableTransferZh = {
   title: sqliteTableCopyBatchTitle,
   source: '来源 SQLite 连接', target: '目标 SQLite 连接', tables: '来源表', filter: '筛选来源表',
+  sameFileTransfer: '同一文件内可传输到其他已有表。一次传输中的来源表和目标表须各自独立。',
   views: '来源普通视图', addViews: '将视图加入传输清单', viewName: (source: string) => '目标视图名 ' + source,
   viewHint: '视图引用按同批对象的目标名称绑定。未配对的依赖须在目标库已有同名同类型对象。',
   includeDependencies: '补选依赖对象', checkingDependencies: '正在核对外键父表与视图依赖…', dependenciesStopped: '已停止补选，保留原选择。',

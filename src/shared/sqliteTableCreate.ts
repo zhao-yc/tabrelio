@@ -307,16 +307,30 @@ export interface SqliteTableTransferConfiguration {
   targetConnectionId: string;
   copy: SqliteTableTransferBatchDraft;
 }
+
+const sameFileTransferMessage = '同文件传输只写入已有表，批内来源和目标不能重叠，也不能同时修改外键转换的来源父表';
+
+/** 同文件内没有独立的来源快照。任何写入都不能改变后续表对要读取的来源。 */
+function validLocalTransfer(copy: SqliteTableTransferBatchDraft) {
+  if (!copy.tables.length || copy.views || copy.parentTables || copy.includeTriggers) return false;
+  const targets = new Set(copy.tables.map(table => fold(table.name)));
+  return copy.tables.every(table => writesExistingSqliteTables(table.mode ?? copy.mode) && !targets.has(fold(table.source)) &&
+    !table.foreignKeyRemaps?.some(link => targets.has(fold(link.source.table))));
+}
+
+function validCopySource(connectionId: string, copy: SqliteTableCopyDraft | SqliteTableTransferBatchDraft) {
+  return copy.sourceConnectionId !== connectionId || 'tables' in copy && validLocalTransfer(copy);
+}
 /** 方案只保存批量配置，不能带预览能力、确认文字或任务 ID。 */
 export const sqliteTableTransferConfigurationSchema: z.ZodType<SqliteTableTransferConfiguration> = budget.pipe(z.object({
   targetConnectionId: id, copy: transferDraft,
-}).strict().refine(value => value.copy.sourceConnectionId !== value.targetConnectionId, '同一连接请选择本文件复制'));
+}).strict().refine(value => validCopySource(value.targetConnectionId, value.copy), sameFileTransferMessage));
 export const sqliteTableCreatePreviewSchema = budget.pipe(z.union([
   z.object({ ...previewScope, design: sqliteTableCreateDesignSchema }).strict(),
   z.object({ ...previewScope, staged: stagedTable }).strict(),
   z.object({ ...previewScope, fromDatabase: databaseTableDraft }).strict(),
   z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, transferDraft]) }).strict()
-    .refine(value => value.copy.sourceConnectionId !== value.connectionId, '同一连接请选择本文件复制'),
+    .refine(value => validCopySource(value.connectionId, value.copy), sameFileTransferMessage),
 ]));
 export const sqliteTableCreateApplySchema = z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict();
 export const sqliteTableCreateReleaseSchema = z.object({ previewId: id }).strict();

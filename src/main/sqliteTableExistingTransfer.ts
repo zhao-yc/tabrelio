@@ -129,10 +129,10 @@ async function businessKey(driver: SqliteDriverSession, table: string, catalogue
 
 /** 编译已有普通表的列配对。已有记录的写入和新记录的插入分开，保留已有列及原主键。 */
 export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession, input: SqliteTableExistingTransferDraft, control: SqliteTableBrowseControl) {
-  if (!driver.copySourceIdentity) throw Error('SQLite 数据传输缺少已核验的只读来源');
+  const sourceSchema = driver.copySourceIdentity ? sqliteCopySourceSchema : 'main';
   const tables: TransferTable[] = [], steps: TransferStep[] = [];
   const replacements: Replacement[] = [];
-  const fingerprints: unknown[] = [await read(driver, 'PRAGMA ' + sqliteCopySourceSchema + '.schema_version', [], 1, control)];
+  const fingerprints: unknown[] = [await read(driver, 'PRAGMA ' + sourceSchema + '.schema_version', [], 1, control)];
   function write(write: TransferWrite) {
     steps.push({ sql: write.sql, write });
   }
@@ -141,13 +141,14 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
   let total = 0, totalDeleted = 0;
   for (const [position, pair] of orderTransferPairs(input.tables).entries()) {
     const mode = pair.mode ?? input.mode, firstStep = steps.length;
-    const from = qualify(sqliteCopySourceSchema, pair.source), into = qualify('main', pair.name);
-    const relation = await read(driver, `SELECT schema,CAST(strict AS TEXT),CAST(wr AS TEXT) FROM pragma_table_list WHERE type='table' AND
-      (schema='${sqliteCopySourceSchema}' AND name=? COLLATE BINARY OR schema='main' AND name=? COLLATE BINARY)`, [pair.source, pair.name], 2, control);
-    if (relation.length !== 2) throw Error('SQLite 传输的来源和目标必须是普通表');
+    const from = qualify(sourceSchema, pair.source), into = qualify('main', pair.name);
+    const relation = await read(driver, `SELECT schema,name,CAST(strict AS TEXT),CAST(wr AS TEXT) FROM pragma_table_list WHERE type='table' AND
+      (schema='${sourceSchema}' AND name=? COLLATE BINARY OR schema='main' AND name=? COLLATE BINARY)`, [pair.source, pair.name], 2, control);
+    const destination = relation.find(([schema, name]) => schema === 'main' && name === pair.name);
+    if (relation.length !== 2 || !destination) throw Error('SQLite 传输的来源和目标必须是不同的普通表');
     if ((await read(driver, "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1", [pair.name], 1, control)).length)
       throw Error('目标表存在触发器，无法核对仅写入所选记录的结果');
-    const source = await readSqliteTableCatalogue(driver, pair.source, control, sqliteCopySourceSchema);
+    const source = await readSqliteTableCatalogue(driver, pair.source, control, sourceSchema);
     const target = await readSqliteTableCatalogue(driver, pair.name, control);
     const filter = pair.sourceFilter && buildSqliteTransferPredicate(pair.sourceFilter, source.columns);
     const parameters = filter ? filter.parameters : [];
@@ -164,7 +165,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       throw Error(`单批 SQLite 传输最多 ${limits.rows} 行`);
     const rows = Number(count);
     const links = await prepareSqliteTransferForeignKeys(driver, pair.source, pair.name, pair.foreignKeyRemaps ?? [],
-      parentWrites, from + ' AS s', where, parameters, control, position);
+      parentWrites, from + ' AS s', where, parameters, control, position, sourceSchema);
     const tableChecks: TransferChecks | undefined = links.deferred.length ? { foreignKeys: links.deferred } : undefined;
     // 业务键配对让目标主键按本库规则生成。转换过的外键字段优先使用目标父键。
     const mapping = pair.columns ?? source.columns.filter(column => {
@@ -191,6 +192,9 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     const insert = (filter: string, returning = project(right)) =>
       `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${links.from}${filter} RETURNING ${returning}`;
     const selected = `SELECT ${project(left)} FROM ${links.from}${where()}`;
+    // 同文件预览绑定选定的原值。替换和外键转换已有各自完整的行摘要。
+    if (sourceSchema === 'main' && mode !== 'replace' && !links.columns.size)
+      fingerprints.push(await fingerprintRows(driver, selected, parameters, rows, control));
     let matched = 0, updated = 0, inserted = rows, deleted = 0;
     if (mode === 'replace') {
       const targetFilter = pair.targetFilter && buildSqliteTransferPredicate(pair.targetFilter, target.columns, 'target');
@@ -205,7 +209,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
         throw Error(`单批 SQLite 替换最多删除 ${limits.rows} 行目标记录`);
       deleted = Number(count);
       const allNames = new Set(target.columns.map(column => fold(column.name)));
-      const rowid = relation.some(([schema, , withoutRowid]) => schema === 'main' && withoutRowid === '0')
+      const rowid = destination[3] === '0'
         ? ['rowid', '_rowid_', 'oid'].find(name => !allNames.has(name)) : undefined;
       const existing = project([...target.columns.map(column => column.name), ...(rowid ? [rowid] : [])].map(quote));
       const targetSelect = `SELECT ${existing} FROM ${into}${targetWhere}`;
@@ -250,7 +254,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       const keyTable = qualify('temp', `dbark_merge_keys_${position + 1}`);
       const keyColumns = keys.map((_, index) => quote(`key_${index + 1}`));
       const definitions = keys.map((key, index) => keyColumns[index] + (key.type ? ' ' + quote(key.type) : '') + ' COLLATE ' + quote(key.collation) + ' NOT NULL');
-      const strict = relation.some(([schema, value]) => schema === 'main' && value === '1');
+      const strict = destination[2] === '1';
       steps.push({ sql: `CREATE TEMP TABLE ${keyTable} (${definitions.join(', ')}, PRIMARY KEY (${keyColumns.join(', ')})) WITHOUT ROWID${strict ? ', STRICT' : ''}` },
         { sql: `INSERT OR ABORT INTO ${keyTable} SELECT ${keys.map(key => key.expression).join(', ')} FROM ${links.from}${where()}`,
           keyCheck: pair.matchKey ? 'unique' : 'primary', parameters },

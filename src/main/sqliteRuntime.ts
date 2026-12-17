@@ -959,7 +959,7 @@ export class SqliteRuntime {
     this.tasks.set(input.taskId, { kind: 'create-preview-finished' });
     const profile = this.profile(this.options.resolveProfile(input.connectionId), input.connectionId), connection = this.connection(profile.id); this.assertTarget(connection, profile);
     const sourceId = 'copy' in input ? input.copy.sourceConnectionId : undefined;
-    const sourceProfile = sourceId ? this.profile(this.options.resolveProfile(sourceId), sourceId) : undefined;
+    const sourceProfile = sourceId && sourceId !== profile.id ? this.profile(this.options.resolveProfile(sourceId), sourceId) : undefined;
     const attachment = sourceProfile ? { connection: this.connection(sourceProfile.id), profile: structuredClone(sourceProfile) } : undefined;
     const task: CreatePreviewTask = { kind: 'create-preview', connection, input: { ...input, assertCurrent, databasePlan }, cancelled: false, boundaryCancelled: false, cleaning: false, attachment }; this.tasks.set(input.taskId, task);
     const work = this.trackWithAttachment(task, () => this.createPreview(task, profile)); task.active = work; const done = () => { task.active = undefined; this.retireCreate(input.taskId, task); }; void work.then(done, done); return work;

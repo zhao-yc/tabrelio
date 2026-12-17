@@ -50,11 +50,11 @@ export async function assertSqliteTransferForeignKeyCheck(driver: SqliteDriverSe
 /** 预览核对已存在的父键；同批缺失键由已选父记录提供，父表写入后再核对实际键值。 */
 export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSession, source: string, target: string,
   remaps: readonly SqliteTransferForeignKeyRemap[], parentWrites: ReadonlyMap<string, SqliteTransferParentWrite>, from: string, where: (extra?: string) => string,
-  parameters: SqliteValue[], control: SqliteTableBrowseControl, position: number) {
+  parameters: SqliteValue[], control: SqliteTableBrowseControl, position: number, sourceSchema: 'main' | typeof sqliteCopySourceSchema) {
   const columns = new Map<string, ConvertedField>(), fingerprints: string[] = [], sourceKeys: string[] = [];
   const deferred: SqliteTransferForeignKeyCheck[] = [];
   if (!remaps.length) return { from, columns, fingerprints, sourceKeys, deferred };
-  const left = await readSqliteRelationshipTable(driver, source, control, undefined, sqliteCopySourceSchema);
+  const left = await readSqliteRelationshipTable(driver, source, control, undefined, sourceSchema);
   const right = await readSqliteRelationshipTable(driver, target, control);
   const joins: string[] = [];
   for (const [index, remap] of remaps.entries()) {
@@ -64,7 +64,7 @@ export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSessi
       throw new SqliteTransferForeignKeyError('SQLite 外键定义已变化，请重新配对');
     const parentWrite = parentWrites.get(fold(destination.table));
 
-    const readParent = await readSqliteTransferParent(driver, original.table, original.pairs.map(pair => pair.remote), sqliteCopySourceSchema, control);
+    const readParent = await readSqliteTransferParent(driver, original.table, original.pairs.map(pair => pair.remote), sourceSchema, control);
     const writeParent = await readSqliteTransferParent(driver, destination.table, destination.pairs.map(pair => pair.remote), 'main', control);
     const [choice] = await readSqliteTransferUniqueKeys(driver, writeParent.name, writeParent.columns, control, targetKey.name);
     if (!choice || !sameSqliteTableTransferMatchKey(choice.key, targetKey) || !sourceFields.every(name => readParent.columns.some(column => column.name === name)))
@@ -96,7 +96,7 @@ export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSessi
       const key = convertedTarget.length === 1 ? convertedTarget[0] : `(${convertedTarget.join(', ')})`;
       rightMatch.push(`${key} = (SELECT ${convertedSource.join(', ')} FROM ${parentWrite.from} WHERE ${parentRow.join(' AND ')})`);
     }
-    joins.push(`LEFT JOIN ${sqliteCopySourceSchema}.${quote(readParent.name)} AS ${l} ON ${leftMatch.join(' AND ')}`,
+    joins.push(`LEFT JOIN ${sourceSchema}.${quote(readParent.name)} AS ${l} ON ${leftMatch.join(' AND ')}`,
       `LEFT JOIN main.${quote(writeParent.name)} AS ${r} ON ${rightMatch.join(' AND ')}`);
 
     const scopedFrom = from + ' ' + joins.join(' ');
@@ -121,7 +121,7 @@ export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSessi
       const bindings = [...parameters, ...(filter?.parameters ?? [])];
       if (bindings.length > sqliteDriverLimits.columns) throw new SqliteTransferForeignKeyError('SQLite 同批父子表的筛选参数合计超限');
       // 外层来源筛选出现在子查询之前，因此先绑定子表参数，再绑定父表参数。
-      const parentSelected = `EXISTS (SELECT 1 FROM ${sqliteCopySourceSchema}.${quote(readParent.name)} AS s
+      const parentSelected = `EXISTS (SELECT 1 FROM ${sourceSchema}.${quote(readParent.name)} AS s
         WHERE ${[...parentRow, ...(filter ? [filter.sql] : [])].join(' AND ')})`;
       await assertSqliteTransferForeignKeyCheck(driver, {
         sql: `SELECT 1 FROM ${scopedFrom}${where(`${boundSource} AND (${missing}) AND NOT ${parentSelected}`)} LIMIT 1`,

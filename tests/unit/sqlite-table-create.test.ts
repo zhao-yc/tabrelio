@@ -52,6 +52,79 @@ function appendPreview(app: SqliteRuntime, target: SqliteConnectionProfile, sour
 }
 
 describe('SQLite可视化建表真实只读预览、准确原子提交与一次性能力', () => {
+  it('同文件追加绑定筛选原值及异名字段，来源同数量漂移时整批回滚', async () => {
+    const target = fixture(), { app } = runtime(target);
+    disk(target, db => db.exec(`INSERT INTO base VALUES(1,'已选'),(2,'其他'); CREATE TABLE archive(ref INTEGER PRIMARY KEY, label TEXT);
+      CREATE TABLE extra(ref INTEGER PRIMARY KEY, label TEXT);`));
+    const prepare = () => appendPreview(app, target, target, [{ source: 'base', name: 'archive',
+      columns: [{ source: 'id', name: 'ref' }, { source: 'note', name: 'label' }], sourceFilter: {
+        mode: 'and', filters: [{ column: 'id', operator: 'eq', value: { kind: 'integer', value: '1' } }],
+      },
+    }]);
+    const stale = await prepare();
+    expect(stale.sql.join('\n')).toContain('FROM main."base"');
+    expect(stale.sql.join('\n')).not.toContain('dbark_copy_source');
+    disk(target, db => db.exec("UPDATE base SET note='新内容' WHERE id=1"));
+    expect(await apply(app, stale).result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('来源记录') });
+    expect(disk(target, db => db.prepare('SELECT * FROM archive').all())).toEqual([]);
+    expect(await apply(app, await prepare()).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+    expect(disk(target, db => db.prepare('SELECT * FROM archive').all())).toEqual([{ ref: 1, label: '新内容' }]);
+    expect(disk(target, db => db.prepare('SELECT * FROM base ORDER BY id').all())).toEqual([{ id: 1, note: '新内容' }, { id: 2, note: '其他' }]);
+    await expect(appendPreview(app, target, target, [{ source: 'base', name: 'archive' }, { source: 'ARCHIVE', name: 'extra' }]))
+      .rejects.toThrow('批内来源和目标不能重叠');
+  });
+
+  it('同文件替换遇到指向目标的来源外键级联时撤销源表和目标表的变化', async () => {
+    const target = fixture(), { app } = runtime(target);
+    disk(target, db => db.exec(`CREATE TABLE archive(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO archive VALUES(1,'目标原值');
+      CREATE TABLE incoming(id INTEGER PRIMARY KEY, note TEXT, parent INTEGER REFERENCES archive(id) ON DELETE CASCADE);
+      INSERT INTO incoming VALUES(2,'来源记录',1);`));
+    const plan = await appendPreview(app, target, target, [{ source: 'incoming', name: 'archive',
+      columns: [{ source: 'id', name: 'id' }, { source: 'note', name: 'note' }],
+    }], 'replace');
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('关联记录变更') });
+    expect(disk(target, db => db.prepare('SELECT * FROM archive').all())).toEqual([{ id: 1, note: '目标原值' }]);
+    expect(disk(target, db => db.prepare('SELECT * FROM incoming').all())).toEqual([{ id: 2, note: '来源记录', parent: 1 }]);
+  });
+
+  it('同文件的多个已有表共用一次提交，任一表冲突时回滚此前的写入', async () => {
+    const target = fixture(), { app } = runtime(target);
+    disk(target, db => db.exec("INSERT INTO base VALUES(1,'第一对'); CREATE TABLE first_target(id INTEGER PRIMARY KEY,note TEXT);" +
+      "CREATE TABLE second_source(id INTEGER PRIMARY KEY,note TEXT); INSERT INTO second_source VALUES(2,'第二对');" +
+      "CREATE TABLE second_target(id INTEGER PRIMARY KEY,note TEXT); INSERT INTO second_target VALUES(2,'已有重复键');"));
+    const prepare = () => appendPreview(app, target, target, [
+      { source: 'base', name: 'first_target' }, { source: 'second_source', name: 'second_target' },
+    ]);
+    const conflict = await prepare();
+    expect(conflict.confirmation).toBe('main');
+    expect(await apply(app, conflict).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 2, commitAcknowledged: false } });
+    expect(disk(target, db => db.prepare('SELECT * FROM first_target').all())).toEqual([]);
+    expect(disk(target, db => db.prepare('SELECT * FROM second_target').all())).toEqual([{ id: 2, note: '已有重复键' }]);
+    disk(target, db => db.exec('DELETE FROM second_target WHERE id=2'));
+    expect(await apply(app, await prepare()).result).toMatchObject({ outcome: 'committed', fact: { commitAcknowledged: true } });
+    expect(disk(target, db => db.prepare('SELECT * FROM first_target').all())).toEqual([{ id: 1, note: '第一对' }]);
+    expect(disk(target, db => db.prepare('SELECT * FROM second_target').all())).toEqual([{ id: 2, note: '第二对' }]);
+  });
+
+  it('在同一文件按目标父表业务键转换外键，不重写来源关系', async () => {
+    const target = fixture(), { app } = runtime(target);
+    disk(target, db => db.exec(`CREATE TABLE depot(id INTEGER PRIMARY KEY, code TEXT);
+      INSERT INTO depot VALUES(7,'A'); CREATE TABLE incoming(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES depot(id));
+      INSERT INTO incoming VALUES(42,7); CREATE TABLE warehouse(id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+      INSERT INTO warehouse VALUES(900,'A'); CREATE TABLE archive(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES warehouse(id));`));
+    const pair = { source: 'incoming', name: 'archive', foreignKeyRemaps: [{
+      source: { table: 'depot', pairs: [{ local: 'parent', remote: 'id' }] },
+      target: { table: 'warehouse', pairs: [{ local: 'parent', remote: 'id' }] },
+      targetKey: { name: 'sqlite_autoindex_warehouse_1', columns: ['code'] }, sourceFields: ['code'],
+    }] };
+    const plan = await appendPreview(app, target, target, [pair]);
+    expect(plan.warnings).toContain('archive · 按已有父记录转换 1 项外键');
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed' });
+    expect(disk(target, db => db.prepare('SELECT * FROM archive').all())).toEqual([{ id: 42, parent: 900 }]);
+    expect(disk(target, db => db.prepare('SELECT * FROM incoming').all())).toEqual([{ id: 42, parent: 7 }]);
+    await expect(appendPreview(app, target, target, [pair, { source: 'base', name: 'depot' }])).rejects.toThrow('来源父表');
+  });
+
   it('跨引擎快照分页回读全部目标记录，并保留 SQLite 原生存储类别', async () => {
     const target = fixture(), { app } = runtime(target);
     const cells = Array.from({ length: 133 }, (_, index) => ({ id: String(9007199254740993n + BigInt(index)),

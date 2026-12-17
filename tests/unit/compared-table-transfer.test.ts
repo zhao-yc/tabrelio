@@ -29,7 +29,7 @@ describe('从数据比较创建传输草稿', () => {
     ] } });
   });
 
-  it('保留 SQLite 精确筛选值并拒绝同文件传输草稿', () => {
+  it('保留 SQLite 精确筛选值，允许同文件不同表并拒绝自配对', () => {
     const left = { ...source, database: 'main' }, right = { ...target, database: 'main' };
     const where = { column: 'id', targetColumn: 'ref', value: { kind: 'integer' as const, value: '9007199254740993' } };
     expect(comparedSingleTransfer('sqlite', { source: left, target: right, mapping, filter: where })).toMatchObject({ family: 'sqlite', configuration: {
@@ -38,6 +38,9 @@ describe('从数据比较创建传输草稿', () => {
         sourceFilter: { mode: 'and', filters: [{ column: 'id', operator: 'eq', value: where.value }] },
       }] },
     } });
-    expect(() => comparedSingleTransfer('sqlite', { source: left, target: { ...right, connectionId: left.connectionId } })).toThrow('同一连接');
+    expect(comparedSingleTransfer('sqlite', { source: left, target: { ...right, connectionId: left.connectionId } })).toMatchObject({
+      family: 'sqlite', configuration: { targetConnectionId: left.connectionId, copy: { sourceConnectionId: left.connectionId, mode: 'append' } },
+    });
+    expect(() => comparedSingleTransfer('sqlite', { source: left, target: { ...left, table: 'ORDERS' } })).toThrow('批内来源和目标不能重叠');
   });
 });

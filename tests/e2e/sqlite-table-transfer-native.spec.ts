@@ -6,6 +6,8 @@ import { navigationMenuItem } from './navigation-menu';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
 import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { sqliteDataCompareZh as compareText } from '../../src/shared/sqliteDataCompare';
 import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
@@ -41,6 +43,87 @@ async function openTransferConnections(sourcePath: string, targetPath: string, a
   }, ['transfer-source', 'transfer-target', ...(alternatePath ? ['transfer-alternate'] : [])]);
   await page.reload();
 }
+
+test('从同文件数据比较传输异名字段，并在批量传输只补入缺失记录', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const directory = realpathSync(dataDir), spare = join(directory, '空来源.sqlite'), path = join(directory, '同文件传输.sqlite');
+  new DatabaseSync(spare).close();
+  const setup = new DatabaseSync(path);
+  try {
+    setup.exec("CREATE TABLE incoming(id INTEGER PRIMARY KEY,note TEXT); INSERT INTO incoming VALUES(1,'选中'),(2,'未选');" +
+      "CREATE TABLE archive(ref INTEGER PRIMARY KEY,label TEXT); CREATE TABLE retained(id INTEGER PRIMARY KEY,note TEXT);" +
+      "INSERT INTO retained VALUES(1,'旧值')");
+  } finally { setup.close(); }
+  const rows = (sql: string) => {
+    const check = new DatabaseSync(path, { readOnly: true });
+    try { return check.prepare(sql).all(); } finally { check.close(); }
+  };
+  try {
+    await openTransferConnections(spare, path);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: compareText.title, exact: true })).click();
+    const compare = page.getByRole('dialog', { name: compareText.title, exact: true });
+    for (const [side, table] of [[compareText.source, 'incoming'], [compareText.target, 'archive']]) {
+      await compare.getByLabel(side + compareText.connection, { exact: true }).selectOption('transfer-target');
+      await compare.getByLabel(side + compareText.table, { exact: true }).selectOption(table);
+    }
+    await compare.getByLabel(compareText.filterColumn, { exact: true }).fill('id');
+    await compare.getByLabel(compareText.filterType, { exact: true }).selectOption('integer');
+    await compare.getByLabel(compareText.filterValue, { exact: true }).fill('1');
+    await compare.getByText(mapping.title, { exact: true }).click();
+    for (const [source, target] of [['id', 'ref'], ['note', 'label']]) {
+      await compare.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await compare.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await compare.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await compare.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    await compare.getByRole('button', { name: comparison.openTransferDraft, exact: true }).click();
+    const transfer = page.getByRole('dialog', { name: text.title, exact: true });
+    await expect(transfer.getByText(text.sameFileTransfer, { exact: true })).toBeVisible();
+    await expect(transfer.getByLabel(text.name('incoming'), { exact: true })).toHaveValue('archive');
+    const preview = transfer.getByRole('button', { name: text.preview, exact: true });
+    const apply = transfer.getByRole('button', { name: text.apply, exact: true });
+    await preview.click();
+    const confirmation = transfer.getByLabel(text.confirmTable, { exact: true });
+    await expect(confirmation).toHaveAttribute('placeholder', 'main.archive');
+    expect(rows('SELECT * FROM archive')).toEqual([]);
+    await confirmation.fill('main.archive');
+    await apply.click();
+    await expect(transfer.getByText('已向 1 张 SQLite 表追加 1 行', { exact: true })).toBeVisible();
+    expect(rows('SELECT * FROM archive')).toEqual([{ ref: 1, label: '选中' }]);
+    expect(rows('SELECT * FROM incoming ORDER BY id')).toEqual([{ id: 1, note: '选中' }, { id: 2, note: '未选' }]);
+    await transfer.getByRole('button', { name: comparison.backToDataComparison, exact: true }).click();
+    await expect(compare.getByLabel(compareText.filterValue, { exact: true })).toHaveValue('1');
+    await compare.getByRole('button', { name: compareText.close, exact: true }).click();
+
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    await transfer.getByLabel(text.source, { exact: true }).selectOption('transfer-target');
+    await transfer.getByLabel(text.target, { exact: true }).selectOption('transfer-target');
+    await transfer.getByLabel(text.scope, { exact: true }).selectOption('skip-existing');
+    await transfer.getByLabel(text.tables, { exact: true }).selectOption('incoming');
+    await transfer.getByRole('button', { name: text.add, exact: true }).click();
+    const target = transfer.getByLabel(text.name('incoming'), { exact: true });
+    await expect(target.getByRole('option', { name: 'incoming', exact: true })).toHaveCount(0);
+    await target.selectOption('retained');
+    await preview.click();
+    await confirmation.fill('main.retained');
+    await apply.click();
+    await expect(transfer.getByText('已处理 1 张 SQLite 表，插入 1 行，跳过 1 行', { exact: true })).toBeVisible();
+    expect(rows('SELECT * FROM retained ORDER BY id')).toEqual([{ id: 1, note: '旧值' }, { id: 2, note: '未选' }]);
+    const tasks = await page.evaluate(() => window.dbark.invoke('tasks.list', {}));
+    expect(tasks.find(task => task.dataTransferReceipt?.tables.some(table => table.name === 'retained'))?.dataTransferReceipt)
+      .toMatchObject({ outcome: 'completed', source: { connection: 'transfer-target' }, target: { connection: 'transfer-target' } });
+    await transfer.getByRole('button', { name: comparison.openTransferScope, exact: true }).click();
+    const verification = page.getByRole('dialog', { name: comparison.title, exact: true });
+    await verification.getByRole('button', { name: comparison.run, exact: true }).click();
+    const pair = verification.getByRole('row').filter({ has: page.getByRole('cell', { name: 'retained', exact: true }) });
+    await expect(pair).toContainText(comparison.equal + ' 1');
+    await expect(pair).toContainText(comparison.different + ' 1');
+    await verification.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+});
 
 test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交所选数据', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
