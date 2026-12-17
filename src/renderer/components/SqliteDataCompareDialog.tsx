@@ -2,7 +2,7 @@ import type { SqliteTransferCompareScope } from '../../shared/transferCompareSco
 import { useEffect, useRef, useState } from 'react';
 import { displaySqliteCompareValue as display, sqliteCompareKeyLabel } from '../../shared/dataCompareValues';
 import { sqliteDataCompareLimits as limits, sqliteDataCompareZh as text, sqliteDataSyncLimits, sqliteDataSyncZh as syncText, type SqliteDataSyncPreview, type SqliteDataCompareOutput } from '../../shared/sqliteDataCompare';
-import type { SqliteNetworkCompareInput, SqliteNetworkCompareScope } from '../../shared/sqliteNetworkCompare';
+import { sqliteNetworkCompareProfileSchema, type SqliteNetworkCompareInput, type SqliteNetworkCompareProfile, type SqliteNetworkCompareScope } from '../../shared/sqliteNetworkCompare';
 import { isPostgresTableFiltered, type PostgresAdvancedTableFilter } from '../../shared/postgresTable';
 import { reverseCompareFilter, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { dataCompareConfigurationSchema, type DataCompareConfiguration } from '../../shared/dataCompareProfiles';
@@ -29,7 +29,7 @@ import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteNetworkCompareFilters } from './SqliteNetworkCompareFilters';
 import type { SqliteTransferFilterDraft } from './SqliteTransferFilter';
-import { sqliteTableDraft } from '../sqliteTableBrowser';
+import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import '../sqliteDataCompare.css';
 
 const syncActions = { 'source-only': syncText.insert, 'target-only': syncText.delete, different: syncText.update };
@@ -68,7 +68,7 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
 }
 
 export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderTransfer, transferScope, readOnly = false,
-  networkReview, selectedNetworkTables = false }: {
+  networkReview, selectedNetworkTables = false, initialNetworkFilters, onApplyNetworkProfile }: {
   connections: readonly Connection[]; onClose(): void;
   initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
@@ -77,6 +77,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   readOnly?: boolean;
   networkReview?: SqliteNetworkCompareScope;
   selectedNetworkTables?: boolean;
+  initialNetworkFilters?: SqliteNetworkCompareInput['filters'];
+  onApplyNetworkProfile?(profile: SqliteNetworkCompareProfile, current: () => boolean): Promise<boolean>;
 }) {
   const fixedReview = readOnly || !!transferScope || !!networkReview;
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
@@ -86,8 +88,10 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
-  const [sqliteRange, setSqliteRange] = useState<SqliteTransferFilterDraft>({ filters: [], mode: 'and' });
-  const [serverRange, setServerRange] = useState<PostgresAdvancedTableFilter>({ rules: [], mode: 'all' });
+  const [sqliteRange, setSqliteRange] = useState<SqliteTransferFilterDraft>(() => ({
+    filters: sqliteFilterDrafts(initialNetworkFilters?.sqlite?.filters ?? [], uid), mode: initialNetworkFilters?.sqlite?.mode ?? 'and',
+  }));
+  const [serverRange, setServerRange] = useState<PostgresAdvancedTableFilter>(initialNetworkFilters?.network ?? { rules: [], mode: 'all' });
   const [readNetworkFilters, setReadNetworkFilters] = useState<SqliteNetworkCompareInput['filters']>();
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [output, setOutput] = useState<SqliteDataCompareOutput>();
@@ -134,6 +138,25 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   });
   const canConfigure = () => !running.current && !syncRunning.current && !reportSave.active.current && !preview && version === configurationVersion.current;
 
+  /** 保存方案和执行比较共用原生条件，避免持久化空条件或无效的值。 */
+  function networkConditions(): SqliteNetworkCompareInput['filters'] {
+    if (!networkReview) return;
+    const active = sqliteRange.filters.filter(item => item.enabled !== false);
+    const local = active.length ? sqliteTableDraft(networkReview.sqlite, 1, sqliteRange.mode, active, []) : undefined;
+    const network = isPostgresTableFiltered(serverRange) ? serverRange : undefined;
+    if (local || network) return { ...(local ? { sqlite: { filters: local.filters, mode: local.mode } } : {}), network };
+  }
+
+  function networkProfile() {
+    if (!networkReview || !ready) return;
+    const { sqlite, network, sqliteSide } = networkReview;
+    const pair = sqliteSide === 'source' ? { source: sqlite, target: network } : { source: network, target: sqlite };
+    try {
+      const parsed = sqliteNetworkCompareProfileSchema.safeParse({ ...pair, family: 'sqlite-network', sqliteSide, mapping, filters: networkConditions() });
+      return parsed.success ? parsed.data : undefined;
+    } catch { return undefined; }
+  }
+
   /** 载入期间若用户已更改比较范围或开始同步预览，保留新的现场。 */
   function applyConfiguration(next: DataCompareConfiguration) {
     if (!mounted.current || !canConfigure() || next.family !== family) return false;
@@ -157,13 +180,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     const previousSelection = output?.syncSnapshotId && marked.size ? { snapshotId: output.syncSnapshotId, ...view.selectionForSync() } : undefined;
     running.current = taskId; setBusy(true); clear(!!output);
     try {
-      let networkFilters: SqliteNetworkCompareInput['filters'];
-      if (networkReview) {
-        const active = sqliteRange.filters.filter(item => item.enabled !== false);
-        const sqlite = active.length ? sqliteTableDraft(networkReview.sqlite, 1, sqliteRange.mode, active, []) : undefined;
-        const network = isPostgresTableFiltered(serverRange) ? serverRange : undefined;
-        if (sqlite || network) networkFilters = { ...(sqlite ? { sqlite: { filters: sqlite.filters, mode: sqlite.mode } } : {}), network };
-      }
+      const networkFilters = networkConditions();
       const next = networkReview ? await invoke('sqlite.compareNetworkData', { ...networkReview, taskId, mapping, filters: networkFilters }) :
         await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
         ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}),
@@ -241,6 +258,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         disabled={locked} mapping={mapping} change={next => { setMapping(next); clear(); }}/>}
       {!fixedReview && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyConfiguration}/>}
+      {onApplyNetworkProfile && <DataCompareProfiles family="sqlite-network" options={networkProfile()} disabled={locked}
+        onApply={next => onApplyNetworkProfile(next, () => mounted.current && canConfigure())}/>}
       <ErrorBox message={error}/>
       <ErrorBox message={reportSave.error}/>
       {reportSave.status && <p role="status">{reportSave.status}</p>}

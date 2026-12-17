@@ -14,3 +14,9 @@ export const dataCompareBatchProfilesZh = {
   hint: '在本机保存左右范围、表映射、筛选和纳入同步的表对。载入后可开始比较或重新预览同步。',
   applied: '已载入多表方案，请重新比较',
 };
+
+export const sqliteNetworkCompareProfilesZh = {
+  ...dataCompareProfilesZh,
+  hint: '保存比较方向、左右表、字段与匹配键及两端筛选。载入后请重新比较。',
+  staleFilter: (side: string, column: string) => side + '筛选字段已不存在：' + column,
+};

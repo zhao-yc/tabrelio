@@ -51,3 +51,19 @@ export const sqliteNetworkCompareSchema = sqliteNetworkCompareScopeSchema.extend
 });
 export type SqliteNetworkCompareScope = z.infer<typeof sqliteNetworkCompareScopeSchema>;
 export type SqliteNetworkCompareInput = z.infer<typeof sqliteNetworkCompareSchema>;
+
+const endpoints = sqliteNetworkCompareScopeSchema.shape;
+const profileOptions = { family: z.literal('sqlite-network'), mapping: dataCompareMappingSchema,
+  filters: sqliteNetworkCompareFiltersSchema.optional() };
+
+/** 方案按左右端点保存，筛选仍跟随实际引擎。两端的连接可通过方案文件重新绑定。 */
+export const sqliteNetworkCompareProfileSchema = z.discriminatedUnion('sqliteSide', [
+  z.object({ ...profileOptions, sqliteSide: z.literal('source'), source: endpoints.sqlite, target: endpoints.network }).strict(),
+  z.object({ ...profileOptions, sqliteSide: z.literal('target'), source: endpoints.network, target: endpoints.sqlite }).strict(),
+]).refine(({ source, target }) => source.connectionId !== target.connectionId, '请选择两个不同类型的连接');
+export type SqliteNetworkCompareProfile = z.infer<typeof sqliteNetworkCompareProfileSchema>;
+
+export function sqliteNetworkCompareProfileScope(profile: SqliteNetworkCompareProfile): SqliteNetworkCompareScope {
+  return profile.sqliteSide === 'source' ? { sqliteSide: 'source', sqlite: profile.source, network: profile.target }
+    : { sqliteSide: 'target', sqlite: profile.target, network: profile.source };
+}

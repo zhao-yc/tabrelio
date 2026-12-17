@@ -35,3 +35,8 @@ export const compareProfileFileZh = {
   choose: '请选择已保存的连接', name: '导入后的比较方案名称', save: '保存为本机比较方案', cancel: '取消导入',
   hint: '保存后可从比较方案列表载入。应用会重读两侧目录，之后可重新比较并选择需要同步的差异。',
 };
+
+export const sqliteNetworkCompareProfileFileZh = {
+  ...compareProfileFileZh,
+  hint: '保存后可从比较方案列表载入。应用会重读两侧字段，再按保存的条件进行只读比较。',
+};

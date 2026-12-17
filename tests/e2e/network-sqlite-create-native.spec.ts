@@ -13,6 +13,7 @@ import { mysqlSqliteImportZh, postgresSqliteImportZh } from '../../src/renderer/
 import { sqliteTableCreateZh as text } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { sqliteNetworkCompareProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { sqliteTableBrowseZh as sqliteFilters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
@@ -264,6 +265,28 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
         network: { mode: 'all', rules: [{ column: 'picked', operator: '=', value: '1' }, { column: 'id', operator: '<=', value: '9007199254740994' }] } },
       totals: { sourceRows: 1, targetRows: 2, equal: 0, differences: { 'target-only': 1, different: 1 } },
     });
+
+    await direct.getByText(profileText.title, { exact: true }).click();
+    await direct.getByLabel(profileText.name, { exact: true }).fill('大整数记录抽查');
+    await direct.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(direct.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await direct.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+    await direct.getByLabel(batch.sqliteNetworkDirection, { exact: true }).selectOption('target');
+    await direct.getByText(profileText.title, { exact: true }).click();
+    await direct.getByLabel(profileText.select, { exact: true }).selectOption('大整数记录抽查');
+    await direct.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(key).toBeChecked();
+    await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toHaveCount(0);
+    await run.click();
+    await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 0 · 仅左侧 0 · 仅右侧 1 · 字段值不同 1');
+
+    // 筛选列虽未参与比较，消失后也不能载入旧方案并改变当前结果。
+    await query('ALTER TABLE payloads RENAME COLUMN picked TO previous_pick');
+    await direct.getByText(profileText.title, { exact: true }).click();
+    await direct.getByLabel(profileText.select, { exact: true }).selectOption('大整数记录抽查');
+    await direct.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(direct.getByRole('alert')).toContainText(profileText.staleFilter('网络库侧', 'picked'));
+    await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 0 · 仅左侧 0 · 仅右侧 1 · 字段值不同 1');
   } finally {
     await postgres?.end();
     await mysql?.end();

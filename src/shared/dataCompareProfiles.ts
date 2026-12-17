@@ -14,12 +14,14 @@ import { sqliteNewTableCopyDataSchema, sqliteTableCopyBatchLimit, sqliteTableCop
 import { sqliteColumnsLimits, sqliteColumnsTargetSchema, sqlitePairedColumnAttributeSchema } from './sqliteColumns';
 import { sqliteObjectsTargetSchema, sqliteViewBatchLimit } from './sqliteObjects';
 import { crossEngineDataCompareProfileConfigurationSchema, crossEngineStructureProfileConfigurationSchema } from './postgresMysqlTransfer';
+import { sqliteNetworkCompareProfileSchema, sqliteNetworkCompareProfileScope } from './sqliteNetworkCompare';
 
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
 const family = z.enum(['mysql', 'postgresql', 'sqlite']);
-export const dataCompareProfileScope = z.object({ family: z.enum([...family.options, 'cross-engine']),
+export const dataCompareProfileScope = z.object({ family: z.enum([...family.options, 'cross-engine', 'sqlite-network']),
   area: z.enum(['batch', 'data', 'structure', 'view-structure']).optional() }).strict()
-  .refine(({ family, area }) => family === 'cross-engine' ? area === 'data' || area === 'structure' : area !== 'data',
+  .refine(({ family, area }) => family === 'cross-engine' ? area === 'data' || area === 'structure'
+    : family === 'sqlite-network' ? area === undefined : area !== 'data',
     '跨库数据和结构方案须使用对应的比较入口');
 export type DataCompareProfileScope = z.infer<typeof dataCompareProfileScope>;
 export type DataCompareProfileFamily = z.infer<typeof family>;
@@ -156,12 +158,18 @@ export type SqliteViewBatchConfiguration = z.infer<typeof sqliteViewBatchConfigu
 
 const profileConfiguration = z.union([dataCompareConfigurationSchema, dataCompareBatchConfigurationSchema,
   schemaCompareBatchConfigurationSchema, postgresStructureBatchConfigurationSchema, sqliteStructureBatchConfigurationSchema,
-  sqliteViewBatchConfigurationSchema, crossEngineStructureProfileConfigurationSchema, crossEngineDataCompareProfileConfigurationSchema]);
+  sqliteViewBatchConfigurationSchema, crossEngineStructureProfileConfigurationSchema, crossEngineDataCompareProfileConfigurationSchema,
+  sqliteNetworkCompareProfileSchema]);
 export type DataCompareProfileConfiguration = z.infer<typeof profileConfiguration>;
 export const dataCompareProfileSchema = z.object({ name, configuration: profileConfiguration }).strict();
 
 /** 同一方案的连接绑定与文件导入使用相同的端点类型。mysql 代表 MySQL 和 MariaDB 系列。 */
 export function dataCompareProfileDialects(configuration: DataCompareProfileConfiguration): [DataCompareProfileFamily, DataCompareProfileFamily] {
+  if (configuration.family === 'sqlite-network') {
+    const { sqliteSide, network } = sqliteNetworkCompareProfileScope(configuration);
+    const dialect = 'family' in network ? 'mysql' : 'postgresql';
+    return sqliteSide === 'source' ? ['sqlite', dialect] : [dialect, 'sqlite'];
+  }
   if (configuration.family !== 'cross-engine') return [configuration.family, configuration.family];
   return 'direction' in configuration ? ['mysql', 'postgresql'] : ['postgresql', 'mysql'];
 }

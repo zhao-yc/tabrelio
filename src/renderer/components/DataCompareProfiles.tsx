@@ -1,13 +1,15 @@
 import { useCallback } from 'react';
 import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, type DataCompareConfiguration, type DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
+import type { SqliteNetworkCompareProfile } from '../../shared/sqliteNetworkCompare';
 import { invoke } from '../lib';
-import { dataCompareProfilesZh as text, dataCompareBatchProfilesZh as batchText } from '../locales/dataCompareProfiles.zh-CN';
+import { dataCompareProfilesZh as text, dataCompareBatchProfilesZh as batchText, sqliteNetworkCompareProfilesZh as sqliteNetworkText } from '../locales/dataCompareProfiles.zh-CN';
 import { CompareNamedProfiles } from './CompareNamedProfiles';
 
-type Props = { family: DataCompareProfileFamily; disabled: boolean } & (
-  { area?: undefined; options?: DataCompareConfiguration; onApply(configuration: DataCompareConfiguration): boolean } |
-  { area: 'batch'; options?: DataCompareBatchConfiguration; onApply(configuration: DataCompareBatchConfiguration): Promise<boolean> }
+type Props = { disabled: boolean } & (
+  { family: DataCompareProfileFamily; area?: undefined; options?: DataCompareConfiguration; onApply(configuration: DataCompareConfiguration): boolean } |
+  { family: DataCompareProfileFamily; area: 'batch'; options?: DataCompareBatchConfiguration; onApply(configuration: DataCompareBatchConfiguration): Promise<boolean> } |
+  { family: 'sqlite-network'; area?: undefined; options?: SqliteNetworkCompareProfile; onApply(configuration: SqliteNetworkCompareProfile): Promise<boolean> }
 );
 
 export function DataCompareProfiles(props: Props) {
@@ -15,7 +17,7 @@ export function DataCompareProfiles(props: Props) {
   const scope = { family, area };
   const list = useCallback(() => invoke('dataCompareProfiles.list', { family, area }), [family, area]);
   return <CompareNamedProfiles scope={scope} limits={dataCompareProfileLimits} options={options} disabled={disabled}
-    text={area === 'batch' ? batchText : text} list={list}
+    text={family === 'sqlite-network' ? sqliteNetworkText : area === 'batch' ? batchText : text} list={list}
     mutate={input => {
       if (input.kind === 'delete') return invoke('dataCompareProfiles.mutate', { ...scope, ...input });
       const { profile: { name, options: configuration }, ...change } = input;
@@ -23,6 +25,8 @@ export function DataCompareProfiles(props: Props) {
     }}
     onApply={async selected => {
       const configuration = await invoke('dataCompareProfiles.read', { ...scope, selected });
+      if (props.family === 'sqlite-network') return configuration.family === 'sqlite-network' && props.onApply(configuration);
+      if (configuration.family === 'sqlite-network') return false;
       if ('area' in configuration) return false;
       if ('pairs' in configuration) return props.area === 'batch' && props.onApply(configuration);
       return !props.area && props.onApply(configuration);

@@ -69,6 +69,18 @@ cases.push({ scope: crossDataScope, configuration: forwardData },
   { scope: crossDataScope, configuration: { ...crossDataScope, direction: 'mysql-to-postgres', source: mysqlEnd, target: pgEnd,
     tables: [{ source: 'inventory', target: '"public"."stock"', fields: [{ source: 'old_code', target: 'code' }],
       compareKey: ['code'], filter: mysqlFilter, targetFilter: pgFilter }] } });
+const sqliteNetworkScope = { family: 'sqlite-network' } as const;
+const sqliteEnd = { connectionId: 'sqlite-origin', database: 'main', table: 'stock' };
+const sqliteNetworkFilters = { sqlite: { mode: 'and', filters: [
+  { column: 'code', operator: 'eq', value: { kind: 'integer', value: '9223372036854775807' } },
+] }, network: pgFilter };
+const sqliteNetworkProfile = { ...sqliteNetworkScope, sqliteSide: 'source', source: sqliteEnd,
+  target: { ...pgEnd, table: '"public"."stock"' }, mapping, filters: sqliteNetworkFilters };
+cases.push({ scope: sqliteNetworkScope, configuration: sqliteNetworkProfile },
+  { scope: sqliteNetworkScope, configuration: { ...sqliteNetworkProfile, sqliteSide: 'target',
+    source: { ...mysqlEnd, table: 'inventory', family: 'mysql' }, target: sqliteEnd,
+    mapping: [{ source: 'old_code', target: 'code', key: true }], filters: { ...sqliteNetworkFilters, network: mysqlFilter },
+  } });
 
 let root: string, path: string, store: LocalStore, service: DataCompareProfileFiles;
 const owner = { document: {}, assertCurrent() {} }, anotherOwner = { document: {}, assertCurrent() {} };
@@ -103,12 +115,30 @@ it.each(cases)('往返 $scope.family $scope.area 比较配置并绑定本机连�
     expect([preview.source.dialect, preview.target.dialect]).toEqual(dialects);
     expect(() => service.apply(owner, { ...request, sourceId: ids[1], targetId: ids[0] })).toThrow('数据库类型匹配');
   }
+  if (profile.configuration.family === 'sqlite-network') {
+    const dialects = profile.configuration.sqliteSide === 'source' ? ['sqlite', 'postgresql'] : ['mysql', 'sqlite'];
+    expect([preview.source.dialect, preview.target.dialect]).toEqual(dialects);
+    expect(() => service.apply(owner, { ...request, sourceId: ids[1], targetId: ids[0] })).toThrow('数据库类型匹配');
+  }
   expect(() => service.apply(anotherOwner, request)).toThrow('预览已失效');
   expect(store.listDataCompareProfiles(scope)).toEqual([selected]);
   const { profiles } = service.apply(owner, request);
   expect(store.readDataCompareProfile({ ...scope, selected: profiles[1] })).toEqual(bindCompareProfileFile(profile.configuration, ids));
   expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(profile.configuration);
   expect(() => service.apply(owner, request)).toThrow('预览已失效');
+});
+
+it('SQLite 跨库比较方案拒绝运行字段、缺失匹配键及错误的连接类型', () => {
+  const add = (configuration: unknown, scope: DataCompareProfileScope = sqliteNetworkScope) =>
+    store.mutateDataCompareProfiles({ ...scope, kind: 'add', profile: { name: 'SQLite 库存核对', configuration } });
+  expect(() => add({ ...sqliteNetworkProfile, taskId: '旧任务' })).toThrow();
+  expect(() => add({ ...sqliteNetworkProfile, mapping: mapping.map(pair => ({ ...pair, key: false })) })).toThrow();
+  expect(() => add({ ...sqliteNetworkProfile, target: { ...sqliteNetworkProfile.target, connectionId: mysqlEnd.connectionId } })).toThrow('连接不可用');
+  expect(() => add(sqliteNetworkProfile, { family: 'sqlite' })).toThrow('比较方案与当前入口或数据库类型不一致');
+  const [selection] = add(sqliteNetworkProfile);
+  store.saveConnection({ id: sqliteEnd.connectionId, name: '业务库', group: '', color: '', dialect: 'sqlite',
+    sqlite: { filePath: join(root, '不同文件.sqlite'), readOnly: true, busyTimeoutMs: 1000 } });
+  expect(() => store.readDataCompareProfile({ ...sqliteNetworkScope, selected: selection })).toThrow('连接配置已变化');
 });
 
 it('跨库结构方案拒绝写入参数、旧计划和来源类型错误的连接', () => {
