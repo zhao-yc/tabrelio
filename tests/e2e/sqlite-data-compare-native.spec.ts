@@ -33,6 +33,10 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
   seed(right, create + insert('目标') + "INSERT INTO ledger VALUES(9223372036854775807,X'00FF81',NULL),(102,NULL,'仅右'); CREATE TABLE without_key(id); CREATE TABLE renamed(id INTEGER PRIMARY KEY, value, note TEXT); CREATE TABLE mapped_target(identifier, payload, local_note TEXT DEFAULT '保留'); INSERT INTO mapped_target(identifier,payload) VALUES(9223372036854775807,X'00FF81');");
   seed(left, "ALTER TABLE mapped_source ADD COLUMN scope TEXT; UPDATE mapped_source SET scope='命中';");
   seed(right, "ALTER TABLE mapped_target ADD COLUMN scope TEXT; UPDATE mapped_target SET scope='未命中'; CREATE TABLE overflow(id INTEGER PRIMARY KEY,value,note TEXT); WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id<10001) INSERT INTO overflow(id) SELECT id FROM seq;");
+  seed(left, "CREATE TABLE batch_pick_left_a(id INTEGER PRIMARY KEY,qty INTEGER,memo TEXT); INSERT INTO batch_pick_left_a VALUES(1,20,'左');" +
+    "CREATE TABLE batch_pick_left_b(code INTEGER PRIMARY KEY,raw TEXT,note TEXT); INSERT INTO batch_pick_left_b VALUES(2,'新载荷','新备注');");
+  seed(right, "CREATE TABLE batch_pick_right_a(id INTEGER PRIMARY KEY,qty INTEGER,memo TEXT); INSERT INTO batch_pick_right_a VALUES(1,10,'右');" +
+    "CREATE TABLE batch_pick_right_b(identifier INTEGER PRIMARY KEY,payload TEXT,label TEXT); INSERT INTO batch_pick_right_b VALUES(2,'旧载荷','旧备注');");
   try {
     // 仅代填系统文件选择，两条保存连接及比较操作经过真实 IPC 和 SQLite utility。
     await application.evaluate(({ dialog }, files) => {
@@ -352,6 +356,45 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     try {
       expect(outside.prepare("SELECT count(*) AS total FROM mapped_target WHERE local_note='范围外' AND payload=X'CD'").get()?.total).toBe(10001);
     } finally { outside.close(); }
+
+    await choose(text.source, '比较左库', 'batch_pick_left_a');
+    await choose(text.target, '比较右库', 'batch_pick_right_a');
+    await modal.getByLabel(text.filterColumn, { exact: true }).clear();
+    await modal.getByRole('button', { name: batch.open, exact: true }).click();
+    await overview.getByLabel(batch.source, { exact: true }).selectOption('batch_pick_left_b');
+    await overview.getByLabel(batch.target, { exact: true }).selectOption('batch_pick_right_b');
+    await overview.getByRole('button', { name: batch.add, exact: true }).click();
+    const mappedBatch = pairRow('batch_pick_left_b');
+    await mappedBatch.getByRole('button', { name: batch.editFields, exact: true }).click();
+    const batchEditor = overview.getByRole('region', { name: batch.fieldEditor('batch_pick_left_b', 'batch_pick_right_b') });
+    for (const [source, target] of [['code', 'identifier'], ['raw', 'payload'], ['note', 'label']]) {
+      await batchEditor.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await batchEditor.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await batchEditor.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await batchEditor.getByRole('checkbox', { name: mapping.key + ' code', exact: true }).check();
+    await mappedBatch.getByRole('button', { name: batch.finishFields, exact: true }).click();
+    await overview.getByRole('button', { name: batchSync.preview, exact: true }).click();
+    const batchReview = overview.getByRole('group', { name: batchSync.previewTitle, exact: true });
+    const batchError = overview.getByRole('alert');
+    await expect(batchReview.or(batchError).first()).toBeVisible();
+    expect(await batchError.allTextContents()).toEqual([]);
+    await expect(batchReview).toContainText('更新 2');
+    for (const [id, unchanged, written] of [[1, 'memo', 'qty'], [2, 'payload', 'label']] as const) {
+      await batchReview.getByRole('button', { name: batchSync.details + ' INTEGER ' + id, exact: true }).click();
+      const detail = batchReview.getByRole('group', { name: batchSync.detailHeading, exact: true });
+      await detail.getByRole('checkbox', { name: resultText.updateField(unchanged), exact: true }).uncheck();
+      await expect(detail.getByRole('checkbox', { name: resultText.updateField(written), exact: true })).toBeDisabled();
+    }
+    await overview.getByLabel(sync.confirm, { exact: true }).fill('main.batch_pick_right_a 等 2 张表');
+    await overview.getByRole('button', { name: batchSync.apply, exact: true }).click();
+    await expect(overview.getByRole('status').filter({ hasText: batchSync.confirmed })).toBeVisible();
+    const batchTarget = new DatabaseSync(right, { readOnly: true });
+    try {
+      expect(batchTarget.prepare('SELECT qty,memo FROM batch_pick_right_a').get()).toEqual({ qty: 20, memo: '右' });
+      expect(batchTarget.prepare('SELECT payload,label FROM batch_pick_right_b').get()).toEqual({ payload: '旧载荷', label: '新备注' });
+    } finally { batchTarget.close(); }
+    await overview.getByRole('button', { name: batch.return, exact: true }).click();
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

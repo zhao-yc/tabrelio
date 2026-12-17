@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow,
+  requireBatchSyncFilterScope, selectBatchSyncGroups, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
 import { displaySqliteCompareValue } from '../shared/dataCompareValues';
 import { selectDataSyncRows, type DataSyncFieldSelection } from '../shared/dataCompareSyncSelection';
 import { sqliteCompareCondition } from '../shared/dataComparePairFilter';
@@ -22,16 +23,15 @@ export interface SqliteSyncEvidence {
   rows: { key: SqliteValue[]; before?: SqliteValue[]; after?: SqliteValue[] }[];
 }
 
-export function sqliteSyncUpdateFields(evidence: SqliteSyncEvidence) {
-  return evidence.columns.flatMap((name, index) => evidence.keyColumns.includes(name) ? [] : [index]);
+export function sqliteSyncFieldLayout({ columns, originalColumns, keyColumns }: SqliteSyncEvidence) {
+  return { columns, originalColumns, writableFields: columns.flatMap((name, index) => keyColumns.includes(name) ? [] : [index]) };
 }
 
 /** 预览仅使用可信比较快照里的键和完整原值。确认前没有数据库写操作。 */
 export function buildSqliteSyncClaim(evidence: SqliteSyncEvidence, selected: readonly number[], profile: SqliteConnectionProfile,
   updateFields?: DataSyncFieldSelection): SqliteEditClaim {
   if (profile.id !== evidence.target.connectionId || profile.sqlite.readOnly) throw Error('SQLite 同步目标连接为只读或已变化');
-  const selectedRows = selectDataSyncRows(evidence.rows, selected, updateFields, evidence.columns, evidence.originalColumns,
-    sqliteSyncUpdateFields(evidence), limits.bytes);
+  const selectedRows = selectDataSyncRows(evidence.rows, selected, updateFields, sqliteSyncFieldLayout(evidence), limits.bytes);
   const columns = evidence.originalColumns.map(name => {
     const column = evidence.catalogue.columns.find(item => item.name === name)!;
     return { name, declaredType: column.declaredType, generated: false, nullable: true, hasDefault: false };
@@ -105,6 +105,7 @@ export async function buildSqliteBatchSync(
     const selected: SqliteSyncEvidence['rows'] = [];
     const rows: SqliteBatchSyncPreview['tables'][number]['rows'] = [];
     const tableCounts = { insert: 0, update: 0, delete: 0 };
+    const { writableFields } = sqliteSyncFieldLayout(evidence);
     let found = 0;
     for (const [index, row] of evidence.rows.entries()) {
       const action = row.before ? row.after ? 'update' : 'delete' : 'insert';
@@ -113,7 +114,7 @@ export async function buildSqliteBatchSync(
       const difference = output.differences[index];
       if (!difference || difference.kind !== byDifference[action]) throw Error('SQLite 多表同步证据与比较结果不一致');
       if (!matches(pair.target, action, difference.key)) continue;
-      const detail = candidates.include(() => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping));
+      const detail = candidates.include(() => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping, writableFields));
       if (!detail) continue;
       selected.push(row); rows.push(detail);
       tableCounts[action]++; counts[action]++;
@@ -138,6 +139,7 @@ function combineSqliteSyncClaims(groups: SqliteEditClaim[], counts: SqliteEditCl
 /** 领取可信候选的最终子集，沿用单表的原行定位、参数及写后复核。 */
 export function selectSqliteBatchSyncClaim(evidence: SqliteSyncEvidence[], selection: ReturnType<typeof requireBatchSyncSelection>,
   profile: SqliteConnectionProfile): SqliteEditClaim {
-  const groups = selection.groups.map(({ tableIndex, rows }) => buildSqliteSyncClaim(evidence[tableIndex], rows, profile));
+  const snapshots = selectBatchSyncGroups(evidence, selection, sqliteSyncFieldLayout);
+  const groups = snapshots.map(snapshot => buildSqliteSyncClaim(snapshot, snapshot.rows.map((_, index) => index), profile));
   return combineSqliteSyncClaims(groups, selection.counts, selection.confirmation);
 }

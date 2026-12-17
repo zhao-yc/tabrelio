@@ -17,6 +17,8 @@ import { captureDataCompareReport, collectDataCompareBatchReport, useDataCompare
 import { mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
+import { DataCompareUpdateFields, toggleDataCompareUpdateField } from './DataCompareResultControls';
+import { dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
 import { useWorkspace } from '../store';
 import { dataSyncSqlReviewZh } from '../../shared/dataSyncSqlReview';
@@ -133,6 +135,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [actions, setActions] = useState<BatchSyncAction[]>(['insert', 'update']);
   const [syncPreview, setSyncPreview] = useState<BatchSyncPreview<string>>();
   const [omitted, setOmitted] = useState<ReadonlySet<number>>(new Set());
+  const [fieldMasks, setFieldMasks] = useState<ReadonlyMap<number, number[]>>(new Map());
   const [previewPage, setPreviewPage] = useState(0);
   const [previewFilter, setPreviewFilter] = useState(emptyPreviewFilter);
   const [candidateFilter, setCandidateFilter] = useState<BatchPreviewFilter>();
@@ -357,12 +360,16 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     : filterBatchPreview(syncTables, previewFilter), [syncTables, previewFilter, reviewSelection, omitted]);
   const filterActive = !!(previewFilter.table || previewFilter.action || previewFilter.key.trim());
   const selected = syncTables.flatMap(item => item.rows.filter(row => !omitted.has(row.ordinal)).map(row => row.ordinal));
+  const updateFields = [...fieldMasks].flatMap(([rowIndex, fields]) => omitted.has(rowIndex) ? [] : [{ rowIndex, fields }]);
+  const selectionRequest = { selected, ...(updateFields.length ? { updateFields } : {}) };
   const selection = syncPreview && resolveBatchSyncSelection(syncPreview.tables, selected);
   const all = syncPreview && resolveBatchSyncSelection(syncPreview.tables);
   const allFit = !!all?.rowCount && !batchSyncSelectionIssue(all);
   const window = syncPreview?.window;
   const selectionIssue = selection && batchSyncSelectionIssue(selection);
   const detail = syncTables.flatMap(item => item.rows).find(row => row.ordinal === inspected);
+  const updateChoices = detail?.cells.flatMap(cell => cell.updateField === undefined ? [] : [cell.updateField]) ?? [];
+  const detailFields = detail && fieldMasks.get(detail.ordinal);
   const matchedRows = matchedTables.flatMap(item => item.rows);
   const matching = matchedRows.map(row => row.ordinal);
   const unselectedRows = matchedRows.filter(row => omitted.has(row.ordinal));
@@ -395,6 +402,23 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       for (const ordinal of ordinals) { if (checked) next.delete(ordinal); else next.add(ordinal); }
       return next;
     });
+    if (!checked && fieldMasks.size) setFieldMasks(previous => {
+      const next = new Map(previous);
+      for (const ordinal of ordinals) next.delete(ordinal);
+      return next;
+    });
+    setConfirmation('');
+  }
+
+  function changeUpdateField(field: number, checked: boolean) {
+    if (!detail || omitted.has(detail.ordinal) || syncWork.current) return;
+    const { ordinal } = detail;
+    setFieldMasks(previous => {
+      const next = new Map(previous), fields = toggleDataCompareUpdateField(updateChoices, previous.get(ordinal), field, checked);
+      if (fields) next.set(ordinal, fields);
+      else next.delete(ordinal);
+      return next;
+    });
     setConfirmation('');
   }
 
@@ -404,7 +428,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     generation.current++;
     syncWork.current = { taskId, phase: 'preview' }; setSyncPhase('preview');
     // 新读取会撤销原预览，失败或取消时也不能继续提交旧序号。
-    setSyncPreview(undefined); setError(''); setNotice(''); setConfirmation(''); reportSave.clear();
+    setSyncPreview(undefined); setFieldMasks(new Map()); setError(''); setNotice(''); setConfirmation(''); reportSave.clear();
     try {
       const selected = syncConfiguration.data;
       const request = { taskId, actions, ...(navigation ? { windowOffset: navigation.offset } : {}),
@@ -438,11 +462,12 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     setReceiptTaskId(taskId);
     syncWork.current = { taskId, phase: 'apply' }; setSyncPhase('apply'); setError(''); setNotice('');
     try {
-      const request = { previewId: syncPreview.previewId, confirmation, taskId, selected };
+      const request = { previewId: syncPreview.previewId, confirmation, taskId, ...selectionRequest };
       const result = await invoke(family === 'sqlite' ? 'sqlite.compareSync.batchApply' : `${networkDialect}.compareData.batchApply`, request);
       if (result.outcome === 'committed') {
         setNotice(batchSyncText.confirmed + ' · ' + result.message);
-        setRemainingPreview(omitted.size || (window && window.total > selected.length) ? { filter: previewFilter, search: candidateFilter } : undefined);
+        setRemainingPreview(omitted.size || updateFields.length || (window && window.total > selected.length)
+          ? { filter: previewFilter, search: candidateFilter } : undefined);
       } else { setRemainingPreview(undefined); setError(result.message); }
     } catch (reason) { setRemainingPreview(undefined); setError(errorMessage(reason)); }
     finally {
@@ -653,6 +678,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                   <button type="button" aria-label={batchSyncText.details + ' ' + row.key.join(' / ')}
                     aria-expanded={inspected === row.ordinal} aria-controls={inspected === row.ordinal ? detailId : undefined}
                     onClick={() => setInspected(inspected === row.ordinal ? undefined : row.ordinal)}>{batchSyncText.details}</button>
+                  {fieldMasks.has(row.ordinal) && <small>{resultText.updateFieldSummary(
+                    row.cells.flatMap(cell => cell.updateField !== undefined && fieldMasks.get(row.ordinal)?.includes(cell.updateField)
+                      ? [cell.targetColumn] : []))}</small>}
                 </div>
               </li>)}</ul>
             </div>;
@@ -675,6 +703,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
               <td><pre>{cell.source}</pre></td><td><pre>{cell.target}</pre></td>
             </tr>)}</tbody>
           </table>
+          {updateChoices.length > 1 && !omitted.has(detail.ordinal) && <DataCompareUpdateFields locked={!!syncPhase}
+            choice={{ choices: updateChoices, selected: detailFields ?? updateChoices, toggle: changeUpdateField }}
+            name={field => detail.cells.find(cell => cell.updateField === field)!.targetColumn}/>}
         </fieldset>}
         <Field label={syncText.confirm}><input aria-label={syncText.confirm} disabled={!selected.length || !!selectionIssue} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
@@ -695,10 +726,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       {running && <button onClick={stop}>{text.cancel}</button>}
       {syncPhase === 'preview' && <button onClick={stopSyncPreview}>{text.cancel}</button>}
       {syncPreview ? <>
-        <StructureScriptExport key={syncPreview.previewId + ':' + selected.join(',')} text={dataSyncSqlReviewZh}
+        <StructureScriptExport key={syncPreview.previewId + ':' + JSON.stringify(selectionRequest)} text={dataSyncSqlReviewZh}
           disabled={!!syncPhase || !selection?.groups.length || !!selectionIssue}
           save={() => invoke('dataSync.exportSqlReview', { mode: 'batch', family: family === 'sqlite' ? family : networkDialect,
-            previewId: syncPreview.previewId, selected })}/>
+            previewId: syncPreview.previewId, ...selectionRequest })}/>
         <button disabled={!!syncPhase} onClick={() => { setSyncPreview(undefined); setConfirmation(''); }}>{batchSyncText.back}</button>
         <button className="danger" disabled={!!syncPhase || !selection?.groups.length || !!selectionIssue || confirmation !== selection.confirmation}
           onClick={() => void applySync()}>{batchSyncText.apply}</button>

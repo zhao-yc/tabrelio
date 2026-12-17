@@ -20,10 +20,11 @@ export interface MysqlSyncEvidence {
 }
 export const readMysqlSyncTarget = readTarget;
 
-export function mysqlSyncUpdateFields({ metadata, columns, mapped }: MysqlSyncEvidence) {
+export function mysqlSyncFieldLayout({ metadata, columns, mapped }: MysqlSyncEvidence) {
   const keys = mapped?.keys ?? metadata.source.editableKey;
-  return columns.flatMap((name, index) => !keys.includes(name) && metadata.source.columns.some(column => column.name === name && !column.generated)
-    ? [index] : []);
+  return { columns, originalColumns: mapped?.originals.map(column => column.name),
+    writableFields: columns.flatMap((name, index) => !keys.includes(name) && metadata.source.columns.some(column => column.name === name && !column.generated)
+      ? [index] : []) };
 }
 
 const types = /^(?:tinyint|smallint|mediumint|int|bigint|decimal|float|double|real|bit|date|year|time|datetime|timestamp|char|varchar|tinytext|text|mediumtext|longtext|binary|varbinary|tinyblob|blob|mediumblob|longblob|json|enum|set)\b/i;

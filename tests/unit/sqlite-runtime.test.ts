@@ -481,7 +481,7 @@ describe('SQLite 差异同步事务', () => {
     expect(committed).toBe(true);
     expect(plan?.counts).toEqual({ insert: 0, update: 2, delete: 0 });
     expect(plan?.tables[1].rows[0].cells).toEqual([
-      { sourceColumn: 'note', targetColumn: 'note', source: '来源旧值', target: '目标旧值' },
+      { sourceColumn: 'note', targetColumn: 'note', source: '来源旧值', target: '目标旧值', updateField: 1 },
     ]);
     expect(diskValue(right, 'SELECT note FROM dst_b')).toBe('目标新值');
     expect(processes).toHaveLength(shared ? 1 : 2);

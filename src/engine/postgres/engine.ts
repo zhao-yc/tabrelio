@@ -81,7 +81,7 @@ import { postgresRestoreDatabaseName, type PostgresSqlFileResult } from '../../s
 import { readPostgresRestoreTarget, type PostgresRestoreTargetFacts } from './restoreTarget';
 import type { PostgresCompletionInput, PostgresCompletionResult } from '../../shared/postgresCompletion';
 import { parsePostgresAnalyze, parsePostgresExplain, postgresAnalyzeSql, postgresExplainSql } from '../../shared/postgresExplain';
-import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, postgresSyncUpdateFields, readPostgresCompareTable,
+import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, postgresSyncFieldLayout, readPostgresCompareTable,
   type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
 import { selectDataSyncRows } from '../../shared/dataCompareSyncSelection';
 import { postgresCompareKeyScope } from './compareKeys';
@@ -1042,7 +1042,7 @@ export class PostgresEngine {
     const id = randomUUID(), expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
     this.syncSnapshot = { id, owner: raw.owner, revision: raw.connectionRevision, source, target, evidence, expires };
     setTimeout(() => { if (this.syncSnapshot?.id === id) this.syncSnapshot = undefined; }, postgresDataSyncLimits.lifetimeMs).unref();
-    return { ...report, syncSnapshotId: id, syncUpdateFields: postgresSyncUpdateFields(evidence) };
+    return { ...report, syncSnapshotId: id, syncUpdateFields: postgresSyncFieldLayout(evidence).writableFields };
   }
 
   private async previewBatchSync(raw: Input) {
@@ -1068,11 +1068,11 @@ export class PostgresEngine {
     const record = this.requireBatchSync(raw, input.previewId), profile = targetProfile as PostgresConnectionProfile;
     if (profile?.dialect !== 'postgresql' || profile.id !== record.target.connectionId)
       throw Error(postgresDataSyncZh.stale);
-    const selection = requireBatchSyncSelection(record.preview.tables, input.selected);
+    const selection = requireBatchSyncSelection(record.preview.tables, input.selected, input.updateFields);
     if (selection.confirmation !== input.confirmation) throw Error(postgresDataSyncZh.stale);
     if (this.ownsTask(input.taskId) || this.transfers.size >= 32) throw Error('PostgreSQL 同步任务编号已使用或已达并发上限');
+    const groups = selectBatchSyncGroups(record.groups, selection, group => postgresSyncFieldLayout(group.evidence));
     this.batchSync = undefined;
-    const groups = selectBatchSyncGroups(record.groups, selection);
     return this.runSyncWrite(input.taskId, profile, () => this.tables.synchronizeBatch(groups,
       (action, writing) => this.use(profile, record.target.database, action, false, false, writing),
       connection => configurePostgresCompare(connection, () => {})));
@@ -1103,8 +1103,8 @@ export class PostgresEngine {
     const scope = { owner, connectionRevision };
     if (input.mode === 'batch') {
       const record = this.requireBatchSync(scope, input.previewId);
-      const selection = requireBatchSyncSelection(record.preview.tables, input.selected);
-      const groups = selectBatchSyncGroups(record.groups, selection);
+      const selection = requireBatchSyncSelection(record.preview.tables, input.selected, input.updateFields);
+      const groups = selectBatchSyncGroups(record.groups, selection, group => postgresSyncFieldLayout(group.evidence));
       return dataSyncSqlReviewText(record.target.database, this.tables.reviewSyncGroups(groups));
     }
     const { evidence, target, preview } = this.requireSyncSnapshot(scope, snapshotId);
@@ -1118,8 +1118,7 @@ export class PostgresEngine {
     const record = this.requireSyncSnapshot(raw, input.snapshotId);
     record.preview = undefined;
     const { evidence } = record;
-    const rows = selectDataSyncRows(evidence.rows, input.selected, input.updateFields, evidence.columns, evidence.columns,
-      postgresSyncUpdateFields(evidence), postgresDataSyncLimits.bytes);
+    const rows = selectDataSyncRows(evidence.rows, input.selected, input.updateFields, postgresSyncFieldLayout(evidence), postgresDataSyncLimits.bytes);
     const counts = { insert: 0, update: 0, delete: 0 };
     for (const row of rows) {
       const kind = !row.before ? 'insert' : !row.after ? 'delete' : 'update';

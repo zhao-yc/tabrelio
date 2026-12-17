@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { batchSyncLimits, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncSelection, resolveBatchSyncSelection,
-  type BatchSyncPreview } from '../../src/shared/dataCompareBatchSync';
+  selectBatchSyncGroups, type BatchSyncPreview } from '../../src/shared/dataCompareBatchSync';
 import { displayServerCompareValue, displaySqliteCompareValue } from '../../src/shared/dataCompareValues';
 import type { CellValue } from '../../src/shared/contracts';
 import { validateCommand } from '../../src/shared/validation';
@@ -35,6 +35,32 @@ describe('多表预览的差异选择', () => {
         expect(() => validateCommand(command, { ...base, selected })).toThrow();
     }
     expect(() => validateCommand('sqlite.compareSync.apply', { ...base, selected: [3] })).toThrow();
+  });
+
+  it('把原预览序号的字段选择分配给各表，保持目标旧值并复核整个批次预算', () => {
+    const columns = ['id', 'note', 'flag'], writableFields = [1, 2];
+    const makeRow = (key: string, note: string) => ({ before: [key, note, '旧标记'], after: [key, '新备注', '新标记'] });
+    const details = (row: ReturnType<typeof makeRow>) => batchSyncPreviewRow('update', { key: [row.before[0]], cells: [
+      { column: 1, source: row.after[1], target: row.before[1] }, { column: 2, source: row.after[2], target: row.before[2] },
+    ] }, columns, row, undefined, writableFields);
+    const group = (name: string, rows: ReturnType<typeof makeRow>[]) => ({ table: name, confirmation: name,
+      counts: { insert: 0, update: rows.length, delete: 0 }, rows: rows.map(details) });
+    const a = [makeRow('1', '甲旧备注')], b = [makeRow('2', '乙旧备注'), makeRow('3', '丙旧备注')];
+    const tables = [group('a', a), group('b', b)];
+    const updateFields = [{ rowIndex: 0, fields: [2] }, { rowIndex: 2, fields: [1] }];
+    const selection = requireBatchSyncSelection(tables, [2, 0], updateFields);
+    expect(selection.groups.map(({ updateFields }) => updateFields)).toEqual([[{ rowIndex: 0, fields: [2] }], [{ rowIndex: 1, fields: [1] }]]);
+    const layout = () => ({ columns, writableFields });
+    const planned = selectBatchSyncGroups([{ rows: a }, { rows: b }], selection, layout);
+    expect(planned.map(group => group.rows[0].after)).toEqual([['1', '甲旧备注', '新标记'], ['3', '新备注', '旧标记']]);
+    expect(planned[1].rows[0].before).toBe(b[1].before);
+    expect(() => requireBatchSyncSelection(tables, [0], updateFields)).toThrow('已勾选');
+    expect(() => requireBatchSyncSelection(tables, [0], [{ rowIndex: 0, fields: [0] }])).toThrow('可写差异');
+
+    const large = 'x'.repeat(260 * 1024), originals = [makeRow('1', large), makeRow('2', large)];
+    const heavy = requireBatchSyncSelection(originals.map((row, index) => group(String(index), [row])), [0, 1],
+      [{ rowIndex: 0, fields: [2] }, { rowIndex: 1, fields: [2] }]);
+    expect(() => selectBatchSyncGroups(originals.map(row => ({ rows: [row] })), heavy, layout)).toThrow('写入证据超过 1 MiB');
   });
 
   it('三个批量预览入口接受候选偏移，写入入口不接受偏移', () => {

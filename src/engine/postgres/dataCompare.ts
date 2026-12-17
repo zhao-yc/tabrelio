@@ -20,11 +20,11 @@ export interface PostgresSyncEvidence {
   rows: PostgresSyncRow[];
 }
 
-export function postgresSyncUpdateFields({ columns, relation, mappedKeys }: PostgresSyncEvidence) {
+export function postgresSyncFieldLayout({ columns, relation, mappedKeys }: PostgresSyncEvidence) {
   const keys = mappedKeys ?? relation.keys;
-  if (!relation.syncCapabilities.update) return [];
-  return columns.flatMap((name, index) => !keys.includes(name) && relation.columns.some(column => column.name === name && !column.generated)
-    ? [index] : []);
+  return { columns, writableFields: relation.syncCapabilities.update
+    ? columns.flatMap((name, index) => !keys.includes(name) && relation.columns.some(column => column.name === name && !column.generated) ? [index] : [])
+    : [] };
 }
 interface Snapshot extends TableDataSnapshot {
   sync?: Pick<PostgresSyncEvidence, 'relation' | 'partition'> & { versions: PostgresCompareVersion[] };

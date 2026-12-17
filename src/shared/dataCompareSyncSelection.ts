@@ -9,21 +9,27 @@ export const dataSyncFieldSelection = z.array(z.object({
 
 export type DataSyncFieldSelection = NonNullable<z.infer<typeof dataSyncFieldSelection>>;
 
-export function validDataSyncFieldSelection({ selected, updateFields }: { selected: number[]; updateFields?: DataSyncFieldSelection }) {
-  return updateFields?.every(row => selected.includes(row.rowIndex)) ?? true;
+export function validDataSyncFieldSelection({ selected, updateFields }: { selected?: number[]; updateFields?: DataSyncFieldSelection }) {
+  return updateFields?.every(row => selected?.includes(row.rowIndex)) ?? true;
+}
+
+export interface DataSyncFieldLayout {
+  columns: readonly string[];
+  originalColumns?: readonly string[];
+  writableFields: readonly number[];
 }
 
 /** 原行用于并发核对。缩小更新范围时，仅用目标旧值替换未选字段的预计写入值。 */
 export function selectDataSyncRows<Row extends { before?: unknown[]; after?: unknown[] }>(
-  rows: readonly Row[], selected: readonly number[], choice: DataSyncFieldSelection | undefined, columnNames: readonly string[],
-  originalNames: readonly string[], writableFields: readonly number[], bytes: number,
+  rows: readonly Row[], selected: readonly number[], choice: DataSyncFieldSelection | undefined,
+  { columns, originalColumns = columns, writableFields }: DataSyncFieldLayout, bytes: number,
 ): (Row & { updateFields?: number[] })[] {
   const picked = selected.map(index => rows[index]);
   const withinBudget = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length <= bytes;
   if (picked.some(row => !row) || !withinBudget(picked)) throw Error('同步选择无效或超过 1 MiB，请减少所选行');
   if (!choice) return picked;
   const masks = new Map(choice.map(({ rowIndex, fields }) => [rowIndex, fields]));
-  const positions = columnNames.map(name => originalNames.indexOf(name));
+  const positions = columns.map(name => originalColumns.indexOf(name));
   if (positions.some(position => position < 0)) throw Error('同步目标的原值字段已变化，请重新比较');
   const result = picked.map((row, index) => {
     const fields = masks.get(selected[index]);

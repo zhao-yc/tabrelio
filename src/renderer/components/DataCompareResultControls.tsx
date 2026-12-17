@@ -10,6 +10,12 @@ type Difference = { kind: DifferenceKind; key: readonly unknown[]; cells: readon
 type DifferenceFilter = { kind: DifferenceKind | 'all'; key: string };
 const emptyFilter: DifferenceFilter = { kind: 'all', key: '' };
 
+export function toggleDataCompareUpdateField(choices: number[], current: number[] | undefined, field: number, checked: boolean) {
+  const selected = current ?? choices;
+  const fields = choices.filter(column => column === field ? checked : selected.includes(column));
+  return !fields.length ? current : fields.length === choices.length ? undefined : fields;
+}
+
 export function useDataCompareResultView<Value, Row extends Difference & { key: readonly Value[] }>(
   rows: readonly Row[] | undefined, display: (value: Value) => string, pageSize: number, selectionLimit: number,
   writableFields?: readonly number[],
@@ -60,10 +66,9 @@ export function useDataCompareResultView<Value, Row extends Difference & { key: 
     choices, selected: updateFields.get(detail) ?? choices,
     toggle(field: number, checked: boolean) {
       setUpdateFields(previous => {
-        const next = new Map(previous), selected = previous.get(detail) ?? choices;
-        const fields = choices.filter(column => column === field ? checked : selected.includes(column));
-        if (fields.length === choices.length) next.delete(detail);
-        else if (fields.length) next.set(detail, fields);
+        const next = new Map(previous), fields = toggleDataCompareUpdateField(choices, previous.get(detail), field, checked);
+        if (fields) next.set(detail, fields);
+        else next.delete(detail);
         return next;
       });
     },

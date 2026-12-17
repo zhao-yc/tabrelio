@@ -13,14 +13,15 @@ describe('PostgreSQL 表数据比较', () => {
   it('局部更新保留目标字段原值和完整旧行，并拒绝越过勾选记录或字段范围', () => {
     const rows = [{ before: ['目标备注', '1', null, '未映射'], after: ['1', bytes, '来源备注'] }, { after: ['2', null, '新增'] }];
     const fields = ['id', 'bytes', 'note'], original = ['note', 'id', 'bytes', 'local'];
+    const layout = { columns: fields, originalColumns: original, writableFields: [1, 2] };
     const request = postgresDataSyncPreviewSchema.parse({ snapshotId: '6330ef64-4583-4bea-af7f-8aa6dd1daf42',
       selected: [0, 1], updateFields: [{ rowIndex: 0, fields: [1] }] });
-    const result = selectDataSyncRows(rows, request.selected, request.updateFields, fields, original, [1, 2], 1024);
+    const result = selectDataSyncRows(rows, request.selected, request.updateFields, layout, 1024);
     expect(result).toEqual([{ before: rows[0].before, after: ['1', bytes, '目标备注'], updateFields: [1] }, rows[1]]);
     expect(result[0].before).toBe(rows[0].before);
     expect(rows[0].after[2]).toBe('来源备注');
-    expect(() => selectDataSyncRows(rows, [0], [{ rowIndex: 0, fields: [0] }], fields, original, [1, 2], 1024)).toThrow('可写差异');
-    expect(() => selectDataSyncRows(rows, [1], [{ rowIndex: 1, fields: [1] }], fields, original, [1, 2], 1024)).toThrow('可写差异');
+    expect(() => selectDataSyncRows(rows, [0], [{ rowIndex: 0, fields: [0] }], layout, 1024)).toThrow('可写差异');
+    expect(() => selectDataSyncRows(rows, [1], [{ rowIndex: 1, fields: [1] }], layout, 1024)).toThrow('可写差异');
     expect(() => postgresDataSyncPreviewSchema.parse({ ...request, selected: [1] })).toThrow('已勾选的差异');
   });
 

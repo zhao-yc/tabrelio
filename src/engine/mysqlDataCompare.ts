@@ -15,7 +15,7 @@ import { execute, type ManagedConnection } from './connection';
 import { identifier, qualified } from './sql';
 import { compareMappedTableData, compareTableData, tableCompareKeyScope, tableDataKey, type TableCompareKeyScope, type TableDataSnapshot } from './tableDataDifferences';
 import { MysqlCompareBudgetError, readMysqlCompareKeys, readMysqlCompareRows, type MysqlCompareContext } from './mysqlCompareRows';
-import { applyMysqlDataSyncGroups, mysqlMappedSyncSupported, mysqlSyncSupported, mysqlSyncUpdateFields, readMysqlSyncTarget,
+import { applyMysqlDataSyncGroups, mysqlMappedSyncSupported, mysqlSyncSupported, mysqlSyncFieldLayout, readMysqlSyncTarget,
   reviewMysqlSyncGroup, type MysqlSyncEvidence, type MysqlSyncGroup, type MysqlSyncRow, type MysqlSyncTarget } from './mysqlDataSync';
 
 interface QueryContext {
@@ -244,7 +244,7 @@ export class MysqlDataCompareTasks {
     const id = randomUUID();
     this.sync = { ...scope, id, expires: Date.now() + syncLimits.lifetimeMs, source: input.source, target: input.target, evidence };
     setTimeout(() => { if (this.sync?.id === id) this.sync = undefined; }, syncLimits.lifetimeMs).unref();
-    return { ...result, syncSnapshotId: id, syncUpdateFields: mysqlSyncUpdateFields(evidence) };
+    return { ...result, syncSnapshotId: id, syncUpdateFields: mysqlSyncFieldLayout(evidence).writableFields };
   }
 
   async previewBatch(raw: unknown, scope: Scope): Promise<BatchSyncPreview<CellValue> | null> {
@@ -268,6 +268,7 @@ export class MysqlDataCompareTasks {
         const tableCounts = { insert: 0, update: 0, delete: 0 };
         const rows: MysqlSyncGroup['rows'] = [], details: BatchSyncPreview<CellValue>['tables'][number]['rows'] = [];
         const columns = result.columns.map(column => column.name);
+        const writableFields = evidence && mysqlSyncFieldLayout(evidence).writableFields;
         for (const [index, difference] of result.differences.entries()) {
           const action = actions[difference.kind];
           if (!allowed.includes(action)) continue;
@@ -275,7 +276,7 @@ export class MysqlDataCompareTasks {
           if (!row) throw Error('右侧表不能生成同步证据：' + table);
           candidateTables.add(table);
           if (!matches(table, action, difference.key)) continue;
-          const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping));
+          const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, writableFields));
           if (!detail) continue;
           tableCounts[action]++; counts[action]++;
           rows.push(row); details.push(detail);
@@ -311,9 +312,7 @@ export class MysqlDataCompareTasks {
     const input = postgresDataSyncPreviewSchema.parse(raw), record = this.requireSync(scope, input.snapshotId);
     record.preview = undefined;
     const { evidence } = record;
-    const originals = evidence.mapped?.originals.map(column => column.name) ?? evidence.columns;
-    const rows = selectDataSyncRows(evidence.rows, input.selected, input.updateFields, evidence.columns, originals,
-      mysqlSyncUpdateFields(evidence), syncLimits.bytes);
+    const rows = selectDataSyncRows(evidence.rows, input.selected, input.updateFields, mysqlSyncFieldLayout(evidence), syncLimits.bytes);
     const counts = { insert: 0, update: 0, delete: 0 };
     for (const row of rows) counts[!row.before ? 'insert' : !row.after ? 'delete' : 'update']++;
     const report = { previewId: randomUUID(), confirmation: qualified(record.target.database, record.target.table), counts };
@@ -335,10 +334,11 @@ export class MysqlDataCompareTasks {
   async applyBatch(raw: unknown, scope: Scope, targetConnectionId: string) {
     const input = batchSyncApplySchema.parse(raw), record = this.requireBatch(scope, input.previewId);
     if (record.groups[0].target.connectionId !== targetConnectionId) throw Error(mysqlDataSyncZh.stale);
-    const selection = requireBatchSyncSelection(record.report.tables, input.selected);
+    const selection = requireBatchSyncSelection(record.report.tables, input.selected, input.updateFields);
     if (selection.confirmation !== input.confirmation) throw Error(mysqlDataSyncZh.stale);
+    const groups = selectBatchSyncGroups(record.groups, selection, group => mysqlSyncFieldLayout(group.evidence));
     this.batch = undefined;
-    return this.write(input.taskId, selectBatchSyncGroups(record.groups, selection));
+    return this.write(input.taskId, groups);
   }
 
   private requireBatch(scope: Scope, previewId: string) {
@@ -353,8 +353,8 @@ export class MysqlDataCompareTasks {
   reviewSql(input: DataSyncSqlReviewInput, scope: Scope, snapshotId: string) {
     if (input.mode === 'batch') {
       const record = this.requireBatch(scope, input.previewId);
-      const selection = requireBatchSyncSelection(record.report.tables, input.selected);
-      const groups = selectBatchSyncGroups(record.groups, selection);
+      const selection = requireBatchSyncSelection(record.report.tables, input.selected, input.updateFields);
+      const groups = selectBatchSyncGroups(record.groups, selection, group => mysqlSyncFieldLayout(group.evidence));
       return dataSyncSqlReviewText(groups[0].target.database, groups.map(reviewMysqlSyncGroup));
     }
     const { target, evidence, preview } = this.requireSync(scope, snapshotId);

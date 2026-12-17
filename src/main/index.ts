@@ -26,7 +26,7 @@ import { mysqlDataCompareZh, mysqlDataSyncZh } from '../shared/mysqlDataCompare'
 import { postgresDataCompareZh, postgresDataSyncZh, postgresDataSyncLimits,
   type PostgresDataCompareInput, type PostgresDataSyncApplyInput, type PostgresDataSyncPreview, type PostgresDataSyncPreviewInput } from '../shared/postgresDataCompare';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, sqliteSyncUpdateFields, type buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
+import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, sqliteSyncFieldLayout, type buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
 import type { SqliteEditClaim } from './sqliteTableEdit';
 import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
 import { sameConnectionFamily } from '../shared/connectionDialect';
@@ -1736,7 +1736,7 @@ function requireNetworkBatchSync(dialect: 'postgres' | 'mysql', previewId: strin
 function applyNetworkBatchSync(dialect: 'postgres' | 'mysql', input: BatchSyncApplyInput, owner: MainInvocation | undefined) {
   const stale = dialect === 'postgres' ? postgresDataSyncZh.stale : mysqlDataSyncZh.stale;
   const record = requireNetworkBatchSync(dialect, input.previewId, owner);
-  const selection = requireBatchSyncSelection(record.tables, input.selected);
+  const selection = requireBatchSyncSelection(record.tables, input.selected, input.updateFields);
   if (selection.confirmation !== input.confirmation) throw Error(stale);
   assertNewSyncTask(input.taskId);
   const targetProfile = store.resolveConnection(record.target.connectionId);
@@ -1844,7 +1844,7 @@ async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvoc
     sqliteSynchronization = record;
     const snapshotId = record.id;
     setTimeout(() => { if (sqliteSynchronization?.id === snapshotId) sqliteSynchronization = undefined; }, sqliteDataSyncLimits.lifetimeMs).unref();
-    return { ...output, syncSnapshotId: snapshotId, syncUpdateFields: sqliteSyncUpdateFields(evidence) };
+    return { ...output, syncSnapshotId: snapshotId, syncUpdateFields: sqliteSyncFieldLayout(evidence).writableFields };
   });
 }
 
@@ -1898,7 +1898,7 @@ function exportDataSyncSqlReview(input: DataSyncSqlReviewInput, owner: MainInvoc
       const record = sqliteBatchSync;
       assertSqliteSyncOwner(record, owner);
       if (record.id !== input.previewId) throw Error(sqliteDataSyncZh.stale);
-      const selection = requireBatchSyncSelection(record.tables, input.selected);
+      const selection = requireBatchSyncSelection(record.tables, input.selected, input.updateFields);
       return save(() => {
         assertSqliteSyncOwner(record, owner);
         if (sqliteBatchSync !== record) throw Error(sqliteDataSyncZh.stale);
@@ -1922,7 +1922,7 @@ function exportDataSyncSqlReview(input: DataSyncSqlReviewInput, owner: MainInvoc
   const command = family + '.compareData.reviewSql';
   if (input.mode === 'batch') {
     const record = requireNetworkBatchSync(family, previewId, owner);
-    requireBatchSyncSelection(record.tables, input.selected);
+    requireBatchSyncSelection(record.tables, input.selected, input.updateFields);
     return save(() => {
       if (requireNetworkBatchSync(family, previewId, owner) !== record) throw Error(stale);
     }, () => broker.request(command, { ...input, owner: networkCompareOwner(owner!), connectionRevision: record.revision }));
@@ -1975,7 +1975,7 @@ function applySqliteBatchSync(input: BatchSyncApplyInput, owner: MainInvocation 
   const record = sqliteBatchSync;
   assertSqliteSyncOwner(record, owner);
   if (record.id !== input.previewId) throw Error(sqliteDataSyncZh.stale);
-  const selection = requireBatchSyncSelection(record.tables, input.selected);
+  const selection = requireBatchSyncSelection(record.tables, input.selected, input.updateFields);
   if (selection.confirmation !== input.confirmation) throw Error(sqliteDataSyncZh.stale);
   assertNewSyncTask(input.taskId);
   const profile = store.resolveConnection(record.targetConnectionId);

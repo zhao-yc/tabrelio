@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { batchSyncSelectedSchema } from './dataCompareBatchSync';
+import { dataSyncFieldSelection, validDataSyncFieldSelection } from './dataCompareSyncSelection';
 
 const identity = { family: z.enum(['sqlite', 'postgres', 'mysql']), previewId: z.uuid() };
 export const dataSyncSqlReviewSchema = z.discriminatedUnion('mode', [
   z.object({ ...identity, mode: z.literal('single') }).strict(),
-  z.object({ ...identity, mode: z.literal('batch'), selected: batchSyncSelectedSchema }).strict(),
+  z.object({ ...identity, mode: z.literal('batch'), selected: batchSyncSelectedSchema, updateFields: dataSyncFieldSelection }).strict()
+    .refine(validDataSyncFieldSelection, '只能为已勾选的差异指定更新字段'),
   z.object({ mode: z.literal('cross-engine'), previewId: z.uuid() }).strict(),
 ]);
 export type DataSyncSqlReviewInput = z.infer<typeof dataSyncSqlReviewSchema>;

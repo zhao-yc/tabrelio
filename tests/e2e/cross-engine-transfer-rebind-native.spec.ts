@@ -21,6 +21,8 @@ import { structureSyncReceiptZh as receiptText } from '../../src/shared/structur
 import { crossEngineDataCompareProfilesZh as compareProfiles, crossEngineTransferProfilesZh as profiles,
   postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
+import { dataCompareBatchZh as batchCompareText } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { mysqlBatchSyncZh, postgresBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { crossEngineStructureZh as structureText } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
 import { tableFilterGroupsZh as filterGroups } from '../../src/renderer/locales/tableFilterGroups.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -81,17 +83,18 @@ for (const reverse of [false, true]) {
       (reverse ? ', stamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP' : '');
     const table = (side: string) => reverse ? 'same_fields_' + side : `"public"."same_fields_${side}"`;
     const query = (sql: string) => client instanceof Client ? client.query(sql) : client.query(sql);
-    const read = async () => {
-      const result = await query(`SELECT qty,factor,total,memo${reverse ? ',CAST(stamp AS CHAR) AS stamp' : ''} FROM ${table('right')}`);
+    const read = async (side = 'right') => {
+      const result = await query(`SELECT qty,factor,total,memo${reverse ? ',CAST(stamp AS CHAR) AS stamp' : ''} FROM ${table(side)}`);
       return Array.isArray(result) ? result[0] : result.rows;
     };
     try {
       if (client instanceof Client) await client.connect();
-      for (const side of ['left', 'right']) {
+      for (const side of ['left', 'right', 'extra_left', 'extra_right']) {
         await query(`CREATE TABLE ${table(side)} (${columns})`);
-        const source = side === 'left', stamp = reverse ? source ? ",'2023-04-01 00:00:00'" : ",'2023-01-01 00:00:00'" : '';
+        const source = side.endsWith('left'), stamp = reverse ? source ? ",'2023-04-01 00:00:00'" : ",'2023-01-01 00:00:00'" : '';
+        const id = side.startsWith('extra') ? 2 : 1;
         await query(`INSERT INTO ${table(side)} (id,qty,factor,memo${reverse ? ',stamp' : ''})
-          VALUES (1,${source ? "20,3,'来源'" : "10,2,'目标'"}${stamp})`);
+          VALUES (${id},${source ? "20,3,'来源'" : "10,2,'目标'"}${stamp})`);
       }
       const cross = await open(false, 'data');
       await cross.getByRole('button', { name: text.close, exact: true }).click();
@@ -134,6 +137,53 @@ for (const reverse of [false, true]) {
       await apply.click();
       await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
       expect(await read()).toEqual([{ qty: 20, factor: 2, total: 40, memo: '预览后改动', ...(reverse ? { stamp: before[0].stamp } : {}) }]);
+
+      const batchText = reverse ? mysqlBatchSyncZh : postgresBatchSyncZh;
+      await modal.getByRole('button', { name: batchCompareText.open, exact: true }).click();
+      const overview = page.getByRole('dialog', { name: batchCompareText.title, exact: true });
+      await overview.getByLabel(batchCompareText.source, { exact: true }).selectOption(table('extra_left'));
+      await overview.getByLabel(batchCompareText.target, { exact: true }).selectOption(table('extra_right'));
+      await overview.getByRole('button', { name: batchCompareText.add, exact: true }).click();
+      const batchReview = overview.getByRole('group', { name: batchText.previewTitle, exact: true });
+      const batchApply = overview.getByRole('button', { name: batchText.apply, exact: true });
+      const prepareBatch = overview.getByRole('button', { name: batchText.preview, exact: true });
+      const confirmation = reverse ? `\`${database}\`.\`same_fields_right\` 等 2 张表` : database + '.' + table('right') + ' 等 2 张表';
+      const batchConfirm = overview.getByLabel(sameSync.confirm, { exact: true });
+      const restrict = async (id: number, keep: string, skip: string[]) => {
+        await batchReview.getByRole('button', { name: new RegExp('^' + batchText.details + ' "?' + id + '"?$') }).click();
+        const detail = batchReview.getByRole('group', { name: batchText.detailHeading, exact: true });
+        await expect(detail.getByRole('checkbox', { name: reviewText.updateField('total'), exact: true })).toHaveCount(0);
+        for (const field of skip) await detail.getByRole('checkbox', { name: reviewText.updateField(field), exact: true }).uncheck();
+        await expect(detail.getByRole('checkbox', { name: reviewText.updateField(keep), exact: true })).toBeDisabled();
+      };
+      const selectBatchFields = async () => {
+        await prepareBatch.click();
+        await expect(batchReview).toContainText('更新 2');
+        await restrict(1, 'memo', reverse ? ['factor', 'stamp'] : ['factor']);
+        await restrict(2, 'qty', reverse ? ['factor', 'memo', 'stamp'] : ['factor', 'memo']);
+        await batchConfirm.fill(confirmation);
+      };
+      await selectBatchFields();
+      await query(`UPDATE ${table('extra_right')} SET factor=5 WHERE id=2`);
+      await batchApply.click();
+      await expect(overview.getByRole('alert')).toContainText(reverse ? '右侧原值已变化' : '原记录已被修改、删除或替换');
+      expect(await read()).toMatchObject([{ qty: 20, factor: 2, total: 40, memo: '预览后改动' }]);
+      expect(await read('extra_right')).toMatchObject([{ qty: 10, factor: 5, total: 50, memo: '目标' }]);
+
+      await selectBatchFields();
+      const batchFile = info.outputPath('多表所选字段.sql');
+      await stubCrossEngineSqlSave(info, batchFile, false, true);
+      await overview.getByRole('button', { name: sqlReviewText.exportSql, exact: true }).click();
+      await expect(overview.getByRole('status').filter({ hasText: sqlReviewText.exportedSql('多表所选字段.sql') })).toBeVisible();
+      const batchSql = await readFile(batchFile, 'utf8');
+      expect(batchSql).toMatch(/UPDATE .*same_fields_right.* SET ["`]memo["`] =/);
+      expect(batchSql).toMatch(/UPDATE .*same_fields_extra_right.* SET ["`]qty["`] =/);
+      expect(batchSql).not.toMatch(/SET .*["`]factor["`]\s*=/);
+      await batchApply.click();
+      await expect(overview.getByRole('status').filter({ hasText: batchText.confirmed })).toBeVisible();
+      expect(await read()).toMatchObject([{ qty: 20, factor: 2, total: 40, memo: '来源' }]);
+      expect(await read('extra_right')).toMatchObject([{ qty: 20, factor: 5, total: 100, memo: '目标' }]);
+      await expect(overview.getByRole('button', { name: batchText.previewRemaining, exact: true })).toBeEnabled();
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await client.end(); }
     await confirmOwnedDesktopExit(info);
