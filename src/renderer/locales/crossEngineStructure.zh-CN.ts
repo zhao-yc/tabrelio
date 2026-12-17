@@ -136,6 +136,7 @@ export const crossEngineStructureZh = {
   appendEnum: '追加枚举成员',
   alignEnum: '按来源顺序同步枚举成员',
   enumMembersScope: '存量记录按原标签保留，排序按新成员顺序生效。若仍有记录使用将移除的标签，本批结构变更会停止。',
+  enumRebuildIndexes: 'PostgreSQL 将在同一事务内重建索引',
   enumSetDefault: (label: string) => `并将默认值设为 ${JSON.stringify(label)}`,
   narrowTo: '缩容至',
   convertTo: '数值类型转换为',

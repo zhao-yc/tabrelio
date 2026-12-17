@@ -3,7 +3,7 @@ import { compareCrossEngineStructurePair } from '../../src/engine/crossEngineStr
 import { assertCrossEngineCapacityValues, crossEngineCapacityIncrease, crossEngineCapacityPlan } from '../../src/engine/crossEngineStructureCapacity';
 import { planCrossEngineChecks, projectCrossEngineCheck } from '../../src/engine/crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment } from '../../src/engine/crossEngineStructureComments';
-import { postgresCrossEngineKeyNames } from '../../src/engine/crossEngineStructureKeys';
+import { canRebindPostgresEnum, postgresCrossEngineKeyNames, postgresEnumRebuildKeys } from '../../src/engine/crossEngineStructureKeys';
 import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../src/engine/crossEngineStructureForeignKeys';
 import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
@@ -84,6 +84,21 @@ describe('跨库结构比较', () => {
       expect(sql).toContain("IN (pg_catalog.decode('e697a7', 'hex'), pg_catalog.decode('6427c3a974c3a9', 'hex'))");
       return [];
     });
+  });
+
+  it('PostgreSQL 枚举重绑按原生身份核对普通索引和本表键约束', () => {
+    const name = 'state_key';
+    const keys = postgresEnumRebuildKeys({
+      indexes: [{ name, method: 'btree', definition: 'CREATE UNIQUE INDEX state_key ON demo (state)',
+        unique: true, primary: false, valid: true, ready: true, constraint: name,
+        parts: [{ column: 'state', key: true, descending: false, nullsFirst: false }] }],
+      constraints: [{ name, kind: 'u', definition: 'UNIQUE (state)', deferrable: false, initiallyDeferred: false, validated: true, inherited: false }],
+    }, new Map([[name, '120']]), new Map([[name, '121']]), new Map([[name, true]]));
+    const effects = { required: [{ category: 'constraint' as const, name, oid: '121' }], implicit: [], blocked: [], sequences: [], identities: [] };
+    expect(canRebindPostgresEnum(effects, keys)).toBe(true);
+    expect(canRebindPostgresEnum({ ...effects, required: [{ category: 'index', name, oid: '120' }] }, keys)).toBe(true);
+    expect(canRebindPostgresEnum({ ...effects, required: [{ ...effects.required[0], oid: '120' }] }, keys)).toBe(false);
+    expect(canRebindPostgresEnum({ ...effects, blocked: ['外键'] }, keys)).toBe(false);
   });
 
   it('原生 UUID 按同一类型和规范默认值比较，并兼容 MariaDB 上已有的字符映射', () => {

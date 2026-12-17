@@ -1,6 +1,6 @@
 import type { PostgresConnection } from './connection';
 
-type Dependency = { category: 'column' | 'constraint' | 'index'; name: string };
+type Dependency = { category: 'column' | 'constraint' | 'index'; name: string; oid: string };
 export type PostgresColumnDropEffects = {
   required: Dependency[];
   implicit: string[];
@@ -50,7 +50,7 @@ export async function readPostgresColumnDropEffects(connection: PostgresConnecti
         WHEN x.indrelid=$1::oid THEN rel.relname::text
         WHEN owned.objid IS NOT NULL THEN pg_catalog.format('%I.%I', ns.nspname, rel.relname)
         ELSE pg_catalog.pg_describe_object(d.classid,d.objid,d.objsubid) END,
-      pg_catalog.format('%s/%s/%s',d.classid,d.objid,d.objsubid), d.objid::text
+      pg_catalog.format('%s/%s/%s',d.classid,d.objid,d.objsubid), COALESCE(backing.oid,d.objid)::text
     FROM links d
     LEFT JOIN pg_catalog.pg_attrdef attrdef ON d.classid='pg_catalog.pg_attrdef'::regclass AND attrdef.oid=d.objid
     LEFT JOIN pg_catalog.pg_attribute generated ON generated.attrelid=$1::oid AND generated.attrelid=attrdef.adrelid AND generated.attnum=attrdef.adnum
@@ -71,7 +71,8 @@ export async function readPostgresColumnDropEffects(connection: PostgresConnecti
       throw Error('PostgreSQL 删除字段依赖目录未完整返回');
     fieldEffects.identities.push(identity);
     if (kind === 'column' || kind === 'constraint' || kind === 'index') {
-      if (!fieldEffects.required.some(item => item.category === kind && item.name === name)) fieldEffects.required.push({ category: kind, name });
+      if (!fieldEffects.required.some(item => item.category === kind && item.oid === objectOid))
+        fieldEffects.required.push({ category: kind, name, oid: objectOid });
     } else if (kind === 'sequence') {
       fieldEffects.sequences.push(objectOid);
       fieldEffects.implicit.push('所属序列 ' + name);

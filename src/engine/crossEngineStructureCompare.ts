@@ -1,7 +1,8 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
-import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey, crossEngineStructureDependencies, crossEngineStructureEnumSql,
+import { crossEngineEnumRebuiltIndexes, crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey,
+  crossEngineStructureDependencies, crossEngineStructureEnumSql,
   isCrossEngineMysqlForeignReplacement, isCrossEngineStructureTypeChange, needsCrossEngineStructureValueCheck,
   crossEngineStructureRenameStatements, crossEngineStructureReviewOnly, crossEngineStructureStatements,
   type CrossEngineMysqlForeignReplacement, type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
@@ -34,7 +35,8 @@ import { projectStructureDefault, readMysqlStructureDefault, readPostgresCastTex
 import { crossEngineForeignIdentity, crossEngineForeignParent, crossEngineForeignReferenceKey, planCrossEngineForeignKeys, postgresCrossForeignAction,
   projectCrossEngineForeignKey,
   type CrossEngineForeignFact, type CrossEngineForeignPair } from './crossEngineStructureForeignKeys';
-import { postgresCrossEngineKeyNames, readPostgresCrossEngineKeyNames, readPostgresStandardStructureKeys } from './crossEngineStructureKeys';
+import { canRebindPostgresEnum, postgresCrossEngineKeyNames, postgresEnumRebuildKeys,
+  readPostgresCrossEngineKeyNames, readPostgresStandardStructureKeys } from './crossEngineStructureKeys';
 import { assertNoNullForStructure, mysqlStructureModifiedColumn, prepareMysqlStructureRebuild } from './crossEngineStructureNullability';
 import { mysqlTimePrecision, postgresClockOrInterval } from './crossEngineTime';
 import { beginMysqlTransferSource, readTransferTable, withMysqlTransferEnumCatalogue, type TransferContext } from './mysqlDataTransfer';
@@ -76,6 +78,7 @@ type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['
 type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys: Key[]; comment: string;
   foreignKeys?: CrossEngineForeignFact[];
   postgresForeignIds?: Awaited<ReturnType<typeof readPostgresStructureFacts>>['foreignIds'];
+  postgresEnumKeys?: ReturnType<typeof postgresEnumRebuildKeys>;
   postgresRelationOid?: string;
   postgresColumnRename?: boolean;
   postgresDropColumns?: ReadonlySet<string>;
@@ -161,7 +164,9 @@ function structureEnumMembers(target: Catalogue, existing: Column, source: Colum
   if (pg) {
     const plan = target.enumAdditions?.get(source.name);
     if (!plan) return;
-    return { ...field, members: { ...members, sql: plan.sql },
+    const rebuildIndexes = [...(target.postgresEnumKeys?.indexes.values() ?? [])].flatMap(({ definition }) =>
+      definition.parts?.some(part => part.column === existing.name) ? [definition.name] : []);
+    return { ...field, members: { ...members, sql: plan.sql, ...(rebuildIndexes.length ? { rebuildIndexes } : {}) },
       clause: 'ALTER COLUMN ' + quoted + ' TYPE ' + type + ' USING (' + quoted + '::pg_catalog.text::' + type + ')' };
   }
   const document = target.mysql?.document, column = document?.columnsByName.get(existing.name);
@@ -308,7 +313,7 @@ function portableTypeKey(type: string, dialect: Catalogue['dialect']) {
 async function readPostgresCatalogue(connection: PostgresConnection, name: string, mysql: MysqlDialect, keySource?: Catalogue): Promise<Catalogue> {
   await connection.query('SET LOCAL standard_conforming_strings = on', undefined, noRows);
   const relation = await readLockedPostgresTransferRelation(connection, name);
-  const { oid, output, checkIds, foreignIds } = await readPostgresStructureFacts(connection, name);
+  const { oid, output, checkIds, foreignIds, indexIds, keyIds } = await readPostgresStructureFacts(connection, name);
   if (oid !== relation.oid) throw Error('PostgreSQL 表目录已变化，请重新比较');
   // 变更前后均使用相同字段证据，首次添加 CHECK 不会改变已有字段的排序规则事实。
   const checkText = relation.typeOids.some(type => type === '25' || type === '1043') ? await readPostgresCheckText(connection, oid) : undefined;
@@ -366,6 +371,7 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     [{ name, expression: check.expression, enforced: check.enforced, validated, portable: !inherited && !check.noInherit,
       comment: check.comment ?? undefined, oid: checkIds.get(name) }] : []);
   return { dialect: 'postgresql', columns: fields, keys, foreignKeys, postgresForeignIds: foreignIds, checks, checkDialect: 'postgresql', utf8CheckText,
+    postgresEnumKeys: postgresEnumRebuildKeys(output, indexIds, keyIds, standard),
     canAddChecks: !!output.editStamp, checksComplete: true,
     comment: output.comment ?? '', namespace, postgresRelationOid: oid,
     postgresColumnRename: !!output.editStamp && !output.triggers?.some(trigger => !trigger.internal),
@@ -947,6 +953,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
   return readCrossEngineStructure(context, compare, profile, async (pairs, probeEnums) => {
     const statements: string[] = [];
     const createStatements: string[] = [], foreignStatements: string[] = [], renameStatements: string[] = [];
+    const enumIndexNotes: string[] = [];
     const pgCreations: MysqlPostgresCreation[] = [];
     const enumAdditions: TransferEnumPlan<PostgresEnumDefinition>[] = [];
     let strict = false, narrows = false, converts = false, changesEnums = false, reorders = false, drops = false, dropsIndexes = false, dropsConstraints = false;
@@ -959,6 +966,8 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       assertMissingParents(plan, selection.selected, creating);
       const selected = new Set(selection.selected);
       const changes = plan.fields.filter(operation => selected.has(operation.id));
+      const enumIndexes = crossEngineEnumRebuiltIndexes(changes);
+      if (enumIndexes.length) enumIndexNotes.push('PostgreSQL 将在同一事务内重建 ' + plan.tableSql + ' 的索引 ' + enumIndexes.map(postgresIdentifier).join('、'));
       const renames = crossEngineStructureRenameStatements(plan, selection.selected);
       renameStatements.push(...renames);
       bytes += Buffer.byteLength([...sql, ...renames].join('\n'));
@@ -999,6 +1008,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
         ...(narrows ? ['-- 缩容须在应用内锁定目标表并实时核对原值。'] : []),
         ...(converts ? ['-- 数值类型转换须在应用内锁定目标表并实时核对原值。'] : []),
         ...(changesEnums ? ['-- 同步枚举成员须在应用内持锁核对存量标签、目标列和依赖。'] : []),
+        ...enumIndexNotes.map(comment),
         ...(reorders ? ['-- 调整字段顺序须在应用内锁定目标表并重新核对字段定义和依赖。'] : []),
         ...(drops ? ['-- 删除字段须在应用内锁定目标表并重新核对字段依赖。'] : []),
         ...(dropsIndexes ? ['-- 删除索引须在应用内锁定目标表并重新核对索引依赖。'] : []),
@@ -1134,10 +1144,13 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
     const candidates = table.columns.flatMap(diff => !diff.source && diff.target && ordinary.has(diff.target.name) ? [diff.target.name] : []);
     const effects = postgres.postgresRelationOid ? await readPostgresColumnDropEffects(connection, postgres.postgresRelationOid,
       [...candidates, ...rebinds.map(([, name]) => name)]) : undefined;
-    // 重绑到另一枚举类型时，保留旧类型和其它引用。带索引、约束或其它依赖的列暂不生成重绑计划。
+    // 删列和类型重绑的依赖规则不同。重绑允许 PostgreSQL 在事务中重建已核验的本表普通键。
     const free = new Set([...(effects ?? [])].filter(([, effect]) => !effect.required.length && !effect.blocked.length && !effect.sequences.length)
       .map(([name]) => name));
-    const rebindSources = new Set(rebinds.filter(([, name]) => free.has(name)).map(([name]) => name));
+    const rebindSources = new Set(rebinds.flatMap(([name, target]) => {
+      const effect = effects?.get(target);
+      return effect && postgres.postgresEnumKeys && canRebindPostgresEnum(effect, postgres.postgresEnumKeys) ? [name] : [];
+    }));
     const definitions = network.columns.flatMap(column => {
       if ((!missing.has(column.name) && !rebindSources.has(column.name)) || !column.plain ||
           !column.enumLabels?.every(label => postgresDdlText.safeParse(label).success)) return [];
@@ -1152,6 +1165,9 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
     }));
     postgres.stamp = [postgres.stamp, [...postgres.enumAdditions]];
     if (postgres.enumAdditions.size) table = compareCrossEngineStructurePair(pair, source, target);
+    const blockedRebinds = new Set(rebinds.filter(([name]) => !rebindSources.has(name)).map(([name]) => name));
+    for (const diff of table.columns) if (diff.source && blockedRebinds.has(diff.source.name))
+      diff.note = '目标枚举字段有需手工核对的索引、约束或其它依赖';
     if (effects) {
       // RESTRICT 仍会自动移除本表依赖。仅允许删除普通字段自身及其默认值、非空属性。
       postgres.postgresDropColumns = new Set(candidates.filter(name => free.has(name)));
@@ -1434,6 +1450,17 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     if (!actual || !sameEnumLabels(change.members.labels, actual.enumLabels) ||
         after.dialect === 'postgresql' && (!plan || !actual.postgresEnum || !postgresEnumMatchesPlan(plan, actual.postgresEnum)))
       throw new CrossEngineStructureReadbackError('目标枚举成员的顺序或类型绑定与预览不一致');
+  }
+  for (const name of crossEngineEnumRebuiltIndexes(changes)) {
+    // 类型变更可分配新索引 OID，但必须保留完整键定义及其原约束。
+    const previous = before.postgresEnumKeys?.indexes.get(name)?.definition;
+    const current = after.postgresEnumKeys?.indexes.get(name)?.definition;
+    const constraint = previous?.constraint;
+    if (!previous || !current || JSON.stringify(previous) !== JSON.stringify(current) ||
+        constraint && JSON.stringify(before.postgresEnumKeys?.constraints.get(constraint)?.definition) !==
+        JSON.stringify(after.postgresEnumKeys?.constraints.get(constraint)?.definition)) {
+      throw new CrossEngineStructureReadbackError('目标枚举列重建的索引或约束与原定义不一致');
+    }
   }
   const expected = before.columns.filter(column => !drops.has(column.name)).map((column, index) => {
     const type = resizing.get(column.name);

@@ -113,7 +113,7 @@ export const crossEngineStructureChangeLimit = 32;
 type StructureFieldOperation = { id: string; name: string; target: string; copyTable?: true };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
 type StructureTypeOperation = ({ kind: 'widen' } | { kind: 'narrow' } | { kind: 'convert' } |
-  { kind: 'enum-members'; members: { before: string[]; labels: string[]; append: boolean; sql?: string[] } }) & { clause: string; type: string;
+  { kind: 'enum-members'; members: { before: string[]; labels: string[]; append: boolean; sql?: string[]; rebuildIndexes?: string[] } }) & { clause: string; type: string;
   replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string; retain?: true }; comment?: never };
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
@@ -158,6 +158,13 @@ export function crossEngineStructureReviewOnly(selected: readonly string[]) {
 
 export const crossEngineStructureEnumSql = (field: CrossEngineStructureOperation): readonly string[] =>
   field.kind === 'add' ? field.enumSql ?? [] : field.kind === 'enum-members' ? field.members.sql ?? [] : [];
+
+/** 类型变更会自动重建保留的普通键。已明确另行重建或删除的键按其自身变更核对。 */
+export function crossEngineEnumRebuiltIndexes(changes: readonly CrossEngineStructureOperation[]): string[] {
+  const explicit = new Set(changes.flatMap(field => field.kind === 'drop-index' || field.kind === 'key' && field.replace ? [field.target] : []));
+  const indexes = new Set(changes.flatMap(field => field.kind === 'enum-members' ? field.members.rebuildIndexes ?? [] : []));
+  return [...indexes].filter(name => !explicit.has(name));
+}
 
 export interface CrossEngineStructurePlan {
   stamp: string;

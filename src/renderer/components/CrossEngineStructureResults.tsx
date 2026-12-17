@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { crossEngineMissingParents, crossEngineStructureChangeConflict, crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureReviewOnly,
+import { crossEngineEnumRebuiltIndexes, crossEngineMissingParents, crossEngineStructureChangeConflict, crossEngineStructureChangeLimit,
+  crossEngineStructureDependencies, crossEngineStructureReviewOnly,
   isCrossEngineMysqlForeignReplacement, isCrossEngineStructureTypeChange,
   crossEngineStructureRenameStatements, crossEngineStructureStatements, type CrossEngineStructurePlan,
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureIndexOrder,
@@ -62,6 +63,11 @@ function CheckDefinition({ value }: { value?: CrossEngineStructureCheck }) {
     value.validated === false ? text.checkNotValidated : '';
   return <><div>{value.name}{status && ' · ' + status}</div>
     <code>{value.expression}</code></>;
+}
+
+function EnumRebuildNotice({ plan, selected }: { plan: CrossEngineStructurePlan; selected: readonly string[] }) {
+  const indexes = crossEngineEnumRebuiltIndexes(plan.fields.filter(field => selected.includes(field.id)));
+  return indexes.length ? <p>{text.enumRebuildIndexes} <code>{indexes.join('、')}</code></p> : null;
 }
 
 function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onApply }: {
@@ -171,6 +177,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
       <button type="button" disabled={!selected.length || !!conflict}
         onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
+        <EnumRebuildNotice plan={plan} selected={selected}/>
         {plan.fields.some(field => field.copyTable && selected.includes(field.id)) && <p>{text.jsonDefaultCopyScope}</p>}
         {plan.fields.some(field => field.kind === 'foreign' && field.rewireFrom && selected.includes(field.id)) && <p>{text.rewireForeignScope}</p>}
         {plan.fields.some(field => isCrossEngineMysqlForeignReplacement(field) && selected.includes(field.id)) && <p>{text.mysqlForeignSwapScope}</p>}
@@ -348,6 +355,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
           const sql = crossEngineStructureStatements(plan, selection.selected, { deferColumnRenames: true });
           return <div key={plan.stamp}>
             <strong>{plan.confirmation}</strong>
+            <EnumRebuildNotice plan={plan} selected={selection.selected}/>
             {!!notes?.length && <ul>{notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
             {plan.fields.some(field => field.kind === 'foreign' && field.rewireFrom && selection.selected.includes(field.id)) && <p>{text.rewireForeignScope}</p>}
             {plan.fields.some(field => isCrossEngineMysqlForeignReplacement(field) && selection.selected.includes(field.id)) && <p>{text.mysqlForeignSwapScope}</p>}

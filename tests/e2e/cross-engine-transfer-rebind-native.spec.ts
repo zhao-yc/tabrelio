@@ -1650,15 +1650,22 @@ for (const reverse of [false, true]) {
     const before = "'退役','待办','','1','完成'", after = "'完成','增量🚀','','待办','1'";
     const pgState = 'public.' + table + '_state', pgFallback = 'public.' + table + '_fallback';
     const pgDefault = reverse ? '退役' : '完成', mysqlDefault = reverse ? '完成' : '退役';
+    const primary = table + '_pk', unique = table + '_state_key', ordinary = table + '_order', standalone = table + '_lookup';
     let mysql: Awaited<ReturnType<typeof network>> | undefined;
     try {
       await postgres.connect(); mysql = await network(mysqlDb);
       await postgres.query(`CREATE TYPE ${pgState} AS ENUM (${reverse ? before : after});
         CREATE TYPE ${pgFallback} AS ENUM (${reverse ? "'第一','第二'" : "'第二','第一'"});
-        CREATE TABLE ${pgTable} (id INT PRIMARY KEY, state ${pgState} DEFAULT '${pgDefault}',
-          fallback ${pgFallback} NOT NULL DEFAULT '${reverse ? '第一' : '第二'}');`);
-      await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, state ENUM(${reverse ? after : before}) DEFAULT '${mysqlDefault}',
-        fallback ENUM(${reverse ? "'第二','第一'" : "'第一','第二'"}) NOT NULL${reverse ? '' : ', INDEX state_usage(state)'})
+        CREATE TABLE ${pgTable} (id INT, state ${pgState} DEFAULT '${pgDefault}',
+          fallback ${pgFallback} NOT NULL DEFAULT '${reverse ? '第一' : '第二'}',
+          CONSTRAINT ${primary} PRIMARY KEY (${reverse ? 'id,fallback' : 'id'})${reverse ? `,
+          CONSTRAINT ${unique} UNIQUE (state), guarded ${pgState} UNIQUE` : ''});
+        ${reverse ? `CREATE INDEX ${ordinary} ON ${pgTable} (state DESC NULLS LAST) INCLUDE (id);
+          CREATE UNIQUE INDEX ${standalone} ON ${pgTable} (id,state);
+          CREATE TABLE "public"."${table}_child" (value ${pgState} REFERENCES ${pgTable}(guarded));` : ''}`);
+      await mysql.query(`CREATE TABLE ${table} (id INT, state ENUM(${reverse ? after : before}) DEFAULT '${mysqlDefault}',
+        fallback ENUM(${reverse ? "'第二','第一'" : "'第一','第二'"}) NOT NULL,
+        PRIMARY KEY (${reverse ? 'id,fallback' : 'id'})${reverse ? `, guarded ENUM(${after})` : ', INDEX state_usage(state)'})
         ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
       const target = reverse ? pgTable : table;
       const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
@@ -1668,8 +1675,13 @@ for (const reverse of [false, true]) {
       };
       const definition = () => rowsOf(reverse ? `SELECT pg_typeof(state)::text AS state, pg_typeof(fallback)::text AS fallback FROM ${target} LIMIT 1` :
         `SHOW CREATE TABLE ${target}`);
+      const pgIndexes = async () => (await postgres.query(`SELECT ci.relname AS name, pg_get_indexdef(ix.indexrelid) AS definition,
+        pg_get_constraintdef(co.oid) AS constraint_definition FROM pg_index ix JOIN pg_class ci ON ci.oid=ix.indexrelid
+        LEFT JOIN pg_constraint co ON co.conindid=ix.indexrelid AND co.conrelid=ix.indrelid
+        WHERE ix.indrelid=$1::regclass ORDER BY name`, [pgTable])).rows;
       await targetSql(`INSERT INTO ${target} (id,state) VALUES (1,'待办'),(2,'1'),(3,''),(4,NULL)`);
       const original = await definition();
+      const originalIndexes = reverse ? await pgIndexes() : undefined;
       const dialog = await open(reverse);
       await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
       await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
@@ -1686,10 +1698,30 @@ for (const reverse of [false, true]) {
         await state.check();
         await result.getByRole('checkbox', { name: /^fallback.*按来源顺序同步枚举成员/ }).check();
         await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        if (reverse) {
+          await expect(result.getByRole('checkbox', { name: /^guarded.*同步枚举成员/ })).toHaveCount(0);
+          const notice = result.getByText(structureText.enumRebuildIndexes, { exact: false });
+          for (const index of [primary, unique, ordinary, standalone]) await expect(notice).toContainText(index);
+          await expect(notice).not.toContainText(`${table}_guarded_key`);
+        }
         await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
       };
       await preview();
       const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      if (reverse) {
+        const file = info.outputPath('枚举索引重建审阅.sql');
+        await stubCrossEngineSqlSave(info, file);
+        await result.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+        await expect(dialog.getByText(structureText.exportedReview('枚举索引重建审阅.sql'), { exact: true })).toBeVisible();
+        const contents = await readFile(file, 'utf8');
+        expect(contents).toMatch(new RegExp('重建 .+ 的索引 .+' + ordinary));
+        await postgres.query(`CREATE INDEX enum_late_partial ON ${pgTable} (state) WHERE state IS NOT NULL`);
+        await apply.click();
+        await expect(alert).toContainText('两端表结构已变化');
+        expect(await definition()).toEqual(original);
+        await postgres.query('DROP INDEX public.enum_late_partial');
+        await preview();
+      }
       // 预览后新增使用待删除成员的记录。即使同批另一个字段可变更，也必须先拒绝整批。
       await targetSql(`INSERT INTO ${target} (id,state) VALUES (9,'退役')`);
       await apply.click();
@@ -1712,7 +1744,11 @@ for (const reverse of [false, true]) {
       ]);
       expect(await rowsOf(`SELECT id FROM ${target} WHERE state IS NOT NULL ORDER BY state`))
         .toEqual([5, 6, 3, 1, 2].map(id => ({ id })));
-      if (!reverse) expect(JSON.stringify(await definition())).toContain('state_usage');
+      if (reverse) {
+        expect(await pgIndexes()).toEqual(originalIndexes);
+        await expect(postgres.query(`INSERT INTO ${target} (id,state) VALUES (10,'完成')`)).rejects.toMatchObject({ code: '23505', constraint: unique });
+        await expect(postgres.query(`INSERT INTO ${target} (id,state) VALUES (1,NULL)`)).rejects.toMatchObject({ code: '23505', constraint: primary });
+      } else expect(JSON.stringify(await definition())).toContain('state_usage');
       await compare.click();
       await expect(compare).toBeEnabled();
       await expect(result.getByRole('checkbox', { name: /按来源顺序同步枚举成员/ })).toHaveCount(0);
@@ -3713,13 +3749,17 @@ for (const reverse of [false, true]) {
       const result = dialog.getByRole('region', { name: structureText.title, exact: true });
       const rekey = result.getByRole('checkbox', { name: new RegExp(`${structureText.replacePrimary}.*tenant_id、record_id`) });
       const compare = async () => {
-        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        const action = dialog.getByRole('button', { name: structureText.compare, exact: true });
+        await action.click();
+        // 刷新期间仍显示旧差异，等新结果就绪后再打开预览选项。
+        await expect(action).toBeEnabled();
         await expect(result.or(dialog.getByRole('alert')).first()).toBeVisible();
         expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
       };
       const preview = async () => {
         await compare();
-        await result.getByText(structureText.syncFields, { exact: true }).or(result.getByText(structureText.syncKeys, { exact: true })).click();
+        const heading = result.getByText(structureText.syncFields, { exact: true }).or(result.getByText(structureText.syncKeys, { exact: true }));
+        if (await heading.locator('..').getAttribute('open') === null) await heading.click();
         await rekey.check();
         await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
         const sql = result.locator('pre');
