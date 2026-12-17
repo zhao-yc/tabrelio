@@ -134,13 +134,14 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
     ({ clause: string; createIndex?: never; dropIndex?: never } | { clause?: never; createIndex: string; dropIndex?: string }))
   | { kind: 'foreign'; action: 'add' | 'validate' | 'replace'; definition: CrossEngineStructureForeignKey;
     requires: string[]; clause: string; comment?: string; existingSupport?: string[];
+    mysqlReplacement?: { temporaryName: string; finalClause: string };
     support?: { name: string; columns: string[]; clause: string } }
   | { kind: 'check'; action: 'add' | 'replace' | 'enable' | 'validate'; expression: string;
     requires: string[]; clause: string; comment?: string }
 );
 /** 改名、重排、删除和缩容依赖应用内持锁复核，写盘时生成注释版审阅稿。 */
 export function crossEngineStructureReviewOnly(selected: readonly string[]) {
-  return selected.some(id => /^(?:narrow|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check):/.test(id));
+  return selected.some(id => /^(?:narrow|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign):/.test(id));
 }
 
 export interface CrossEngineStructurePlan {
@@ -197,6 +198,12 @@ export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineS
 
 export const crossEngineStructureDependencies = (field: CrossEngineStructureOperation): readonly string[] =>
   field.kind === 'key' || field.kind === 'foreign' || field.kind === 'check' ? field.requires : field.kind === 'default' ? field.requires ?? [] : [];
+
+export type CrossEngineMysqlForeignReplacement = Extract<CrossEngineStructureOperation, { kind: 'foreign' }> &
+  { mysqlReplacement: { temporaryName: string; finalClause: string } };
+
+export const isCrossEngineMysqlForeignReplacement = (field: CrossEngineStructureOperation): field is CrossEngineMysqlForeignReplacement =>
+  field.kind === 'foreign' && field.mysqlReplacement !== undefined;
 
 /** 待补建的父表必须一同选中。已存在的父表沿用原引用配对即可。 */
 export function crossEngineMissingParents(plan: CrossEngineStructurePlan, ids: readonly string[], creating: ReadonlySet<string>): string[] {
@@ -265,6 +272,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const resizeTargets = new Set(changes.filter(field => field.kind === 'widen' || field.kind === 'narrow').map(field => field.target));
   const newDefaults = new Set(plan.mysql ? [] : changes.filter(field => field.kind === 'default' && resizeTargets.has(field.target)));
   let clauses = changes.flatMap(field => field.clause && !deferred.has(field) && !newDefaults.has(field) ? [field.clause] : []);
+  const swaps = changes.filter(isCrossEngineMysqlForeignReplacement);
   if (plan.mysql) {
     const groups = new Map<string, CrossEngineStructureOperation[]>();
     for (const field of changes) {
@@ -290,6 +298,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
       changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key', 'drop-index', 'drop-constraint'].includes(field.kind) ||
         field.kind === 'default' && field.value?.kind === 'timestamp') ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
+    if (swaps.length) clauses.push('LOCK=SHARED');
   }
   const defaults = plan.mysql ? [] : changes.flatMap(field => (field.kind === 'widen' || field.kind === 'narrow') && field.replacementDefault ?
     [{ column: postgresIdentifier(field.target), ...field.replacementDefault }] : []);
@@ -304,5 +313,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     ...(setDefaults.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + setDefaults.join(',\n  ')] : []),
     ...changes.flatMap(field => field.comment ? [field.comment] : field.kind === 'key' && field.createIndex ? [field.createIndex] : []),
     ...(deferred.size ? ['ALTER TABLE ' + plan.tableSql + '\n  ' + [...deferred].map(field => field.clause).join(',\n  ')] : []),
+    ...(swaps.length ? ['ALTER TABLE ' + plan.tableSql + '\n  ' +
+      [...swaps.map(field => field.mysqlReplacement.finalClause), 'ALGORITHM=COPY', 'LOCK=SHARED'].join(',\n  ')] : []),
     ...(deferColumnRenames ? [] : renames)];
 }

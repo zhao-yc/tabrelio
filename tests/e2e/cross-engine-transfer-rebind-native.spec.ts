@@ -3,6 +3,7 @@ import { Client } from 'pg';
 import mysql from 'mysql2/promise';
 import { postgresSyncDeletePredicate } from '../../src/engine/mysqlPostgresTransferKeyed';
 import { mysqlPostgresColumn } from '../../src/engine/mysqlPostgresTransferRows';
+import { schemaForeignKeyTemporaryName } from '../../src/engine/schemaCompareForeignKeys';
 import type { Locator, TestInfo } from '@playwright/test';
 import type { ConnectionProfile } from '../../src/shared/contracts';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh as reportText, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
@@ -4209,6 +4210,132 @@ async function stubCrossEngineSqlSave(info: TestInfo, filePath: string, canceled
   }, { filePath, canceled, title: dataReview ? sqlReviewText.exportSql : '另存跨库结构同步 SQL',
     defaultPath: dataReview ? '数据同步审阅.sql' : '结构同步.sql' });
 }
+
+test('跨库同步 InnoDB 外键动作并恢复原名，验证单表和批量切换', async ({}, info) => {
+  test.setTimeout(175000);
+  const { page, name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name), parent = 'swap_parent', primary = 'swap_child', secondary = 'swap_other';
+  const pairs = [
+    { source: '"public"."origin_child"', target: primary, pgKey: 'child_fk', original: 'child_fk' },
+    { source: '"public"."origin_other"', target: secondary, pgKey: 'other_pg_fk', original: 'other_mysql_fk' },
+  ];
+  const first = pairs[0], temporary = schemaForeignKeyTemporaryName({ database: mysqlDb, table: primary }, first.original);
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    await postgres.query('CREATE TABLE public.origin_parent (origin_id int, region int, PRIMARY KEY (origin_id, region))');
+    await mysql.query('CREATE TABLE swap_parent (pid INT, zone INT, PRIMARY KEY(pid, zone)) ENGINE=InnoDB');
+    await mysql.query('INSERT INTO swap_parent VALUES (1, 4)');
+    const sourceForeign = (key: string, deleting: string) => 'CONSTRAINT ' + key +
+      ' FOREIGN KEY(ref_id,ref_zone) REFERENCES public.origin_parent(origin_id,region) ON UPDATE CASCADE ON DELETE ' + deleting;
+    for (const pair of pairs) {
+      await postgres.query('CREATE TABLE ' + pair.source + ' (id int PRIMARY KEY, ref_id int, ref_zone int, note int, ' +
+        sourceForeign(pair.pgKey, 'SET NULL') + ')');
+      await mysql.query('CREATE TABLE ' + pair.target + ' (id INT PRIMARY KEY, local_id INT, local_zone INT, note INT,' +
+        ' KEY local_ref (local_id,local_zone), KEY keep_note (note), CONSTRAINT ' + pair.original +
+        ' FOREIGN KEY(local_id,local_zone) REFERENCES swap_parent(pid,zone) ON UPDATE RESTRICT ON DELETE RESTRICT) ENGINE=InnoDB');
+      await mysql.query('INSERT INTO ' + pair.target + ' VALUES (1,1,4,20)');
+    }
+    const readKeys = async (table: string) => (await mysql!.query('SELECT CONSTRAINT_NAME AS name, UPDATE_RULE AS updated, DELETE_RULE AS deleted ' +
+      'FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=? AND TABLE_NAME=? ORDER BY CONSTRAINT_NAME', [mysqlDb, table]))[0];
+    const readIndexes = async () => (await mysql!.query('SELECT INDEX_NAME AS name, COLUMN_NAME AS columnName ' +
+      'FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME, SEQ_IN_INDEX', [mysqlDb, primary]))[0];
+    const readRows = async (table: string) => (await mysql!.query('SELECT * FROM ' + table + ' ORDER BY id'))[0];
+    const savedIndexes = await readIndexes(), savedRows = await readRows(primary);
+    const original = [{ name: first.original, updated: 'RESTRICT', deleted: 'RESTRICT' }];
+    expect(await readKeys(primary)).toEqual(original);
+    const dialog = await open(false, 'structure'), result = dialog.getByRole('region', { name: structureText.title, exact: true });
+    for (const pair of [...pairs, { source: '"public"."origin_parent"', target: parent }]) {
+      await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(pair.source);
+      await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(pair.target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const fields = pair.target === parent ? [['origin_id', 'pid'], ['region', 'zone']] : [['ref_id', 'local_id'], ['ref_zone', 'local_zone']];
+      for (const [source, target] of fields)
+        await dialog.getByLabel(pair.target + ' ' + source + ' ' + text.targetField, { exact: true }).selectOption(target);
+    }
+    const selectTable = (table: string) => result.getByRole('button', { name: structureText.selectTable + ' ' + table, exact: true });
+    const compare = async () => {
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      await expect(selectTable(primary)).toBeVisible();
+    };
+    const select = async (pair: typeof first) => {
+      await selectTable(pair.target).click();
+      const operation = result.locator('label').filter({ hasText: new RegExp('^' + pair.pgKey + '.*' + structureText.replaceForeignActions) });
+      await expect(operation, await result.innerText()).toHaveCount(1);
+      await operation.locator('xpath=ancestor::details[1]').locator('summary').click();
+      await operation.getByRole('checkbox').check();
+    };
+    const preview = async () => {
+      await compare();
+      await select(first);
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      for (const key of [first.original, temporary]) await expect(result.locator('pre')).toContainText('DROP FOREIGN KEY \u0060' + key + '\u0060');
+      await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(mysqlDb + '.' + primary);
+    };
+    const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+    await preview();
+    const reviewFile = info.outputPath('外键动作审阅.sql');
+    await stubCrossEngineSqlSave(info, reviewFile);
+    await result.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+    await expect(dialog.getByText(structureText.exportedReview('外键动作审阅.sql'), { exact: true })).toBeVisible();
+    const review = await readFile(reviewFile, 'utf8');
+    expect(review.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+    expect(review).toContain('切换须在应用内持锁');
+    expect(await readKeys(primary)).toEqual(original);
+
+    // 占用尚未发送的临时名。确认时必须拒绝整张表的预览，保留旧规则。
+    await mysql.query('CREATE TABLE swap_collision (pid INT, zone INT, CONSTRAINT ' + temporary +
+      ' FOREIGN KEY(pid,zone) REFERENCES swap_parent(pid,zone)) ENGINE=InnoDB');
+    await apply.click();
+    await expect(dialog.getByRole('alert')).toContainText('两端表结构已变化');
+    expect(await readKeys(primary)).toEqual(original);
+    await mysql.query('DROP TABLE swap_collision');
+
+    // 独占目标的坏记录用于验证第一条 ALTER 拒绝时整张表保留原外键。
+    await mysql.query('SET SESSION foreign_key_checks=0');
+    try { await mysql.query('INSERT INTO swap_child VALUES (2,99,4,21)'); }
+    finally { await mysql.query('SET SESSION foreign_key_checks=1'); }
+    await preview();
+    await apply.click();
+    await expect(dialog.getByRole('alert')).toContainText('找不到父记录');
+    expect(await readKeys(primary)).toEqual(original);
+    expect(await readIndexes()).toEqual(savedIndexes);
+    await mysql.query('DELETE FROM swap_child WHERE id=2');
+
+    await preview();
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: structureText.replacedForeignKeys(1) })).toBeVisible();
+    expect(await readKeys(primary)).toEqual([{ name: first.original, updated: 'CASCADE', deleted: 'SET NULL' }]);
+    expect(await readIndexes()).toEqual(savedIndexes);
+    expect(await readRows(primary)).toEqual(savedRows);
+
+    await postgres.query('ALTER TABLE ' + first.source + ' DROP CONSTRAINT ' + first.pgKey + ', ADD ' + sourceForeign(first.pgKey, 'CASCADE'));
+    await compare();
+    for (const pair of pairs) await select(pair);
+    await result.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+    const batch = result.getByRole('region', { name: structureText.batchSqlTitle });
+    await expect(batch.locator('pre')).toHaveCount(2);
+    await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase }).fill(mysqlDb);
+    await batch.getByRole('button', { name: structureText.applyBatch, exact: true }).click();
+    await expect(dialog.getByRole('region', { name: structureText.batchReceipt }).getByRole('status')).toHaveText(structureText.batchVerified(2));
+    expect(await readKeys(primary)).toEqual([{ name: first.original, updated: 'CASCADE', deleted: 'CASCADE' }]);
+    expect(await readKeys(secondary)).toEqual([{ name: pairs[1].original, updated: 'CASCADE', deleted: 'SET NULL' }]);
+    await expect.poll(() => page.evaluate(() => window.dbark.invoke('tasks.list', {}).then(tasks =>
+      tasks.find(task => task.structureSyncReceipt?.outcome === 'verified' && task.kind === 'mysql.dataTransfer.crossApplyStructureBatch')
+        ?.structureSyncReceipt?.tables.map(table => [table.table, table.stage, table.verified])))).toEqual([
+          [primary, 'verified', 1], [secondary, 'verified', 1],
+        ]);
+    await expect(mysql.query('INSERT INTO swap_other VALUES (2,99,4,10)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+    await mysql.query('UPDATE swap_parent SET pid=3 WHERE pid=1 AND zone=4');
+    for (const { target } of pairs) expect(await readRows(target)).toEqual([{ id: 1, local_id: 3, local_zone: 4, note: 20 }]);
+    await mysql.query('DELETE FROM swap_parent WHERE pid=3 AND zone=4');
+    expect(await readRows(primary)).toEqual([]);
+    expect(await readRows(secondary)).toEqual([{ id: 1, local_id: null, local_zone: null, note: 20 }]);
+    expect(pageErrors).toEqual([]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
 
 async function bulkChooseMissingStructureParent(comparison: Locator, child: string, parent: string, existing: string) {
   const filter = comparison.getByRole('searchbox', { name: structureText.filterTables, exact: true });

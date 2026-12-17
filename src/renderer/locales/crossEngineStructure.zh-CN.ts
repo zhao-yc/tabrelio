@@ -94,6 +94,7 @@ export const crossEngineStructureZh = {
   validateForeignKey: '验证现有外键',
   replaceForeignActions: '同步外键引用动作',
   mysqlForeignScope: '新增外键会复制 InnoDB 子表，期间保留外键检查并锁定配对的目标父表。',
+  mysqlForeignSwapScope: '同步外键动作会在父子表锁内切换到临时外键，核对通过后恢复原约束名。两条 ALTER 分别提交。',
   syncChecks: '同步 CHECK 约束',
   checkActions: { add: '新增 CHECK', replace: '替换现有 CHECK', enable: '启用现有 CHECK', validate: '验证现有 CHECK' },
   checkDifferences: 'CHECK 约束差异',

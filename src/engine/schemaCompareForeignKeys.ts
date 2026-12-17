@@ -12,7 +12,7 @@ type Statement = SchemaComparePreview['statements'][number];
 export const addsSchemaForeignKey = (statement: Statement): boolean =>
   statement.category === 'foreignKeys' && (!statement.destructive || !!statement.foreignKeyReplacement);
 
-export const schemaForeignKeyTemporaryName = (target: SchemaComparisonSnapshot['target'], name: string): string =>
+export const schemaForeignKeyTemporaryName = (target: Pick<SchemaComparisonSnapshot['target'], 'database' | 'table'>, name: string): string =>
   'tabrelio_fk_' + createHash('sha256').update(JSON.stringify([target.database, target.table, name])).digest('hex').slice(0, 32);
 
 export function schemaForeignKeyAddClause(key: ParsedForeignKey, name: string): string {

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { crossEngineMissingParents, crossEngineStructureChangeConflict, crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureReviewOnly,
+  isCrossEngineMysqlForeignReplacement,
   crossEngineStructureRenameStatements, crossEngineStructureStatements, type CrossEngineStructurePlan,
   type CrossEngineStructureColumn, type CrossEngineStructureComparison, type CrossEngineStructureIndexOrder,
   type CrossEngineStructureKey, type CrossEngineStructureForeignKey, type CrossEngineStructureCheck } from '../../shared/crossEngineStructureCompare';
@@ -159,6 +160,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
         onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
         {plan.fields.some(field => field.copyTable && selected.includes(field.id)) && <p>{text.jsonDefaultCopyScope}</p>}
+        {plan.fields.some(field => isCrossEngineMysqlForeignReplacement(field) && selected.includes(field.id)) && <p>{text.mysqlForeignSwapScope}</p>}
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
         {!!missingParents.length && <p>{text.missingParents(missingParents)}</p>}
         <button type="button" disabled={!!missingParents.length} onClick={onSave}>{reviewOnly ? text.exportReview : scriptText.exportSql}</button>
@@ -328,6 +330,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
           return <div key={plan.stamp}>
             <strong>{plan.confirmation}</strong>
             {!!notes?.length && <ul>{notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
+            {plan.fields.some(field => isCrossEngineMysqlForeignReplacement(field) && selection.selected.includes(field.id)) && <p>{text.mysqlForeignSwapScope}</p>}
             {!!sql.length && <pre>{sql.join(';\n\n') + ';'}</pre>}
           </div>;
         })}

@@ -11,7 +11,8 @@ export type CrossEngineForeignFact = CrossEngineStructureForeignKey & { database
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind'] };
 type Column = { name: string; type: string; nullable: boolean; charset?: string | null; collation?: string | null };
 type Side = { dialect: 'postgresql' | 'mysql' | 'mariadb'; editable?: boolean; columns: Column[]; keys: Key[];
-  foreignKeys?: CrossEngineForeignFact[]; mysqlChildKeys?: string[][]; keyNames?: string[]; stamp?: unknown };
+  foreignKeys?: CrossEngineForeignFact[]; mysqlChildKeys?: string[][]; mysqlForeignSwapNames?: ReadonlyMap<string, string>;
+  keyNames?: string[]; stamp?: unknown };
 export type CrossEngineForeignPair = { pair: CrossEngineStructureReferencePair; source: Side; target: Side; table: CrossEngineStructureTableComparison };
 type Operation = Extract<CrossEngineStructureOperation, { kind: 'foreign' }>;
 type Drop = Extract<CrossEngineStructureOperation, { kind: 'drop-constraint'; constraint: 'foreign' }>;
@@ -20,6 +21,8 @@ export const postgresCrossForeignAction = {
   a: 'NO ACTION', r: 'RESTRICT', c: 'CASCADE', n: 'SET NULL', d: 'SET DEFAULT',
 } as const;
 
+export const innodbCrossForeignAction = (value: CrossEngineStructureForeignAction) => value === 'NO ACTION' ? 'RESTRICT' : value;
+
 export function crossEngineForeignParent(table: string, postgres: boolean) {
   if (!postgres) return table;
   const { schema, name } = postgresRelationName(table);
@@ -27,7 +30,7 @@ export function crossEngineForeignParent(table: string, postgres: boolean) {
 }
 
 export function crossEngineForeignIdentity(key: CrossEngineStructureForeignKey, postgres: boolean): string {
-  const action = (value: CrossEngineStructureForeignAction) => !postgres && value === 'NO ACTION' ? 'RESTRICT' : value;
+  const action = (value: CrossEngineStructureForeignAction) => postgres ? value : innodbCrossForeignAction(value);
   return JSON.stringify([key.parent, key.columns, key.parentColumns, action(key.onDelete), action(key.onUpdate)]);
 }
 
@@ -122,18 +125,20 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       if (!self) references.add(parent);
       continue;
     }
-    const linked = pg ? targetForeign.filter(key => referenceKey(key) === referenceKey(expected)) : [];
+    const linked = targetForeign.filter(key => referenceKey(key) === referenceKey(expected));
     const existing = named ?? (linked.length === 1 ? linked[0] : undefined);
     if (existing) {
       diff.target = existing;
       diff.status = existing.portable || existing.validatable ? 'different' : 'manual';
       matched.add(existing);
     }
+    const temporaryName = existing && !pg ? child.target.mysqlForeignSwapNames?.get(existing.name) : undefined;
     // 保留原父键与约束名称。出现多条相同关系、同名异关系或自定义约束触发器时交由用户核对。
     if (existing || linked.length) {
-      if (!existing?.replaceable || linked.length !== 1 || linked[0] !== existing ||
+      if (!existing || !(pg ? existing.replaceable : existing.portable) || linked.length !== 1 || linked[0] !== existing ||
           child.source.foreignKeys?.some(other => other !== source && referenceKey(other) === referenceKey(source)) ||
           selected.some(change => change.target === existing.name)) { diff.reason = 'definition'; continue; }
+      if (!pg && !temporaryName) { diff.reason = 'name'; continue; }
     } else diff.status = 'source-only';
     if (!child.target.editable || !pg && child.target.mysqlChildKeys === undefined) { diff.reason = 'definition'; continue; }
     if (!existing && (!(pg ? postgresNewIdentifier : mysqlBackupTableName).safeParse(source.name).success || names.has(folded(source.name, pg)))) {
@@ -179,6 +184,8 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
     }
     let support: Operation['support'];
     const existingSupport = pg ? [] : child.target.keys.filter(key => covers(key, local) && !replaced.has(key.name.toLowerCase())).map(key => key.name);
+    // 动作切换继续依赖原有支持索引。不能把服务器自动添索引当作两阶段恢复的前提。
+    if (temporaryName && !existingSupport.length) { diff.reason = 'definition'; continue; }
     if (!pg && !existingSupport.length) {
       const pending = fields.find(field => field.kind === 'key' && local.every((name, position) =>
         field.columns[position] === name && field.order?.[position]?.direction !== 'desc'));
@@ -205,13 +212,17 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
     const target = existing?.name ?? source.name;
     const quoted = quote(target);
     const targetParent = pg ? expected.parent : qualified(scope.target.database, expected.parent);
-    const add = `ADD CONSTRAINT ${quoted} FOREIGN KEY (${local.map(quote).join(', ')}) ` +
+    const add = (name: string) => `ADD CONSTRAINT ${quote(name)} FOREIGN KEY (${local.map(quote).join(', ')}) ` +
       `REFERENCES ${targetParent} (${remote.map(quote).join(', ')}) ON DELETE ${source.onDelete} ON UPDATE ${source.onUpdate}`;
     const comment = existing?.comment === undefined ? undefined : 'COMMENT ON CONSTRAINT ' + quoted + ' ON ' +
       crossEngineForeignParent(child.pair.target, true) + ' IS ' + postgresDdlLiteral(existing.comment);
-    selected.push({ kind: 'foreign', id: 'foreign:' + (index + 1), action: existing ? 'replace' : 'add', name: source.name, target,
+    const mysqlReplacement = temporaryName ? { temporaryName, finalClause: 'DROP FOREIGN KEY ' + quote(temporaryName) + ',\n  ' + add(target) } : undefined;
+    const clause = temporaryName ? 'DROP FOREIGN KEY ' + quoted + ',\n  ' + add(temporaryName) :
+      existing ? 'DROP CONSTRAINT ' + quoted + ' RESTRICT, ' + add(target) : add(target);
+    selected.push({ kind: 'foreign', id: (mysqlReplacement ? 'replace-foreign:' : 'foreign:') + (index + 1),
+      action: existing ? 'replace' : 'add', name: source.name, target,
       definition: expected, requires: [...requires], support, comment,
-      ...(existingSupport.length ? { existingSupport } : {}), clause: existing ? 'DROP CONSTRAINT ' + quoted + ' RESTRICT, ' + add : add });
+      ...(existingSupport.length ? { existingSupport } : {}), clause, ...(mysqlReplacement ? { mysqlReplacement } : {}) });
     names.add(folded(target, pg));
     if (!self) references.add(parent);
   }

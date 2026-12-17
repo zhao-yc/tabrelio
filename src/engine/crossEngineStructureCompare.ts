@@ -2,8 +2,9 @@ import { createHmac, randomBytes } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey, crossEngineStructureDependencies,
+  isCrossEngineMysqlForeignReplacement,
   crossEngineStructureRenameStatements, crossEngineStructureReviewOnly, crossEngineStructureStatements,
-  type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
+  type CrossEngineMysqlForeignReplacement, type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureApplyResult, CrossEngineStructureBatchResult, CrossEngineStructureBatchRow, CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
   CrossEngineStructureComparison, CrossEngineStructureDefault, CrossEngineStructureIndexOrder, CrossEngineStructureKey, CrossEngineStructureKeyDifference,
   CrossEngineStructureTableComparison } from '../shared/crossEngineStructureCompare';
@@ -30,7 +31,7 @@ import { mysqlCheckText, nativeCrossEngineCheck, planCrossEngineChecks, readPost
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment, readCrossEngineCommentBudgets, type CrossEngineCommentBudgets } from './crossEngineStructureComments';
 import { projectStructureDefault, readMysqlStructureDefault, readPostgresCastText, readPostgresStructureDefault, sameStructureDefault,
   structureDefaultSql, timestampStructureDefaultSql } from './crossEngineStructureDefaults';
-import { crossEngineForeignIdentity, crossEngineForeignParent, planCrossEngineForeignKeys, postgresCrossForeignAction,
+import { crossEngineForeignIdentity, crossEngineForeignParent, innodbCrossForeignAction, planCrossEngineForeignKeys, postgresCrossForeignAction,
   type CrossEngineForeignFact, type CrossEngineForeignPair } from './crossEngineStructureForeignKeys';
 import { postgresCrossEngineKeyNames, readPostgresCrossEngineKeyNames, readPostgresStandardStructureKeys } from './crossEngineStructureKeys';
 import { assertNoNullForStructure, mysqlStructureModifiedColumn, prepareMysqlStructureRebuild } from './crossEngineStructureNullability';
@@ -50,8 +51,10 @@ import { postgresEnumMatchesPlan, postgresTransferEnumSql, preparePostgresEnumDe
   type TransferEnumColumn, type TransferEnumPlan } from './postgres/tableTransferEnums';
 import { mysqlCreationObjectName, postgresMysqlCreateType, preparePostgresMysqlCreations } from './postgresMysqlTransferCreate';
 import { readLockedPostgresTransferRelation, withPostgresMysqlSource } from './postgresMysqlTransferRows';
-import { readSchemaCompareForeignKeys, readSchemaComparisonTarget } from './schemaCompare';
+import { readSchemaCompareForeignKeys, readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
 import { schemaCanRenameColumns } from './schemaCompareColumnRenames';
+import { schemaForeignKeyTemporaryName } from './schemaCompareForeignKeys';
+import { foreignKeyNamespaceLimits } from './tableForeignKeyNamespaceEvidence';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { mysqlStructureScript } from './schemaCompareScript';
 import { identifier, qualified, stringLiteral } from './sql';
@@ -84,6 +87,7 @@ type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys
   mysqlNativeColumnTableId?: string;
   mysqlDropColumns?: ReadonlySet<string>;
   mysqlColumnOrder?: ReturnType<typeof planCrossEngineMysqlColumnOrder>;
+  mysqlForeignSwapNames?: ReadonlyMap<string, string>;
   enumAdditions?: ReadonlyMap<string, TransferEnumPlan<PostgresEnumDefinition>>;
   mysql?: { mode: string; database: string; document: TableColumnDefinitionDocument; snapshot: Awaited<ReturnType<typeof readSchemaComparisonTarget>>;
     commentBudgets?: CrossEngineCommentBudgets; expressionDefaults: boolean;
@@ -894,7 +898,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
     const createStatements: string[] = [], foreignStatements: string[] = [], renameStatements: string[] = [];
     const pgCreations: MysqlPostgresCreation[] = [];
     const enumAdditions: TransferEnumPlan<PostgresEnumDefinition>[] = [];
-    let strict = false, narrows = false, reorders = false, drops = false, dropsIndexes = false, dropsConstraints = false, bytes = 0;
+    let strict = false, narrows = false, reorders = false, drops = false, dropsIndexes = false, dropsConstraints = false, swapsForeignKeys = false, bytes = 0;
     for (const selection of selections) {
       context.checkCancelled();
       const compared = pairs[selection.tableIndex], plan = structurePlan(compare, compared, owner, pairs);
@@ -922,6 +926,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       drops ||= changes.some(change => change.kind === 'drop-column');
       dropsIndexes ||= changes.some(change => change.kind === 'drop-index');
       dropsConstraints ||= changes.some(change => change.kind === 'drop-constraint');
+      swapsForeignKeys ||= changes.some(isCrossEngineMysqlForeignReplacement);
       if (plan.mysql) {
         await verifyMysqlDefaultEncoding(context, compared.target, changes, probeEnums);
       strict ||= changes.some(change => ['create', 'widen', 'key', 'foreign', 'check', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
@@ -941,6 +946,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
         ...(drops ? ['-- 删除字段须在应用内锁定目标表并重新核对字段依赖。'] : []),
         ...(dropsIndexes ? ['-- 删除索引须在应用内锁定目标表并重新核对索引依赖。'] : []),
         ...(dropsConstraints ? ['-- 删除约束须在应用内锁定目标表并重新核对约束定义。'] : []),
+        ...(swapsForeignKeys ? ['-- 外键动作切换须在应用内持锁核对临时外键和原名称，再恢复原名。'] : []),
         ...(renameStatements.length ? ['-- 字段改名在其它变更后执行，须在应用内复核目标列和依赖。'] : []),
         '', ...ordered.map(sql => comment(sql + ';')), ''].join('\n');
     }
@@ -1088,6 +1094,7 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
     }
   }
   if (!reverse) {
+    await readMysqlForeignSwapNames(context, mysql.database, source, target, table);
     await readMysqlCrossEngineIndexPlans(context, mysql, network, table);
     if (network.editable && network.mysql) {
       const plain = new Set(network.columns.filter(column => column.plain).map(column => column.name));
@@ -1121,6 +1128,26 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
     }
   }
   return { pair, source, target, table };
+}
+
+/** 先用本表列映射缩小候选，再使用完整的目标库外键命名空间核对临时名。父表配对由计划器另行确认。 */
+async function readMysqlForeignSwapNames(context: TransferContext, database: string, source: Catalogue, target: Catalogue,
+  table: CrossEngineStructureTableComparison) {
+  if (!target.editable || !target.mysqlChildKeys || !target.mysql) return;
+  const version = target.mysql.snapshot.serverVersion.replace(/^5\.5\.5-/, '');
+  if (!(target.dialect === 'mysql' ? /^8\.(?:0|4)\./ : /^(?:10\.11|11\.4)\./).test(version)) return;
+  const columns = new Map(table.columns.flatMap(column => column.source && column.target ? [[column.source.name, column.target.name] as const] : []));
+  const candidates = (target.foreignKeys ?? []).flatMap(key => {
+    if (!key.portable || key.database !== database || !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(key.name)) return [];
+    const needsSwap = source.foreignKeys?.some(origin => origin.portable && origin.columns.length === key.columns.length &&
+      origin.columns.every((name, index) => columns.get(name) === key.columns[index]) &&
+      (innodbCrossForeignAction(origin.onDelete) !== innodbCrossForeignAction(key.onDelete) ||
+       innodbCrossForeignAction(origin.onUpdate) !== innodbCrossForeignAction(key.onUpdate)));
+    return needsSwap ? [[key.name, schemaForeignKeyTemporaryName({ database, table: table.target }, key.name)] as const] : [];
+  });
+  if (!candidates.length || candidates.length > foreignKeyNamespaceLimits.candidates) return;
+  const availability = await readSchemaForeignKeyAvailability(context, database, candidates.map(([, temporaryName]) => temporaryName));
+  target.mysqlForeignSwapNames = new Map(candidates.filter(([, temporaryName]) => availability?.[temporaryName] === 'available'));
 }
 
 /** 待补建表从已有迁移的原生建表模型投影。目标缺表在预览中仍显示为空，父键规划使用实建前的投影。 */
@@ -1275,15 +1302,29 @@ async function verifyMysqlDefaultEncoding(context: TransferContext, target: Cata
   if (failed) throw Error('目标字段「' + failed.name + '」' + failed.reason);
 }
 
-/** InnoDB 删除外键前后都核对出向原定义和原生目录，保留支持索引的检查由结构回读完成。 */
-async function verifyMysqlForeignDrops(context: TransferContext, target: TableCheckTarget, catalogue: Catalogue,
+/** InnoDB 删除或切换外键前后核对出向原定义和原生目录，保留支持索引由结构回读核对。 */
+async function verifyMysqlForeignChanges(context: TransferContext, target: TableCheckTarget, catalogue: Catalogue,
   changes: readonly CrossEngineStructureOperation[]) {
-  if (!changes.some(change => change.kind === 'drop-constraint' && change.constraint === 'foreign')) return;
+  if (!changes.some(change => isCrossEngineMysqlForeignReplacement(change) || change.kind === 'drop-constraint' && change.constraint === 'foreign')) return;
   if (!catalogue.mysql || !catalogue.foreignKeys) throw Error('无法核对目标原生外键定义');
   const proof = await readProvenOutgoingForeignKeys(context, target, catalogue.mysql.document);
   const names = new Set(proof.foreignKeys.map(key => key.name));
   if (!proof.complete || names.size !== catalogue.foreignKeys.length || catalogue.foreignKeys.some(key => !names.has(key.name)))
     throw Error('目标出向外键目录与原定义不一致');
+}
+
+/** 在原表锁内复核临时外键已生效且原名已释放。核对失败时保留数据库当前有效的约束。 */
+async function verifyMysqlForeignSwap(context: TransferContext, target: TableCheckTarget, before: Catalogue, after: Catalogue,
+  swaps: readonly CrossEngineMysqlForeignReplacement[]) {
+  if (!before.mysql || before.mysql.snapshot.identity !== after.mysql?.snapshot.identity || swaps.some(({ target: name, definition, mysqlReplacement }) => {
+    const current = after.foreignKeys?.find(key => key.name === mysqlReplacement.temporaryName);
+    return !current?.portable || current.database !== target.database || after.foreignKeys?.some(key => key.name.toLowerCase() === name.toLowerCase()) ||
+      crossEngineForeignIdentity(current, false) !== crossEngineForeignIdentity(definition, false);
+  })) throw new CrossEngineStructureReadbackError('临时外键的原生定义与预览不一致');
+  await verifyMysqlForeignChanges(context, target, after, swaps);
+  const availability = await readSchemaForeignKeyAvailability(context, target.database, swaps.map(change => change.target));
+  if (swaps.some(change => availability?.[change.target] !== 'available'))
+    throw new CrossEngineStructureReadbackError('原外键名称未能重新确认为可用');
 }
 
 /** 每个所选属性回读核对，其余字段属性仍按原目录逐项核对。 */
@@ -1328,7 +1369,8 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     if (!document) return;
     const changed = new Set(readSchemaCompareIndexes(document).indexes.filter(index => beforeAlter ?
       droppedIndexes.has(index.name) || keys.get(index.name)?.replace : keys.has(index.name) || supports.has(index.name)).map(index => index.range.start));
-    if (!beforeAlter) for (const name of foreignKeys.keys()) {
+    for (const [name, field] of foreignKeys) {
+      if (beforeAlter && field.action === 'add') continue;
       const range = catalogue.mysql?.foreignRanges.get(name);
       if (range !== undefined) changed.add(range);
     }
@@ -1392,6 +1434,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
         if (!read?.portable || read.database !== (pg ? undefined : before.mysql?.database) ||
             crossEngineForeignIdentity(read, pg) !== crossEngineForeignIdentity(change.definition, pg)) return true;
         if (change.action === 'add') return false;
+        if (!pg) return change.action !== 'replace' || !change.mysqlReplacement;
         // 验证保留外键身份。替换重新生成外键，但须保留原父表、索引绑定和备注。
         const previous = before.postgresForeignIds?.get(change.target);
         const verified = after.postgresForeignIds?.get(change.target);
@@ -1668,7 +1711,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
             continue;
           }
           await verifyMysqlDefaultEncoding(context, target, changes);
-          await verifyMysqlForeignDrops(context, { ...scope.target, table: pair.target }, target, changes);
+          await verifyMysqlForeignChanges(context, { ...scope.target, table: pair.target }, target, changes);
           const checkIndexes = changes.some(change => ['widen', 'narrow', 'key', 'drop-index', 'foreign'].includes(change.kind));
           if (!checkIndexes && !changes.some(change => ['check', 'drop-constraint', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
             change.kind === 'default' && change.value?.kind === 'timestamp' || change.copyTable)) continue;
@@ -1756,6 +1799,8 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
         current = index;
         currentPlan = plan;
         const { tableIndex } = rows[index];
+        const swaps = plan.changes.filter(isCrossEngineMysqlForeignReplacement);
+        if (swaps.length && plan.sql.length !== 2) throw Error('无法确认外键动作切换的两条 ALTER');
         const execute = () => structureTaskQuery<ResultSetHeader>(context, plan.sql[0], () => {
           submitting();
           rows[index] = { tableIndex, stage: 'submitted', warnings: null };
@@ -1782,8 +1827,17 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           const codes = [...new Set(warnings.rows.map(warning => warning.Code).filter(Number.isInteger))];
           throw new CrossEngineStructureReadbackError('目标表重建返回未核对的警告' + (codes.length ? '（' + codes.join('、') + '）' : ''));
         }
-        const after = await readMysqlCatalogue(context, scope.target, plan.pair.target, undefined, true);
-        await verifyMysqlForeignDrops(context, { ...scope.target, table: plan.pair.target }, after, plan.changes);
+        const tableTarget = { ...scope.target, table: plan.pair.target };
+        const readAfter = () => readMysqlCatalogue(context, scope.target, plan.pair.target, undefined, true);
+        if (swaps.length) {
+          await verifyMysqlForeignSwap(context, tableTarget, plan.target, await readAfter(), swaps);
+          context.checkCancelled();
+          const { rows: restored } = await structureTaskQuery<ResultSetHeader>(context, plan.sql[1]);
+          rows[index].warnings = restored.warningStatus;
+          if (restored.warningStatus !== 0) throw new CrossEngineStructureReadbackError('恢复原外键名称返回未核对的警告');
+        }
+        const after = await readAfter();
+        await verifyMysqlForeignChanges(context, tableTarget, after, plan.changes);
         const changes = verifyStructureChanges(plan.pair, plan.source, plan.target, after, plan.changes);
         rows[index] = { tableIndex, changes, stage: 'verified', warnings: reply.warningStatus };
         progress?.(rows, false);
@@ -1820,8 +1874,12 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
     }
     if (result.outcome !== 'verified')
       result.outcome = rows.some(item => item.stage !== 'not-sent') ? 'incomplete' : 'not-sent';
-    result.stopped = { tableIndex: row?.tableIndex,
-      reason: row?.stage === 'submitted' && !serverRejected ? message + '，请重新比较实际结构' : message };
+    const unverified = row?.stage === 'submitted' && !serverRejected;
+    const swaps = unverified ? currentPlan?.changes.filter(isCrossEngineMysqlForeignReplacement) : undefined;
+    result.stopped = { tableIndex: row?.tableIndex, reason: swaps?.length ?
+      '外键动作切换结果待核对。请重新比较实际结构并检查 ' +
+        swaps.map(change => identifier(change.target) + ' 与 ' + identifier(change.mysqlReplacement.temporaryName)).join('、') :
+      unverified ? message + '，请重新比较实际结构' : message };
   } finally {
     // 独立会话关闭也会释放写锁。终态事件保留已逐表回读的事实。
     await unlockMysql().catch(() => undefined);

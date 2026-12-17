@@ -7,7 +7,7 @@ import { postgresCrossEngineKeyNames } from '../../src/engine/crossEngineStructu
 import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../src/engine/crossEngineStructureForeignKeys';
 import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
-import { crossEngineMissingParents, crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
+import { crossEngineMissingParents, crossEngineStructureReviewOnly, crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
 import { crossEngineStructureReverseScope, crossEngineTransferSavedConfigurationSchema,
   reverseCrossEngineStructureRequest } from '../../src/shared/postgresMysqlTransfer';
 import { postgresDdlLiteral } from '../../src/shared/postgresCreateTable';
@@ -598,6 +598,23 @@ describe('跨库结构比较', () => {
       { status: 'different', target: { name: 'parent_fk' } },
       { status: 'target-only', target: { name: 'other_fk' } },
     ]);
+    const linked = { ...equivalent, onDelete: 'RESTRICT' as const };
+    const existing = { ...child, target: { ...child.target, foreignKeys: [linked], mysqlChildKeys: [linked.columns],
+      keys: [{ kind: 'index' as const, name: 'reference_index', columns: ['cloud_id'], portable: true }] } };
+    expect(planCrossEngineForeignKeys(scope, existing, [parent], []).selected).toEqual([]);
+    const eligible = { ...existing, target: { ...existing.target, mysqlForeignSwapNames: new Map([[linked.name, 'verified_temporary']]) } };
+    const { selected } = planCrossEngineForeignKeys(scope, eligible, [parent], []);
+    expect(selected).toMatchObject([{ action: 'replace', target: 'other_fk', existingSupport: ['reference_index'] }]);
+    const ids = selected.map(field => field.id);
+    expect(crossEngineStructureReviewOnly(ids)).toBe(true);
+    expect(crossEngineStructureStatements({ mysql: true, tableSql: '`b`.`dest_child`', stamp: 'a'.repeat(64),
+      confirmation: 'b.dest_child', fields: selected }, ids)).toEqual([
+      'ALTER TABLE `b`.`dest_child`\n  DROP FOREIGN KEY `other_fk`,\n  ADD CONSTRAINT `verified_temporary` FOREIGN KEY (`cloud_id`) ' +
+        'REFERENCES `b`.`dest_parent` (`cloud_id`) ON DELETE CASCADE ON UPDATE RESTRICT,\n  ALGORITHM=COPY,\n  LOCK=SHARED',
+      'ALTER TABLE `b`.`dest_child`\n  DROP FOREIGN KEY `verified_temporary`,\n  ADD CONSTRAINT `other_fk` FOREIGN KEY (`cloud_id`) ' +
+        'REFERENCES `b`.`dest_parent` (`cloud_id`) ON DELETE CASCADE ON UPDATE RESTRICT,\n  ALGORITHM=COPY,\n  LOCK=SHARED',
+    ]);
+    expect(planCrossEngineForeignKeys(scope, { ...eligible, target: { ...eligible.target, keys: [] } }, [parent], []).selected).toEqual([]);
   });
 
   it('只计划验证或替换唯一定位且父子键配对一致的 PostgreSQL 外键', () => {
