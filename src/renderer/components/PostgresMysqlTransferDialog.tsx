@@ -844,6 +844,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         outcome.changedNullability ? structureText.nullabilityChanged(outcome.changedNullability) : '',
         outcome.widened ? structureText.widened(outcome.widened) : '',
         outcome.changedEnumMembers ? structureText.enumMembersChanged(outcome.changedEnumMembers) : '',
+        outcome.changedGenerations ? structureText.changedGenerations(outcome.changedGenerations) : '',
         outcome.narrowed ? structureText.narrowed(outcome.narrowed) : '',
         outcome.converted ? structureText.converted(outcome.converted) : '',
         outcome.changedColumnComments ? structureText.changedColumnComments(outcome.changedColumnComments) : '',

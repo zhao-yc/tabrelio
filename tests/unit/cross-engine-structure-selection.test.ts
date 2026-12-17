@@ -8,7 +8,7 @@ import {
   type CrossEngineStructureApplyResult, type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
   type CrossEngineStructureTableComparison,
 } from '../../src/shared/crossEngineStructureCompare';
-import { crossEngineStructureCompareSchema, crossEngineTransferCompareSchema } from '../../src/shared/postgresMysqlTransfer';
+import { crossEngineStructureApplySchema, crossEngineStructureCompareSchema, crossEngineTransferCompareSchema } from '../../src/shared/postgresMysqlTransfer';
 import { comparisonSnapshot } from './schema-compare-fixtures';
 
 function pair(target: string, fields: CrossEngineStructureOperation[],
@@ -141,6 +141,15 @@ it('已同步生成列可继续比较，写入草稿只带入普通输入字段'
   expect(appliedCrossEngineStructureFields([], [add, calculated], false, true).fields).toEqual([
     { source: add.name, target: add.target }, { source: 'subtotal', target: 'total' },
   ]);
+});
+
+it('通过结构同步输入校验提交生成列替换，并只导出审阅稿', () => {
+  const selected = ['generation:2'];
+  const input = { taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd',
+    source: { connectionId: 'pg', database: 'left' }, target: { connectionId: 'mysql', database: 'right' },
+    tables: [{ source: '"public"."items"', target: 'items' }], stamp: 'a'.repeat(64), confirmation: 'right.items', selected };
+  expect(crossEngineStructureApplySchema.parse(input).selected).toEqual(selected);
+  expect(crossEngineStructureReviewOnly(selected)).toBe(true);
 });
 
 it('同方向刷新只保留相同计划，逐级取消依赖已变化父表的操作', () => {

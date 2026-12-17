@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { crossEngineEnumRebuiltIndexes, crossEngineMissingParents, crossEngineStructureChangeConflict, crossEngineStructureChangeLimit,
+import { crossEngineRebuiltIndexes, crossEngineStoredGeneration, crossEngineMissingParents, crossEngineStructureChangeConflict, crossEngineStructureChangeLimit,
   crossEngineStructureDependencies, crossEngineStructureReviewOnly,
   isCrossEngineMysqlForeignReplacement, isCrossEngineStructureTypeChange,
   crossEngineStructureRenameStatements, crossEngineStructureStatements, type CrossEngineStructurePlan,
@@ -65,9 +65,17 @@ function CheckDefinition({ value }: { value?: CrossEngineStructureCheck }) {
     <code>{value.expression}</code></>;
 }
 
-function EnumRebuildNotice({ plan, selected }: { plan: CrossEngineStructurePlan; selected: readonly string[] }) {
-  const indexes = crossEngineEnumRebuiltIndexes(plan.fields.filter(field => selected.includes(field.id)));
+function RebuildIndexesNotice({ plan, selected }: { plan: CrossEngineStructurePlan; selected: readonly string[] }) {
+  const indexes = crossEngineRebuiltIndexes(plan.fields.filter(field => selected.includes(field.id)));
   return indexes.length ? <p>{text.enumRebuildIndexes} <code>{indexes.join('、')}</code></p> : null;
+}
+
+function GenerationReview({ plan, selected }: { plan: CrossEngineStructurePlan; selected: readonly string[] }) {
+  const changes = plan.fields.filter(field => field.kind === 'generation').filter(field => selected.includes(field.id));
+  return changes.map(field => <div key={field.id}>
+    <p>{text.currentGeneration(field.target)} <code>{field.before}</code></p>
+    <p>{text.nextGeneration(field.target)} <code>{field.generation.expression}</code></p>
+  </div>);
 }
 
 function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onApply }: {
@@ -90,6 +98,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   const hasNullability = plan.fields.some(field => field.kind === 'nullability');
   const hasNarrowing = plan.fields.some(field => field.kind === 'narrow');
   const hasEnum = plan.fields.some(field => field.kind === 'enum-members');
+  const hasGenerationChange = plan.fields.some(field => field.kind === 'generation');
   const hasEnumAlignment = plan.fields.some(field => field.kind === 'enum-members' && !field.members.append);
   const hasCapacity = hasNarrowing || plan.fields.some(field => field.kind === 'widen');
   const hasConversion = plan.fields.some(field => field.kind === 'convert');
@@ -103,17 +112,18 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
     reorder && text.reorderColumns,
     hasDropIndexes && text.dropExtraIndexes, hasDropConstraints && text.dropExtraConstraints, hasDefault && text.syncDefaults,
     hasNullability && text.syncNullability, hasCapacity && text.syncCapacity, hasEnum && text.syncEnums,
-    hasConversion && text.syncNumericTypes, hasComments && text.syncComments,
+    hasConversion && text.syncNumericTypes, hasGenerationChange && text.syncGeneration, hasComments && text.syncComments,
     hasKeys && text.syncKeys, hasIndexes && text.syncIndexes, hasForeign && text.syncForeignKeys, hasChecks && text.syncChecks].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
   const sync = hasRename || reorder || hasDrop || hasDropIndexes || hasDropConstraints || hasDefault || hasNullability || hasCapacity || hasEnum || hasConversion || hasComments ||
-    hasKeys || hasIndexes || hasForeign || hasChecks;
+    hasGenerationChange || hasKeys || hasIndexes || hasForeign || hasChecks;
   const missingParents = crossEngineMissingParents(plan, selected, new Set());
   const conflict = crossEngineStructureChangeConflict(plan, selected);
   return <details>
     <summary>{heading}</summary>
     {plan.fields.some(field => field.kind === 'add' && !field.generation) && <p>{text.additionScope}</p>}
     {plan.fields.some(field => field.kind === 'add' && field.generation) && <p>{text.storedGenerationScope}</p>}
+    {hasGenerationChange && <p>{text.replaceGenerationScope}</p>}
     {hasRename && plan.mysql && <p>{text.mysqlRenameScope}</p>}
     {reorder && <p>{text.reorderColumnScope}{reorder.algorithm === 'INPLACE' && ' ' + text.mysqlReorderRebuild}</p>}
     {hasDrop && plan.mysql && <p>{text.mysqlDropColumnScope}</p>}
@@ -162,6 +172,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
               field.replacementDefault.value ? text.resizeSetSourceDefault : text.resizeDropDefault}</span>}
           {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
           {field.kind === 'add' && field.generation && <span>· {text.addStoredGenerated}</span>}
+          {field.kind === 'generation' && <span>· {text.replaceGeneration}</span>}
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
             field.key === 'primary' ? field.replace ? text.replacePrimary : text.addPrimary :
@@ -179,10 +190,11 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
       <button type="button" disabled={!selected.length || !!conflict}
         onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
-        <EnumRebuildNotice plan={plan} selected={selected}/>
-        {plan.fields.some(field => field.copyTable && (field.kind !== 'add' || !field.generation) && selected.includes(field.id)) &&
+        <RebuildIndexesNotice plan={plan} selected={selected}/>
+        <GenerationReview plan={plan} selected={selected}/>
+        {plan.fields.some(field => field.copyTable && !crossEngineStoredGeneration(field) && selected.includes(field.id)) &&
           <p>{text.jsonDefaultCopyScope}</p>}
-        {plan.mysql && plan.fields.some(field => field.kind === 'add' && field.generation && selected.includes(field.id)) &&
+        {plan.mysql && plan.fields.some(field => crossEngineStoredGeneration(field) && selected.includes(field.id)) &&
           <p>{text.mysqlStoredGenerationScope}</p>}
         {plan.fields.some(field => field.kind === 'foreign' && field.rewireFrom && selected.includes(field.id)) && <p>{text.rewireForeignScope}</p>}
         {plan.fields.some(field => isCrossEngineMysqlForeignReplacement(field) && selected.includes(field.id)) && <p>{text.mysqlForeignSwapScope}</p>}
@@ -351,9 +363,9 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
       }}>{text.previewBatchSql}</button>
       {batchReview && <section aria-label={text.batchSqlTitle}>
         {rebuildingForOrder && <p>{text.mysqlReorderRebuild}</p>}
-        {reviewed.some(({ plan, selection }) => plan.fields.some(field => field.copyTable && (field.kind !== 'add' || !field.generation) &&
+        {reviewed.some(({ plan, selection }) => plan.fields.some(field => field.copyTable && !crossEngineStoredGeneration(field) &&
           selection.selected.includes(field.id))) && <p>{text.jsonDefaultCopyScope}</p>}
-        {reviewed.some(({ plan, selection }) => plan.fields.some(field => field.kind === 'add' && field.generation &&
+        {reviewed.some(({ plan, selection }) => plan.fields.some(field => crossEngineStoredGeneration(field) &&
           selection.selected.includes(field.id))) && <p>{reviewed[0].plan.mysql ? text.mysqlStoredGenerationScope : text.storedGenerationScope}</p>}
         <p>{text.batchSqlScope(reviewed.length, reviewed[0].plan.mysql)}</p>
         {!!creating.size && <p>{reviewed[0].plan.mysql ? text.mysqlCreationBatchOrder : text.creationBatchOrder}</p>}
@@ -362,7 +374,8 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
           const sql = crossEngineStructureStatements(plan, selection.selected, { deferColumnRenames: true });
           return <div key={plan.stamp}>
             <strong>{plan.confirmation}</strong>
-            <EnumRebuildNotice plan={plan} selected={selection.selected}/>
+            <RebuildIndexesNotice plan={plan} selected={selection.selected}/>
+            <GenerationReview plan={plan} selected={selection.selected}/>
             {!!notes?.length && <ul>{notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
             {plan.fields.some(field => field.kind === 'foreign' && field.rewireFrom && selection.selected.includes(field.id)) && <p>{text.rewireForeignScope}</p>}
             {plan.fields.some(field => isCrossEngineMysqlForeignReplacement(field) && selection.selected.includes(field.id)) && <p>{text.mysqlForeignSwapScope}</p>}

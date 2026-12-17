@@ -4,6 +4,7 @@ import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import type { PostgresConnection } from './connection';
 
 type Column = PostgresStructureResult['columns'][number];
+type FormulaColumn = Pick<Column, 'name' | 'type' | 'generationExpression'>;
 type GenerationChange = { mode: 's' | 'v'; operation: 'add' | 'replace'; minVersion: number } |
   { mode: 's'; operation: 'detach'; minVersion: number };
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
@@ -47,7 +48,7 @@ export async function readPostgresGenerationInputs(connection: PostgresConnectio
   return inputs;
 }
 
-export function postgresGenerationFormula(column: Column) {
+export function postgresGenerationFormula(column: FormulaColumn) {
   const expression = column.generationExpression;
   if (expression === null) throw Error('无法读取生成表达式 ' + column.name);
   assertPostgresCheckExpression(expression, '生成列');
@@ -55,7 +56,7 @@ export function postgresGenerationFormula(column: Column) {
 }
 
 /** 在同一目标事务核对整个列的计算值。强制行级安全不能令检查静默漏过目标记录。 */
-export async function verifyPostgresGenerationValues(connection: PostgresConnection, table: string, columns: readonly Column[], partitioned = false) {
+export async function verifyPostgresGenerationValues(connection: PostgresConnection, table: string, columns: readonly FormulaColumn[], partitioned = false) {
   if (!columns.length) return;
   await connection.query('SET LOCAL row_security = off', undefined, budget());
   const canonical = (expression: string) => `(${expression})::pg_catalog.text COLLATE pg_catalog."C"`;

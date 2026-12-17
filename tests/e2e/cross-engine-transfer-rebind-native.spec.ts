@@ -1848,6 +1848,109 @@ for (const reverse of [false, true]) {
   });
 }
 
+for (const reverse of [false, true]) {
+  test(`跨库替换存储生成列表达式 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 重算并复核存量`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'pg_replace_formula' : 'net_replace_formula', pgTable = `"public"."${table}"`;
+    const unique = table + '_total_key', blocked = table + '_guard';
+    const source = `id INT PRIMARY KEY, qty INT, price DECIMAL(8,2), charge DECIMAL(6,2),
+      total DECIMAL(14,2) GENERATED ALWAYS AS (qty * price) STORED,
+      protected_total DECIMAL(14,2) GENERATED ALWAYS AS (qty * price + 0.50) STORED`;
+    const target = `id INT PRIMARY KEY, units INT, price DECIMAL(8,2), charge DECIMAL(6,2),
+      total DECIMAL(14,2) GENERATED ALWAYS AS (units * price + charge) STORED,
+      protected_total DECIMAL(14,2) GENERATED ALWAYS AS (units * price + charge) STORED`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${pgTable} (${reverse ? target : source})`);
+      await mysql.query(`CREATE TABLE ${table} (${reverse ? source : target}) ENGINE=InnoDB`);
+      const targetName = reverse ? pgTable : table;
+      const write = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const values = async () => {
+        const read = await write(`SELECT id,total,protected_total FROM ${targetName} ORDER BY id`);
+        return 'rows' in read ? read.rows : read[0];
+      };
+      if (reverse) {
+        await postgres.query(`CREATE UNIQUE INDEX ${unique} ON ${pgTable}(total);
+          COMMENT ON COLUMN ${pgTable}.total IS '目标备注';
+          ALTER TABLE ${pgTable} ADD CONSTRAINT ${blocked} CHECK (protected_total >= 0)`);
+      } else {
+        await mysql.query(`ALTER TABLE ${table} MODIFY total DECIMAL(14,2)
+          GENERATED ALWAYS AS (units * price + charge) STORED COMMENT '目标备注', ADD INDEX ${blocked}(protected_total)`);
+      }
+      const readIndex = async () => (await postgres.query(`SELECT pg_get_indexdef('public.${unique}'::regclass) AS definition`)).rows;
+      const originalIndex = reverse ? await readIndex() : undefined;
+      await write(`INSERT INTO ${targetName}(id,units,price,charge) VALUES (1,3,4,1),(2,2,6,2),(3,NULL,6,2)`);
+      const original = await values();
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${targetName} qty ${text.targetField}`, { exact: true }).selectOption('units');
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true }), alert = dialog.getByRole('alert');
+      const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const preview = async () => {
+        await compare.click();
+        await expect(compare).toBeEnabled();
+        const heading = result.getByText(structureText.syncGeneration, { exact: true }).or(result.getByText(structureText.syncFields, { exact: true })).first();
+        if (await heading.locator('..').getAttribute('open') === null) await heading.click();
+        await expect(result.getByRole('checkbox', { name: /^protected_total.*替换存储生成列表达式/ })).toHaveCount(0);
+        await result.getByRole('checkbox', { name: /^total.*替换存储生成列表达式/ }).check();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        await expect(result.getByText(structureText.currentGeneration('total'), { exact: false })).toContainText('charge');
+        await expect(result.getByText(structureText.nextGeneration('total'), { exact: false })).toContainText('units');
+        await expect(result.locator('pre')).toContainText(reverse ? 'SET EXPRESSION AS' : 'ALGORITHM=COPY');
+        if (reverse) await expect(result.getByText(structureText.enumRebuildIndexes, { exact: false })).toContainText(unique);
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      await preview();
+      if (reverse) {
+        await apply.click();
+        await expect(alert).toContainText('替换生成列表达式会产生重复键值');
+        expect(await values()).toEqual(original);
+        expect(await readIndex()).toEqual(originalIndex);
+        await write(`UPDATE ${targetName} SET price=5 WHERE id=2`);
+        await preview();
+        const file = info.outputPath('生成列公式审阅.sql');
+        await stubCrossEngineSqlSave(info, file);
+        await result.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+        await expect(dialog.getByText(structureText.exportedReview('生成列公式审阅.sql'), { exact: true })).toBeVisible();
+        const script = await readFile(file, 'utf8');
+        expect(script).toContain('替换生成列表达式会重算目标存量记录');
+        expect(script).toContain(unique);
+      } else {
+        await write(`CREATE INDEX late_formula ON ${targetName}(total)`);
+        await apply.click();
+        await expect(alert).toContainText('两端表结构已变化');
+        expect(await values()).toEqual(original);
+        await write(`DROP INDEX late_formula ON ${targetName}`);
+        await preview();
+      }
+      await apply.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.changedGenerations(1) });
+      await expect(status.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(status).toBeVisible();
+      expect(await values()).toEqual([
+        { id: 1, total: '12.00', protected_total: '13.00' },
+        { id: 2, total: reverse ? '10.00' : '12.00', protected_total: reverse ? '12.00' : '14.00' },
+        { id: 3, total: null, protected_total: null },
+      ]);
+      if (reverse) expect(await readIndex()).toEqual(originalIndex);
+      await write(`UPDATE ${targetName} SET units=5 WHERE id=1`);
+      expect(await values()).toContainEqual({ id: 1, total: '20.00', protected_total: '21.00' });
+      await compare.click();
+      await expect(compare).toBeEnabled();
+      await expect(result.getByRole('checkbox', { name: /^total.*替换存储生成列表达式/ })).toHaveCount(0);
+      await expect(result.getByRole('row', { name: /目标备注/ })).toBeVisible();
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 test('跨库 ENUM 匹配键按目标成员序号同步，按标签核对和复查删除', async ({}, info) => {
   test.setTimeout(120000);
   const { name, mysqlDb, pg, network, open } = fixture(info);

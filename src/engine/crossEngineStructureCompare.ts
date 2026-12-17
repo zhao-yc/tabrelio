@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
-import { crossEngineEnumRebuiltIndexes, crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey,
+import { crossEngineRebuiltIndexes, crossEngineStoredGeneration, crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey,
   crossEngineStructureDependencies, crossEngineStructureEnumSql,
   isCrossEngineMysqlForeignReplacement, isCrossEngineStructureTypeChange, needsCrossEngineStructureValueCheck,
   crossEngineStructureRenameStatements, crossEngineStructureReviewOnly, crossEngineStructureStatements,
@@ -51,6 +51,7 @@ import { mysqlPostgresCreationTypes, mysqlPostgresCreateType, mysqlPostgresEnumD
   type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
 import { readPostgresStructureFacts } from './postgres/relationStructure';
 import { readPostgresColumnDropEffects } from './postgres/structureColumnDrop';
+import { verifyPostgresGenerationValues } from './postgres/structureGeneration';
 import type { PostgresConnection } from './postgres/connection';
 import { postgresEnumMatchesPlan, postgresTransferEnumSql, preparePostgresEnumDefinitions, readPostgresScalarTransferEnums, type PostgresEnumDefinition,
   type TransferEnumColumn, type TransferEnumPlan } from './postgres/tableTransferEnums';
@@ -70,6 +71,7 @@ import { editableColumnType, tableDefinitionTokens } from './tableColumnDefiniti
 import { readTableCommentTail } from './tableCommentSql';
 import { readGeneratedColumnDefinition } from './tableGeneratedColumn';
 import { readVerifiedGeneratedColumns } from './tableGeneratedColumnCatalog';
+import { planGeneratedExpressionChange } from './tableGeneratedExpressionPlan';
 import { planIndexDependencies } from './tableIndexDependencies';
 import { readIndexStructure } from './tableIndexRead';
 import { readRenameViewCatalogueDigest } from './tableRenameViewDependencies';
@@ -78,12 +80,14 @@ type Pair = CrossEngineStructureCompareInput['tables'][number];
 type MysqlDialect = 'mysql' | 'mariadb';
 type Column = CrossEngineStructureColumn & { projection?: { type: string; note?: string; addType?: string }; plain?: boolean;
   charset?: string | null; collation?: string | null; checkText?: CheckText; enumLabels?: readonly string[]; postgresEnum?: TransferEnumColumn;
-  generation?: GeneratedColumnExpression };
+  generation?: GeneratedColumnExpression; generationText?: string };
 type Key = CrossEngineStructureKey & { kind: CrossEngineStructureKeyDifference['kind']; replaceable?: boolean; constraint?: string };
 type Catalogue = { dialect: MysqlDialect | 'postgresql'; columns: Column[]; keys: Key[]; comment: string;
   foreignKeys?: CrossEngineForeignFact[];
   postgresForeignIds?: Awaited<ReturnType<typeof readPostgresStructureFacts>>['foreignIds'];
   postgresEnumKeys?: ReturnType<typeof postgresEnumRebuildKeys>;
+  postgresGenerationRebuilds?: ReadonlySet<string>;
+  postgresGenerationReplacement?: boolean;
   postgresRelationOid?: string;
   postgresColumnRename?: boolean;
   postgresDropColumns?: ReadonlySet<string>;
@@ -117,7 +121,8 @@ const createdResult: CrossEngineStructureApplyResult = { ...emptyResult, created
 class CrossEngineStructureReadbackError extends Error {}
 
 function columnFacts({ projection: _projection, plain: _plain, charset: _charset, collation: _collation,
-  checkText: _checkText, enumLabels: _enumLabels, postgresEnum: _postgresEnum, generation: _generation, ...column }: Column): CrossEngineStructureColumn { return column; }
+  checkText: _checkText, enumLabels: _enumLabels, postgresEnum: _postgresEnum, generation: _generation,
+  generationText: _generationText, ...column }: Column): CrossEngineStructureColumn { return column; }
 function keyFacts({ kind: _kind, replaceable: _replaceable, constraint: _constraint, ...key }: Key): CrossEngineStructureKey { return key; }
 
 const sameEnumLabels = (left: readonly string[], right: readonly string[] | undefined) =>
@@ -347,6 +352,36 @@ function crossEngineGeneration(ast: GeneratedColumnExpression, target: Catalogue
   return resolved ? { ...resolved, requires: [...requires] } : undefined;
 }
 
+/** 只改公式。保留目标字段声明并核对会随计算值变化的目录依赖。 */
+function structureGenerationChange(source: Column, existing: Column, target: Catalogue,
+  pairs: ReadonlyMap<string, CrossEngineStructureColumnDifference>, diff: CrossEngineStructureColumnDifference): CrossEngineStructureOperation | undefined {
+  const type = crossEngineGeneratedNumber(existing.type), pg = target.dialect === 'postgresql';
+  if (!source.generation || !existing.generation || !existing.generationText || !type || source.nullable !== existing.nullable ||
+      JSON.stringify(type) !== JSON.stringify(crossEngineGeneratedNumber(source.type))) return;
+  const projected = crossEngineGeneration(source.generation, target, pairs);
+  if (!projected || projected.scale > (type.kind === 'decimal' ? type.scale : 0) ||
+      projected.key === generatedColumnExpressionFingerprint(existing.generation)) return;
+  const { expression, key, references } = projected;
+  const common = { kind: 'generation' as const, id: 'generation:' + source.position, name: source.name, target: existing.name,
+    type: existing.type, generation: { expression, key, references }, before: existing.generationText };
+  if (pg) {
+    if (!target.postgresGenerationReplacement) { diff.note = '替换存储生成列表达式需要 PostgreSQL 17 或更新版本'; return; }
+    if (!target.postgresGenerationRebuilds?.has(existing.name)) { diff.note = '生成列依赖的对象需手工核对'; return; }
+    const rebuildIndexes = [...(target.postgresEnumKeys?.indexes.values() ?? [])]
+      .flatMap(({ definition, columns }) => columns.has(existing.name) ? [definition.name] : []);
+    return { ...common, clause: `ALTER COLUMN ${postgresIdentifier(existing.name)} SET EXPRESSION AS (${expression})`, rebuildIndexes };
+  }
+  const mysql = target.mysql;
+  if (!target.storedGeneration || !mysql) return;
+  try {
+    const plan = planGeneratedExpressionChange(mysql.document, existing.name, expression, mysql.snapshot.serverVersion);
+    if (plan.before.storage === 'STORED' && plan.after.fingerprint === key)
+      return { ...common, clause: plan.clauses[0], copyTable: true };
+  } catch (reason) {
+    if (reason instanceof Error) diff.note = reason.message;
+  }
+}
+
 async function readPostgresCatalogue(connection: PostgresConnection, name: string, mysql: MysqlDialect, keySource?: Catalogue): Promise<Catalogue> {
   await connection.query('SET LOCAL standard_conforming_strings = on', undefined, noRows);
   const relation = await readLockedPostgresTransferRelation(connection, name);
@@ -374,6 +409,7 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     return { name: column.name, type: column.type, position: index + 1, nullable: column.nullable,
       comment: column.comment ?? '', generated: !!column.generation, identity: !!column.identity, projection,
       generation: column.generation === 's' && column.generationExpression ? readCrossEngineGenerated(column.generationExpression, true) : undefined,
+      generationText: column.generation === 's' ? column.generationExpression ?? undefined : undefined,
       defaultValue, collation: column.collation, enumLabels, postgresEnum,
       plain: !column.generation && !column.identity,
       checkText: checkText?.get(column.name) };
@@ -417,6 +453,7 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     keyNames: [...output.indexes.map(index => index.name), ...output.constraints.map(constraint => constraint.name)],
     editable: !!output.editStamp, constantAddition: (output.serverVersion ?? 0) >= 110000,
     storedGeneration: (output.serverVersion ?? 0) >= postgresGenerationMinimum('stored'),
+    postgresGenerationReplacement: (output.serverVersion ?? 0) >= 170000,
     stamp: [connection.serverIdentity, relation.fingerprint, output, [...standard], namespace, checkText && [...checkText], [...enums]] };
 }
 
@@ -449,14 +486,14 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
   await structureTaskQuery(context, 'SELECT 1 FROM ' + table + ' LIMIT 0');
   const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name });
   const document = structureDocumentOf(read), nullability = new Map(read.nullability), encodings = new Map(read.encodings.map(column => [column.name, column]));
-  const generation = new Map<string, GeneratedColumnExpression>();
+  const generation = new Map<string, { ast: GeneratedColumnExpression; text: string }>();
   if (document.columns.some(column => column.attributes.some(attribute => attribute.kind === 'generated'))) {
     try {
       const verified = await readVerifiedGeneratedColumns(context, { ...endpoint, table: name }, document, read.columnExtras);
       for (const column of verified) if (column.storage === 'STORED') {
         const definition = readGeneratedColumnDefinition(document, column.name);
         const ast = definition && readCrossEngineGenerated(definition.sql, false);
-        if (ast) generation.set(column.name, ast);
+        if (definition && ast) generation.set(column.name, { ast, text: definition.sql });
       }
     } catch (reason) {
       context.checkCancelled();
@@ -521,7 +558,8 @@ async function readMysqlCatalogue(context: TransferContext, endpoint: { connecti
         typeName === 'JSON' ? 'JSON' : type, encodings.get(column.name)?.charset);
     columns.push({ name: column.name, type: typeName === 'JSON' ? 'JSON' : type, position: index + 1, nullable, comment: column.comment ?? '',
       generated: column.attributes.some(attribute => attribute.kind === 'generated'),
-      generation: generation.get(column.name),
+      generation: generation.get(column.name)?.ast,
+      generationText: generation.get(column.name)?.text,
       identity: column.attributes.some(attribute => attribute.kind === 'auto-increment'), projection,
       defaultValue, enumLabels,
       charset: encodings.get(column.name)?.charset, collation: encodings.get(column.name)?.collation,
@@ -813,6 +851,7 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
   const tableName = pgName ? postgresIdentifier(pgName.schema) + '.' + postgresIdentifier(pgName.name) : qualified(scope.target.database, pair.target);
   const confirmation = scope.target.database + '.' + (pgName ? pgName.schema + '.' + pgName.name : pair.target);
   const byName = new Map(source.columns.map(column => [column.name, column]));
+  const columnPairs = new Map(table.columns.flatMap(diff => diff.source ? [[diff.source.name, diff] as const] : []));
   const targetColumns = new Map(target.columns.map(column => [column.name, column]));
   const targetName = (name: string) => pg ? name : name.toLowerCase();
   const occupiedNames = new Set(target.columns.map(column => targetName(column.name)));
@@ -856,6 +895,10 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
       const quoted = pg ? postgresIdentifier(existing.name) : identifier(existing.name);
       const enumType = my && mysqlEnumRestate(existing, target.emptyStringIsNull);
       const selected: CrossEngineStructureOperation[] = [];
+      if (diff.changes.includes('generated')) {
+        const change = structureGenerationChange(sourceColumn, existing, target, columnPairs, diff);
+        if (change) fields.push(change);
+      }
       if (diff.changes.includes('comment')) {
         const remark = structureComment(target, sourceColumn.comment, tableName, canRestate,
           { source: sourceColumn, target: existing, quoted });
@@ -944,7 +987,6 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
       ...(encoding ? { charset: 'utf8mb4' } : {}),
       clause: 'ADD COLUMN ' + quoted + ' ' + addType + encoding + nullable + defaultClause + inline, comment });
   }
-  const columnPairs = new Map(table.columns.flatMap(diff => diff.source ? [[diff.source.name, diff] as const] : []));
   for (const diff of table.columns) {
     if (!diff.source?.generated || diff.target || !diff.expectedName || !diff.changes.includes('source-only')) continue;
     const sourceColumn = byName.get(diff.source.name), name = diff.expectedName, remark = diff.source.comment;
@@ -1036,11 +1078,11 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
   return readCrossEngineStructure(context, compare, profile, async (pairs, probeEnums) => {
     const statements: string[] = [];
     const createStatements: string[] = [], foreignStatements: string[] = [], renameStatements: string[] = [];
-    const enumIndexNotes: string[] = [];
+    const rebuildIndexNotes: string[] = [];
     const pgCreations: MysqlPostgresCreation[] = [];
     const enumAdditions: TransferEnumPlan<PostgresEnumDefinition>[] = [];
     let strict = false, narrows = false, converts = false, changesEnums = false, reorders = false, drops = false, dropsIndexes = false, dropsConstraints = false;
-    let swapsForeignKeys = false, rewiresForeignKeys = false, bytes = 0;
+    let swapsForeignKeys = false, rewiresForeignKeys = false, replacesGeneration = false, bytes = 0;
     for (const selection of selections) {
       context.checkCancelled();
       const compared = pairs[selection.tableIndex], plan = structurePlan(compare, compared, owner, pairs);
@@ -1049,8 +1091,8 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       assertMissingParents(plan, selection.selected, creating);
       const selected = new Set(selection.selected);
       const changes = plan.fields.filter(operation => selected.has(operation.id));
-      const enumIndexes = crossEngineEnumRebuiltIndexes(changes);
-      if (enumIndexes.length) enumIndexNotes.push('PostgreSQL 将在同一事务内重建 ' + plan.tableSql + ' 的索引 ' + enumIndexes.map(postgresIdentifier).join('、'));
+      const rebuilt = crossEngineRebuiltIndexes(changes);
+      if (rebuilt.length) rebuildIndexNotes.push('PostgreSQL 将在同一事务内重建 ' + plan.tableSql + ' 的索引 ' + rebuilt.map(postgresIdentifier).join('、'));
       const renames = crossEngineStructureRenameStatements(plan, selection.selected);
       renameStatements.push(...renames);
       bytes += Buffer.byteLength([...sql, ...renames].join('\n'));
@@ -1068,6 +1110,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       narrows ||= changes.some(change => change.kind === 'narrow');
       converts ||= changes.some(change => change.kind === 'convert');
       changesEnums ||= changes.some(change => change.kind === 'enum-members');
+      replacesGeneration ||= changes.some(change => change.kind === 'generation');
       reorders ||= changes.some(change => change.kind === 'reorder-columns');
       drops ||= changes.some(change => change.kind === 'drop-column');
       dropsIndexes ||= changes.some(change => change.kind === 'drop-index');
@@ -1091,7 +1134,8 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
         ...(narrows ? ['-- 缩容须在应用内锁定目标表并实时核对原值。'] : []),
         ...(converts ? ['-- 数值类型转换须在应用内锁定目标表并实时核对原值。'] : []),
         ...(changesEnums ? ['-- 同步枚举成员须在应用内持锁核对存量标签、目标列和依赖。'] : []),
-        ...enumIndexNotes.map(comment),
+        ...(replacesGeneration ? ['-- 替换生成列表达式会重算目标存量记录，须在应用内持锁执行并回读。'] : []),
+        ...rebuildIndexNotes.map(comment),
         ...(reorders ? ['-- 调整字段顺序须在应用内锁定目标表并重新核对字段定义和依赖。'] : []),
         ...(drops ? ['-- 删除字段须在应用内锁定目标表并重新核对字段依赖。'] : []),
         ...(dropsIndexes ? ['-- 删除索引须在应用内锁定目标表并重新核对索引依赖。'] : []),
@@ -1225,8 +1269,10 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
     });
     const ordinary = new Set(postgres.columns.filter(column => column.plain).map(column => column.name));
     const candidates = table.columns.flatMap(diff => !diff.source && diff.target && ordinary.has(diff.target.name) ? [diff.target.name] : []);
+    const generated = postgres.postgresGenerationReplacement ? table.columns.flatMap(diff => diff.changes.includes('generated') &&
+      diff.source && sources.get(diff.source.name)?.generation && diff.target && targets.get(diff.target.name)?.generation ? [diff.target.name] : []) : [];
     const effects = postgres.postgresRelationOid ? await readPostgresColumnDropEffects(connection, postgres.postgresRelationOid,
-      [...candidates, ...rebinds.map(([, name]) => name)]) : undefined;
+      [...candidates, ...rebinds.map(([, name]) => name), ...generated]) : undefined;
     // 删列和类型重绑的依赖规则不同。重绑允许 PostgreSQL 在事务中重建已核验的本表普通键。
     const free = new Set([...(effects ?? [])].filter(([, effect]) => !effect.required.length && !effect.blocked.length && !effect.sequences.length)
       .map(([name]) => name));
@@ -1252,6 +1298,10 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
     for (const diff of table.columns) if (diff.source && blockedRebinds.has(diff.source.name))
       diff.note = '目标枚举字段有需手工核对的索引、约束或其它依赖';
     if (effects) {
+      postgres.postgresGenerationRebuilds = new Set(generated.filter(name => {
+        const effect = effects.get(name);
+        return effect && postgres.postgresEnumKeys && canRebindPostgresEnum(effect, postgres.postgresEnumKeys);
+      }));
       // RESTRICT 仍会自动移除本表依赖。仅允许删除普通字段自身及其默认值、非空属性。
       postgres.postgresDropColumns = new Set(candidates.filter(name => free.has(name)));
       postgres.stamp = [postgres.stamp, [...effects]];
@@ -1519,6 +1569,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   const nullability = new Map(changes.filter(change => change.kind === 'nullability').map(change => [change.target, change.nullable]));
   const resizing = new Map(changes.filter(isCrossEngineStructureTypeChange).map(change => [change.target, change.type]));
   const changedEnums = new Map(changes.flatMap(change => change.kind === 'enum-members' ? [[change.target, change] as const] : []));
+  const changedGenerations = new Map(changes.flatMap(change => change.kind === 'generation' ? [[change.target, change] as const] : []));
   const remarks = new Map(changes.filter(change => change.kind === 'column-comment').map(change => [change.target, change.value]));
   const tableRemark = changes.find(change => change.kind === 'table-comment');
   const keys = new Map(changes.filter(change => change.kind === 'key').map(change => [change.target, change]));
@@ -1534,7 +1585,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
         after.dialect === 'postgresql' && (!plan || !actual.postgresEnum || !postgresEnumMatchesPlan(plan, actual.postgresEnum)))
       throw new CrossEngineStructureReadbackError('目标枚举成员的顺序或类型绑定与预览不一致');
   }
-  for (const name of crossEngineEnumRebuiltIndexes(changes)) {
+  for (const name of crossEngineRebuiltIndexes(changes)) {
     // 类型变更可分配新索引 OID，但必须保留完整键定义及其原约束。
     const previous = before.postgresEnumKeys?.indexes.get(name)?.definition;
     const current = after.postgresEnumKeys?.indexes.get(name)?.definition;
@@ -1542,14 +1593,19 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     if (!previous || !current || JSON.stringify(previous) !== JSON.stringify(current) ||
         constraint && JSON.stringify(before.postgresEnumKeys?.constraints.get(constraint)?.definition) !==
         JSON.stringify(after.postgresEnumKeys?.constraints.get(constraint)?.definition)) {
-      throw new CrossEngineStructureReadbackError('目标枚举列重建的索引或约束与原定义不一致');
+      throw new CrossEngineStructureReadbackError('目标列重建的索引或约束与原定义不一致');
     }
   }
   const expected = before.columns.filter(column => !drops.has(column.name)).map((column, index) => {
     const type = resizing.get(column.name);
     const enumChange = changedEnums.get(column.name);
+    const generation = changedGenerations.get(column.name);
+    const actual = generation && after.columns.find(item => item.name === column.name);
+    if (generation && (!actual || !actual.generation || generatedColumnExpressionFingerprint(actual.generation) !== generation.generation.key))
+      throw new CrossEngineStructureReadbackError('目标生成列表达式与预览不一致');
     return { ...(type ? decoded(column, type) : column), nullable: nullability.get(column.name) ?? column.nullable,
       ...(enumChange ? { type: enumChange.type, enumLabels: enumChange.members.labels, postgresEnum: undefined } : {}),
+      ...(actual ? { generation: actual.generation, generationText: actual.generationText } : {}),
       position: index + 1, comment: remarks.get(column.name) ?? column.comment,
       defaultValue: defaults.has(column.name) ? defaults.get(column.name) : column.defaultValue };
   });
@@ -1561,7 +1617,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
     return value?.kind === 'json' && sameStructureDefault(value, column.defaultValue) ? { ...projected, defaultValue: value } : projected;
   });
   const result = compareCrossEngineStructurePair(pair, source, after);
-  const preserveMysql = resizing.size || remarks.size || tableRemark || keys.size || droppedIndexes.size ||
+  const preserveMysql = resizing.size || changedGenerations.size || remarks.size || tableRemark || keys.size || droppedIndexes.size ||
     foreignKeys.size || checks.size || droppedForeignKeys.size || droppedChecks.size;
   const retainedMysqlConstraints = (catalogue: Catalogue, beforeAlter: boolean) => {
     const document = catalogue.mysql?.document;
@@ -1610,7 +1666,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
           after.dialect !== 'postgresql' && !!actual.enumLabels && (actual.charset !== 'utf8mb4' || actual.collation !== 'utf8mb4_bin');
       })) throw new CrossEngineStructureReadbackError('目标字段定义的回读与预览不一致');
   if (preserveMysql && JSON.stringify(retainedMysqlConstraints(before, true)) !== JSON.stringify(retainedMysqlConstraints(after, false)) ||
-      tableRemark && JSON.stringify(comparableOptions(before)) !== JSON.stringify(comparableOptions(after)) ||
+      (tableRemark || changedGenerations.size) && JSON.stringify(comparableOptions(before)) !== JSON.stringify(comparableOptions(after)) ||
       after.comment !== (tableRemark?.value ?? before.comment)) throw new CrossEngineStructureReadbackError('目标原表属性的回读与预览不一致');
   // 安装外键会改变父键是否可重建。回读只比较保留键的实际定义，外键绑定由下方单独核对。
   const retainedKeys = (catalogue: Catalogue, selected: (key: Key) => boolean) => catalogue.keys.filter(selected)
@@ -1669,6 +1725,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   return { added: additions.length, changedDefaults: defaults.size - retainedDefaults, changedNullability: nullability.size,
     widened: resizing.size - narrowed - converted - changedEnums.size,
     ...(changedEnums.size ? { changedEnumMembers: changedEnums.size } : {}),
+    ...(changedGenerations.size ? { changedGenerations: changedGenerations.size } : {}),
     ...(drops.size ? { droppedColumns: drops.size } : {}),
     ...(droppedIndexes.size ? { droppedIndexes: droppedIndexes.size } : {}),
     ...(droppedForeignKeys.size ? { droppedForeignKeys: droppedForeignKeys.size } : {}),
@@ -1692,6 +1749,8 @@ function structureBatchError(reason: unknown, changes: CrossEngineStructureOpera
   const { code, errno, sqlState, postgresSqlState } = (reason ?? {}) as {
     code?: string; errno?: number; sqlState?: string; postgresSqlState?: string;
   };
+  if ((code === 'ER_DUP_ENTRY' || postgresSqlState === '23505') && changes?.some(change => change.kind === 'generation'))
+    return { reason: '替换生成列表达式会产生重复键值，无法同步生成列', rejected: true };
   if ((code === 'ER_DUP_ENTRY' || postgresSqlState === '23505') && changes?.some(change => change.kind === 'key'))
     return { reason: '目标数据存在重复键值，无法同步所选键', rejected: true };
   if (mysqlDialect === 'mariadb' && errno === 1834 && sqlState === 'HY000')
@@ -1793,7 +1852,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           }
           const plans = resolve(await readBound(connection));
           if (plans.some(({ changes }) => changes.some(change => needsCrossEngineStructureValueCheck(change) || change.kind === 'enum-members' && !change.members.append ||
-              change.kind === 'nullability' && !change.nullable || change.kind === 'key' && change.checkNotNull.length || change.kind === 'add' && change.generation))) {
+              change.kind === 'nullability' && !change.nullable || change.kind === 'key' && change.checkNotNull.length || crossEngineStoredGeneration(change)))) {
             await connection.query('SET LOCAL row_security = off', undefined, noRows);
             for (const [index, { changes, pair, target }] of plans.entries()) {
               current = index;
@@ -1802,7 +1861,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
               await assertCrossEngineCapacityValues(changes, target.columns, 'ONLY ' + relationSql(pair), true,
                 async statement => (await connection.query(statement, undefined, { rows: 1, bytes: 4096 })).rows);
               // 有固定精度的 PostgreSQL 数值仍可保存 NaN。先在原表锁内排除其它方言没有的输入值。
-              const references = new Set(changes.flatMap(change => change.kind === 'add' ? change.generation?.references ?? [] : []));
+              const references = new Set(changes.flatMap(change => crossEngineStoredGeneration(change)?.references ?? []));
               const nonfinite = target.columns.filter(column => references.has(column.name) && crossEngineGeneratedNumber(column.type)?.kind === 'decimal')
                 .map(column => postgresIdentifier(column.name) + " = 'NaN'::pg_catalog.numeric");
               if (nonfinite.length) {
@@ -1840,8 +1899,13 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
             if (plan.creation) {
               await plan.creation.verify();
               verified.push(createdResult);
-            } else verified.push(verifyStructureChanges(plan.pair, plan.source, plan.target,
-              await readPostgresCatalogue(connection, plan.pair.target, context.managed.status.dialect), plan.changes));
+            } else {
+              const after = await readPostgresCatalogue(connection, plan.pair.target, context.managed.status.dialect);
+              const receipt = verifyStructureChanges(plan.pair, plan.source, plan.target, after, plan.changes);
+              await verifyPostgresGenerationValues(connection, relationSql(plan.pair), plan.changes.flatMap(change => change.kind === 'generation' ?
+                [{ name: change.target, type: change.type, generationExpression: change.generation.expression }] : []));
+              verified.push(receipt);
+            }
           }
           // 先按旧列名完成整批结构回读，再改名。已安装的键及外键按原字段编号自动绑定到新名称。
           for (const [index, plan] of plans.entries()) {
@@ -2055,6 +2119,13 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
         const after = await readAfter();
         await verifyMysqlForeignChanges(context, tableTarget, after, plan.changes);
         const changes = verifyStructureChanges(plan.pair, plan.source, plan.target, after, plan.changes);
+        const predicates = plan.changes.flatMap(change => change.kind === 'generation' ?
+          [`NOT (${identifier(change.target)} <=> (${change.generation.expression}))`] : []);
+        if (predicates.length) {
+          const { rows: mismatches } = await structureTaskQuery<unknown[]>(context,
+            'SELECT 1 FROM ' + relationSql(plan.pair) + ' WHERE ' + predicates.join(' OR ') + ' LIMIT 1');
+          if (mismatches.length) throw new CrossEngineStructureReadbackError('目标生成字段的计算值与预览不一致');
+        }
         rows[index] = { tableIndex, changes, stage: 'verified', warnings: reply.warningStatus };
         progress?.(rows, false);
       }

@@ -111,6 +111,7 @@ export interface CrossEngineStructureComparison {
 export const crossEngineStructureChangeLimit = 32;
 
 type StructureFieldOperation = { id: string; name: string; target: string; copyTable?: true };
+type StoredGeneration = { expression: string; key: string; references: string[] };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
 type StructureTypeOperation = ({ kind: 'widen' } | { kind: 'narrow' } | { kind: 'convert' } |
   { kind: 'enum-members'; members: { before: string[]; labels: string[]; append: boolean; sql?: string[]; rebuildIndexes?: string[] } }) & { clause: string; type: string;
@@ -118,7 +119,9 @@ type StructureTypeOperation = ({ kind: 'widen' } | { kind: 'narrow' } | { kind: 
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
   | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[];
-    generation?: { expression: string; key: string; references: string[] }; requires?: string[] }
+    generation?: StoredGeneration; requires?: string[] }
+  | { kind: 'generation'; clause: string; comment?: never; type: string; generation: StoredGeneration;
+    before: string; rebuildIndexes?: string[] }
   | { kind: 'rename-column'; from: string; renameSql: string; clause?: never; comment?: never }
   | { kind: 'reorder-columns'; order: string[]; moved: string[]; clauses: string[]; algorithm: 'INPLACE' | 'INSTANT'; clause?: never; comment?: never }
   | { kind: 'drop-column'; clause: string; comment?: never }
@@ -154,16 +157,20 @@ export function needsCrossEngineStructureValueCheck(field: CrossEngineStructureO
 
 /** 需要应用内持锁复核的变更，写盘时生成注释版审阅稿。 */
 export function crossEngineStructureReviewOnly(selected: readonly string[]) {
-  return selected.some(id => /^(?:append-enum|enum-members|narrow|convert|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign|rewire-foreign):/.test(id));
+  return selected.some(id => /^(?:append-enum|enum-members|generation|narrow|convert|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign|rewire-foreign):/.test(id));
 }
+
+export const crossEngineStoredGeneration = (operation: CrossEngineStructureOperation) =>
+  operation.kind === 'add' || operation.kind === 'generation' ? operation.generation : undefined;
 
 export const crossEngineStructureEnumSql = (field: CrossEngineStructureOperation): readonly string[] =>
   field.kind === 'add' ? field.enumSql ?? [] : field.kind === 'enum-members' ? field.members.sql ?? [] : [];
 
 /** 类型变更会自动重建保留的普通键。已明确另行重建或删除的键按其自身变更核对。 */
-export function crossEngineEnumRebuiltIndexes(changes: readonly CrossEngineStructureOperation[]): string[] {
+export function crossEngineRebuiltIndexes(changes: readonly CrossEngineStructureOperation[]): string[] {
   const explicit = new Set(changes.flatMap(field => field.kind === 'drop-index' || field.kind === 'key' && field.replace ? [field.target] : []));
-  const indexes = new Set(changes.flatMap(field => field.kind === 'enum-members' ? field.members.rebuildIndexes ?? [] : []));
+  const indexes = new Set(changes.flatMap(field => field.kind === 'enum-members' ? field.members.rebuildIndexes ?? [] :
+    field.kind === 'generation' ? field.rebuildIndexes ?? [] : []));
   return [...indexes].filter(name => !explicit.has(name));
 }
 
@@ -193,6 +200,7 @@ export interface CrossEngineStructureApplyResult {
   narrowed?: number;
   converted?: number;
   changedEnumMembers?: number;
+  changedGenerations?: number;
   changedColumnComments: number;
   changedTableComment: boolean;
   addedKeys: number;
@@ -248,10 +256,12 @@ export function crossEngineMissingParents(plan: CrossEngineStructurePlan, ids: r
 /** InnoDB 的新增外键需要保留支持键，并避免同条重建表语句同时删建外键。 */
 export function crossEngineStructureChangeConflict(plan: CrossEngineStructurePlan, ids: readonly string[]) {
   const changes = plan.fields.filter(field => ids.includes(field.id));
-  const computed = changes.flatMap(field => field.kind === 'add' ? field.generation?.references ?? [] : []);
+  const computed = changes.flatMap(field => crossEngineStoredGeneration(field)?.references ?? []);
   if (changes.some(field => (isCrossEngineStructureTypeChange(field) || field.kind === 'drop-column') && computed.includes(field.target)))
     return '生成列及其引用字段的类型变更或删除须分次确认';
   if (!plan.mysql) return;
+  if (changes.some(field => field.kind === 'generation' && changes.some(other => other.kind === 'column-comment' && other.target === field.target)))
+    return '同一张 InnoDB 表的生成列表达式与该列备注需分次确认';
   if (changes.some(field => field.kind === 'rename-column') && changes.some(field => field.kind !== 'rename-column'))
     return '同一张 InnoDB 表的字段改名需与其它结构变更分次确认';
   if (changes.some(field => field.kind === 'drop-column') && changes.some(field => field.kind !== 'drop-column'))
