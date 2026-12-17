@@ -77,10 +77,33 @@ describe('从任务中心回执重新核对传输表', () => {
     const endpoint = { connection: '原配置', database: 'store', dialect: 'postgresql' as const };
     const pg = dataTransferReceiptSchema.parse({ kind: 'postgresql-single', outcome: 'completed', source: endpoint, target: endpoint,
       tables: [{ name: '"a.b"."to"', sourceName: 'orders', structure: 'existing', rows: 1 }] });
-    expect(bindTransferReceiptReview(transferReceiptReview(pg)!, postgres, postgres)?.pairs).toEqual([
-      { source: '"public"."orders"', target: '"a.b"."to"' },
-    ]);
+    expect(bindTransferReceiptReview(transferReceiptReview(pg)!, postgres, postgres)).toMatchObject({
+      pairs: [{ source: '"public"."orders"', target: '"a.b"."to"' }],
+    });
     const self = { ...pg, tables: [{ ...pg.tables[0], name: '"public"."orders"' }] };
     expect(bindTransferReceiptReview(transferReceiptReview(self)!, postgres, postgres)).toBeUndefined();
+  });
+
+  it('跨引擎保留明确的异名表和数据零行回执，跳过身份或数据范围不明确的旧记录', () => {
+    const postgres = { ...mysql, id: 'pg', dialect: 'postgresql' as const };
+    const cross = dataTransferReceiptSchema.parse({ kind: 'cross-engine', outcome: 'completed',
+      source: { ...receipt.source, dialect: 'postgresql' }, target: receipt.target,
+      tables: [
+        { name: 'archive', sourceName: '"Ops"."orders"', structure: 'created', rows: 6 },
+        { name: 'empty', sourceName: 'empty', structure: 'created', content: 'all', rows: 0 },
+        { name: 'ambiguous', sourceName: 'old', structure: 'created', rows: 0 },
+        { name: 'structure_only', sourceName: 'shape', structure: 'created', content: 'schema', rows: null },
+        { name: 'missing_source', structure: 'existing', rows: 4 },
+      ] });
+    const review = transferReceiptReview(cross)!;
+    expect(bindTransferReceiptReview(review, postgres, mariadb)).toEqual({
+      source: { connectionId: 'pg', database: 'before' }, target: { connectionId: 'right', database: 'after' },
+      tables: [{ source: '"Ops"."orders"', target: 'archive' }, { source: '"public"."empty"', target: 'empty' }],
+    });
+    const reverse = { ...cross, source: cross.target, target: cross.source,
+      tables: [{ name: '"Ops"."orders"', sourceName: 'archive', structure: 'existing' as const, rows: 3 }] };
+    expect(bindTransferReceiptReview(transferReceiptReview(reverse)!, mariadb, postgres)).toMatchObject({
+      direction: 'mysql-to-postgres', tables: [{ source: 'archive', target: '"Ops"."orders"' }],
+    });
   });
 });

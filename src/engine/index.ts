@@ -715,9 +715,9 @@ export class Engine {
         const pgReport = { connection: postgres.name, dialect: postgres.dialect };
         const myReport = { connection: mysql.name, dialect: mysql.dialect };
         const reportRoute = reverse ? { source: myReport, target: pgReport } : { source: pgReport, target: myReport };
-        const { previousSelection, ...current } = comparison.request;
+        const { previousSelection, readOnly, ...current } = comparison.request;
         return this.crossEngineCompareSnapshots.capture(owner, connectionRevision, () =>
-          run(context => compareCrossEngineTransfer(context, current, postgres)), reportRoute, previousSelection);
+          run(context => compareCrossEngineTransfer(context, current, postgres, readOnly)), reportRoute, previousSelection);
       }
       case 'mysql.dataTransfer.crossCompareReport': {
         const { owner, connectionRevision, ...request } = input;

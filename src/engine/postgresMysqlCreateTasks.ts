@@ -93,7 +93,8 @@ export class PostgresMysqlCreateTasks {
           const observed = await prepare(context, plan.input, source, target, staging.digestKey, staging, plan.evidence);
           let slot = 0;
           return { plans: observed.plans, evidence: observed.evidence.map(({ rows }, index) => ({
-            rows, ...(observed.plans[index].entry.mode === 'create-structure' ? {} : { slot: slot++ }),
+            rows, source: observed.plans[index].entry.source,
+            ...(observed.plans[index].entry.mode === 'create-structure' ? {} : { slot: slot++ }),
           })) };
         });
     } finally {

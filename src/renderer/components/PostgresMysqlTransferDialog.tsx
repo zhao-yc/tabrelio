@@ -24,7 +24,7 @@ import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, cro
   type CrossEngineStructureProfileConfiguration, type CrossEngineCompareBatchSelectionInput, type CrossEngineCompareFillResult,
   type CrossEngineCompareSearch, type CrossEngineSyncRow,
   type CrossEngineStructureCompareInput, type CrossEngineStructureConfirmation, type CrossEngineStructureTableSelection,
-  type CrossEngineTransferCompareInput, type CrossEngineTransferCompareResult,
+  type CrossEngineTransferCompareInput, type CrossEngineTransferCompareResult, type CrossEngineTransferReview,
   type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
@@ -36,6 +36,7 @@ import { readCrossEngineParents } from '../crossEngineTransferDependencies';
 import { suggestCrossEngineMixedPairs, suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
 import { errorMessage, invoke, uid } from '../lib';
 import { dataCompareResultZh as reviewText } from '../locales/dataCompareResult.zh-CN';
+import { dataCompareBatchZh } from '../locales/dataCompareBatch.zh-CN';
 import { crossEngineStructureProfilesZh as structureProfileText, crossEngineStructureZh as structureText } from '../locales/crossEngineStructure.zh-CN';
 import { crossEngineDataCompareProfilesZh as dataProfileText, crossEngineTransferProfilesZh as profileText,
   postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
@@ -215,19 +216,23 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
     fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
 }
 
-export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transfer', onClose, onCommitted, onBusy, onContinueToTransfer }: {
+export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transfer', receiptReview, onClose, onCommitted, onBusy, onContinueToTransfer }: {
   postgres: readonly Connection[]; mysql: readonly Connection[]; purpose?: 'transfer' | 'structure' | 'data';
-  onClose(): void; onCommitted(id: string): void; onBusy(busy: boolean): void; onContinueToTransfer(): void;
+  receiptReview?: CrossEngineTransferReview;
+  onClose(): void; onCommitted?(id: string): void; onBusy?(busy: boolean): void; onContinueToTransfer?(): void;
 }) {
-  const structureOnly = purpose === 'structure';
-  const dataOnly = purpose === 'data';
-  const transferOnly = purpose === 'transfer';
-  const [source, setSource] = useState<Endpoint>(blank), [target, setTarget] = useState<Endpoint>(blank);
-  const [reverse, setReverse] = useState(false);
+  const history = !!receiptReview;
+  const structureOnly = !history && purpose === 'structure';
+  const dataOnly = history || purpose === 'data';
+  const transferOnly = !history && purpose === 'transfer';
+  const [source, setSource] = useState<Endpoint>(receiptReview ? { ...receiptReview.source, table: '' } : blank);
+  const [target, setTarget] = useState<Endpoint>(receiptReview ? { ...receiptReview.target, table: '' } : blank);
+  const [reverse, setReverse] = useState(!!receiptReview && 'direction' in receiptReview);
   const [destination, setDestination] = useState<MysqlPostgresTransferMode>('append');
   const [schemas, setSchemas] = useState<string[]>([]), [schema, setSchema] = useState('');
   const [newName, setNewName] = useState<string>();
   const [pairs, setPairs] = useState<Pair[]>([]);
+  const [receiptCatalogueErrors, setReceiptCatalogueErrors] = useState<{ target: string; message: string }[]>([]);
   const [excludedCompareTargets, setExcludedCompareTargets] = useState<ReadonlySet<string>>(new Set());
   const [batchWriteMode, setBatchWriteMode] = useState<MysqlPostgresTransferMode>();
   const [routeDraft, setRouteDraft] = useState<Route>();
@@ -307,11 +312,11 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   async function run(action: () => Promise<void | false>, taskId?: string) {
     if (active.current) return false;
     active.current = true;
-    setBusy(true); setTask(taskId); setError(''); onBusy(true);
+    setBusy(true); setTask(taskId); setError(''); onBusy?.(true);
     try { return await action() !== false && alive.current; }
     finally {
       active.current = false;
-      if (alive.current) { setTask(undefined); setBusy(false); onBusy(false); }
+      if (alive.current) { setTask(undefined); setBusy(false); onBusy?.(false); }
     }
   }
   function startTransferTask(action: () => Promise<void>, taskId: string) {
@@ -332,6 +337,35 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       finally { readingPairs.current = undefined; }
     }, taskId);
   }
+
+  /** 回执只确认表对。每一对重读当前字段，目录失效时保留错误及其他可核对的表。 */
+  function loadReceiptPairs(review: CrossEngineTransferReview) {
+    void runPairRead(async (nextTaskId, current) => {
+      const loaded = new Map(pairs.map(pair => [pair.target, pair]));
+      const failures: { target: string; message: string }[] = [];
+      for (const pair of review.tables) {
+        if (!current()) return false;
+        if (loaded.has(pair.target)) continue;
+        try {
+          const next = await readNewPair('direction' in review, { ...review.source, table: pair.source },
+            { ...review.target, table: pair.target }, 'append', nextTaskId(), 'data');
+          loaded.set(pair.target, next);
+        } catch (reason) {
+          failures.push({ target: pair.target, message: `${dataCompareBatchZh.unreadableReceiptPair(pair.source, pair.target)} ${errorMessage(reason)}` });
+        }
+      }
+      if (!current()) return false;
+      invalidate(); setPairs(review.tables.flatMap(pair => loaded.get(pair.target) ?? [])); setReceiptCatalogueErrors(failures);
+    }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
+  }
+
+  useEffect(() => {
+    if (!receiptReview) return;
+    let current = true;
+    // 等待挂载完成后再占用目录读取任务，避免开发模式的重复挂载发出第二次读取。
+    queueMicrotask(() => { if (current) loadReceiptPairs(receiptReview); });
+    return () => { current = false; };
+  }, [receiptReview]);
   function resetSuggestions(next?: Suggestions, keepFilter = false) {
     setSuggestions(next); setSuggestionPage(0); setCheckedSuggestions(new Set());
     if (!keepFilter) setSuggestionFilter('');
@@ -626,7 +660,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
 
   /** 先重核整批目录，再将原清单或实际数据核对范围带入传输草稿。 */
   function continueToTransfer(comparison?: CrossEngineTransferCompareInput) {
-    if (transferOnly || active.current || routeDraft) return;
+    if (!onContinueToTransfer || transferOnly || history || active.current || routeDraft) return;
     if (dataOnly && !comparison) {
       if (!compareEntries.length) return;
       const parsed = prepareComparisonRequest(compareEntries, uid());
@@ -829,7 +863,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     startTransferTask(async () => {
       const outcome = await invoke('mysql.dataTransfer.crossApplyStructure', apply.data);
       if (!alive.current) return;
-      onCommitted(request.target.connectionId);
+      onCommitted?.(request.target.connectionId);
       const selections = [{ tableIndex: index, stamp: plan.stamp, selected }];
       const rows = [{ tableIndex: index, stage: 'verified' as const, changes: outcome, warnings: null }];
       const followUp = crossEngineStructureComparisonAfterSync(request, result, selections, rows);
@@ -914,7 +948,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       const followUp = crossEngineStructureComparisonAfterSync(request, result, selections, receipt.tables);
       setStructureBatch({ result: receipt, targets: request.tables.map(table => table.target), followUp: { ...followUp, derived,
         dataFollowUp: dataFollowUp && crossEngineDataComparisonAfterStructureSync(dataFollowUp, request, result, selections, receipt.tables) } });
-      if (receipt.tables.some(row => row.stage === 'verified' || row.stage === 'unverified')) onCommitted(request.target.connectionId);
+      if (receipt.tables.some(row => row.stage === 'verified' || row.stage === 'unverified')) onCommitted?.(request.target.connectionId);
       let refreshFailed = false;
       // 逐表回读成功后更新映射。被拒绝、回滚和未发送的表继续保留原配对。
       for (const row of receipt.tables) {
@@ -960,14 +994,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     if (previousSelection) resetComparisonView();
     else clearComparison();
     startTransferTask(async () => {
-      const observed = await invoke('mysql.dataTransfer.crossCompare', { ...request, previousSelection })
+      const observed = await invoke('mysql.dataTransfer.crossCompare', { ...request, previousSelection, ...(history ? { readOnly: true as const } : {}) })
         .finally(() => { if (previousSelection) releaseComparison(); });
       comparisonLease.current = observed.snapshotId;
       if (alive.current) {
         setComparisonRun({ request, result: observed });
         setReverseScope(canReverseCrossEngineCompareBatch(request) ? '' : '0');
         if (mode === 'remaining') setReceipt(undefined);
-        if (mode === 'refresh') {
+        if (mode === 'refresh' && !history) {
           const restored = observed.restoredSelection ?? [];
           setSelectedChanges(new Map(restored.map(row => [crossEngineSyncRowId(row), row])));
           setReportStatus(text.comparisonRefreshed(restored.length, (previousSelection?.rows.length ?? 0) - restored.length));
@@ -1059,7 +1093,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
 
   function reviewChanges() {
-    if (active.current || routeDraft || !comparisonRun?.result.snapshotId || !selectedChanges.size) return;
+    if (history || active.current || routeDraft || !comparisonRun?.result.snapshotId || !selectedChanges.size) return;
     const { request, result: { snapshotId } } = comparisonRun;
     const taskId = uid(), selection = { snapshotId, rows: [...selectedChanges.values()] };
     const route = { source: request.source, target: request.target, ...('direction' in request ? { direction: request.direction } : {}) };
@@ -1074,7 +1108,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
 
   function apply() {
-    if (active.current || routeDraft || !preview || !lease.current) return;
+    if (history || active.current || routeDraft || !preview || !lease.current) return;
     if (preview.confirmation && confirmation !== preview.confirmation) return;
     if (Date.parse(preview.expiresAt) <= Date.now()) { invalidate(); setError(text.needPreview); return; }
     const previewId = lease.current, taskId = uid();
@@ -1103,7 +1137,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
               followUp = { kind: 'transfer', request: { ...route, taskId, tables: transferred } };
           }
           setReceipt({ result: outcome, followUp });
-          if (outcome.status === 'committed' || outcome.status === 'incomplete' || outcome.status === 'publishedUnverified') onCommitted(route.target.connectionId);
+          if (outcome.status === 'committed' || outcome.status === 'incomplete' || outcome.status === 'publishedUnverified') onCommitted?.(route.target.connectionId);
           if (!syncRoute) await refreshCreatedPairs(outcome, () => {
             const id = uid(); setTask(id); return id;
           }, () => alive.current);
@@ -1200,6 +1234,15 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const pairMode = (mode: MysqlPostgresTransferMode) => structureOnly && mode === 'create-structure' ? structureText.newPair : modeText[mode];
   return <Modal title={dataOnly ? crossEngineDataCompareMenu : structureOnly ? crossEngineStructureMenu : reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle}
     wide onClose={close}><div className="modal-content schema-compare-content">
+    {receiptReview && <>
+      <p>{dataCompareBatchZh.fromTransferReceipt}</p>
+      <p>{text.comparisonDirection(describeEndpoint(receiptReview.source), describeEndpoint(receiptReview.target))}</p>
+      {receiptCatalogueErrors.map(({ target, message }) => <ErrorBox key={target} message={message}/>)}
+      {pairs.length < receiptReview.tables.length && <button type="button" disabled={locked} onClick={() => loadReceiptPairs(receiptReview)}>
+        {dataCompareBatchZh.readReceiptPairs}
+      </button>}
+    </>}
+    {!history && <>
     {dataOnly ? <CompareNamedProfiles scope={dataProfileScope} options={dataProfileOptions} disabled={locked} limits={dataCompareProfileLimits}
       text={dataProfileText} list={listDataProfiles} mutate={input => mutateCompareProfiles(dataProfileScope, input)} onApply={applyProfile}/> :
       structureOnly ? <CompareNamedProfiles scope={structureProfileScope} options={structureProfileOptions} disabled={locked} limits={dataCompareProfileLimits}
@@ -1322,8 +1365,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         <button type="button" onClick={() => resetSuggestions()}>{text.dismissSuggestedPairs}</button>
       </div>
     </fieldset>}
+    </>}
     {!!pairs.length && <fieldset className="schema-compare-results" disabled={locked}><legend>{text.slots}</legend>
-      {!structureOnly && (comparablePairs.length > 1 || comparablePairs.length > compareEntries.length) && <details>
+      {!history && !structureOnly && (comparablePairs.length > 1 || comparablePairs.length > compareEntries.length) && <details>
         <summary>{text.compareTableScope(compareEntries.length, comparablePairs.length)}</summary>
         <fieldset><legend>{text.compareTableScopeLabel}</legend>
           <div className="cross-compare-key-fields">{comparablePairs.map(pair => <label key={pair.target}>
@@ -1411,22 +1455,22 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
             }}/>{source} → {target}
           </label>)}</div>
         </details>}
-        {!structureOnly && (crossTransferReadsRows(pair.destination) || pair.referenceWhenUsed) && <details><summary>{text.filter}</summary>
+        {!history && !structureOnly && (crossTransferReadsRows(pair.destination) || pair.referenceWhenUsed) && <details><summary>{text.filter}</summary>
           <CrossEngineFilterPanel columns={pair.fields.map(field => field.source)} value={pair.sourceFilter} disabled={locked}
             onChange={sourceFilter => updatePair(pair.target, { sourceFilter })}/>
         </details>}
-        {!structureOnly && comparablePairs.includes(pair) && pair.destination !== 'replace' && <details><summary>{text.compareTargetFilter}</summary>
+        {!history && !structureOnly && comparablePairs.includes(pair) && pair.destination !== 'replace' && <details><summary>{text.compareTargetFilter}</summary>
           <CrossEngineFilterPanel columns={pair.targetColumns} value={pair.compareTargetFilter ?? emptyFilter} disabled={locked}
             onChange={compareTargetFilter => updatePair(pair.target, { compareTargetFilter })}/>
         </details>}
         {!structureOnly && comparablePairs.length > 1 && comparablePairs.includes(pair) && <button type="button"
           aria-label={text.compareSingleTable + ' ' + pair.target} onClick={() => compare([pair])}>{text.compareSingleTable}</button>}
-        <button type="button" aria-label={text.remove + ' ' + pair.target} onClick={() => {
+        {!history && <button type="button" aria-label={text.remove + ' ' + pair.target} onClick={() => {
           invalidate(); setPairs(current => current.filter(item => item.target !== pair.target));
           if (excludedCompareTargets.has(pair.target)) {
             const next = new Set(excludedCompareTargets); next.delete(pair.target); setExcludedCompareTargets(next);
           }
-        }}>{text.remove}</button>
+        }}>{text.remove}</button>}
       </details>)}
     </fieldset>}
     {structureRun && <div ref={structureResult} tabIndex={-1}><CrossEngineStructureResults key={structureRun.request.taskId} result={structureRun.result} locked={locked}
@@ -1478,20 +1522,20 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       <p>{text.comparisonDirection(describeEndpoint(comparisonRun.request.source), describeEndpoint(comparisonRun.request.target))}</p>
       <p>{text.comparisonScope}</p>
       <div className="schema-compare-pair-actions">
-        {comparison.tables.length > 1 && <Field label={text.reverseCompareScope}>
+        {!history && comparison.tables.length > 1 && <Field label={text.reverseCompareScope}>
           <select aria-label={text.reverseCompareScope} disabled={locked} value={reverseScope} onChange={event => setReverseScope(event.target.value)}>
             {canReverseBatch && <option value="">{text.reverseCompareAll}</option>}
             {comparison.tables.map((table, index) => <option key={table.target} value={index}>{table.source} → {table.target}</option>)}
           </select>
         </Field>}
-        {dataOnly && <button type="button" disabled={locked} onClick={() => continueToTransfer(comparisonRun.request)}>
+        {dataOnly && !history && <button type="button" disabled={locked} onClick={() => continueToTransfer(comparisonRun.request)}>
           {text.continueComparisonResultTransfer}</button>}
-        <button type="button" disabled={locked} onClick={() => compareStructureFromData()}>{text.compareStructureFromData}</button>
+        {!history && <button type="button" disabled={locked} onClick={() => compareStructureFromData()}>{text.compareStructureFromData}</button>}
         <button type="button" disabled={locked} onClick={refreshDataComparison}>{text.refreshComparison}</button>
-        <button type="button" disabled={locked} onClick={reverseComparison}>{text.reverseCompare}</button>
+        {!history && <button type="button" disabled={locked} onClick={reverseComparison}>{text.reverseCompare}</button>}
         <button type="button" disabled={locked || !comparison.snapshotId} onClick={() => exportComparisonReport()}>{reportText.save}</button>
       </div>
-      {!canReverseBatch && <p>{text.reverseCompareSingle}</p>}
+      {!history && !canReverseBatch && <p>{text.reverseCompareSingle}</p>}
       {syncableTableCount > 0 && <><p>{text.compareSyncHint}</p>
         {syncableTableCount > 1 && comparison.snapshotId && <div hidden={reviewingSelection}>
           <CrossEngineCompareBatchSelection key={comparison.snapshotId} tables={comparison.tables} selected={selectedChanges} locked={locked}
@@ -1509,7 +1553,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         {comparison.tables.map((table, index) => <tr key={table.target}><th scope="row">{table.source} → {table.target}
           {table.compareKey && <div>{text.selectedCompareKey(table.compareKey)}</div>}
           {table.canSync && !!table.readOnlyFields?.length && <small>{text.generatedCompareScope}</small>}
-          {table.compareKey && !table.canSync && <small>{text.compareSyncUnavailable[table.syncUnavailable ?? 'target-identity']}</small>}</th>
+          {!history && table.compareKey && !table.canSync && <small>{text.compareSyncUnavailable[table.syncUnavailable ?? 'target-identity']}</small>}</th>
           <td>{table.equal}</td><td>{table.sourceOnly}</td><td>{table.targetOnly}</td>
           {comparisonHasKeys && <td>{table.changed ?? '—'}</td>}
           {comparisonHasDifferences && <td>{!!(table.sourceOnly || table.targetOnly || table.changed) && <button type="button" disabled={locked}
@@ -1524,7 +1568,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       onClear={side => clearChanges(comparisonTable, side)}
       onExport={() => exportComparisonReport({ tableIndex: comparisonTable })}
       onExportFiltered={(side, search) => exportComparisonReport({ tableIndex: comparisonTable, scope: { mode: 'filtered', side, ...search } })}
-      onCompareStructure={() => compareStructureFromData(comparisonTable)}
+      onCompareStructure={history ? undefined : () => compareStructureFromData(comparisonTable)}
       onClose={() => setComparisonTable(undefined)}/></div>}
     {comparison?.snapshotId && reviewingSelection && <CrossEngineSelectedDiffReview snapshotId={comparison.snapshotId}
       tables={comparison.tables} selected={selectedChanges} locked={locked} onRemove={row => selectChange(row, false)}
@@ -1575,11 +1619,11 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     }}>{text.refreshCreated}</button>}
     {!editingRoute && !profileReuse && <ErrorBox message={error || result?.message || ''}/>}
   </div><footer className="modal-footer">
-    <button type="button" disabled={busy} onClick={close}>{text.close}</button>
+    <button type="button" disabled={busy} onClick={close}>{history ? dataCompareBatchZh.returnToReceiptBinding : text.close}</button>
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
     {(structureOnly || transferOnly && !!pairs.length) && <button type="button" disabled={locked || !pairs.length} onClick={compareStructure}>{structureText.compare}</button>}
     {structureOnly && <button type="button" disabled={locked || !pairs.length} onClick={() => continueToTransfer()}>{structureText.continueToTransfer}</button>}
-    {dataOnly && <button type="button" disabled={locked || !compareEntries.length}
+    {dataOnly && !history && <button type="button" disabled={locked || !compareEntries.length}
       onClick={() => continueToTransfer()}>{text.continueComparisonTransfer}</button>}
     {!structureOnly && (dataOnly || !!comparablePairs.length) && <button type="button" disabled={locked || !compareEntries.length}
       onClick={() => compare(compareEntries)}>{dataOnly ? text.compareData : text.compareTarget}</button>}

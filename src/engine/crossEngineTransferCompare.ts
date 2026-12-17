@@ -98,7 +98,7 @@ export function openPostgresCompareTarget(connection: PostgresConnection, relati
 }
 
 async function postgresTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair,
-  mysql: ReturnType<typeof mysqlReader>, mysqlColumns: ReturnType<typeof mysqlProjection>['columns']) {
+  mysql: ReturnType<typeof mysqlReader>, mysqlColumns: ReturnType<typeof mysqlProjection>['columns'], withSyncProof: boolean) {
   const relation = await readLockedPostgresTransferRelation(connection, pair.target);
   const enums = await readPostgresScalarTransferEnums(connection, relation.oid);
   const indexes = new Map(relation.columns.map((column, index) => [column.name, index]));
@@ -117,7 +117,7 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
   });
   const target = openPostgresCompareTarget(connection, relation, fields, context.checkCancelled, pair.targetFilter);
   let syncUnavailable: SyncUnavailable;
-  if (pair.compareKey) {
+  if (withSyncProof && pair.compareKey) {
     const keys = new Set(pair.compareKey);
     const candidates = await readPostgresCompareKeys(connection, relation, [...enums.values()].map(field => field.typeOid));
     if (!candidates.some(candidate => candidate.columns.length === keys.size && candidate.columns.every(column => keys.has(column))))
@@ -132,11 +132,11 @@ async function postgresTargetReaders(connection: PostgresConnection, context: Tr
 }
 
 async function mysqlTargetReaders(connection: PostgresConnection, context: TransferContext, pair: Pair, endpoint: MysqlDataTransferEndpoint,
-  table: TransferTable, projection: ReturnType<typeof mysqlProjection>, mysql: ReturnType<typeof mysqlReader>) {
+  table: TransferTable, projection: ReturnType<typeof mysqlProjection>, mysql: ReturnType<typeof mysqlReader>, withSyncProof: boolean) {
   let mysqlId: string | undefined;
   let syncUnavailable: SyncUnavailable;
   const readOnlyFields = projection.columns.flatMap((column, index) => column.generated ? [index] : []);
-  if (pair.compareKey) {
+  if (withSyncProof && pair.compareKey) {
     if (!findMysqlCrossSyncKey(table, pair.compareKey)) syncUnavailable = 'target-key';
     else if (generatedKey(pair, readOnlyFields)) syncUnavailable = 'target-fields';
     else {
@@ -200,7 +200,7 @@ function matchKeyedRows(pair: Pair, columns: string[], from: CompareSide, key: B
 
 /** 两端在各自的只读快照中比较映射字段，并保留差异明细。 */
 export async function compareCrossEngineTransfer(context: TransferContext, input: CrossEngineTransferCompareInput,
-  postgres: PostgresConnectionProfile): Promise<CompletedCrossEngineCompare> {
+  postgres: PostgresConnectionProfile, readOnly = false): Promise<CompletedCrossEngineCompare> {
   const reverse = 'direction' in input, pg = reverse ? input.target : input.source, my = reverse ? input.source : input.target;
   const remaining = { rows: Number(limits.rows), bytes: Number(limits.bytes) };
   const key = randomBytes(32);
@@ -208,18 +208,19 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
     await beginMysqlTransferSource(context);
     const results = await withPostgresMysqlSource(context, pg, postgres, async connection => {
       if (reverse) await connection.query("SET LOCAL bytea_output = 'hex'", undefined, { rows: 0, bytes: 0 });
-      const result: CompletedCrossEngineCompare = { tables: [], details: [], sync: { input, targetKey: key.toString('hex') } };
+      // 历史回执保留查阅差异和导出所需的原值，但生成的快照不能用于写入。
+      const result: CompletedCrossEngineCompare = { tables: [], details: [], input, ...(!readOnly ? { syncKey: key.toString('hex') } : {}) };
       for (const pair of input.tables) {
         context.checkCancelled();
         const table = await lockedMysqlTable(context, my, reverse ? pair.source : pair.target);
         const projection = mysqlProjection(table, pair.fields.map(field => reverse ? field.source : field.target));
         if (reverse) projection.columns = projection.columns.map(mysqlPostgresSourceColumn);
         const mysql = mysqlReader(context, my, table, projection, reverse ? pair.filter : pair.targetFilter, reverse);
-        const readers = reverse ? await postgresTargetReaders(connection, context, pair, mysql, projection.columns) :
-          await mysqlTargetReaders(connection, context, pair, my, table, projection, mysql);
+        const readers = reverse ? await postgresTargetReaders(connection, context, pair, mysql, projection.columns, !readOnly) :
+          await mysqlTargetReaders(connection, context, pair, my, table, projection, mysql, !readOnly);
         const { from, to, stamp, mysqlId, readOnlyFields } = readers;
         const matching = pair.compareKey ? matchKeyedRows(pair, pair.compareKey, from, key) : matchWholeRows(key);
-        const writable = pair.compareKey && !readers.syncUnavailable && readOnlyFields.length ?
+        const writable = !readOnly && pair.compareKey && !readers.syncUnavailable && readOnlyFields.length ?
           pair.fields.flatMap((_, index) => readOnlyFields.includes(index) ? [] : [index]) : undefined;
         let writableDigest = 0n, writableBytes = 0;
         const source = await from.read(remaining, key, matching.source);
@@ -236,7 +237,7 @@ export async function compareCrossEngineTransfer(context: TransferContext, input
         remaining.bytes -= target.bytes;
         const { equal, source: sourceRows, target: targetRows, changed } = matching.finish();
         const paired = equal + (changed?.length ?? 0);
-        const sync: CrossSyncProof | undefined = pair.compareKey && !readers.syncUnavailable ? {
+        const sync: CrossSyncProof | undefined = !readOnly && pair.compareKey && !readers.syncUnavailable ? {
           stamp, mysqlId, targetFilter: pair.targetFilter, sourceStamp: readers.sourceStamp ?? mysqlCompareTableStamp(table),
           ...(writable ? { target: { records: target.records, digest: writableDigest.toString(16), bytes: writableBytes },
             comparison: { fields: pair.fields, target, writable } } : { target }),

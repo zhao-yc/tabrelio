@@ -87,7 +87,7 @@ describe('跨库数据核对快照', () => {
         changed: index === 0 ? [change(1, '命中'), change(2, '范围外')] : [change(1, '命中')],
         sync: { stamp: '目标', sourceStamp: '来源', target, comparison: { fields: pair.fields, writable: index === 2 ? [0, 1, 3] : [0, 1, 2, 3], target } },
       })),
-      sync: { input, targetKey: '00'.repeat(32) },
+      input, syncKey: '00'.repeat(32),
     }));
     const row = (tableIndex: number, rowIndex: number) => ({ tableIndex, rowIndex, side: 'changed' as const });
     const request = crossEngineCompareBatchSelectionSchema.parse({ snapshotId, tableIndexes: [2, 1, 0], category: 'changed', mode: 'add',
@@ -118,7 +118,7 @@ describe('跨库数据核对快照', () => {
       tables: [{ ...pair, equal: 0, sourceOnly: 0, targetOnly: 0, changed: changes.length, canSync: true, readOnlyFields: [3] }],
       details: [{ source: { rows: [], formats: ['text', 'text', 'text', 'text'] }, target: { rows: [], formats: ['text', 'text', 'text', 'text'] },
         changed: changes, sync: { stamp: '目标', sourceStamp: '来源', target, comparison: { fields, writable: [0, 1, 2], target } } }],
-      sync: { input, targetKey: '00'.repeat(32) },
+      input, syncKey: '00'.repeat(32),
     }));
     const row = (rowIndex: number) => ({ tableIndex: 0, side: 'changed' as const, rowIndex });
     const request = crossEngineCompareFillSchema.parse({ snapshotId, tableIndex: 0, side: 'changed', changedFieldIndex: 1,
@@ -146,7 +146,7 @@ describe('跨库数据核对快照', () => {
         { source: row('2', '30', '10', 'same'), target: row('2', '20', '10', 'same'), fieldIndexes: Uint8Array.from([1]) },
       ], sync: { stamp: '目标', sourceStamp: '来源', target: { records: 2, bytes: 40, digest: '0' },
         comparison: { fields, writable: [0, 2, 3], target: { records: 2, bytes: 60, digest: '1' } } } }],
-      sync: { input, targetKey: '00'.repeat(32) },
+      input, syncKey: '00'.repeat(32),
     }));
     const picked = { tableIndex: 0, side: 'changed' as const, rowIndex: 0 };
     const request = crossEngineSyncPreviewSchema.parse({ source: input.source, target: input.target, taskId: input.taskId,
@@ -177,7 +177,7 @@ describe('跨库数据核对快照', () => {
       source: row(id, '来源', '新标记'), target: row(id, target, '旧标记'), fieldIndexes: Uint8Array.of(1, 2),
     });
     const before = (fresh: boolean): CompletedCrossEngineCompare => ({
-      sync: { input: { ...request, taskId: fresh ? '1b0603c1-e367-4cc8-ba97-6fe4023c427e' : request.taskId }, targetKey: fresh ? 'fresh' : 'old' },
+      input: { ...request, taskId: fresh ? '1b0603c1-e367-4cc8-ba97-6fe4023c427e' : request.taskId }, syncKey: fresh ? 'fresh' : 'old',
       tables: [{ ...request.tables[0], equal: 0, sourceOnly: fresh ? 5 : 3, targetOnly: fresh ? 1 : 2, changed: fresh ? 3 : 2, canSync: true }],
       details: [{
         source: { rows: fresh ? [row(9, '同一旧行号'), row(2, large + '后'), row(1, '保留'), row(6, '重复'), row(6, '重复')]
@@ -201,7 +201,7 @@ describe('跨库数据核对快照', () => {
     expect(() => store.page({ ...first, snapshotId: snapshotId! }, '窗口', 4)).toThrow('快照已失效');
     const selected = { snapshotId: refreshed.snapshotId!, rows: refreshed.restoredSelection! };
     const changedScope = before(true);
-    changedScope.sync!.input = { ...changedScope.sync!.input, target: { ...request.target, database: 'other' } };
+    changedScope.input = { ...changedScope.input!, target: { ...request.target, database: 'other' } };
     expect((await store.capture('窗口', 4, async () => changedScope, undefined, selected)).restoredSelection).toEqual([]);
     const changedTable = before(true);
     changedTable.details[0].sync!.stamp = '重建后的目标';
@@ -284,7 +284,7 @@ describe('跨库数据核对快照', () => {
         changed: [{ source: packCompareRow([hex('2'), hex('行\n"甲"'), '00ff']), target: packCompareRow([hex('2'), '', '00ff']), fieldIndexes: Uint8Array.of(1) }],
         sync: { stamp: '目标身份', sourceStamp: '来源身份', target: { records: 2, bytes: 1, digest: '1' } },
       }, { source: { rows: [], formats: [] }, target: { rows: [], formats: [] } }],
-      sync: { input, targetKey: 'private-hmac-key' },
+      input, syncKey: 'private-hmac-key',
     };
     const store = new CrossEngineCompareSnapshots();
     const route = { source: { connection: '来源', dialect: 'postgresql' }, target: { connection: '目标', dialect: 'mysql' } } as const;
@@ -357,6 +357,14 @@ describe('跨库数据核对快照', () => {
     expect(() => validateCommand('dataCompare.crossEngineReport.save', { ...request, owner: '窗口一', path: '差异.json' })).toThrow();
     expect(() => validateCommand('mysql.dataTransfer.crossCompareReport', request)).toThrow();
     expect(() => store.report(request, '窗口一', 5)).toThrow('快照已失效');
+    expect(validateCommand('mysql.dataTransfer.crossCompare', { ...input, readOnly: true })).toMatchObject({ readOnly: true });
+    expect(() => validateCommand('mysql.dataTransfer.crossCompare', { ...input, readOnly: true,
+      previousSelection: { snapshotId, rows: selected.scope.rows } })).toThrow();
+    const review = await store.capture('窗口一', 4, async () => ({ input, tables: data.tables,
+      details: data.details.map(({ sync: _proof, ...detail }) => detail) }), route);
+    expect(JSON.parse(store.report({ snapshotId: review.snapshotId! }, '窗口一', 4).json)).toEqual(report);
+    expect(() => store.syncSelection({ source: input.source, target: input.target, taskId: input.taskId,
+      selection: { snapshotId: review.snapshotId!, rows: selected.scope.rows } }, '窗口一', 4)).toThrow('快照已失效');
     store.clear();
   });
 
@@ -439,7 +447,7 @@ describe('跨库数据核对快照', () => {
     });
     const targetProof = { stamp: '目标身份', sourceStamp: '来源身份', target: { records: 2, bytes: 30, digest: '123' } };
     const completed: CompletedCrossEngineCompare = {
-      sync: { input, targetKey: '证明密钥' },
+      input, syncKey: '证明密钥',
       tables: [{ ...input.tables[0], equal: 0, sourceOnly: 1, targetOnly: 1, changed: 1 }],
       details: [{ source: { rows: [packCompareRow([hex('2'), '00ff'])], formats: ['text', 'mysql-binary'] },
         target: { rows: [packCompareRow([hex('3'), hex('旧')])], formats: ['text', 'text'] }, sync: targetProof,
@@ -464,7 +472,7 @@ describe('跨库数据核对快照', () => {
 
     const filter = { mode: 'all' as const, rules: [{ column: 'id', operator: '=' as const, value: '2' }] };
     const filtered = crossEngineTransferCompareSchema.parse({ ...route, tables: [{ ...input.tables[0], filter, targetFilter: filter }] });
-    const filteredId = (await store.capture('窗口一', 4, async () => ({ ...completed, sync: { input: filtered, targetKey: '证明密钥' },
+    const filteredId = (await store.capture('窗口一', 4, async () => ({ ...completed, input: filtered, syncKey: '证明密钥',
       details: [{ ...completed.details[0], sync: { ...targetProof, targetFilter: filter } }] }))).snapshotId!;
     const onlySource = { ...request, selection: { snapshotId: filteredId, rows: [{ ...choice, side: 'source' as const }] } };
     expect(store.syncSelection(onlySource, '窗口一', 4).selection.tables[0].inserted).toBe(1);
@@ -502,7 +510,7 @@ describe('跨库数据核对快照', () => {
         source: { formats: [...formats], rows: [packCompareRow([hex('1'), '63'.repeat(32 * 1024)]), packCompareRow([hex('12'), null])] },
         target: { formats: [...formats], rows: [] }, sync: proof,
       }],
-      sync: { input, targetKey: '证明密钥' },
+      input, syncKey: '证明密钥',
     }));
     const other = { tableIndex: 1, side: 'source' as const, rowIndex: 0 };
     const deleteOne = { tableIndex: 0, side: 'target' as const, rowIndex: 0 };

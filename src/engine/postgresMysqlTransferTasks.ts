@@ -5,7 +5,7 @@ import { crossEngineSyncPreviewExpired } from '../shared/dataSyncSqlReview';
 import type { DataSyncSqlReviewGroup } from '../shared/dataSyncSqlReviewText';
 import type { MysqlDataTransferCheckpoint, MysqlTransferDataOutcome } from '../shared/dataTransferReceipt';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
-import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema,
+import { crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema,
   sqliteMysqlTransferApplySchema, sqliteMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferApplyInput, type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, crossSyncReviewGroups, crossSyncUpdateIndexes,
@@ -471,6 +471,7 @@ export class PostgresMysqlTransferTasks {
     const recordPhase = (structure: 'pending' | 'submitted' | 'created', dataOutcome: MysqlTransferDataOutcome) => this.checkpoint?.(input.taskId,
       { previewId: input.previewId, source: input.source, target: input.target, facts: { dataOutcome,
         tables: plan.input.tables.map(entry => ({ name: entry.target, sourceName: entry.source,
+          content: crossTransferReadsRows(entry.mode) ? 'all' : 'schema',
           structure: crossTransferCreatesTable(entry.mode) ? structure : 'existing', rows: null })) } });
     try {
       return await this.ports.target(input.target, input.taskId, async context => {
@@ -590,7 +591,9 @@ export class PostgresMysqlTransferTasks {
           });
           committed = { status: 'committed', tables: targets.order.map(index => {
             const { counts } = observed[index], replacement = replacements[index], deleted = replacement?.records ?? crossSyncDeleteCount(plan.sync, index);
-            return { target: targets.entries[index].write.name, records: counts ? counts.inserted + counts.matchedUpdates : current[index].rows.records,
+            const pair = plan.input.tables[index];
+            return { source: pair.source, target: targets.entries[index].write.name, dataIncluded: crossTransferReadsRows(pair.mode),
+              records: counts ? counts.inserted + counts.matchedUpdates : current[index].rows.records,
               ...(published.has(targets.entries[index].write.name) ? { created: true as const } : {}),
               ...(counts ? { counts } : {}), ...(replacement || deleted ? { deleted } : {}) };
           }) };

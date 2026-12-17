@@ -195,10 +195,18 @@ export function finishDataTransferReceipt(receipt: DataTransferReceipt,
     if (receipt.tables.length && (!dataOutcome || !advanceMysqlTransferReceipt(receipt, { ...facts, dataOutcome }))) return unknown;
     candidate = { ...receipt, outcome, ...facts };
   } else if (receipt.kind === 'cross-engine' && result.status === 'committed' && Array.isArray(result.tables)) {
-    const tables = result.tables.map(projectTransferredObject);
+    const tables = result.tables.map(({ dataIncluded, ...item }) => ({
+      ...projectTransferredObject({ ...item, records: dataIncluded === false ? null : item.records }),
+      ...(typeof dataIncluded === 'boolean' ? { content: dataIncluded ? 'all' as const : 'schema' as const } : {}),
+    }));
     if (receipt.dataOutcome) {
       const counts = new Map(tables.map(table => [table.name, table]));
       if (counts.size !== tables.length || receipt.tables.length !== tables.length || receipt.tables.some(table => !counts.has(table.name))) return unknown;
+      if (receipt.tables.some(table => {
+        const actual = counts.get(table.name)!;
+        return actual.sourceName !== undefined && actual.sourceName !== table.sourceName ||
+          actual.content !== undefined && actual.content !== table.content;
+      })) return unknown;
       const facts = { dataOutcome: 'committed' as const, tables: receipt.tables.map(table => ({ ...table, ...counts.get(table.name), sourceName: table.sourceName })) };
       const settled = advanceMysqlTransferReceipt(receipt, facts);
       if (settled) candidate = { ...settled, outcome: 'completed' };

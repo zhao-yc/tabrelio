@@ -282,8 +282,12 @@ test('跨引擎混合数据传输先发布新表，记录整批回滚后可按�
     expect(await newRows('mixed_dst_extra')).toEqual([{ id: 50 }]);
     expect(await newRows('mixed_dst_empty')).toEqual([]);
     await expect.poll(async () => (await tasks()).find(task => task?.dataOutcome === 'committed')?.tables.map(table =>
-      [table.name, table.structure, table.rows])).toEqual([
-      ['mixed_dst_good', 'existing', 1], ['mixed_dst_existing', 'existing', 2], ['mixed_dst_bad', 'existing', 1], ['mixed_dst_empty', 'existing', 0], ['mixed_dst_extra', 'created', 1],
+      [table.sourceName, table.name, table.structure, table.content, table.rows])).toEqual([
+      ['"public"."mixed_write_good"', 'mixed_dst_good', 'existing', 'all', 1],
+      ['"public"."mixed_write_source"', 'mixed_dst_existing', 'existing', 'all', 2],
+      ['"public"."mixed_write_bad"', 'mixed_dst_bad', 'existing', 'all', 1],
+      ['"public"."mixed_write_empty"', 'mixed_dst_empty', 'existing', 'schema', null],
+      ['"public"."mixed_write_extra"', 'mixed_dst_extra', 'created', 'all', 1],
     ]);
     for (const table of ['mixed_dst_good', 'mixed_dst_existing', 'mixed_dst_bad', 'mixed_dst_extra', 'mixed_dst_empty'])
       await dialog.getByRole('button', { name: `${text.remove} ${table}`, exact: true }).click();

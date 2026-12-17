@@ -1,20 +1,24 @@
 import { useState } from 'react';
-import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { dataTransferReceiptZh as text } from '../../shared/dataTransferReceipt';
 import { useWorkspace } from '../store';
 import { bindTransferReceiptReview, transferReceiptConnectionMatches, type TransferReceiptReview } from '../transferReceiptReview';
 import { PairedDataCompareDialog } from './PairedDataCompareDialog';
+import { PostgresMysqlTransferDialog } from './PostgresMysqlTransferDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
 export function TransferReceiptReviewDialog({ review, onClose }: { review: TransferReceiptReview; onClose(): void }) {
   const connections = useWorkspace(state => state.connections);
   const [selection, setSelection] = useState({ source: '', target: '' });
-  const [configuration, setConfiguration] = useState<DataCompareBatchConfiguration>();
+  const [configuration, setConfiguration] = useState<ReturnType<typeof bindTransferReceiptReview>>();
   const source = connections.find(connection => connection.id === selection.source);
   const target = connections.find(connection => connection.id === selection.target);
   const bound = source && target && bindTransferReceiptReview(review, source, target);
-  if (configuration) return <PairedDataCompareDialog configuration={configuration} connections={connections}
-    readOnly onClose={() => setConfiguration(undefined)}/>;
+  if (configuration) {
+    const back = () => setConfiguration(undefined);
+    if ('family' in configuration) return <PairedDataCompareDialog configuration={configuration} connections={connections} readOnly onClose={back}/>;
+    return <PostgresMysqlTransferDialog receiptReview={configuration} onClose={back}
+      postgres={connections.filter(item => item.dialect === 'postgresql')} mysql={connections.filter(item => item.dialect === 'mysql' || item.dialect === 'mariadb')}/>;
+  }
   return <Modal title={text.review} onClose={onClose}>
     <div className="modal-content">
       <p>{text.reviewIntro}</p>

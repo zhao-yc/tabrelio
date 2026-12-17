@@ -90,6 +90,12 @@ const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof fil
 const transferTables = <Row extends z.ZodType<{ target: string }>>(row: Row, caseInsensitive = false) =>
   z.array(row).min(1).max(limits.tables).refine(tables =>
     new Set(tables.map(item => caseInsensitive ? item.target.toLowerCase() : item.target)).size === tables.length, '本批目标表不能重复');
+// 历史回执只带已提交的表对，字段及匹配键须从当前目录重新设置。
+export const crossEngineTransferReviewSchema = z.union([
+  endpoints.extend({ tables: transferTables(forwardReadTable.pick({ source: true, target: true }), true) }),
+  reverseEndpoints.extend({ tables: transferTables(reverseReadTable.pick({ source: true, target: true })) }),
+]);
+export type CrossEngineTransferReview = z.infer<typeof crossEngineTransferReviewSchema>;
 const referencesHaveCreations = ({ tables }: { tables: readonly { mode?: MysqlPostgresTransferMode }[] }) =>
   !tables.some(table => table.mode === 'reference') || tables.some(table => crossTransferCreatesTable(table.mode));
 const referenceError = '引用已有父表须与本批新建的子表一起预览';
@@ -317,10 +323,10 @@ const crossEngineSyncRows = z.array(crossEngineSyncRow).max(crossEngineSyncLimit
 const crossEngineSyncSelection = crossEngineCompareReleaseSchema.extend({
   rows: crossEngineSyncRows.min(1),
 });
+const compareCommandOptions = { previousSelection: crossEngineSyncSelection.optional(), readOnly: z.literal(true).optional() };
 export const crossEngineTransferCompareCommandSchema = z.union([
-  crossEngineForwardCompare.safeExtend({ previousSelection: crossEngineSyncSelection.optional() }),
-  crossEngineReverseCompare.safeExtend({ previousSelection: crossEngineSyncSelection.optional() }),
-]);
+  crossEngineForwardCompare.safeExtend(compareCommandOptions), crossEngineReverseCompare.safeExtend(compareCommandOptions),
+]).refine(input => !input.readOnly || !input.previousSelection, '只读核对不能恢复同步选择');
 export type CrossEngineTransferCompareCommand = z.infer<typeof crossEngineTransferCompareCommandSchema>;
 export type CrossEngineComparePreviousSelection = z.infer<typeof crossEngineSyncSelection>;
 export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({
@@ -421,7 +427,8 @@ export interface PostgresMysqlTransferPreview {
   records: number;
   confirmation?: string;
 }
-export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number; created?: true;
+export type PostgresMysqlTransferResult = { status: 'committed'; tables: { source?: string; target: string; records: number; created?: true;
+  dataIncluded?: boolean;
   counts?: FileImportConflictCounts; deleted?: number }[]; message?: string } |
   { status: 'incomplete'; created: string[]; dataOutcome: 'not-sent' | 'rolled-back' | 'unknown'; message: string } |
   { status: 'rolledBack' | 'notSent' | 'notPublished' | 'publishedUnverified' | 'unknown'; message: string };

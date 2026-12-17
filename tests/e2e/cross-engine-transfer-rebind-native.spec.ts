@@ -12,6 +12,7 @@ import { crossEngineStructureReportFormat, crossEngineStructureReportZh as struc
 import { postgresDataCompareZh as endpoint, postgresDataSyncZh as sameSync } from '../../src/shared/postgresDataCompare';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { dataSyncReceiptZh as syncReceiptText } from '../../src/shared/dataSyncReceipt';
+import { dataTransferReceiptZh as transferReceiptText } from '../../src/shared/dataTransferReceipt';
 import { dataSyncSqlReviewZh as sqlReviewText } from '../../src/shared/dataSyncSqlReview';
 import { crossEngineDataCompareMenu, crossEngineStructureMenu, crossEngineSyncLimit, mysqlPostgresTransferTitle, postgresMysqlTransferMenu,
   postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
@@ -321,6 +322,44 @@ for (const reverse of [false, true]) {
         { id: 1, memo: '已写入' }, { id: 2, memo: '继续写入' }, { id: 99, memo: '核对范围外' },
       ]);
       expect(await targetRows(`SELECT id FROM ${targetName(empty)}`)).toEqual([]);
+
+      // 首次回执包含实际传输和仅建结构。重载工作台后重新绑定当前连接读取整表。
+      await page.reload();
+      await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
+      const tasks = page.getByRole('dialog', { name: zh.common.taskCenter, exact: true });
+      const structureOnlyRow = page.locator('tr').filter({ hasText: targetName(empty) }).filter({ hasText: transferReceiptText.structures.created });
+      const card = tasks.locator('article').filter({ has: structureOnlyRow });
+      await card.getByText(transferReceiptText.detail, { exact: true }).click();
+      await expect(card.getByRole('row').filter({ hasText: targetName(copied) })).toContainText(`${sourceName(source)} → ${targetName(copied)}`);
+      await expect(card.getByRole('row').filter({ hasText: targetName(empty) })).toContainText(transferReceiptText.none);
+      await card.getByRole('button', { name: transferReceiptText.review, exact: true }).click();
+      const binding = page.getByRole('dialog', { name: transferReceiptText.review, exact: true });
+      await binding.getByLabel(transferReceiptText.reviewSource, { exact: true }).selectOption({ index: 1 });
+      await binding.getByLabel(transferReceiptText.reviewTarget, { exact: true }).selectOption({ index: 1 });
+      await binding.getByRole('button', { name: transferReceiptText.openReview, exact: true }).click();
+      const history = page.getByRole('dialog', { name: crossEngineDataCompareMenu, exact: true });
+      const field = history.getByLabel(`${targetName(copied)} incoming ${text.targetField}`, { exact: true });
+      await expect(field).toBeEnabled();
+      await expect(history.getByText(`${sourceName(shape)} → ${targetName(empty)}`, { exact: true })).toHaveCount(0);
+      await expect(field).toHaveValue('');
+      await field.selectOption('memo');
+      await history.getByText(text.compareKey, { exact: true }).click();
+      await history.getByLabel(`${targetName(copied)} ${text.compareTargetKey}`, { exact: true }).selectOption({ index: 1 });
+      await history.getByRole('button', { name: text.compareData, exact: true }).click();
+      const historical = history.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const historicalTable = historical.getByRole('row').filter({ hasText: targetName(copied) });
+      await expect(historicalTable.getByRole('cell')).toHaveText(['2', '1', '1', '0', text.openDifferences]);
+      await expect(history.getByRole('button', { name: text.compareSyncPreview, exact: true })).toHaveCount(0);
+      await expect(history.getByRole('button', { name: text.continueComparisonResultTransfer, exact: true })).toHaveCount(0);
+      await historicalTable.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      await expect(history.getByRole('button', { name: reportText.saveTable, exact: true })).toBeVisible();
+      const audit = await saveCrossEngineReport(history, historical.getByRole('button', { name: reportText.save, exact: true }), info, '历史跨库核对');
+      expect(audit.tables[0]).toMatchObject({ source: sourceName(source), target: targetName(copied),
+        keyColumns: [{ source: 'id', target: 'id' }], differences: [
+          { side: 'source', source: ['3', '范围外'] }, { side: 'target', target: ['99', '核对范围外'] },
+        ] });
+      expect(audit.tables[0].filter).toBeUndefined();
+      expect(audit.tables[0].targetFilter).toBeUndefined();
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);

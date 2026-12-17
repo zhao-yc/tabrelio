@@ -20,7 +20,8 @@ export interface PackedChangedRow { source: PackedCompareRow; target: PackedComp
 type CompareTableSnapshot = { source: CompareSideSnapshot; target: CompareSideSnapshot; changed?: PackedChangedRow[]; sync?: CrossSyncProof; };
 export interface CompletedCrossEngineCompare {
   tables: CrossEngineTransferCompareTable[]; details: CompareTableSnapshot[];
-  sync?: { input: CrossEngineTransferCompareInput; targetKey: string };
+  input?: CrossEngineTransferCompareInput;
+  syncKey?: string;
 }
 
 const expired = '核对快照已失效，请重新核对';
@@ -151,7 +152,7 @@ type SelectionGroup = Pick<CrossEngineSyncRow, 'tableIndex' | 'side'> & {
 };
 
 function selectionScope(snapshot: CompletedCrossEngineCompare) {
-  const input = snapshot.sync?.input;
+  const input = snapshot.syncKey ? snapshot.input : undefined;
   if (input) return JSON.stringify([input.source, input.target, 'direction' in input, input.tables]);
 }
 
@@ -201,7 +202,7 @@ function restoreSelection(fresh: CompletedCrossEngineCompare, evidence: ReturnTy
 }
 
 function syncScope(snapshot: Snapshot, { tableIndex, side }: Pick<CrossEngineSyncRow, 'tableIndex' | 'side'>) {
-  const table = snapshot.details[tableIndex], pair = snapshot.sync?.input.tables[tableIndex];
+  const table = snapshot.details[tableIndex], pair = snapshot.syncKey ? snapshot.input?.tables[tableIndex] : undefined;
   if (!table?.sync || !pair?.compareKey) throw Error('所选表须按键核对并能确认目标身份');
   return { table, proof: table.sync, pair, keys: pair.compareKey, rows: differenceRows(table, side) };
 }
@@ -305,8 +306,8 @@ export class CrossEngineCompareSnapshots {
   /** 直接从原快照逐行编码完整值，达到字节上限即拒绝整份报告。 */
   report({ snapshotId, tableIndex, scope }: CrossEngineCompareReportInput, owner: string, revision: number, maxBytes = dataCompareReportBytes) {
     const captured = this.get(snapshotId, owner, revision);
-    const { tables, details, sync, reportRoute } = captured;
-    if (!sync || !reportRoute) throw Error(expired);
+    const { tables, details, input, reportRoute } = captured;
+    if (!input || !reportRoute) throw Error(expired);
     if (tableIndex !== undefined && !tables[tableIndex]) throw Error('核对表配对已变化，请重新核对');
     const selectedByTable = new Map<number, CrossEngineSyncRow[]>();
     let filtered: { side: CrossEngineSyncRow['side']; rows: ReturnType<typeof differenceRows>; matches?: number[] } | undefined;
@@ -339,14 +340,14 @@ export class CrossEngineCompareSnapshots {
     }
     const header: Omit<CrossEngineCompareReport, 'tables'> = {
       format: crossEngineCompareReportFormat, version: 1, snapshot: 'separate',
-      source: { ...reportRoute.source, database: sync.input.source.database },
-      target: { ...reportRoute.target, database: sync.input.target.database },
+      source: { ...reportRoute.source, database: input.source.database },
+      target: { ...reportRoute.target, database: input.target.database },
       ...(reportScope ? { scope: reportScope } : {}),
     };
     append(JSON.stringify(header).slice(0, -1) + ',"tables":[');
     for (const [position, index] of indexes.entries()) {
       const { source, target, fields, equal, sourceOnly, targetOnly, changed, compareKey } = tables[index];
-      const { filter, targetFilter } = sync.input.tables[index];
+      const { filter, targetFilter } = input.tables[index];
       const snapshot = details[index];
       const metadata: Omit<CrossEngineCompareReport['tables'][number], 'differences'> = {
         source, target, fields, equal, sourceOnly, targetOnly, changed, filter, targetFilter,
@@ -474,10 +475,11 @@ export class CrossEngineCompareSnapshots {
 
   /** 仅接收快照中的行号和字段位置，匹配键及写入值始终从已保存的原值读取。 */
   syncSelection(request: CrossEngineSyncPreviewInput, owner: string, revision: number) {
-    const id = request.selection.snapshotId, snapshot = this.get(id, owner, revision), sync = snapshot.sync;
-    const sameEndpoint = (key: 'source' | 'target') => sync?.input[key].connectionId === request[key].connectionId &&
-      sync.input[key].database === request[key].database;
-    if (!sync || !sameEndpoint('source') || !sameEndpoint('target') || ('direction' in sync.input) !== ('direction' in request)) throw Error(expired);
+    const snapshot = this.get(request.selection.snapshotId, owner, revision);
+    const { input, syncKey } = snapshot;
+    if (!input || !syncKey) throw Error(expired);
+    const sameEndpoint = (key: 'source' | 'target') => input[key].connectionId === request[key].connectionId && input[key].database === request[key].database;
+    if (!sameEndpoint('source') || !sameEndpoint('target') || ('direction' in input) !== ('direction' in request)) throw Error(expired);
     const choices = new Map<number, CrossSyncTable>();
     let bytes = 0;
     for (const entry of request.selection.rows) {
@@ -515,14 +517,14 @@ export class CrossEngineCompareSnapshots {
         if (proof.targetFilter) choice.before.push(original);
       } else if (side === 'source') choice.inserted++;
     }
-    const selection: CrossSyncSelection = { targetKey: sync.targetKey, tables: [...choices.values()] };
+    const selection: CrossSyncSelection = { targetKey: syncKey, tables: [...choices.values()] };
     const tables = [...choices.keys()].map(index => {
-      const { source, target, fields } = sync.input.tables[index], table = choices.get(index)!;
+      const { source, target, fields } = input.tables[index], table = choices.get(index)!;
       return { source, target, fields: table.comparison?.writable.map(index => fields[index]) ?? fields,
         mode: table.updates.length ? 'merge' as const : 'skip-existing' as const };
     });
-    return { selection, input: { source: sync.input.source, target: sync.input.target, taskId: request.taskId, tables,
-      ...('direction' in sync.input ? { direction: sync.input.direction } : {}) } };
+    return { selection, input: { source: input.source, target: input.target, taskId: request.taskId, tables,
+      ...('direction' in input ? { direction: input.direction } : {}) } };
   }
 
   release(id: string, owner: string) {

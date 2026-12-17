@@ -10,6 +10,8 @@ export const dataCompareBatchZh = {
   fromTransfer: '已带入本次传输的表对及可用字段映射。默认比较整表，包含传输筛选范围之外的记录。',
   fromTransferReceipt: '按历史回执中的表对只读核对当前整表。可重新设置比较字段和匹配键。',
   returnToReceiptBinding: '返回连接选择',
+  readReceiptPairs: '重试读取回执表对',
+  unreadableReceiptPair: (source: string, target: string) => `无法读取回执表对（${source} → ${target}）。`,
   missingReceiptPair: (source: string, target: string) => `当前目录缺少回执中的表（${source} → ${target}）。请核对两侧连接和对象。`,
   fromStructure: '已带入本次结构同步核验的表对。默认比较整表，可逐表设置字段映射和筛选。',
   compareTableStructure: '比较表结构',

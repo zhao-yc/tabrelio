@@ -467,7 +467,8 @@ export class MysqlPostgresTransferTasks {
                 const { rows, matched } = observed[index].evidence;
                 const { replacement, creation } = targets[index];
                 const deleted = replacement?.deleted ?? crossSyncDeleteCount(plan.sync, index);
-                return { target: plan.input.tables[index].target,
+                const pair = plan.input.tables[index];
+                return { source: pair.source, target: pair.target, dataIncluded: crossTransferReadsRows(pair.mode),
                   records: matched ? matched.counts.inserted + matched.counts.matchedUpdates : rows.records,
                   ...(replacement || deleted ? { deleted } : {}),
                   ...(matched ? { counts: matched.counts } : {}), ...(creation ? { created: true } : {}) };

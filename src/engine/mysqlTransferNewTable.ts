@@ -211,7 +211,7 @@ async function cleanup(port: MysqlTransferTargetPort, target: MysqlDataTransferE
 
 interface PreparedCreation {
   plans: MysqlTransferCreation[];
-  evidence: { rows: TransferRows; slot?: number }[];
+  evidence: { rows: TransferRows; slot?: number; source?: string }[];
 }
 
 type StructurePublication = {
@@ -327,7 +327,11 @@ export async function publishMysqlTransferCreations(ports: MysqlTransferTargetPo
           await structure.revalidate();
           await structure.published(new Map(stages.map(stage => [stage.plan.target, stage.id!])));
         }
-        receipt = { status: 'committed', tables: stages.map((stage, index) => ({ target: stage.plan.target, records: observed.evidence[index].rows.records, created: true })) };
+        receipt = { status: 'committed', tables: stages.map((stage, index) => {
+          const { source, rows, slot } = observed.evidence[index];
+          return { target: stage.plan.target, records: rows.records, created: true,
+            ...(source !== undefined ? { source, dataIncluded: slot !== undefined } : {}) };
+        }) };
         return receipt;
       } finally { if (locked) await query(context, 'UNLOCK TABLES'); }
     }, { tables: finals, protected: () => renameSubmitted });

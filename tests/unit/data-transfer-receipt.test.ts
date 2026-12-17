@@ -152,6 +152,12 @@ describe('任务中心数据传输回执', () => {
       source: { ...pending.source, dialect: 'postgresql' }, target: { ...pending.target, dialect: 'postgresql' },
       tables: [{ name: 'public.target_table', structure: 'existing', rows: 2 }],
     };
+    const crossReceipt = finishDataTransferReceipt({ ...pending, kind: 'cross-engine', target: { ...pending.target, dialect: 'postgresql' } }, {
+      status: 'committed', tables: [
+        { source: 'incoming', target: '"public"."archive"', records: 0, dataIncluded: true, created: true },
+        { source: 'shape', target: '"public"."schema_only"', records: 0, dataIncluded: false, created: true },
+      ],
+    });
     try {
       const store = await open();
       try {
@@ -164,6 +170,9 @@ describe('任务中心数据传输回执', () => {
         store.saveTask({ ...task, id: '已回滚的任务', status: 'failed', progress: 0, message: text.incomplete, dataTransferReceipt: rolledBack });
         store.saveTask({ ...task, id: 'PostgreSQL 已提交', kind: 'postgres.tableTransfer.apply',
           status: 'completed', progress: 100, message: text.completed, dataTransferReceipt: pgReceipt,
+        });
+        store.saveTask({ ...task, id: '跨引擎已提交', kind: 'mysql.dataTransfer.crossApply',
+          status: 'completed', progress: 100, message: text.completed, dataTransferReceipt: crossReceipt,
         });
       } finally { store.close(); }
       const reopened = await open();
@@ -181,6 +190,10 @@ describe('任务中心数据传输回执', () => {
           outcome: 'unknown', dataOutcome: 'committed', tables: [{ structure: 'created', rows: 1 }, { structure: 'created', rows: null }],
         });
         expect(tasks.find(item => item.id === 'PostgreSQL 已提交')).toMatchObject({ status: 'completed', dataTransferReceipt: pgReceipt });
+        expect(tasks.find(item => item.id === '跨引擎已提交')).toMatchObject({ status: 'completed', dataTransferReceipt: { tables: [
+          { sourceName: 'incoming', name: '"public"."archive"', content: 'all', rows: 0 },
+          { sourceName: 'shape', name: '"public"."schema_only"', content: 'schema', rows: null },
+        ] } });
       } finally { reopened.close(); }
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
