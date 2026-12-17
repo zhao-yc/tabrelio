@@ -4921,6 +4921,90 @@ async function addCrossEngineFilterGroup(heading: Locator, scope: [string, strin
 }
 
 for (const reverse of [false, true]) {
+  test(`独立跨库数据比较按反向单表结果继续传输到 ${reverse ? 'InnoDB' : 'PostgreSQL'}`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), primary = reverse ? 'handoff_network' : 'handoff_postgres', omitted = primary + '_extra';
+    const pgName = (table: string) => `"public"."${table}"`;
+    const originalSource = reverse ? (table: string) => table : pgName;
+    const originalTarget = reverse ? pgName : (table: string) => table;
+    const postgresFields = ['pg_code', 'pg_note', 'pg_scope'];
+    const mysqlFields = ['net_code', 'net_memo', 'net_scope'];
+    const beforeSourceFields = reverse ? mysqlFields : postgresFields;
+    const beforeTargetFields = reverse ? postgresFields : mysqlFields;
+    let networkTarget: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect();
+      const mysql = networkTarget = await network(mysqlDb);
+      for (const table of [primary, omitted]) {
+        await postgres.query(`CREATE TABLE ${pgName(table)} (pg_code int PRIMARY KEY, pg_note varchar(32), pg_scope int)`);
+        await mysql.query(`CREATE TABLE ${table} (net_code int PRIMARY KEY, net_memo varchar(32), net_scope int) ENGINE=InnoDB`);
+      }
+      await postgres.query(`INSERT INTO ${pgName(primary)} VALUES (1,'PG已选',1),(2,'PG范围外',0)`);
+      await mysql.query(`INSERT INTO ${primary} VALUES (3,'网络库已选',1),(4,'网络库范围外',0)`);
+      const comparison = await open(reverse, 'data');
+      for (const table of [primary, omitted]) {
+        await comparison.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(originalSource(table));
+        await comparison.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(originalTarget(table));
+        await comparison.getByRole('button', { name: text.add, exact: true }).click();
+        for (const [index, field] of beforeSourceFields.entries()) {
+          await comparison.getByLabel(`${originalTarget(table)} ${field} ${text.targetField}`, { exact: true }).selectOption(beforeTargetFields[index]);
+        }
+      }
+      const primaryPair = comparison.locator('details').filter({ has: page.getByLabel(
+        `${originalTarget(primary)} ${beforeSourceFields[0]} ${text.targetField}`, { exact: true }) }).first();
+      await primaryPair.getByText(text.compareKey, { exact: true }).click();
+      await primaryPair.getByRole('checkbox', { name: `${beforeSourceFields[0]} → ${beforeTargetFields[0]}`, exact: true }).check();
+      for (const [label, field] of [[text.filter, beforeSourceFields[2]], [text.compareTargetFilter, beforeTargetFields[2]]]) {
+        const heading = primaryPair.getByText(label, { exact: true });
+        await heading.click();
+        const form = heading.locator('..').locator('form.filter-rule-form');
+        await form.getByLabel(zh.table.text009).selectOption(field);
+        await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+        await form.getByLabel(zh.table.text011).fill('1');
+        await form.locator('button[type="submit"]').click();
+      }
+      await comparison.getByRole('button', { name: `${text.compareSingleTable} ${originalTarget(primary)}`, exact: true }).click();
+      const result = comparison.getByRole('region', { name: text.comparisonTitle, exact: true });
+      await result.getByRole('button', { name: text.reverseCompare, exact: true }).click();
+      await expect(result.getByRole('rowheader')).toContainText(`${originalTarget(primary)} → ${originalSource(primary)}`);
+      const advance = result.getByRole('button', { name: text.continueComparisonResultTransfer, exact: true });
+
+      const writeToTransferTarget = (sql: string) => reverse ? mysql.query(sql) : postgres.query(sql);
+      const moved = primary + '_moved';
+      await writeToTransferTarget(`ALTER TABLE ${originalSource(primary)} RENAME TO ${moved}`);
+      await advance.click();
+      await expect(comparison.getByRole('alert')).toBeVisible();
+      await expect(result).toBeVisible();
+      await writeToTransferTarget(`ALTER TABLE ${originalSource(moved)} RENAME TO ${primary}`);
+      await advance.click();
+
+      const transfer = page.getByRole('dialog', { name: reverse ? postgresMysqlTransferTitle : mysqlPostgresTransferTitle, exact: true });
+      await expect(transfer.getByText(text.comparisonTransferDraft(1, 0, 0), { exact: true })).toBeVisible();
+      await expect(transfer.getByLabel(`${originalSource(primary)} ${text.targetMode}`, { exact: true })).toHaveValue('append');
+      await expect(transfer.getByLabel(`${originalSource(primary)} ${beforeTargetFields[1]} ${text.targetField}`, { exact: true }))
+        .toHaveValue(beforeSourceFields[1]);
+      await expect(transfer.getByRole('button', { name: `${text.remove} ${originalSource(omitted)}`, exact: true })).toHaveCount(0);
+      await transfer.getByRole('button', { name: text.preview, exact: true }).click();
+      await transfer.getByRole('button', { name: text.apply, exact: true }).click();
+      await expect(transfer.getByRole('status').filter({ hasText: text.committed })).toBeVisible();
+      const rows = reverse ? (await mysql.query(`SELECT net_code AS id, net_memo AS label FROM ${primary} ORDER BY net_code`))[0]
+        : (await postgres.query(`SELECT pg_code AS id, pg_note AS label FROM ${pgName(primary)} ORDER BY pg_code`)).rows;
+      expect(rows).toEqual(reverse ? [{ id: 1, label: 'PG已选' }, { id: 3, label: '网络库已选' }, { id: 4, label: '网络库范围外' }]
+        : [{ id: 1, label: 'PG已选' }, { id: 2, label: 'PG范围外' }, { id: 3, label: '网络库已选' }]);
+
+      await transfer.getByRole('button', { name: text.compareTransferred, exact: true }).click();
+      const recheck = transfer.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const report = await saveCrossEngineReport(transfer, recheck.getByRole('button', { name: reportText.save, exact: true }), info, '传输草稿核对');
+      expect(report.tables[0]).toMatchObject({ source: originalTarget(primary), target: originalSource(primary), equal: 1, sourceOnly: 0, targetOnly: 1,
+        keyColumns: [{ source: beforeTargetFields[0], target: beforeSourceFields[0] }],
+        filter: { rules: [{ column: beforeTargetFields[2], value: '1' }] }, targetFilter: { rules: [{ column: beforeSourceFields[2], value: '1' }] } });
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), networkTarget?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`独立跨库数据比较保存分组并反向同步 ${reverse ? 'InnoDB' : 'PostgreSQL'}`, async ({}, info) => {
     test.setTimeout(120000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);

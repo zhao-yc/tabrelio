@@ -78,6 +78,12 @@ export const postgresMysqlTransferZh = {
   filter: '筛选来源记录', preview: '预览追加', apply: '确认追加',
   compareTargetFilter: '筛选核对目标记录',
   compareTarget: '核对目标数据', compareData: '比较两端表数据', comparisonTitle: '目标数据核对结果',
+  continueComparisonTransfer: '按勾选表继续到数据传输',
+  continueComparisonResultTransfer: '按核对结果继续到数据传输',
+  comparisonTransferNoWritableFields: (target: string) => `目标表「${target}」的配对中没有可写字段。`,
+  comparisonTransferDraft: (count: number, omitted: number, clearedKeys: number) => `已将 ${count} 对表带入追加草稿。` +
+    (omitted ? `已略过 ${omitted} 项目标生成列映射。` : '') +
+    (clearedKeys ? `已清除 ${clearedKeys} 对表的不完整核对键。` : '') + '来源筛选用于传输，目标筛选保留供核对。',
   compareTableScope: (selected: number, total: number) => `核对表范围 ${selected} / ${total}`,
   compareTableScopeLabel: '选择本次核对的表', compareTableSelectAll: '全选核对表', compareTableClear: '清空核对表选择',
   compareSingleTable: '只核对此表',

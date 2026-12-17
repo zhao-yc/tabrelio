@@ -606,23 +606,44 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     });
   }
 
-  /** 将结构清单用作传输草稿。整批通过目录检查后切换入口，生成列交给目标数据库填充。 */
-  function continueToTransfer() {
-    if (!structureOnly || !pairs.length || active.current || routeDraft) return;
-    const route = { source, target };
+  /** 先重核整批目录，再将原清单或实际数据核对范围带入传输草稿。 */
+  function continueToTransfer(comparison?: CrossEngineTransferCompareInput) {
+    if (transferOnly || active.current || routeDraft) return;
+    if (dataOnly && !comparison) {
+      if (!compareEntries.length) return;
+      const parsed = prepareComparisonRequest(compareEntries, uid());
+      if (!parsed.success) { setError(parsed.error.issues[0]?.message || text.invalid); return; }
+      comparison = parsed.data;
+    }
+    const route = comparison ? { source: { ...comparison.source, table: '' }, target: { ...comparison.target, table: '' } } : { source, target };
+    const direction = comparison ? 'direction' in comparison : reverse;
+    // 换向后的结果可能来自原清单的部分表。筛选和核对键沿用已换向的请求。
+    const pending: readonly PairSettings[] = comparison ? comparison.tables.map(pair => ({
+      source: pair.source, target: pair.target, fields: pair.fields, destination: 'append', replacement: emptyReplacement,
+      sourceFilter: pair.filter ?? emptyFilter, compareTargetFilter: pair.targetFilter, compareKey: pair.compareKey,
+    })) : pairs;
+    if (!pending.length) return;
     void runPairRead(async (nextTaskId, current) => {
-      const creations = pairs.filter(pair => crossTransferCreatesTable(pair.destination)).map(pair => pair.target);
-      if (!await checkNewTargets(reverse, route, creations, nextTaskId, current)) return false;
+      const creations = pending.filter(pair => crossTransferCreatesTable(pair.destination)).map(pair => pair.target);
+      if (!await checkNewTargets(direction, route, creations, nextTaskId, current)) return false;
       const next: Pair[] = [];
-      let omitted = 0;
-      for (const pair of pairs) {
-        const updated = await readConfiguredPair(reverse, route, pair, nextTaskId(), false, { omitGeneratedTargets: true });
+      let omitted = 0, clearedKeys = 0;
+      for (const pair of pending) {
+        const updated = await readConfiguredPair(direction, route, pair, nextTaskId(), false, { omitGeneratedTargets: true });
         if (!current()) return false;
-        omitted += pair.fields.filter(field => field.target).length - updated.fields.filter(field => field.target).length;
-        next.push(updated);
+        const mappedFields = updated.fields.filter(field => field.target);
+        if (comparison && !mappedFields.length) throw Error(text.comparisonTransferNoWritableFields(pair.target));
+        omitted += pair.fields.filter(field => field.target).length - mappedFields.length;
+        // 已改为目标生成列的键字段不能参与写入。复合键整体撤销，避免使用残缺键重新核对。
+        const losesKey = updated.compareKey?.some(name => !mappedFields.some(field => field.target === name));
+        if (losesKey) clearedKeys++;
+        next.push(losesKey ? { ...updated, compareKey: undefined } : updated);
       }
       invalidate(); resetSuggestions(); setPairs(next); setDestination('append'); setNewName(undefined);
-      setPairNotice(structureText.transferDraftReady(next.length, omitted));
+      if (comparison) {
+        setReverse(direction); setSource(route.source); setTarget(route.target); setExcludedCompareTargets(new Set());
+        setPairNotice(text.comparisonTransferDraft(next.length, omitted, clearedKeys));
+      } else setPairNotice(structureText.transferDraftReady(next.length, omitted));
       onContinueToTransfer();
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
@@ -645,15 +666,18 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     }, taskId);
   }
 
+  function prepareComparisonRequest(entries: readonly Pair[], taskId: string) {
+    return crossEngineTransferCompareSchema.safeParse({ source: scope(source), target: scope(target), taskId,
+      ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
+      tables: entries.map(comparePair),
+    });
+  }
+
   /** 仅以本次所选配对生成请求。筛选、换向及同步都绑定这一范围，传输清单继续保留。 */
   function compare(entries: readonly Pair[]) {
     if (active.current || routeDraft || !entries.length) return;
     if (entries.some(hasEmptyReplacementFilter)) { setError(text.enableTargetFilter); return; }
-    const taskId = uid();
-    const request = crossEngineTransferCompareSchema.safeParse({ source: scope(source), target: scope(target), taskId,
-      ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
-      tables: entries.map(comparePair),
-    });
+    const request = prepareComparisonRequest(entries, uid());
     if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
     runComparison(request.data);
   }
@@ -1395,6 +1419,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
             {comparison.tables.map((table, index) => <option key={table.target} value={index}>{table.source} → {table.target}</option>)}
           </select>
         </Field>}
+        {dataOnly && <button type="button" disabled={locked} onClick={() => continueToTransfer(comparisonRun.request)}>
+          {text.continueComparisonResultTransfer}</button>}
         <button type="button" disabled={locked} onClick={refreshDataComparison}>{text.refreshComparison}</button>
         <button type="button" disabled={locked} onClick={reverseComparison}>{text.reverseCompare}</button>
         <button type="button" disabled={locked || !comparison.snapshotId} onClick={() => exportComparisonReport()}>{reportText.save}</button>
@@ -1477,7 +1503,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     <button type="button" disabled={busy} onClick={close}>{text.close}</button>
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
     {(structureOnly || transferOnly && !!pairs.length) && <button type="button" disabled={locked || !pairs.length} onClick={compareStructure}>{structureText.compare}</button>}
-    {structureOnly && <button type="button" disabled={locked || !pairs.length} onClick={continueToTransfer}>{structureText.continueToTransfer}</button>}
+    {structureOnly && <button type="button" disabled={locked || !pairs.length} onClick={() => continueToTransfer()}>{structureText.continueToTransfer}</button>}
+    {dataOnly && <button type="button" disabled={locked || !compareEntries.length}
+      onClick={() => continueToTransfer()}>{text.continueComparisonTransfer}</button>}
     {!structureOnly && (dataOnly || !!comparablePairs.length) && <button type="button" disabled={locked || !compareEntries.length}
       onClick={() => compare(compareEntries)}>{dataOnly ? text.compareData : text.compareTarget}</button>}
     {transferOnly && <button type="button" disabled={locked || !hasCreations && !existingPairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>}
