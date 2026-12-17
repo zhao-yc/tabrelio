@@ -922,6 +922,8 @@ PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` �
 
 已有外键的父表、子列及父键配对一致时，可选择「同步外键引用动作」对齐更新和删除规则，目标约束名保持原名。向 InnoDB 同步时，应用锁定目标父子表，保留外键检查。第一条 ALTER 验证存量引用并切换到临时外键，回读通过后第二条 ALTER 恢复原名。两条 ALTER 分别提交，恢复原名待核对时会列出原名和临时名。预览显示两步 SQL，另存文件采用注释审阅格式。父表或键列配对有歧义时，差异保留供手工核对。[MySQL 外键 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
+同名外键的父表或有序键列发生变化时，可选择「改换外键引用」。将子表和原、新父表加入清单，核对原引用和映射后的新引用，再预览并确认。执行时持锁复核三者的定义，并让目标数据库按新引用验证已有记录。PostgreSQL 在同一事务中替换并保留原约束备注。MySQL／MariaDB 使用带检查的临时约束切换，可在预览中补建新子键所需的索引，完成后恢复原约束名。单表和批量执行均可另存 SQL 审阅稿。
+
 在已有表配对中，「CHECK 约束差异」显示两端定义、生效状态和映射后的目标表达式。可通过「同步 CHECK 约束」补建已启用、已验证的精确数值比较和 `IS [NOT] NULL` 条件，也支持 `BETWEEN`、`AND` 和 `OR`。精确数值的 `IN`／`NOT IN` 清单可与 PostgreSQL 的等价常量数组比较互转，保留清单中 `NULL` 的行为。同名且两端表达式可核对时可勾选替换，保留目标约束名。定义一致时，可以原位验证 PostgreSQL 的 `NOT VALID` CHECK，或启用 MySQL 的 `NOT ENFORCED` CHECK。勾选 CHECK 时会同时选中所依赖的补列或扩容。应用锁定目标表，由数据库校验存量记录，再回读约束。名称有歧义、来源未验证以及涉及函数等复杂表达式的约束需手工核对。[PostgreSQL 清单和数组比较](https://www.postgresql.org/docs/18/functions-comparisons.html) · [MySQL 比较运算符](https://dev.mysql.com/doc/refman/8.4/en/comparison-operators.html)
 
 在单表预览中点击「另存同步 SQL」，可将所选变更保存为 UTF-8 脚本。切换表会保留各表的勾选。选中两张或更多表的变更后，可用「预览所选表的同步 SQL」按清单顺序审阅，再一次另存。文件选定后，应用会重新核对两端表结构以及所选外键所依赖的父表，旧预览会被拒绝并保留原文件。PostgreSQL 脚本核对目标库名并在一个事务内执行。MySQL／MariaDB 脚本设置目标 SQL 模式并开启约束检查，执行时遇错应停止，已成功的 DDL 会保留。另存只生成脚本，执行仍需打开正确的目标连接。

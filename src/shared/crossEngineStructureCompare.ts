@@ -67,7 +67,7 @@ export interface CrossEngineStructureForeignDifference {
   expected?: CrossEngineStructureForeignKey;
   target?: CrossEngineStructureForeignKey;
   status: CrossEngineStructureKeyDifference['status'];
-  reason?: 'parent' | 'fields' | 'parent-key' | 'name' | 'definition';
+  reason?: 'parent' | 'old-parent' | 'fields' | 'parent-key' | 'name' | 'definition';
 }
 export interface CrossEngineStructureCheck {
   name: string;
@@ -134,6 +134,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
     ({ clause: string; createIndex?: never; dropIndex?: never } | { clause?: never; createIndex: string; dropIndex?: string }))
   | { kind: 'foreign'; action: 'add' | 'validate' | 'replace'; definition: CrossEngineStructureForeignKey;
     requires: string[]; clause: string; comment?: string; existingSupport?: string[];
+    rewireFrom?: CrossEngineStructureForeignKey;
     mysqlReplacement?: { temporaryName: string; finalClause: string };
     support?: { name: string; columns: string[]; clause: string } }
   | { kind: 'check'; action: 'add' | 'replace' | 'enable' | 'validate'; expression: string;
@@ -141,7 +142,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
 );
 /** 改名、重排、删除和缩容依赖应用内持锁复核，写盘时生成注释版审阅稿。 */
 export function crossEngineStructureReviewOnly(selected: readonly string[]) {
-  return selected.some(id => /^(?:narrow|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign):/.test(id));
+  return selected.some(id => /^(?:narrow|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign|rewire-foreign):/.test(id));
 }
 
 export interface CrossEngineStructurePlan {

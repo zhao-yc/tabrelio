@@ -25,7 +25,10 @@ export function matchesCrossEngineDifference(field: CrossEngineStructureOperatio
   if (field.kind === 'rename-column') names.push(field.from);
   if (field.kind === 'reorder-columns') names.push(...field.moved);
   if (field.kind === 'key' || field.kind === 'drop-index') names.push(...field.columns);
-  if (field.kind === 'foreign') names.push(field.definition.parent, ...field.definition.columns, ...field.definition.parentColumns);
+  if (field.kind === 'foreign') {
+    names.push(field.definition.parent, ...field.definition.columns, ...field.definition.parentColumns);
+    if (field.rewireFrom) names.push(field.rewireFrom.parent, ...field.rewireFrom.columns, ...field.rewireFrom.parentColumns);
+  }
   if (field.kind === 'drop-constraint' && field.constraint === 'foreign') names.push(field.parent, ...field.columns);
   return names.some(name => name.toLowerCase().includes(search));
 }

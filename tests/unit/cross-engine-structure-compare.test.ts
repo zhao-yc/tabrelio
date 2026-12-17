@@ -615,6 +615,21 @@ describe('跨库结构比较', () => {
         'REFERENCES `b`.`dest_parent` (`cloud_id`) ON DELETE CASCADE ON UPDATE RESTRICT,\n  ALGORITHM=COPY,\n  LOCK=SHARED',
     ]);
     expect(planCrossEngineForeignKeys(scope, { ...eligible, target: { ...eligible.target, keys: [] } }, [parent], []).selected).toEqual([]);
+    const oldKey = { ...linked, name: 'parent_fk', parent: 'previous_parent', columns: ['legacy_id'] };
+    const oldParent = { ...parent, pair: { source: '"refs"."legacy_parent"', target: oldKey.parent } };
+    const rewire = { ...eligible, target: { ...eligible.target, foreignKeys: [oldKey], mysqlChildKeys: [oldKey.columns], keys: [],
+      mysqlForeignSwapNames: new Map([[oldKey.name, 'verified_rewire']]) } };
+    const unpaired = planCrossEngineForeignKeys(scope, rewire, [parent], []);
+    expect(unpaired.diffs).toMatchObject([{ status: 'different', reason: 'old-parent' }]);
+    expect(unpaired.selected).toEqual([]);
+    expect(unpaired.drops).toEqual([]);
+    const rewired = planCrossEngineForeignKeys(scope, rewire, [parent, oldParent], []);
+    expect(rewired.references.map(reference => reference.pair.target)).toEqual(['dest_parent', 'previous_parent']);
+    expect(rewired.selected).toMatchObject([{
+      id: 'rewire-foreign:1', target: oldKey.name, rewireFrom: oldKey, definition: { parent: 'dest_parent', columns: ['cloud_id'] },
+      support: { columns: ['cloud_id'] }, mysqlReplacement: { temporaryName: 'verified_rewire' },
+    }]);
+    expect(crossEngineStructureReviewOnly(rewired.selected.map(field => field.id))).toBe(true);
   });
 
   it('只计划验证或替换唯一定位且父子键配对一致的 PostgreSQL 外键', () => {

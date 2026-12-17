@@ -38,7 +38,33 @@ const folded = (name: string, postgres: boolean) => postgres ? name : name.toLow
 export const mysqlForeignColumnFamily = (type: string) => type.toLowerCase().replace(/^integer\b/, 'int')
   .replace(/^(tinyint|smallint|mediumint|int|bigint|(?:var)?char|(?:var)?binary)\(\d+\)/, '$1').replace(/\s+/g, '');
 
-const referenceKey = (key: CrossEngineForeignFact) => JSON.stringify([key.database, key.parent, key.columns, key.parentColumns]);
+export const crossEngineForeignReferenceKey = (key: CrossEngineForeignFact) => JSON.stringify([key.database, key.parent, key.columns, key.parentColumns]);
+
+function mappedColumn(pair: CrossEngineForeignPair, name: string) {
+  const pg = pair.source.dialect === 'postgresql';
+  return pair.table.columns.find(column => column.source && folded(column.source.name, pg) === folded(name, pg));
+}
+
+/** 比较、临时名核验和确认使用同一份有序父子映射，避免将其它外键误认成同一差异。 */
+export function projectCrossEngineForeignKey(scope: { source: { database: string }; target: { database: string } },
+  child: CrossEngineForeignPair, pairs: readonly CrossEngineForeignPair[], source: CrossEngineForeignFact) {
+  const pg = child.target.dialect === 'postgresql';
+  const sourceParent = (pair: CrossEngineForeignPair) => crossEngineForeignParent(pair.pair.source, !pg);
+  const candidates = source.database !== undefined && source.database !== scope.source.database ? [] :
+    sourceParent(child) === source.parent ? [child] : pairs.filter(pair => sourceParent(pair) === source.parent);
+  const [parent] = candidates;
+  if (candidates.length !== 1 || !pg && !parent.target.editable) return { reason: 'parent' as const };
+  const local = source.columns.map(name => mappedColumn(child, name)?.expectedName);
+  const remote = source.parentColumns.map(name => {
+    const mapping = mappedColumn(parent, name);
+    if (parent.pair.create) return parent.pair.fields?.find(field => field.source === name)?.target;
+    return mapping?.target?.name ?? (parent === child ? mapping?.expectedName : undefined);
+  });
+  if (!local.every((name): name is string => !!name) || !remote.every((name): name is string => !!name))
+    return { reason: 'fields' as const };
+  return { parent, expected: { ...source, parent: crossEngineForeignParent(parent.pair.target, pg), columns: local, parentColumns: remote,
+    database: pg ? undefined : scope.target.database } };
+}
 
 /** 已配置父表只有在唯一定位、且目标父键可验证时才进入计划。 */
 export function planCrossEngineForeignKeys(scope: { source: { database: string }; target: { database: string } }, child: CrossEngineForeignPair,
@@ -57,15 +83,12 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
   const newColumns = new Map(fields.filter(field => field.kind === 'add' || field.kind === 'widen' || field.kind === 'narrow')
     .map(field => [field.target, field]));
   const replaced = new Set(fields.filter(field => field.kind === 'key' && field.replace).map(field => field.target.toLowerCase()));
-  const sourceParent = (pair: CrossEngineForeignPair) => crossEngineForeignParent(pair.pair.source, !pg);
-  const bySource = (pair: CrossEngineForeignPair, name: string) => pair.table.columns.find(column =>
-    column.source && folded(column.source.name, !pg) === folded(name, !pg));
   const covers = (index: Key, columns: string[]) => index.portable && columns.every((name, position) =>
     folded(index.columns[position] ?? '', pg) === folded(name, pg) && index.order?.[position]?.direction !== 'desc');
   const compatibleNames = (left: string[], right: string[]) => left.length === right.length && left.every((name, index) => name === right[index]);
   // 未配对父表时，源外键仍可能对应同一组目标子列上的异名外键。
   const protectUnresolved = (source: CrossEngineForeignFact) => {
-    const names = source.columns.map(name => bySource(child, name)?.target?.name);
+    const names = source.columns.map(name => mappedColumn(child, name)?.target?.name);
     for (const candidate of targetForeign) {
       if (!names.length || names.length === candidate.columns.length && names.every((name, position) =>
         name === undefined || candidate.columns.some(column => folded(name, pg) === folded(column, pg)))) unproven.add(candidate);
@@ -82,22 +105,11 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       protectUnresolved(source); diff.reason = 'definition'; continue;
     }
 
-    const candidates = source.database !== undefined && source.database !== scope.source.database ? [] :
-      sourceParent(child) === source.parent ? [child] : pairs.filter(pair => sourceParent(pair) === source.parent);
-    const [parent] = candidates;
-    if (candidates.length !== 1 || !pg && !parent.target.editable) { protectUnresolved(source); diff.reason = 'parent'; continue; }
+    const projection = projectCrossEngineForeignKey(scope, child, pairs, source);
+    if (!projection.parent) { protectUnresolved(source); diff.reason = projection.reason; continue; }
+    const { parent, expected } = projection;
     const self = parent === child;
-    const local = source.columns.map(name => bySource(child, name)?.expectedName);
-    const remote = source.parentColumns.map(name => {
-      const mapping = bySource(parent, name);
-      if (parent.pair.create) return parent.pair.fields?.find(field => field.source === name)?.target;
-      return mapping?.target?.name ?? (self ? mapping?.expectedName : undefined);
-    });
-    if (!local.every((name): name is string => !!name) || !remote.every((name): name is string => !!name)) {
-      protectUnresolved(source); diff.reason = 'fields'; continue;
-    }
-    const expected = { ...source, parent: crossEngineForeignParent(parent.pair.target, pg), columns: local, parentColumns: remote,
-      ...(pg ? { database: undefined } : { database: scope.target.database }) };
+    const { columns: local, parentColumns: remote } = expected;
     diff.expected = expected;
     const expectedPairs = new Map(local.map((name, position) => [folded(name, pg), folded(remote[position], pg)]));
     for (const key of targetForeign) {
@@ -125,7 +137,7 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       if (!self) references.add(parent);
       continue;
     }
-    const linked = targetForeign.filter(key => referenceKey(key) === referenceKey(expected));
+    const linked = targetForeign.filter(key => crossEngineForeignReferenceKey(key) === crossEngineForeignReferenceKey(expected));
     const existing = named ?? (linked.length === 1 ? linked[0] : undefined);
     if (existing) {
       diff.target = existing;
@@ -133,11 +145,20 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       matched.add(existing);
     }
     const temporaryName = existing && !pg ? child.target.mysqlForeignSwapNames?.get(existing.name) : undefined;
-    // 保留原父键与约束名称。出现多条相同关系、同名异关系或自定义约束触发器时交由用户核对。
+    const rewire = named && !linked.includes(named) ? named : undefined;
+    let oldParent: CrossEngineForeignPair | undefined;
+    // 只有同名差异才可改换引用关系。旧父表也要绑定已有配对并加入持锁复核范围。
     if (existing || linked.length) {
-      if (!existing || !(pg ? existing.replaceable : existing.portable) || linked.length !== 1 || linked[0] !== existing ||
-          child.source.foreignKeys?.some(other => other !== source && referenceKey(other) === referenceKey(source)) ||
+      if (!existing || !(pg ? existing.replaceable : existing.portable) || (rewire ? linked.length !== 0 : linked.length !== 1 || linked[0] !== existing) ||
+          child.source.foreignKeys?.some(other => other !== source && crossEngineForeignReferenceKey(other) === crossEngineForeignReferenceKey(source)) ||
           selected.some(change => change.target === existing.name)) { diff.reason = 'definition'; continue; }
+      if (rewire) {
+        const all = [child, ...pairs.filter(pair => pair !== child)];
+        const previous = pg || rewire.database === scope.target.database ? all.filter(pair => !pair.pair.create &&
+          crossEngineForeignParent(pair.pair.target, pg) === rewire.parent && pair.target.editable) : [];
+        if (previous.length !== 1) { diff.reason = 'old-parent'; continue; }
+        oldParent = previous[0];
+      }
       if (!pg && !temporaryName) { diff.reason = 'name'; continue; }
     } else diff.status = 'source-only';
     if (!child.target.editable || !pg && child.target.mysqlChildKeys === undefined) { diff.reason = 'definition'; continue; }
@@ -157,7 +178,7 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       const left = plannedColumn(child.target, name, true), right = plannedColumn(parent.target, remote[position], self);
       if (!left || !right) return false;
       if (left.change?.kind === 'add' && [source.onDelete, source.onUpdate].includes('SET NULL')) {
-        const original = bySource(child, source.columns[position])?.source;
+        const original = mappedColumn(child, source.columns[position])?.source;
         if (!original?.nullable) return false;
       } else if (!left.nullable && [source.onDelete, source.onUpdate].includes('SET NULL')) {
         const nullable = fields.find(field => field.kind === 'nullability' && field.target === name && field.nullable);
@@ -185,7 +206,7 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
     let support: Operation['support'];
     const existingSupport = pg ? [] : child.target.keys.filter(key => covers(key, local) && !replaced.has(key.name.toLowerCase())).map(key => key.name);
     // 动作切换继续依赖原有支持索引。不能把服务器自动添索引当作两阶段恢复的前提。
-    if (temporaryName && !existingSupport.length) { diff.reason = 'definition'; continue; }
+    if (temporaryName && !rewire && !existingSupport.length) { diff.reason = 'definition'; continue; }
     if (!pg && !existingSupport.length) {
       const pending = fields.find(field => field.kind === 'key' && local.every((name, position) =>
         field.columns[position] === name && field.order?.[position]?.direction !== 'desc'));
@@ -219,12 +240,14 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
     const mysqlReplacement = temporaryName ? { temporaryName, finalClause: 'DROP FOREIGN KEY ' + quote(temporaryName) + ',\n  ' + add(target) } : undefined;
     const clause = temporaryName ? 'DROP FOREIGN KEY ' + quoted + ',\n  ' + add(temporaryName) :
       existing ? 'DROP CONSTRAINT ' + quoted + ' RESTRICT, ' + add(target) : add(target);
-    selected.push({ kind: 'foreign', id: (mysqlReplacement ? 'replace-foreign:' : 'foreign:') + (index + 1),
+    selected.push({ kind: 'foreign', id: (rewire ? 'rewire-foreign:' : mysqlReplacement ? 'replace-foreign:' : 'foreign:') + (index + 1),
       action: existing ? 'replace' : 'add', name: source.name, target,
       definition: expected, requires: [...requires], support, comment,
+      ...(rewire ? { rewireFrom: rewire } : {}),
       ...(existingSupport.length ? { existingSupport } : {}), clause, ...(mysqlReplacement ? { mysqlReplacement } : {}) });
     names.add(folded(target, pg));
     if (!self) references.add(parent);
+    if (oldParent && oldParent !== child) references.add(oldParent);
   }
   for (const [index, target] of targetForeign.entries()) {
     if (matched.has(target)) continue;

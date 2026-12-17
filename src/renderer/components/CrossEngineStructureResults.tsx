@@ -151,7 +151,8 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
           {field.kind === 'drop-constraint' && <span>· <code>{field.constraint === 'foreign' ?
             orderedColumns(field.columns) + ' → ' + field.parent : field.expression}</code></span>}
           {field.kind === 'foreign' && <span>· {field.action === 'validate' ? text.validateForeignKey :
-            field.action === 'replace' ? text.replaceForeignActions : text.addForeignKey} <code>{field.definition.parent}</code></span>}
+            field.rewireFrom ? text.rewireForeign : field.action === 'replace' ? text.replaceForeignActions : text.addForeignKey}
+            {field.rewireFrom && <> <code>{field.rewireFrom.parent}</code> →</>} <code>{field.definition.parent}</code></span>}
           {field.kind === 'check' && <span>· {text.checkActions[field.action]} <code>{field.expression}</code></span>}
         </label>;
       })}</div>
@@ -160,6 +161,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
         onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
         {plan.fields.some(field => field.copyTable && selected.includes(field.id)) && <p>{text.jsonDefaultCopyScope}</p>}
+        {plan.fields.some(field => field.kind === 'foreign' && field.rewireFrom && selected.includes(field.id)) && <p>{text.rewireForeignScope}</p>}
         {plan.fields.some(field => isCrossEngineMysqlForeignReplacement(field) && selected.includes(field.id)) && <p>{text.mysqlForeignSwapScope}</p>}
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
         {!!missingParents.length && <p>{text.missingParents(missingParents)}</p>}
@@ -330,6 +332,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
           return <div key={plan.stamp}>
             <strong>{plan.confirmation}</strong>
             {!!notes?.length && <ul>{notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
+            {plan.fields.some(field => field.kind === 'foreign' && field.rewireFrom && selection.selected.includes(field.id)) && <p>{text.rewireForeignScope}</p>}
             {plan.fields.some(field => isCrossEngineMysqlForeignReplacement(field) && selection.selected.includes(field.id)) && <p>{text.mysqlForeignSwapScope}</p>}
             {!!sql.length && <pre>{sql.join(';\n\n') + ';'}</pre>}
           </div>;

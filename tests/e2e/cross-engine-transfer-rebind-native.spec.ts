@@ -4337,6 +4337,130 @@ test('跨库同步 InnoDB 外键动作并恢复原名，验证单表和批量切
   await confirmOwnedDesktopExit(info);
 });
 
+for (const reverse of [false, true]) {
+  test(`跨库改换外键引用到${reverse ? ' PostgreSQL' : ' InnoDB'}，复核旧父表及有序新引用`, async ({}, info) => {
+    test.setTimeout(150000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), suffix = reverse ? 'reverse' : 'forward', fk = 'rewire_owner_' + suffix;
+    const pgSchema = 'rewire_parents_' + suffix, pgChild = 'pg_owner_' + suffix;
+    const pgTables = ['"public"."' + pgChild + '"', '"' + pgSchema + '"."pg_new"', '"' + pgSchema + '"."pg_old"'];
+    const myTables = ['my_owner_' + suffix, 'my_new_' + suffix, 'my_old_' + suffix];
+    const source = reverse ? myTables : pgTables, target = reverse ? pgTables : myTables;
+    const columns = (prefix: string) => [prefix + '_old_a', prefix + '_old_b', prefix + '_new_a', prefix + '_new_b'];
+    const [oldA, oldB, newA, newB] = columns(reverse ? 'pg' : 'my');
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query('CREATE SCHEMA ' + pgSchema);
+      const create = async (pgSide: boolean) => {
+        const native = pgSide ? pgTables : myTables, prefix = pgSide ? 'pg' : 'my';
+        const sourceSide = pgSide !== reverse;
+        const send = (sql: string) => pgSide ? postgres.query(sql) : mysql!.query(sql);
+        const engine = pgSide ? '' : ' ENGINE=InnoDB';
+        const [oa, ob, na, nb] = columns(prefix);
+        await send(`CREATE TABLE ${native[1]} (${prefix}_a int, ${prefix}_b int, PRIMARY KEY(${prefix}_b,${prefix}_a))${engine}`);
+        await send(`CREATE TABLE ${native[2]} (${prefix}_a int, ${prefix}_b int, PRIMARY KEY(${prefix}_a,${prefix}_b))${engine}`);
+        const relation = sourceSide ? `(${nb},${na}) REFERENCES ${native[1]}(${prefix}_b,${prefix}_a) ON DELETE SET NULL ON UPDATE CASCADE` :
+          `(${oa},${ob}) REFERENCES ${native[2]}(${prefix}_a,${prefix}_b) ON DELETE RESTRICT ON UPDATE RESTRICT`;
+        await send(`CREATE TABLE ${native[0]} (id int PRIMARY KEY, ${oa} int,${ob} int,${na} int,${nb} int,
+          CONSTRAINT ${fk} FOREIGN KEY ${relation})${engine}`);
+        if (sourceSide) return;
+        if (pgSide) await send(`COMMENT ON CONSTRAINT ${fk} ON ${native[0]} IS '保留原备注'`);
+        await send(`INSERT INTO ${native[1]} VALUES (2,8)`);
+        await send(`INSERT INTO ${native[2]} VALUES (1,4)`);
+        await send(`INSERT INTO ${native[0]} VALUES (1,1,4,9,8)`);
+      };
+      await create(true); await create(false);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const read = async () => reverse ? (await postgres.query(`SELECT oid::text, conname AS name, confrelid::regclass::text AS parent,
+          pg_get_constraintdef(oid) AS definition, convalidated AS validated, obj_description(oid,'pg_constraint') AS comment
+          FROM pg_constraint WHERE conrelid=$1::regclass AND contype='f'`, [target[0]])).rows :
+        (await mysql!.query(`SELECT CONSTRAINT_NAME AS name, REFERENCED_TABLE_NAME AS parent,
+          GROUP_CONCAT(COLUMN_NAME ORDER BY ORDINAL_POSITION) AS childColumns,
+          GROUP_CONCAT(REFERENCED_COLUMN_NAME ORDER BY ORDINAL_POSITION) AS parentColumns
+          FROM information_schema.KEY_COLUMN_USAGE WHERE CONSTRAINT_SCHEMA=? AND TABLE_NAME=? AND REFERENCED_TABLE_NAME IS NOT NULL
+          GROUP BY CONSTRAINT_NAME, REFERENCED_TABLE_NAME ORDER BY CONSTRAINT_NAME`, [mysqlDb, target[0]]))[0] as object[];
+      const original = await read();
+      expect(original).toHaveLength(1);
+      const beforeRows = await targetSql('SELECT * FROM ' + target[0]);
+      const dialog = await open(reverse, 'structure'), result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const add = async (index: number) => {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source[index]);
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target[index]);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+        const prefix = reverse ? 'my' : 'pg', other = reverse ? 'pg' : 'my';
+        const fields = index === 0 ? columns(prefix) : [prefix + '_a', prefix + '_b'];
+        for (const field of fields)
+          await dialog.getByLabel(`${target[index]} ${field} ${text.targetField}`, { exact: true }).selectOption(other + field.slice(2));
+      };
+      const comparison = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.getByRole('button', { name: structureText.selectTable + ' ' + target[0], exact: true })).toBeVisible();
+      };
+      await add(0); await add(1);
+      await comparison();
+      const differences = result.getByRole('table', { name: structureText.foreignDifferences, exact: true });
+      await expect(differences.getByRole('row').filter({ hasText: fk })).toContainText(structureText.foreignUnavailable['old-parent']);
+      await add(2);
+      const preview = async () => {
+        await comparison();
+        await result.getByRole('searchbox', { name: structureText.searchOperations, exact: true }).fill(reverse ? 'pg_old' : target[2]);
+        await result.getByRole('combobox', { name: structureText.differenceCategory, exact: true }).selectOption('foreign');
+        const option = result.locator('label').filter({ hasText: new RegExp('^' + fk + '.*' + structureText.rewireForeign) });
+        await expect(option, await result.innerText()).toHaveCount(1);
+        await option.locator('xpath=ancestor::details[1]').locator('summary').click();
+        await option.getByRole('checkbox').check();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        await expect(result.getByText(structureText.rewireForeignScope, { exact: true })).toBeVisible();
+        await expect(result.locator('pre')).toContainText(reverse ? `FOREIGN KEY ("${newB}", "${newA}") REFERENCES ${target[1]}` :
+          'REFERENCES ' + ['\u0060' + mysqlDb + '\u0060', '\u0060' + target[1] + '\u0060'].join('.'));
+        if (!reverse) await expect(result.locator('pre')).toContainText(/ADD INDEX .tabrelio_fk_/);
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill((reverse ? name + '.public.' : mysqlDb + '.') +
+          (reverse ? pgChild : target[0]));
+      };
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      await preview();
+      const path = info.outputPath('改换外键审阅.sql');
+      await stubCrossEngineSqlSave(info, path);
+      await result.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+      await expect(dialog.getByText(structureText.exportedReview('改换外键审阅.sql'), { exact: true })).toBeVisible();
+      const sql = await readFile(path, 'utf8');
+      expect(sql.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+      expect(sql).toContain('原、新父表');
+
+      // 原父表也属于签名范围，即使列映射只指向新父表。
+      await targetSql(reverse ? `COMMENT ON TABLE ${target[2]} IS '旧父表改变'` : `ALTER TABLE ${target[2]} COMMENT='旧父表改变'`);
+      await apply.click();
+      await expect(dialog.getByRole('alert')).toContainText('两端表结构已变化');
+      expect(await read()).toEqual(original);
+
+      await preview(); await apply.click();
+      await expect(dialog.getByRole('alert')).toContainText('找不到父记录');
+      expect(await read()).toEqual(original);
+      const rowsOf = (value: Awaited<ReturnType<typeof targetSql>>) => Array.isArray(value) ? value[0] : value.rows;
+      expect(rowsOf(await targetSql('SELECT * FROM ' + target[0]))).toEqual(rowsOf(beforeRows));
+      await targetSql(`UPDATE ${target[0]} SET ${newA}=2`);
+
+      await preview(); await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: structureText.replacedForeignKeys(1) })).toBeVisible();
+      const applied = await read();
+      expect(applied).toHaveLength(1);
+      expect(applied[0]).toMatchObject(reverse ?
+        { name: fk, parent: pgSchema + '.pg_new', validated: true, comment: '保留原备注' } :
+        { name: fk, parent: target[1], childColumns: 'my_new_b,my_new_a', parentColumns: 'my_b,my_a' });
+      const prefix = reverse ? 'pg' : 'my';
+      await targetSql(`DELETE FROM ${target[2]} WHERE ${prefix}_a=1 AND ${prefix}_b=4`);
+      await targetSql(`UPDATE ${target[1]} SET ${prefix}_a=3 WHERE ${prefix}_a=2 AND ${prefix}_b=8`);
+      expect(rowsOf(await targetSql('SELECT * FROM ' + target[0]))).toEqual([{ id: 1, [oldA]: 1, [oldB]: 4, [newA]: 3, [newB]: 8 }]);
+      await targetSql(`DELETE FROM ${target[1]} WHERE ${prefix}_a=3 AND ${prefix}_b=8`);
+      expect(rowsOf(await targetSql('SELECT * FROM ' + target[0]))).toEqual([{ id: 1, [oldA]: 1, [oldB]: 4, [newA]: null, [newB]: null }]);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 async function bulkChooseMissingStructureParent(comparison: Locator, child: string, parent: string, existing: string) {
   const filter = comparison.getByRole('searchbox', { name: structureText.filterTables, exact: true });
   const search = comparison.getByRole('searchbox', { name: structureText.searchOperations, exact: true });
