@@ -5,6 +5,7 @@ import type { DataRow } from '../shared/contracts';
 import { convertSqliteImportValue, sqliteTableImportLimits, type SqliteTableImportSourceKind } from '../shared/sqliteTableImport';
 import { postgresSqliteTransferLimits as limits } from '../shared/postgresSqliteTransfer';
 import { sqliteDataCompareLimits } from '../shared/sqliteDataCompare';
+import type { SqliteNetworkStructureColumn } from '../shared/sqliteNetworkStructure';
 import type { SqliteValue } from './sqlite/protocol';
 
 export interface SqliteTransferDestination { path: string; device: string; inode: string; }
@@ -14,6 +15,7 @@ export const emptySqliteTransferRows = { records: 0, sample: [], sampleOmitted: 
 export interface SqliteTransferSnapshot {
   sourceColumns: string[]; kinds: SqliteTableImportSourceKind[]; schema: string; source: { bytes: number; sha256: string };
   records: number; sample: DataRow[]; sampleOmitted: boolean; rowDigest?: string; comparisonValues?: SqliteValue[][];
+  structure?: SqliteNetworkStructureColumn[];
 }
 
 /** 跨引擎核对使用迁移本就采用的 SQLite 类型投影，仅在引擎内保留选定列的有界原值。 */

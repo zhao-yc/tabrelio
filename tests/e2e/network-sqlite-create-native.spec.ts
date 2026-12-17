@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { compareSqliteNetworkReceipt } from './sqlite-network-receipt-review-fixture';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 import { dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
+import { structureCompareReportSchema, structureCompareReportZh as structureReport } from '../../src/shared/structureCompareReport';
 import { sqliteDataCompareZh as compareText } from '../../src/shared/sqliteDataCompare';
 import { sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +12,8 @@ import { createConnection, type RowDataPacket } from 'mysql2/promise';
 import { Client } from 'pg';
 import { mysqlSqliteImportZh, postgresSqliteImportZh, sqliteTableImportZh as sqliteImport } from '../../src/renderer/locales/sqliteTableImport.zh-CN';
 import { sqliteTableCreateZh as text } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
+import { sqliteColumnsZh as columnText } from '../../src/renderer/locales/sqliteColumns.zh-CN';
+import { sqliteNetworkStructureZh as structureText } from '../../src/renderer/locales/sqliteNetworkStructure.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { sqliteNetworkCompareProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
@@ -393,6 +396,45 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       { id: '9007199254740994', label: '另一条组内记录', amount: 73 }]);
     await intoSqlite.getByRole('button', { name: sqliteImport.close, exact: true }).click();
     await expect(direct.getByRole('button', { name: batch.openTransferDraft, exact: true })).toBeEnabled();
+
+    // 从同一表对带入异名字段，补列预览与来源复核均不改写目标文件。
+    await query('ALTER TABLE draft_target ADD COLUMN spare VARCHAR(40)');
+    await direct.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
+    const structure = page.getByRole('dialog', { name: structureText.title, exact: true });
+    await expect(structure.getByText('主键顺序 · ref → id', { exact: true })).toBeVisible();
+    await expect(structure.getByRole('row').filter({ hasText: 'label ·' })).toContainText('备注 · TEXT');
+    const reportPath = await setDataCompareReportPath(application, info, '跨库结构报告.json', structureReport.defaultName, structureReport.save);
+    await structure.getByRole('button', { name: structureReport.save, exact: true }).click();
+    await expect.poll(() => {
+      try { return structureCompareReportSchema.parse(JSON.parse(readFileSync(reportPath, 'utf8'))); } catch { return undefined; }
+    }).toMatchObject({ engine: 'sqlite-network', sqliteNetwork: { sqliteSide: 'target', networkDialect: dialect },
+      differences: expect.arrayContaining([expect.objectContaining({ name: 'spare', status: 'added' })]) });
+    const spare = structure.getByRole('checkbox', { name: structureText.addField('spare'), exact: true });
+    const columns = page.getByRole('dialog', { name: columnText.title, exact: true });
+    const carrier = () => read("SELECT type, [notnull] AS required FROM pragma_table_info('reverse_target') WHERE name = 'spare'");
+    const prior = imported();
+    async function previewSpare() {
+      await spare.check();
+      await structure.getByRole('button', { name: structureText.openDraft, exact: true }).click();
+      await columns.getByRole('button', { name: columnText.preview, exact: true }).click();
+      await expect(columns.getByText(/ADD COLUMN .*spare.*TEXT/)).toBeVisible();
+      await columns.getByLabel(columnText.confirmation, { exact: true }).fill('main.reverse_target');
+      expect(carrier()).toEqual([]);
+    }
+    await previewSpare();
+    await query('ALTER TABLE draft_target ADD COLUMN changed_after_preview INT');
+    const applyColumns = columns.getByRole('button', { name: columnText.apply, exact: true });
+    await applyColumns.click();
+    await expect(columns.getByText(structureText.sourceChanged, { exact: false })).toBeVisible();
+    expect(carrier()).toEqual([]);
+    await columns.getByRole('button', { name: columnText.close, exact: true }).click();
+    await columns.getByRole('button', { name: columnText.discardClose, exact: true }).click();
+    await previewSpare();
+    await applyColumns.click();
+    await expect(columns.getByText(columnText.committed, { exact: true })).toBeVisible();
+    expect(carrier()).toEqual([{ type: 'TEXT', required: 0 }]);
+    expect(imported()).toEqual(prior);
+    expect(read('SELECT COUNT(*) AS count FROM reverse_target WHERE spare IS NOT NULL')).toEqual([{ count: 0 }]);
   } finally {
     await postgres?.end();
     await mysql?.end();

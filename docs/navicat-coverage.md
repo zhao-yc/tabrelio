@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+SQLite 与 PostgreSQL、MySQL 或 MariaDB 可按当前表对和字段映射比较字段及主键顺序，并导出差异报告。网络库作为来源时可在 SQLite 目标补建独有的普通可空字段，沿用原生 SQL 预览和事务回执。[使用说明](user-guide.md)
+
 SQLite 与 PostgreSQL、MySQL 或 MariaDB 的数据比较可双向打开已有表的数据传输草稿，沿用左侧筛选与明确配对的字段。网络库作为来源时保留筛选分组，SQLite 目标按实际列类型提供转换及预检，再按所选写入方式确认。[使用说明](user-guide.md)
 
 SQLite 与 PostgreSQL、MySQL 或 MariaDB 的单表比较可保存方向、表对、异名字段、匹配键和两侧筛选，也可导出方案文件并重新绑定连接。载入时会检查两侧列目录，包含未参与比较的筛选字段。[使用说明](user-guide.md)

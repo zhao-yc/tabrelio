@@ -50,6 +50,7 @@ interface TransferForeignKey {
 export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
   columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string;
+    nullable?: boolean; hasDefault?: boolean;
     crossFamilyType?: string; allowsOmission: boolean; generated?: true; onUpdate?: true; autoIncrement?: true;
     characterEncoding?: TableEncodingPair; enumLabels?: readonly string[]; enumLabelCount?: number }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
@@ -257,6 +258,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     }
   }
   let legacyFloatingWarnings = 0;
+  const nullability = new Map(read.nullability);
   const columns = doc.columns.map(column => {
     const binary = binaryType.test(column.type.raw), field = identifier(column.name);
     const tokens = tableDefinitionTokens(column.type.raw, read.context);
@@ -271,6 +273,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     const onUpdate = column.attributes.some(attribute => attribute.kind === 'on-update');
     const enumeration = typeName === 'ENUM' ? mysqlEnumCatalogue(column, doc.context) : undefined;
     return { name: column.name, type: column.type.raw, typeName, binary, typeSignature,
+      nullable: nullability.get(column.name), hasDefault: column.default.kind !== 'none' && column.default.kind !== 'null',
       ...(encoding.charset && encoding.collation ? { characterEncoding: { charset: encoding.charset, collation: encoding.collation } } : {}),
       ...(enumeration ? { enumLabelCount: enumeration.count, ...(enumeration.labels ? { enumLabels: enumeration.labels } : {}) } : {}),
       crossFamilyType: portableTransferType(column.type.raw, typeName, tokens, encoding.charset), ...(computed ? { generated: true as const } : {}),
@@ -335,7 +338,6 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   let crossEngine: TransferTable['creationSource'];
   const enumProofs: [string, readonly string[]][] = [];
   if (creationSource) {
-    const nullability = new Map(read.nullability);
     const definitions = doc.columns.map(column => ({ name: column.name, nullable: nullability.get(column.name) === true,
       default: column.default, comment: column.comment, autoIncrement: column.attributes.some(attribute => attribute.kind === 'auto-increment') }));
     for (const [index, column] of columns.entries()) {

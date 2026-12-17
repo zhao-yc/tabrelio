@@ -8,12 +8,12 @@ import { readDataCompareFields } from '../dataCompareFields';
 import { dataCompareMappingZh as text } from '../locales/dataCompareMapping.zh-CN';
 import { ErrorBox, Field } from './ui';
 
-export function DataCompareMapping({ family, targetFamily = family, source, target, disabled, mapping, change, inline = false, transferMode, suggestSameName = false }: {
+export function DataCompareMapping({ family, targetFamily = family, source, target, disabled, mapping, change, inline = false, transferMode, suggestSameName = false, showMatchKey = true }: {
   family: DataCompareProfileFamily; source: Endpoint; target: Endpoint; disabled: boolean;
   targetFamily?: DataCompareProfileFamily; mapping: Mapping; change(next: Mapping): void; inline?: boolean;
-  transferMode?: PostgresTableTransferMode; suggestSameName?: boolean;
+  transferMode?: PostgresTableTransferMode; suggestSameName?: boolean; showMatchKey?: boolean;
 }) {
-  const showKey = !transferMode || postgresTableTransferUsesKey(transferMode);
+  const showKey = showMatchKey && (!transferMode || postgresTableTransferUsesKey(transferMode));
   const [opened, setOpened] = useState(inline);
   const [columns, setColumns] = useState<[string[], string[]]>();
   const [error, setError] = useState('');

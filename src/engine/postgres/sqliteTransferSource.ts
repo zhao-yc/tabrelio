@@ -5,6 +5,7 @@ import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import type { DataRow } from '../../shared/contracts';
 import { sqliteDataCompareLimits } from '../../shared/sqliteDataCompare';
 import type { SqliteNetworkCompareProjection } from '../../shared/sqliteNetworkCompare';
+import { sqliteNetworkStorageType } from '../../shared/sqliteNetworkStructure';
 import type { PostgresConnection } from './connection';
 import { readRelation } from './tableWorkspace';
 import { collectSqliteComparisonValues, emptySqliteTransferRows, openSqliteTransferSnapshot, sqliteTransferProjection,
@@ -61,7 +62,12 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
     if (mode === 'structure') {
       await connection.query('ROLLBACK', undefined, budget());
       check();
-      return { ...emptySqliteTransferRows, ...definition };
+      return { ...emptySqliteTransferRows, ...definition, structure: relation.columns.map((column, index) => ({
+        name: column.name, declaredType: column.type, nullable: column.nullable, generated: column.generated,
+        hasDefault: column.defaultValue, primaryOrder: relation.keys.indexOf(column.name) + 1,
+        sqliteType: sqliteNetworkStorageType[definition.kinds[index]],
+        canAdd: column.nullable && !column.generated && !column.defaultValue && !relation.keys.includes(column.name),
+      })) };
     }
     // 筛选按原表的完整目录解析，允许使用未参与比较的列。
     const namesSet = new Set(relation.columns.map(column => column.name));

@@ -22,7 +22,9 @@ export interface SqliteColumnsServices {
 export const sqliteColumnsServices: SqliteColumnsServices = {
   inspect: input => invoke('sqlite.columns.inspect', input), preview: input => invoke('sqlite.columns.preview', input), apply: input => invoke('sqlite.columns.apply', input), release: input => invoke('sqlite.columns.release', input), cancel: taskId => invoke('query.cancel', { taskId }), subscribe: listener => window.dbark.onTask(listener),
 };
-interface Props { focusName?: string; rename?: boolean; target: SqliteColumnsTarget; targetVersion: number; services?: SqliteColumnsServices; onClose(): void; onDirtyChange?(dirty: boolean): void; onApplied?(outcome: SqliteColumnsOutcome, version: number): void; onExecutionUncertain?(): void; }
+interface Props { focusName?: string; rename?: boolean; target: SqliteColumnsTarget; targetVersion: number; services?: SqliteColumnsServices;
+  initialAdditions?: Extract<SqliteColumnsAction, { kind: 'add' }>[]; beforeWriteCheck?(taskId: string): Promise<void>;
+  onClose(): void; onDirtyChange?(dirty: boolean): void; onApplied?(outcome: SqliteColumnsOutcome, version: number): void; onExecutionUncertain?(): void; }
 type Group = { id: string; label: string; actions: SqliteColumnsAction[] };
 type Editor = { id: string; action: SqliteColumnsAction };
 type PlannedColumn = Pick<SqliteColumnsInspectOutput['columns'][number], 'name' | 'notNull' | 'primaryKey' | 'hidden'>;
@@ -30,8 +32,9 @@ type Draft = { catalogue?: SqliteColumnsInspectOutput; groups: Group[]; editor?:
 type Operation = { kind: 'inspect' | 'preview' | 'apply'; id: string; draft: Draft; lifetime: object; expectedStatements?: number; lease?: WorkspaceBusyLease; acquiring: boolean; sent: boolean; cancelled: boolean; commitBoundary: boolean; resultReceived?: boolean; fact?: SqliteColumnsFact; promise?: Promise<void>; cancel?: Promise<void>; committed?: SqliteColumnsOutcome; uncertain?: boolean };
 const fold = (name: string) => name.replace(/[A-Z]/g, value => value.toLowerCase());
 /** 原目录→本地整组草稿→真实SQL预览→单次事务提交，始终保留DDL与ACK的独立事实。 */
-export function SqliteColumnsDialog({ target, targetVersion, focusName, rename = false, onClose, onDirtyChange, onApplied, onExecutionUncertain, services = sqliteColumnsServices }: Props) {
-  const fixed = useRef({ target: Object.freeze({ ...target }), inputTarget: target, version: targetVersion, profile: useWorkspace.getState().connections.find(value => value.id === target.connectionId), services, onClose, onDirtyChange, onApplied, onExecutionUncertain, key: 'sqlite-columns:' + uid() }).current;
+export function SqliteColumnsDialog({ target, targetVersion, focusName, rename = false, initialAdditions, beforeWriteCheck, onClose, onDirtyChange, onApplied, onExecutionUncertain, services = sqliteColumnsServices }: Props) {
+  const fixed = useRef({ target: Object.freeze({ ...target }), inputTarget: target, version: targetVersion, profile: useWorkspace.getState().connections.find(value => value.id === target.connectionId), services, onClose, onDirtyChange, onApplied, onExecutionUncertain, beforeWriteCheck, key: 'sqlite-columns:' + uid() }).current;
+  const pendingAdditions = useRef(initialAdditions);
   const [draft, setDraft] = useState<Draft>({ groups: [], confirmation: '', locked: false }), live = useRef(draft); live.current = draft;
   const [busy, setBusy] = useState(false), [closing, setClosing] = useState(false), [discard, setDiscard] = useState(false), [reread, setReread] = useState(false), [error, setError] = useState(''), [message, setMessage] = useState(''), [progress, setProgress] = useState<TaskEvent>(), [timeRevision, tick] = useState(0);
   const lifetime = useRef<object | null>(null), invalid = useRef(false), closed = useRef(false), operation = useRef<Operation | undefined>(undefined), consumed = useRef(new Set<string>()), sourceEpoch = useRef(0);
@@ -63,6 +66,14 @@ export function SqliteColumnsDialog({ target, targetVersion, focusName, rename =
     try { op.lease = acquireWorkspaceBusy(fixed.key); op.acquiring = false; if (!current()) throw Error(text.invalid); if (pending !== draft) replace(pending); setBusy(true); setError(''); setMessage(''); setProgress(undefined); return op; } catch (reason) { operation.current = undefined; op.lease?.release(); report(reason); }
   }
   const accepts = (op: Operation) => operation.current === op && lifetime.current === op.lifetime && live.current === op.draft && current() && !op.cancelled;
+  /** 复核网络来源时仍允许取消，读取失败不属于已发送的 SQLite 写入。 */
+  async function verifySource(op: Operation): Promise<boolean> {
+    if (!accepts(op)) return false;
+    op.sent = true;
+    try { await fixed.beforeWriteCheck?.(op.id); }
+    finally { op.sent = false; }
+    return accepts(op);
+  }
   /** COMMIT单向边界同步关闭所有旧stop、关闭和卸载的取消路径。 */
   function stop(op = operation.current): void { if (!op || operation.current !== op || op.cancelled || op.resultReceived || op.commitBoundary || op.fact?.commitAcknowledged || op.fact?.rollbackAcknowledged) return; op.cancelled = true; if (op.sent) op.cancel = Promise.resolve().then(() => fixed.services.cancel(op.id)).then(() => undefined).catch(report); if (lifetime.current) setMessage(text.cancelling); }
   /** 仅原请求已结束且Main强事实已通过原目标/计数/转换时兜底；错误回包本身不能提供ACK。 */
@@ -89,12 +100,19 @@ export function SqliteColumnsDialog({ target, targetVersion, focusName, rename =
     if (!editable()) return; if (!confirmed && (draft.groups.length || draft.editor || draft.preview)) { setReread(true); return; }
     const parsed = sqliteColumnsInspectSchema.safeParse({ ...fixed.target, taskId: uid() }); if (!parsed.success) { setError(text.invalid); return; }
     const op = begin('inspect', { groups: [], confirmation: '', locked: false }); if (!op) return; setReread(false);
-    op.promise = (async () => { try { await releaseAll(); if (!accepts(op)) return; op.sent = true; const raw = await fixed.services.inspect({ ...parsed.data, taskId: op.id }); if (typeof raw?.catalogueId === 'string') catalogues.current.add(raw.catalogueId); const value = sqliteColumnsInspectionSchema.parse(raw); if (!accepts(op)) { await releaseOne('catalogueId', value.catalogueId); return; } if (!sameTarget(value.target) || value.readOnly !== (fixed.profile?.dialect === 'sqlite' && fixed.profile.sqlite.readOnly) || Date.parse(value.expiresAt) <= Date.now()) { await releaseOne('catalogueId', value.catalogueId); throw Error(text.response); } replace({ ...op.draft, catalogue: value }); } catch (reason) { if (lifetime.current === op.lifetime && !op.cancelled) report(reason); } finally { await finish(op); } })();
+    op.promise = (async () => { try { await releaseAll(); if (!accepts(op)) return; op.sent = true; const raw = await fixed.services.inspect({ ...parsed.data, taskId: op.id }); if (typeof raw?.catalogueId === 'string') catalogues.current.add(raw.catalogueId); const value = sqliteColumnsInspectionSchema.parse(raw); if (!accepts(op)) { await releaseOne('catalogueId', value.catalogueId); return; } if (!sameTarget(value.target) || value.readOnly !== (fixed.profile?.dialect === 'sqlite' && fixed.profile.sqlite.readOnly) || Date.parse(value.expiresAt) <= Date.now()) { await releaseOne('catalogueId', value.catalogueId); throw Error(text.response); }
+      const additions = pendingAdditions.current;
+      pendingAdditions.current = undefined;
+      const groups = additions?.length ? [{ id: uid(), label: text.comparisonAdditions, actions: sqliteColumnsActionsSchema.parse(additions) }] : op.draft.groups;
+      replace({ ...op.draft, catalogue: value, groups });
+    } catch (reason) { if (lifetime.current === op.lifetime && !op.cancelled) report(reason); } finally { await finish(op); } })();
   }
   function preview(): void {
     if (!editable() || !draft.catalogue || !catalogueUsable() || draft.editor) return; const actions = sqliteColumnsActionsSchema.safeParse(draft.groups.flatMap(group => group.actions)); if (!actions.success) { setError(text.designInvalid); return; }
     const op = begin('preview', { ...draft, preview: undefined, confirmation: '', outcome: undefined, fact: undefined }); if (!op) return;
-    op.promise = (async () => { try { for (const id of [...previews.current]) await releaseOne('previewId', id); if (!accepts(op)) return; op.sent = true; const raw = await fixed.services.preview({ catalogueId: op.draft.catalogue!.catalogueId, actions: actions.data, taskId: op.id }); if (typeof raw?.previewId === 'string') previews.current.add(raw.previewId); const value = sqliteColumnsPreviewOutputSchema.parse(raw); if (!accepts(op)) { await releaseOne('previewId', value.previewId); return; } if (!sameTarget(value.target) || value.catalogueId !== op.draft.catalogue!.catalogueId || value.added !== actions.data.filter(action => action.kind === 'add').length || value.renamed !== actions.data.filter(action => action.kind === 'rename').length || value.removed !== actions.data.filter(action => action.kind === 'drop').length || value.nullabilityChanged !== actions.data.filter(action => action.kind === 'nullable').length || Date.parse(value.expiresAt) <= Date.now()) { await releaseOne('previewId', value.previewId); throw Error(text.response); } replace({ ...op.draft, preview: value }); } catch (reason) { if (lifetime.current === op.lifetime && !op.cancelled) report(reason); } finally { await finish(op); } })();
+    op.promise = (async () => { try { for (const id of [...previews.current]) await releaseOne('previewId', id); if (!accepts(op)) return;
+      if (fixed.beforeWriteCheck && !await verifySource(op)) return;
+      op.sent = true; const raw = await fixed.services.preview({ catalogueId: op.draft.catalogue!.catalogueId, actions: actions.data, taskId: op.id }); if (typeof raw?.previewId === 'string') previews.current.add(raw.previewId); const value = sqliteColumnsPreviewOutputSchema.parse(raw); if (!accepts(op)) { await releaseOne('previewId', value.previewId); return; } if (!sameTarget(value.target) || value.catalogueId !== op.draft.catalogue!.catalogueId || value.added !== actions.data.filter(action => action.kind === 'add').length || value.renamed !== actions.data.filter(action => action.kind === 'rename').length || value.removed !== actions.data.filter(action => action.kind === 'drop').length || value.nullabilityChanged !== actions.data.filter(action => action.kind === 'nullable').length || Date.parse(value.expiresAt) <= Date.now()) { await releaseOne('previewId', value.previewId); throw Error(text.response); } replace({ ...op.draft, preview: value }); } catch (reason) { if (lifetime.current === op.lifetime && !op.cancelled) report(reason); } finally { await finish(op); } })();
   }
   /** 原预览仅消费一次，真实回执保留到关闭；失败可重新预览，unknown与ACK永久锁原批。 */
   function apply(): void {
@@ -102,7 +120,7 @@ export function SqliteColumnsDialog({ target, targetVersion, focusName, rename =
     const op = begin('apply'); if (!op) return; consumed.current.add(chosen.previewId);
     op.promise = (async () => {
       try {
-        if (!accepts(op)) return; op.sent = true;
+        if (!accepts(op) || fixed.beforeWriteCheck && !await verifySource(op)) return; op.sent = true;
         const value = sqliteColumnsOutcomeSchema.parse(await fixed.services.apply({ previewId: chosen.previewId, taskId: op.id, confirmation: chosen.confirmation }));
         if (!sameTarget(value.target) || value.fact.requestedStatements !== op.expectedStatements) throw Error(text.response);
         if (op.fact) assertSqliteColumnsFactTransition(op.fact, value.fact);
@@ -152,9 +170,9 @@ export function SqliteColumnsDialog({ target, targetVersion, focusName, rename =
   const draftDisabled = disabled || catalogueExpired, fact = draft.fact, isReadOnly = fixed.profile?.dialect === 'sqlite' && fixed.profile.sqlite.readOnly;
   const planned = plannedColumns(), addColumn = editor?.action.kind === 'add' ? editor.action.column : undefined;
   const inspectedFromTree = useRef(false);
-  // 树节点是明确的读取意图，沿用原 inspect 生命周期和取消、释放路径。
+  // 树节点和比较带入的补列都是明确的读取意图，沿用原目录生命周期。
   useEffect(() => {
-    if (!valid || focusName === undefined || inspectedFromTree.current) return;
+    if (!valid || focusName === undefined && !pendingAdditions.current?.length || inspectedFromTree.current) return;
     inspectedFromTree.current = true;
     inspect();
   }, [valid, focusName]);

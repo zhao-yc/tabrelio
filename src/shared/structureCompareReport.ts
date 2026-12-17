@@ -32,7 +32,7 @@ const count = z.number().int().min(0).max(20_000);
 /** 报告保存已显示的结构定义和比较范围。连接参数、快照令牌和可执行计划不进入文件合同。 */
 export const structureCompareReportSchema = z.object({
   format: z.literal(structureCompareReportFormat), version: z.literal(1),
-  engine,
+  engine: engine.or(z.literal('sqlite-network')),
   source: endpoint, target: endpoint,
   scope: z.enum(['table', 'view', 'columns', 'indexes', 'triggers', 'checks', 'uniques', 'primary', 'foreign']),
   differences: z.array(z.object({ category: name, name: z.string().max(2048), status,
@@ -53,8 +53,10 @@ export const structureCompareReportSchema = z.object({
   columnOrder: z.object({ source: names, target: names }).strict().optional(),
   viewDefinitions: z.object({ source: viewDefinition, target: viewDefinition.optional() }).strict().optional(),
   partitionPolicyScope: z.literal(true).optional(),
+  sqliteNetwork: z.object({ sqliteSide: z.enum(['source', 'target']), networkDialect: z.enum(['postgresql', 'mysql', 'mariadb']) }).strict().optional(),
 }).strict().refine(report => report.scope === 'view' ? report.engine === 'postgresql' && !!report.viewDefinitions : !report.viewDefinitions,
-  '视图报告须包括已读取的视图定义');
+  '视图报告须包括已读取的视图定义').refine(report => report.engine === 'sqlite-network'
+    ? report.scope === 'columns' && !!report.sqliteNetwork : !report.sqliteNetwork, '跨库字段报告须注明 SQLite 所在侧和网络库类型');
 
 export type StructureCompareReport = z.infer<typeof structureCompareReportSchema>;
 

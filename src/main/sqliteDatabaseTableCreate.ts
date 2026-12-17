@@ -10,16 +10,13 @@ import { convertSqliteImportValue, sqliteTableImportIssue, sqliteTableImportLimi
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import { quoteSqliteIdentifier as quote, sqliteExactTextProjection } from './sqliteTableBrowse';
 import { assertSqliteImportSource, type SqliteTransferFile } from './sqliteTableImport';
+import { sqliteNetworkStorageType } from '../shared/sqliteNetworkStructure';
 
 type Kind = SqliteTableImportMapping['kind'];
 export interface SqliteDatabaseCreatePlan {
   sourceName: string; fields: { source: string; name: string; kind: Kind }[];
   rows: number | null; insertSql?: string;
 }
-const storage: Record<Kind, 'TEXT' | 'INTEGER' | 'ANY' | 'BLOB'> = {
-  text: 'TEXT', integer: 'INTEGER', boolean: 'INTEGER', real: 'ANY', 'blob-hex': 'BLOB', 'blob-base64': 'BLOB',
-  jsonb: 'BLOB',
-};
 const fold = (value: string) => value.replace(/[A-Z]/g, character => character.toLowerCase());
 function insertSql(table: string, names: readonly string[], count: number) {
   const row = '(' + names.map(() => '?').join(', ') + ')';
@@ -38,7 +35,7 @@ export function planSqliteDatabaseCreate(draft: SqliteDatabaseTableDraft, snapsh
   });
   const design = sqliteTableCreateDesignSchema.parse({
     name: draft.name, strict: true, withoutRowid: false, autoIncrement: false, indexes: [], foreignKeys: [],
-    columns: fields.map(({ name, kind }, index) => ({ name, declaredType: storage[kind], nullable: !selected[index].primary, default: { kind: 'none' } })),
+    columns: fields.map(({ name, kind }, index) => ({ name, declaredType: sqliteNetworkStorageType[kind], nullable: !selected[index].primary, default: { kind: 'none' } })),
     primaryKey: selected.filter(field => field.primary).map(field => field.target),
   });
   const transfer: SqliteDatabaseCreatePlan = {

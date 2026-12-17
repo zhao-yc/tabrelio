@@ -65,6 +65,7 @@ import { postgresArchiveCancelSchema, postgresArchiveChooseSchema, postgresArchi
 import { postgresDataCompareCatalogueSchema, postgresDataCompareSchema, postgresDataSyncPreviewSchema, postgresDataSyncApplySchema } from './postgresDataCompare';
 import { sqliteDataCompareSchema, sqliteDataSyncPreviewSchema } from './sqliteDataCompare';
 import { sqliteNetworkCompareSchema } from './sqliteNetworkCompare';
+import { sqliteNetworkStructureInspectSchema } from './sqliteNetworkStructure';
 import { postgresRoutineCreateSchema, postgresRoutineDependencySchema, postgresRoutineManageSchema,
   postgresRoutineOwnerTargetsSchema, postgresRoutineReadSchema } from './postgresRoutine';
 import { postgresSequenceCreateSchema, postgresSequenceManageSchema, postgresSequenceReadSchema, postgresSequenceTargetsSchema } from './postgresSequence';
@@ -573,6 +574,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.compareData.cancel': z.object({ taskId: z.uuid() }).strict(),
   'sqlite.compareData': sqliteDataCompareSchema,
   'sqlite.compareNetworkData': sqliteNetworkCompareSchema,
+  'sqlite.networkStructure.inspect': sqliteNetworkStructureInspectSchema,
   'sqlite.compareData.cancel': z.object({ taskId: id }).strict(),
   'sqlite.compareSync.batchPreview': sqliteBatchSyncPreviewSchema,
   'sqlite.compareSync.batchApply': batchSyncApplySchema,

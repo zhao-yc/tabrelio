@@ -1,5 +1,6 @@
 /** SQLite原生ALTER字段管理；目录与未执行草稿、强事务事实分别呈现。 */
 export const sqliteColumnsZh = {
+  comparisonAdditions: '从跨库比较带入的补列',
   entry: '管理 SQLite 字段', title: '管理 SQLite 字段', read: '读取 SQLite 字段', loading: '正在读取或处理 SQLite 字段',
   busyTarget: '原表存在未提交草稿或运行中的任务，请先处理后再管理字段。',
   scope: '仅管理 main 现有普通表的原生 ADD、RENAME、DROP 和受支持的 NULL 限制修改；不重建表、不执行任意 SQL。目录、原表定义和完整关联定义来自原 SQLite 文件。',

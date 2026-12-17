@@ -657,6 +657,7 @@ export interface CommandMap {
   'postgres.compareData.cancel': { input: { taskId: string }; output: void };
   'sqlite.compareData': { input: import('./sqliteDataCompare').SqliteDataCompareInput; output: import('./sqliteDataCompare').SqliteDataCompareOutput };
   'sqlite.compareNetworkData': { input: import('./sqliteNetworkCompare').SqliteNetworkCompareInput; output: import('./sqliteDataCompare').SqliteDataCompareOutput };
+  'sqlite.networkStructure.inspect': { input: import('./sqliteNetworkStructure').SqliteNetworkStructureInspectInput; output: import('./sqliteNetworkStructure').SqliteNetworkStructureCatalogue };
   'sqlite.compareData.cancel': { input: { taskId: string }; output: void };
   'sqlite.compareSync.batchPreview': { input: import('./sqliteBatchSync').SqliteBatchSyncPreviewInput; output: import('./sqliteBatchSync').SqliteBatchSyncPreview | null };
   'sqlite.compareSync.batchApply': { input: import('./dataCompareBatchSync').BatchSyncApplyInput; output: import('./sqliteTableEdit').SqliteTableEditOutcome };

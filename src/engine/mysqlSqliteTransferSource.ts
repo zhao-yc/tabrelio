@@ -2,6 +2,7 @@ import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import type { MysqlSqliteSource } from '../shared/mysqlSqliteTransfer';
 import { sqliteDataCompareLimits } from '../shared/sqliteDataCompare';
 import type { SqliteNetworkCompareProjection } from '../shared/sqliteNetworkCompare';
+import { sqliteNetworkStorageType } from '../shared/sqliteNetworkStructure';
 import { assertTransferJsonVersion, beginMysqlTransferSource, crossEngineMysqlWhere, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferRowTable } from './mysqlDataTransfer';
 import { identifier, qualified } from './sql';
@@ -45,7 +46,15 @@ export async function readMysqlSqliteSnapshot(context: TransferContext, request:
   if (mode === 'structure') {
     await structureTaskQuery(context, 'ROLLBACK');
     context.checkCancelled();
-    return { ...emptySqliteTransferRows, ...definition };
+    const primary = table.indexes.find(index => index.kind === 'primary')?.parts.map(part => part.columnName) ?? [];
+    if (columns.some(column => column.nullable === undefined || column.hasDefault === undefined)) throw Error('网络库字段的可空性或默认值目录不完整');
+    return { ...emptySqliteTransferRows, ...definition, structure: columns.map((column, index) => ({
+      name: column.name, declaredType: column.type, nullable: column.nullable!, generated: !!column.generated,
+      hasDefault: column.hasDefault!, primaryOrder: primary.indexOf(column.name) + 1,
+      sqliteType: sqliteNetworkStorageType[definition.kinds[index]],
+      canAdd: column.nullable === true && !column.generated && !column.hasDefault && !column.onUpdate &&
+        !column.autoIncrement && !primary.includes(column.name),
+    })) };
   }
   const where = comparison?.filter ? crossEngineMysqlWhere(table, comparison.filter) : filter && transferRowsWhere(table, filter, filter.group);
   const source: TransferRowTable = { ...table, columns: columns.map(column =>

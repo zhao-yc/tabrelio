@@ -28,6 +28,7 @@ import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatc
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteNetworkCompareFilters } from './SqliteNetworkCompareFilters';
+import type { RenderSqliteNetworkStructure } from './SqliteNetworkStructureDialog';
 import type { SqliteTransferFilterDraft } from './SqliteTransferFilter';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import '../sqliteDataCompare.css';
@@ -67,11 +68,12 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
   </fieldset>;
 }
 
-export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderTransfer, transferScope, readOnly = false,
+export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderNetworkStructure, renderTransfer, transferScope, readOnly = false,
   networkReview, selectedNetworkTables = false, initialNetworkFilters, onApplyNetworkProfile }: {
   connections: readonly Connection[]; onClose(): void;
   initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
+  renderNetworkStructure?: RenderSqliteNetworkStructure;
   renderTransfer?: RenderComparedTransfer;
   transferScope?: SqliteTransferCompareScope;
   readOnly?: boolean;
@@ -85,6 +87,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   const [source, setSource] = useState<Selection>(initialPair?.source ?? initial), [target, setTarget] = useState<Selection>(initialPair?.target ?? initial);
   const [batch, setBatch] = useState(false);
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
+  const [networkStructureOpen, setNetworkStructureOpen] = useState(false);
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
@@ -234,6 +237,9 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   const canSelect = fixedReview || !!output?.syncSnapshotId;
   const selectLabel = fixedReview ? reportText.selection : syncText.select;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
+  if (networkStructureOpen && networkReview && renderNetworkStructure) return renderNetworkStructure(networkReview, mapping, () => {
+    clear(); setNetworkStructureOpen(false); setSyncStatus(batchText.returnedFromStructure);
+  }, true);
   if (structure && renderStructure) return renderStructure(structure, () => {
     clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
   });
@@ -332,6 +338,9 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         }
         catch (reason) { setError(errorMessage(reason)); }
       }}>{batchText.openTransferDraft}</button>}
+      {renderNetworkStructure && networkReview && selectedNetworkTables && <button type="button" disabled={!distinct || locked} onClick={() => {
+        if (canConfigure()) { configurationVersion.current++; setNetworkStructureOpen(true); }
+      }}>{batchText.compareTableStructure}</button>}
       {renderStructure && !preview && <button type="button" disabled={!distinct || locked} onClick={() => {
         if (canConfigure()) setStructure(comparisonTableBatch(family, { ...source, database: 'main' }, { ...target, database: 'main' },
           [{ source: source.table, target: target.table }]));

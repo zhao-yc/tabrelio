@@ -13,6 +13,7 @@ import { MysqlSqlFileDialog } from './components/MysqlSqlFileDialog';
 import { ServerDataCompareDialog } from './components/ServerDataCompareDialog';
 import { SqliteDataCompareDialog } from './components/SqliteDataCompareDialog';
 import { SqliteNetworkCompareDialog } from './components/SqliteNetworkCompareDialog';
+import { SqliteNetworkStructureDialog, type RenderSqliteNetworkStructure } from './components/SqliteNetworkStructureDialog';
 import { SqliteTableTransferDialog } from './components/SqliteTableTransferDialog';
 import { SqliteStructureCompareDialog } from './components/SqliteStructureCompareDialog';
 import type { DataCompareBatchConfiguration } from '../shared/dataCompareBatch';
@@ -1572,6 +1573,12 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       onCreated={finishSqliteImportNewTableCreate} onClose={onClose}/>;
   }
   const renderComparedStructure: RenderComparedStructure = (batch, back) => renderStructureWorkspace(batch.family, back, batch);
+  const renderSqliteNetworkStructure: RenderSqliteNetworkStructure = (scope, mapping, back, fromData) => <SqliteNetworkStructureDialog
+    scope={scope} initialMapping={mapping} connections={connections} fromData={fromData} onClose={back}
+    onDirtyChange={setSqliteComparedTransferDirty}
+    onApplied={(result, version) => refreshSqliteColumnsTarget(result.target, version,
+      result.outcome === 'committed' && result.fact.commitAcknowledged && result.definitionVerified === true)}
+    onUncertain={(target, version) => refreshSqliteColumnsTarget(target, version, false)}/>;
   const renderComparedTransfer: RenderComparedTransfer = (draft, back) => {
     const refresh = (id: string) => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
     if (draft.family === 'sqlite-outbound' || draft.family === 'sqlite-inbound') return <ComparedSqliteTransfer draft={draft}
@@ -1788,7 +1795,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {serverDataCompare && <ServerDataCompareDialog dialect={serverDataCompare} renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => !profile.pendingFiles?.length &&
       (serverDataCompare === 'postgres' ? profile.dialect === 'postgresql' : profile.dialect === 'mysql' || profile.dialect === 'mariadb'))} onClose={() => setServerDataCompare(undefined)}/>}
     {sqliteDataCompare && <SqliteDataCompareDialog renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)} onClose={() => setSqliteDataCompare(false)}/>}
-    {sqliteNetworkDataCompare && <SqliteNetworkCompareDialog connections={connections} renderTransfer={renderComparedTransfer}
+    {sqliteNetworkDataCompare && <SqliteNetworkCompareDialog connections={connections} renderTransfer={renderComparedTransfer} renderNetworkStructure={renderSqliteNetworkStructure}
       onClose={() => setSqliteNetworkDataCompare(false)}/>}
     {sqliteStructureCompare && renderStructureWorkspace('sqlite', () => setSqliteStructureCompare(false))}
     {sqliteTableTransfer && <SqliteTableTransferDialog
