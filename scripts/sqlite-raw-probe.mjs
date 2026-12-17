@@ -46,6 +46,8 @@ async function experiment(run, binary, encoding, decode, RawStatement, consumeFr
     db.prepare('INSERT INTO subject VALUES(1,0,?)').run(original);
     db.exec("INSERT INTO subject VALUES(2,0,CAST(X'" + invalid + "' AS TEXT))");
     const sourceBefore = db.prepare('SELECT id,typeof(v) AS kind,hex(v) AS bytes FROM subject ORDER BY id').all();
+    assert.equal(sourceBefore[1].kind, 'text');
+    assert.equal(sourceBefore[1].bytes.toLowerCase(), invalid);
     const lossy = db.prepare('SELECT v FROM subject WHERE id=2').get().v;
     assert.equal(lossy, '\uFFFD'.repeat(encoding === 'UTF-8' ? 1 : 3), '应先复现实有Node文本转换缺陷');
     db.loadExtension(binary, 'sqlite3_dbarkrawprobe_init'); db.enableLoadExtension(false);
@@ -70,19 +72,34 @@ async function experiment(run, binary, encoding, decode, RawStatement, consumeFr
         return output;
       } finally { invoke(2); }
     };
-    assert.deepEqual(rows('SELECT v FROM subject WHERE id=1'), [[original]]);
-    invoke(0, 'SELECT v FROM subject WHERE id=2'); assert.equal(invoke(1), 1);
-    const bad = raw(0); assert.equal(Buffer.from(bad.bytes).toString('hex'), invalid);
-    assert.throws(() => decode(bad), error => error.code === 'SQLITE_TEXT_ENCODING_UNREPRESENTABLE');
-    assert.equal(invoke(1), null); invoke(2);
+    invoke(0, 'SELECT v FROM subject WHERE id=1');
+    assert.equal(invoke(1), 1);
+    const good = raw(0);
+    assert.equal(good.encoding, { 'UTF-8': 1, 'UTF-16le': 2, 'UTF-16be': 3 }[encoding]);
+    assert.equal(decode(good), original);
+    assert.equal(invoke(1), null);
+    invoke(2);
+    // hex(v)独立取证，原生逐值入口须在返回描述符或字节前拒绝坏TEXT。
+    const rejectedText = { code: 'ERR_SQLITE_ERROR', errcode: 20 };
+    assert.throws(() => decode({ type: good.type, encoding: good.encoding, bytes: Buffer.from(sourceBefore[1].bytes, 'hex') }),
+      { code: 'SQLITE_TEXT_ENCODING_UNREPRESENTABLE' });
+    const checkUnreadableRow = sql => {
+      invoke(0, sql);
+      try {
+        assert.equal(invoke(1), 1);
+        assert.throws(() => invoke(3, 0), rejectedText);
+        assert.throws(() => invoke(4, 0), rejectedText);
+        assert.equal(invoke(1), null);
+        assert.equal(invoke(1), null, '坏TEXT后完成的语句不得重放');
+      } finally { invoke(2); }
+    };
+    checkUnreadableRow('SELECT v FROM subject WHERE id=2');
     assert.deepEqual(rows("SELECT NULL,9223372036854775807,-9223372036854775808,1.25,-0.0,1e999,x'80ff',x'',CAST(x'' AS TEXT)"), [[null, { type: 'integer', value: '9223372036854775807' }, { type: 'integer', value: '-9223372036854775808' }, { type: 'real', value: '1.25' }, { type: 'real', value: '-0' }, { type: 'real', value: 'Infinity' }, { type: 'binary', base64: 'gP8=' }, { type: 'binary', base64: '' }, '']]);
     let evaluations = 0; db.function('probe_once', () => { evaluations++; return '调用' + evaluations; });
     assert.deepEqual(rows('SELECT probe_once(),probe_once()'), [['调用1', '调用2']]); assert.equal(evaluations, 2);
     for (const sql of ['BEGIN', 'UPDATE subject SET n=n+1', 'COMMIT']) assert.deepEqual(rows(sql), []);
     assert.equal(db.isTransaction, false);
-    invoke(0, 'UPDATE subject SET n=n+1 WHERE id=2 RETURNING v'); assert.equal(invoke(1), 1);
-    assert.throws(() => decode(raw(0)), error => error.code === 'SQLITE_TEXT_ENCODING_UNREPRESENTABLE');
-    assert.equal(invoke(1), null); assert.equal(invoke(1), null); invoke(2);
+    checkUnreadableRow('UPDATE subject SET n=n+1 WHERE id=2 RETURNING v');
     // 函数拒绝的原生prepare错误码是1；ATTACH拒绝是23。与不经桥的同一原生入口逐项对照。
     assert.throws(() => db.prepare('SELECT dbark_raw_probe_v1(2,NULL)'), { code: 'ERR_SQLITE_ERROR', errcode: 1 });
     assert.throws(() => rows('SELECT dbark_raw_probe_v1(2,NULL)'), { code: 'ERR_SQLITE_ERROR', errcode: 1 });
@@ -104,7 +121,7 @@ async function experiment(run, binary, encoding, decode, RawStatement, consumeFr
     assert.equal(db.isTransaction, false);
     assert.deepEqual(db.prepare('SELECT id,typeof(v) AS kind,hex(v) AS bytes FROM subject ORDER BY id').all(), sourceBefore);
     successful = true;
-    return { encoding, rawEncoding: bad.encoding, badHex: invalid, originalDefectReproduced: true, oldReplacementCount: lossy.length, validTextKept: true, fiveTypesKept: true, invalidRejected: true, evaluations, writes: [1, 2], nativePermissionsKept: true, repeatedDoneNoReplay: true, nativeFailureCode: constraint, repeatedFailureKept: true, adapter, frames, transaction: false, normalClose: true, fixtureRemoved: true };
+    return { encoding, rawEncoding: good.encoding, badHex: invalid, originalDefectReproduced: true, oldReplacementCount: lossy.length, validTextKept: true, fiveTypesKept: true, invalidRejected: true, evaluations, writes: [1, 2], nativePermissionsKept: true, repeatedDoneNoReplay: true, nativeFailureCode: constraint, repeatedFailureKept: true, adapter, frames, transaction: false, normalClose: true, fixtureRemoved: true };
   } catch (error) { failure = error; throw error; }
   finally {
     try { if (invoke) invoke(2); }
@@ -170,7 +187,7 @@ function statementExperiment(db, invoke, RawStatement, original) {
   assert.deepEqual(statement.columns(), []); assert.equal(statement.next(), null); statement.finish(); assert.equal(sourceCalls, 2);
   let badSteps = 0, badError;
   statement = RawStatement.prepare((op, value) => { if (op === 1) badSteps++; return invoke(op, value); }, 'SELECT v FROM subject WHERE id=2');
-  assert.throws(() => statement.next(), error => { badError = error; return error.code === 'SQLITE_TEXT_ENCODING_UNREPRESENTABLE'; });
+  assert.throws(() => statement.next(), error => { badError = error; return error.code === 'ERR_SQLITE_ERROR' && error.errcode === 20; });
   assert.throws(() => statement.next(), error => error === badError); assert.equal(badSteps, 1); statement.finish();
   return { positionalTypesKept: true, namedSlotsKept: true, duplicateColumnsKept: true, metadataMatchesNative: true, metadataCalls, longSqlBytes: Buffer.byteLength(first + rest), prefixMatchesNative: true, sourceCalls, triggerBoundaryKept: true, badSteps, badTextFailureSticky: true, maximumSqlBytes: 20 * 1024 * 1024, overBudgetRejected: true, invalidSqlUtf8Rejected: true, staleObjectIsolated: true };
 }

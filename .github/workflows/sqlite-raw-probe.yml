@@ -79,14 +79,6 @@ jobs:
         run: |
           corepack enable
           pnpm install --frozen-lockfile
-      - name: 准备固定Windows实验编译器并核官方摘要
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force .tools/zig | Out-Null
-          Invoke-WebRequest 'https://ziglang.org/download/0.15.2/zig-x86_64-windows-0.15.2.zip' -OutFile .tools/zig/archive.zip
-          if ((Get-FileHash .tools/zig/archive.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3a0ed1e8799a2f8ce2a6e6290a9ff22e6906f8227865911fb7ddedc3cc14cb0c') { throw '官方编译器摘要不符' }
-          Expand-Archive -LiteralPath .tools/zig/archive.zip -DestinationPath .tools/zig
       - name: 单次验证原字节边界及真实worker集成
         run: pnpm exec vitest run tests/unit/sqlite-raw-value.test.ts tests/unit/sqlite-raw-statement.test.ts tests/unit/sqlite-raw-frames.test.ts tests/unit/sqlite-driver.test.ts tests/unit/sqlite-create-guard.test.ts tests/unit/sqlite-native-runtime.test.ts tests/unit/sqlite-native-build.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=.cache/sqlite-worker-runtime-report.json
       - name: 单次编译并验证真实SQLite原字节
