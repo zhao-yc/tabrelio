@@ -132,6 +132,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   const networkFamily = networkReview && ('family' in networkReview.network ? 'mysql' : 'postgresql');
   const fixedSqliteTarget = useWorkspace(state => networkReview?.sqliteSide === 'target' && state.connections.some(profile =>
     profile.id === networkReview.sqlite.connectionId && profile.dialect === 'sqlite' && profile.sqlite.readOnly));
+  const allowNetworkSync = selectedNetworkTables && networkReview?.sqliteSide === 'target' && !readOnly && !fixedSqliteTarget;
+  const allowSync = !fixedReview || allowNetworkSync;
   const describe = (endpoint: Selection, side: 'source' | 'target') => ({
     connection: connections.find(item => item.id === endpoint.connectionId)?.name ?? '',
     database: networkReview && networkReview.sqliteSide !== side ? networkReview.network.database : 'main', table: endpoint.table,
@@ -192,7 +194,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     running.current = taskId; setBusy(true); clear(!!output);
     try {
       const networkFilters = networkConditions();
-      const next = networkReview ? await invoke('sqlite.compareNetworkData', { ...networkReview, taskId, mapping, filters: networkFilters }) :
+      const next = networkReview ? await invoke('sqlite.compareNetworkData', { ...networkReview, taskId, mapping, filters: networkFilters,
+        ...(allowNetworkSync && !networkFilters ? { sync: true, previousSelection } : {}) }) :
         await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
         ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}),
         ...(fixedReview ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
@@ -215,7 +218,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     }));
   }
   async function previewSync() {
-    if (fixedReview || !output?.syncSnapshotId || !marked.size || !canConfigure()) return;
+    if (!allowSync || !output?.syncSnapshotId || !marked.size || !canConfigure()) return;
     configurationVersion.current++;
     syncRunning.current = true; setSyncBusy(true); setError(''); setConfirmation('');
     try { setPreview(await invoke('sqlite.compareSync.preview', { snapshotId: output.syncSnapshotId, ...view.selectionForSync() })); }
@@ -223,7 +226,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     finally { syncRunning.current = false; setSyncBusy(false); }
   }
   async function applySync() {
-    if (fixedReview || !preview || confirmation !== preview.confirmation || syncRunning.current) return;
+    if (!allowSync || !preview || confirmation !== preview.confirmation || syncRunning.current) return;
     const taskId = uid();
     syncRunning.current = true; setSyncBusy(true);
     try {
@@ -235,7 +238,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   }
   const locked = busy || syncBusy || !!preview || reportSave.pending;
   const canSelect = fixedReview || !!output?.syncSnapshotId;
-  const selectLabel = fixedReview ? reportText.selection : syncText.select;
+  const selectLabel = output?.syncSnapshotId ? syncText.select : reportText.selection;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
   if (networkStructureOpen && networkReview && renderNetworkStructure) return renderNetworkStructure(networkReview, mapping, () => {
     clear(); setNetworkStructureOpen(false); setSyncStatus(batchText.returnedFromStructure);
@@ -287,8 +290,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         {output.filterScope && <p>{networkReview ? batchText.networkCompareIndependent
           : output.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}
         <p role="status">{keyTitle}　{output.keyColumns.join('，')}　{[[text.sourceRows, output.sourceRows], [text.targetRows, output.targetRows], [text.equal, output.equal], ...kinds.map(item => [text[item], output.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>
-        {output.syncSnapshotId ? <p>{mapping.length ? mappingText.sync : syncText.scope}　{syncText.count(marked.size)}</p> :
-          !fixedReview && output.differences.length > 0 && <p>{mapping.length ? mappingText.sqliteSyncUnavailable : syncText.unavailable}</p>}
+        {output.syncSnapshotId ? <p>{networkReview && batchText.networkSyncSnapshot} {mapping.length ? mappingText.sync : syncText.scope}　{syncText.count(marked.size)}</p> :
+          allowSync && output.differences.length > 0 && <p>{mapping.length ? mappingText.sqliteSyncUnavailable : syncText.unavailable}</p>}
         {preview && <fieldset disabled={syncBusy}>
           <legend>{syncText.preview}</legend>
           <p>{connections.find(item => item.id === target.connectionId)?.name}　{preview.confirmation}</p>
@@ -352,7 +355,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
           save={() => invoke('dataSync.exportSqlReview', { mode: 'single', family: 'sqlite', previewId: preview.previewId })}/>
         <button disabled={syncBusy} onClick={() => { setPreview(undefined); setConfirmation(''); }}>{syncText.back}</button>
         <button className="danger" disabled={syncBusy || confirmation !== preview.confirmation} onClick={() => void applySync()}>{syncText.apply}</button>
-      </> : !fixedReview && output?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{syncText.preview}</button>}
+      </> : allowSync && output?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{syncText.preview}</button>}
       {output && !preview && <button disabled={locked} onClick={() => void saveReport()}>
         {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
       </button>}

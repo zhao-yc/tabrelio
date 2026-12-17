@@ -16,6 +16,7 @@ import { sqliteColumnsZh as columnText } from '../../src/renderer/locales/sqlite
 import { sqliteNetworkStructureZh as structureText } from '../../src/renderer/locales/sqliteNetworkStructure.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { sqliteNetworkCompareProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { sqliteMysqlTransferZh as mysqlTransfer } from '../../src/renderer/locales/sqliteMysqlTransfer.zh-CN';
 import { postgresTableImportZh as pgImport, sqlitePostgresImportZh as pgTransfer } from '../../src/renderer/locales/postgresTableImport.zh-CN';
@@ -435,6 +436,72 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     expect(carrier()).toEqual([{ type: 'TEXT', required: 0 }]);
     expect(imported()).toEqual(prior);
     expect(read('SELECT COUNT(*) AS count FROM reverse_target WHERE spare IS NOT NULL')).toEqual([{ count: 0 }]);
+
+    await columns.getByRole('button', { name: columnText.close, exact: true }).click();
+    await structure.getByRole('button', { name: structureText.close, exact: true }).click();
+    await direct.getByRole('checkbox', { name: mapping.key + ' ref', exact: true }).check();
+    await run.click();
+    await expect(direct.getByText(batch.networkCompareIndependent, { exact: true })).toBeVisible();
+    const previewSync = direct.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true });
+    await expect(previewSync).toHaveCount(0);
+
+    // 整表比较可只同步所选差异。并发改动未映射字段也会拦截同批的写入。
+    await query('CREATE TABLE sync_source(ref BIGINT PRIMARY KEY, label VARCHAR(64) NOT NULL, amount INT NOT NULL)' + (pg ? '' : ' ENGINE=InnoDB'));
+    await query("INSERT INTO sync_source VALUES (9007199254740993, '更新后', 55), (9007199254740995, '新增行', 66), (9007199254740996, '未选新增', 77)");
+    function writeLocal(sql: string) {
+      const local = new DatabaseSync(file);
+      try { local.exec(sql); } finally { local.close(); }
+    }
+    writeLocal(`CREATE TABLE sync_target(id INTEGER PRIMARY KEY, "备注" TEXT, amount INTEGER, local_note TEXT DEFAULT '本地默认');
+      INSERT INTO sync_target VALUES (-1, '待删除', 1, '原备注'), (9007199254740993, '更新前', 11, '原备注'),
+      (9007199254740994, '未选删除', 22, '保留记录');`);
+    await direct.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+    await direct.getByLabel(compareText.source + compareText.table, { exact: true }).selectOption(pg ? '"public"."sync_source"' : 'sync_source');
+    await direct.getByLabel(compareText.target + compareText.table, { exact: true }).selectOption('sync_target');
+    await direct.getByRole('button', { name: batch.openNetworkComparison, exact: true }).click();
+    for (const [source, target] of [['ref', 'id'], ['label', '备注'], ['amount', 'amount']]) {
+      await direct.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await direct.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await direct.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await direct.getByRole('checkbox', { name: mapping.key + ' ref', exact: true }).check();
+    const readSyncTarget = () => read('SELECT CAST(id AS TEXT) AS id, "备注" AS label, amount, local_note FROM sync_target ORDER BY id');
+    const applySync = direct.getByRole('button', { name: sqliteDataSyncZh.apply, exact: true });
+    const rowChoice = (id: string) => direct.getByRole('checkbox', { name: sqliteDataSyncZh.select + ' INTEGER ' + id, exact: true });
+    async function prepareSync(checkRestoration = false) {
+      await run.click();
+      await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('仅左侧 2 · 仅右侧 2 · 字段值不同 1');
+      for (const id of ['-1', '9007199254740993', '9007199254740995']) await rowChoice(id).check();
+      await direct.getByRole('row').filter({ has: page.getByRole('checkbox', {
+        name: sqliteDataSyncZh.select + ' INTEGER 9007199254740993', exact: true,
+      }) }).getByRole('button', { name: compareText.detail, exact: true }).click();
+      await direct.getByRole('checkbox', { name: resultText.updateField('amount'), exact: true }).uncheck();
+      if (checkRestoration) {
+        await run.click();
+        await expect(direct.getByRole('status').filter({ hasText: resultText.refreshedSelection(3, 0) })).toBeVisible();
+      }
+      await previewSync.click();
+      const review = direct.getByRole('group', { name: sqliteDataSyncZh.preview, exact: true });
+      await expect(review.getByText('插入 1 · 更新 1 · 删除 1', { exact: true })).toBeVisible();
+      await expect(review.getByText(resultText.updateFieldSummary(['备注']), { exact: true })).toBeVisible();
+      await review.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill('main.sync_target');
+    }
+    const beforeSync = readSyncTarget();
+    await prepareSync(true);
+    expect(readSyncTarget()).toEqual(beforeSync);
+    writeLocal("UPDATE sync_target SET local_note='预览后修改' WHERE id=9007199254740993");
+    const afterConcurrentEdit = readSyncTarget();
+    await applySync.click();
+    await expect(direct.getByRole('alert')).toContainText('已确认整批回滚');
+    expect(readSyncTarget()).toEqual(afterConcurrentEdit);
+    await prepareSync();
+    await applySync.click();
+    await expect(direct.getByRole('status').filter({ hasText: 'SQLite修改事务已确认提交' })).toBeVisible();
+    expect(readSyncTarget()).toEqual([
+      { id: '9007199254740993', label: '更新后', amount: 11, local_note: '预览后修改' },
+      { id: '9007199254740994', label: '未选删除', amount: 22, local_note: '保留记录' },
+      { id: '9007199254740995', label: '新增行', amount: 66, local_note: '本地默认' },
+    ]);
   } finally {
     await postgres?.end();
     await mysql?.end();

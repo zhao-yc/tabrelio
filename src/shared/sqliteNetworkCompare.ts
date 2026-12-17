@@ -48,7 +48,10 @@ export const sqliteNetworkCompareSchema = sqliteNetworkCompareScopeSchema.extend
   taskId: sqliteDataCompareSchema.shape.taskId,
   mapping: dataCompareMappingSchema,
   filters: sqliteNetworkCompareFiltersSchema.optional(),
-});
+  sync: z.literal(true).optional(),
+  previousSelection: sqliteDataCompareSchema.shape.previousSelection,
+}).refine(input => input.sync ? input.sqliteSide === 'target' && !input.filters : !input.previousSelection,
+  '跨库同步需要以 SQLite 为右侧目标并读取两侧整表');
 export type SqliteNetworkCompareScope = z.infer<typeof sqliteNetworkCompareScopeSchema>;
 export type SqliteNetworkCompareInput = z.infer<typeof sqliteNetworkCompareSchema>;
 

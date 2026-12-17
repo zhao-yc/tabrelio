@@ -30,7 +30,8 @@ import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, sqliteSyncFieldLayout
 import { batchSyncRequestStamp, captureBatchSyncSelection } from '../engine/batchSyncRetainedSelection';
 import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from '../engine/dataCompareSelectionEvidence';
 import type { SqliteEditClaim } from './sqliteTableEdit';
-import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
+import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput,
+  type SqliteDataCompareOutput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
 import type { SqliteNetworkCompareInput } from '../shared/sqliteNetworkCompare';
 import { sqliteNetworkStructureCatalogueSchema, type SqliteNetworkStructureInspectInput } from '../shared/sqliteNetworkStructure';
 import { sameConnectionFamily } from '../shared/connectionDialect';
@@ -260,6 +261,7 @@ let networkDataComparison: { owner: MainInvocation; id: string; cancelled: boole
 let sqliteComparison: { owner: MainInvocation; id: string; controller: AbortController } | undefined;
 interface SqliteSyncScope {
   owner: MainInvocation; expires: number; revision: number; targetConnectionId: string;
+  networkSourceId?: string;
 }
 interface SqliteSynchronization extends SqliteSyncScope {
   id: string; evidence: SqliteSyncEvidence; selectionStamp: string; preview?: { id: string; claim: SqliteEditClaim };
@@ -1835,12 +1837,31 @@ async function withSqliteComparison<T>(taskId: string, sourceId: string, targetI
   } finally { clearTimeout(timer); sqliteComparison = undefined; }
 }
 
-async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvocation | undefined) {
-  const { previousSelection, source: left, target: right, mapping, filters, mode, targetFilterColumns } = input;
+function previousSqliteSelection(previousSelection: SqliteDataCompareInput['previousSelection'], owner: MainInvocation | undefined) {
   const prior = sqliteSynchronization;
-  const previous = previousSelection && prior?.id === previousSelection.snapshotId && owner &&
+  return previousSelection && prior?.id === previousSelection.snapshotId && owner &&
     columnsMain.sharesDocumentOwner(prior.owner, owner) && prior.revision === store.connectionRevision() && prior.expires > Date.now()
     ? captureDataCompareSelection(previousSelection, prior.selectionStamp, prior.evidence.rows, sqliteSyncFieldLayout(prior.evidence)) : undefined;
+}
+
+/** 只为当前文档保存真实比较原值。两种比较共用原预览、单次提交与勾选恢复规则。 */
+function registerSqliteSyncSnapshot(output: SqliteDataCompareOutput, evidence: SqliteSyncEvidence | undefined,
+  scope: { owner: MainInvocation; revision: number; configuration: string; networkSourceId?: string },
+  previousSelection: SqliteDataCompareInput['previousSelection'], previous: ReturnType<typeof previousSqliteSelection>) {
+  if (!evidence) return output;
+  const layout = sqliteSyncFieldLayout(evidence);
+  const selectionStamp = dataCompareSelectionStamp(scope.configuration, layout, [evidence.identity, evidence.schemaVersion]);
+  const snapshotId = randomUUID();
+  sqliteSynchronization = { id: snapshotId, owner: scope.owner, expires: Date.now() + sqliteDataSyncLimits.lifetimeMs, revision: scope.revision,
+    targetConnectionId: evidence.target.connectionId, networkSourceId: scope.networkSourceId, evidence, selectionStamp };
+  setTimeout(() => { if (sqliteSynchronization?.id === snapshotId) sqliteSynchronization = undefined; }, sqliteDataSyncLimits.lifetimeMs).unref();
+  return { ...output, syncSnapshotId: snapshotId, syncUpdateFields: layout.writableFields,
+    ...(previousSelection ? { restoredSelection: restoreDataCompareSelection(previous, selectionStamp, evidence.rows) } : {}) };
+}
+
+async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvocation | undefined) {
+  const { previousSelection, source: left, target: right, mapping, filters, mode, targetFilterColumns } = input;
+  const previous = previousSqliteSelection(previousSelection, owner);
   return withSqliteComparison(input.taskId, input.source.connectionId, input.target.connectionId, owner, async ({ signal, assertOwner, revision }) => {
     const profile = store.connections().find(value => value.id === input.target.connectionId);
     let evidence: SqliteSyncEvidence | undefined;
@@ -1848,24 +1869,20 @@ async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvoc
       ? (value: SqliteSyncEvidence) => { evidence = value; } : undefined;
     const output = await broker.request('sqlite.compareData', { source: input, signal, assertOwner, capture });
     assertOwner();
-    if (!evidence) return output;
-    const layout = sqliteSyncFieldLayout(evidence);
-    const selectionStamp = dataCompareSelectionStamp(JSON.stringify([left, right, mapping, filters, mode, targetFilterColumns]), layout,
-      [evidence.identity, evidence.schemaVersion]);
-    const record = { id: randomUUID(), owner: owner!, expires: Date.now() + sqliteDataSyncLimits.lifetimeMs, revision,
-      targetConnectionId: input.target.connectionId, evidence, selectionStamp };
-    sqliteSynchronization = record;
-    const snapshotId = record.id;
-    setTimeout(() => { if (sqliteSynchronization?.id === snapshotId) sqliteSynchronization = undefined; }, sqliteDataSyncLimits.lifetimeMs).unref();
-    return { ...output, syncSnapshotId: snapshotId, syncUpdateFields: layout.writableFields,
-      ...(previousSelection ? { restoredSelection: restoreDataCompareSelection(previous, selectionStamp, evidence.rows) } : {}) };
+    return registerSqliteSyncSnapshot(output, evidence, { owner: owner!, revision,
+      configuration: JSON.stringify([left, right, mapping, filters, mode, targetFilterColumns]) }, previousSelection, previous);
   });
 }
 
-/** 网络库原值只在当前比较任务内从 utility 回到 Main，关闭、取消或连接变更时撤销结果。 */
+/** 网络库原值在 Main 内存中用于比较和有限期同步预览；原文档或连接变更使证据失效。 */
 async function compareSqliteNetworkData(input: SqliteNetworkCompareInput, owner: MainInvocation | undefined) {
-  return withSqliteComparison(input.taskId, input.sqlite.connectionId, input.network.connectionId, owner, async ({ signal, assertOwner }) => {
+  const previous = previousSqliteSelection(input.previousSelection, owner);
+  return withSqliteComparison(input.taskId, input.sqlite.connectionId, input.network.connectionId, owner, async ({ signal, assertOwner, revision }) => {
     if (!broker.isSqliteConnection(input.sqlite.connectionId)) throw Error('请选择已保存的 SQLite 连接');
+    const profile = store.resolveConnection(input.sqlite.connectionId);
+    let evidence: SqliteSyncEvidence | undefined;
+    const capture = input.sync && profile.dialect === 'sqlite' && !profile.sqlite.readOnly
+      ? (value: SqliteSyncEvidence) => { evidence = value; } : undefined;
     const fields = input.mapping.map(pair => input.sqliteSide === 'source' ? pair.target : pair.source);
     const taskId = randomUUID();
     const cancel = () => { void broker.request('query.cancel', { taskId }).catch(() => undefined); };
@@ -1877,8 +1894,10 @@ async function compareSqliteNetworkData(input: SqliteNetworkCompareInput, owner:
       assertOwner();
       if (!snapshot.comparisonValues || snapshot.records !== snapshot.comparisonValues.length || fields.length !== snapshot.sourceColumns.length ||
           fields.some((field, index) => field !== snapshot.sourceColumns[index])) throw Error('网络库比较快照与所选字段不符');
-      const output = await broker.request('sqlite.compareNetworkData', { source: input, values: snapshot.comparisonValues, signal, assertOwner });
-      assertOwner(); return output;
+      const output = await broker.request('sqlite.compareNetworkData', { source: input, values: snapshot.comparisonValues, signal, assertOwner, capture });
+      assertOwner();
+      return registerSqliteSyncSnapshot(output, evidence, { owner: owner!, revision, networkSourceId: input.network.connectionId,
+        configuration: JSON.stringify([input.network, input.sqlite, input.mapping, snapshot.schema]) }, input.previousSelection, previous);
     } finally { signal.removeEventListener('abort', cancel); }
   });
 }
@@ -1930,6 +1949,7 @@ function assertSqliteSyncOwner<Scope extends SqliteSyncScope>(record: Scope | un
   if (!record || shuttingDown || record.revision !== store.connectionRevision() || record.expires <= Date.now() || !columnsMain.sharesDocumentOwner(record.owner, owner!))
     throw Error(sqliteDataSyncZh.stale);
   connectionConfig.assertAvailable(record.targetConnectionId);
+  if (record.networkSourceId) connectionConfig.assertAvailable(record.networkSourceId);
 }
 
 /** 导出只使用 Main 持有的同步证据，原窗口和预览必须一直有效到文件替换前。 */

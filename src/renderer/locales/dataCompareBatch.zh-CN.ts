@@ -22,6 +22,7 @@ export const dataCompareBatchZh = {
   serverCompareFilter: '网络库侧筛选',
   networkCompareFilterHint: '筛选仅作用于本侧，可使用未参与比较的字段。',
   networkCompareIndependent: '两侧分别应用筛选。某个匹配键被一侧筛选排除时，记录会列为仅另一侧存在。',
+  networkSyncSnapshot: '同步写入本次比较读取的网络库值，提交时逐条复核 SQLite 目标的完整原值。',
   openNetworkComparison: '打开表对比较',
   returnToNetworkTables: '返回表选择',
   returnToReceiptBinding: '返回连接选择',

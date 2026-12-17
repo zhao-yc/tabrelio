@@ -109,16 +109,44 @@ function compareTypedRows(a: IndexedRows, b: IndexedRows, onDifference?: (row: S
   return { sourceRows: a.size, targetRows: b.size, equal, counts, differences };
 }
 
+/** 同步领取映射列的来源值及全部可写目标列的原值，原值复查沿用已打开的目标读事务。 */
+async function compareForSqliteTarget(left: IndexedRows, right: IndexedRows, target: {
+  driver: SqliteDriverSession; endpoint: SqliteDataCompareEndpoint; catalogue: Awaited<ReturnType<typeof describe>>;
+  columns: string[]; keys: string[]; input: Pick<SqliteDataCompareInput, 'taskId' | 'filters' | 'mode'>; scope?: KeyScope;
+}, control: SqliteTableBrowseControl, capture?: (value: SqliteSyncEvidence) => void) {
+  const { driver, endpoint, catalogue, columns, keys, input, scope } = target;
+  const identity = driver.identity;
+  if (!identity || !capture) return compareTypedRows(left, right);
+  const writable = catalogue.columns.filter(column => !column.generated).map(column => column.name);
+  if (columns.some(name => !writable.includes(name))) return compareTypedRows(left, right);
+  const syncRows: SqliteSyncEvidence['rows'] = [];
+  const compared = compareTypedRows(left, right, (row, source, current) => syncRows.push({ key: row.key, before: current, after: source }));
+  if (!syncRows.length) return compared;
+  const originalColumns = [...columns, ...writable.filter(name => !columns.includes(name))];
+  let originals = right;
+  if (originalColumns.length !== columns.length && syncRows.some(row => row.before)) {
+    try { originals = await data(driver, endpoint, catalogue, originalColumns, keys, input, control, scope); }
+    catch { control.check(); return compared; }
+  }
+  if (syncRows.some(row => row.before && !originals.has(JSON.stringify(row.key)))) return compared;
+  for (const row of syncRows) if (row.before) row.before = originals.get(JSON.stringify(row.key))!.values;
+  const version = await readSqliteTableRows(driver, 'PRAGMA main.schema_version', [], 1, control);
+  if (!version[0]?.[0] || typeof version[0][0] !== 'object' || version[0][0].type !== 'integer') throw Error('SQLite 同步目录版本无效');
+  capture({ target: endpoint, identity, catalogue, schemaVersion: version[0][0].value,
+    columns, originalColumns, keyColumns: keys, rows: syncRows });
+  return compared;
+}
+
 /** 两侧列按用户确认的映射顺序排列。网络值沿用迁移时的 SQLite 类型投影，键必须在两侧唯一。 */
 export async function compareSqliteNetworkRows(driver: SqliteDriverSession, input: SqliteNetworkCompareInput, values: SqliteValue[][],
-  check: () => void): Promise<SqliteDataCompareOutput> {
+  check: () => void, capture?: (value: SqliteSyncEvidence) => void): Promise<SqliteDataCompareOutput> {
   const { sqlite, sqliteSide, mapping } = input;
   const control = { check, beginCleanup() {}, cleanupFailed() {} };
   const table = await describe(driver, sqlite.table, control, true);
   const columns = mappedColumns(table.columns, mapping, sqliteSide).map(column => column.name);
   const keys = mappedKeyNames(mapping, sqliteSide);
-  const local = await data(driver, sqlite, table, columns, keys,
-    { taskId: input.taskId, filters: [], mode: 'and', ...input.filters?.sqlite }, control);
+  const localInput = { taskId: input.taskId, filters: [], mode: 'and' as const, ...input.filters?.sqlite };
+  const local = await data(driver, sqlite, table, columns, keys, localInput, control);
   const network: IndexedRows = new Map();
   const keyIndexes = keys.map(key => columns.indexOf(key));
   if (values.length > limits.rows) throw Error(rowLimitError);
@@ -131,9 +159,10 @@ export async function compareSqliteNetworkRows(driver: SqliteDriverSession, inpu
     if (network.has(id)) throw Error('网络库匹配键有重复值，请重新选择匹配键');
     network.set(id, { key, values: row });
   }
+  const compared = sqliteSide === 'source' ? compareTypedRows(local, network) : await compareForSqliteTarget(network, local,
+    { driver, endpoint: sqlite, catalogue: table, columns, keys, input: localInput }, control, input.sync && !input.filters ? capture : undefined);
   return { snapshot: 'separate-engines', columns: mapping.map(pair => pair.source), keyColumns: mappedKeyNames(mapping, 'source'),
-    ...(input.filters ? { filterScope: 'independent' } : {}),
-    ...(sqliteSide === 'source' ? compareTypedRows(local, network) : compareTypedRows(network, local)) };
+    ...(input.filters ? { filterScope: 'independent' } : {}), ...compared };
 }
 
 /** 在调用者持有的只读快照中读取表对。筛选回查与候选差异使用同一份目录及数据。 */
@@ -172,11 +201,6 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
     if ([...b.keys()].some(key => !complete.has(key))) throw Error('SQLite 无法完整核对本次传输的目标范围');
     b = complete;
   }
-  const syncRows: SqliteSyncEvidence['rows'] = [];
-  const identity = right.identity;
-  const writable = target.columns.filter(column => !column.generated).map(column => column.name);
-  const writableNames = new Set(writable);
-  const writableTarget = !!capture && !transferScope && identity && targetColumns.every(name => writableNames.has(name));
   const filtered = input.filters.some(filter => filter.enabled !== false);
   let matched: KeyScope | undefined;
   if (filtered) {
@@ -193,26 +217,8 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
       matched = scope;
     } catch { check(); }
   }
-  const sync = writableTarget && (!filtered || !!matched);
-
-  const compared = compareTypedRows(a, b, sync ? (row, before, after) => syncRows.push({ key: row.key, before: after, after: before }) : undefined);
-  if (sync && syncRows.length) {
-    // 映射可只显示部分字段。用于锁内冲突检查的右侧旧值仍包含全部普通列。
-    const originalColumns = [...targetColumns, ...writable.filter(name => !targetColumns.includes(name))];
-    let originals: typeof b | undefined = b;
-    if (originalColumns.length !== targetColumns.length && syncRows.some(row => row.before)) {
-      try { originals = await data(right, input.target, target, originalColumns, targetKeys, input, control, matched); }
-      catch { check(); originals = undefined; }
-    }
-    const version = await readSqliteTableRows(right, 'PRAGMA main.schema_version', [], 1, control);
-    if (!version[0]?.[0] || typeof version[0][0] !== 'object' || version[0][0].type !== 'integer') throw Error('SQLite 同步目录版本无效');
-    const originalRows = originals;
-    if (originalRows && syncRows.every(row => !row.before || originalRows.has(JSON.stringify(row.key)))) {
-      for (const row of syncRows) if (row.before) row.before = originalRows.get(JSON.stringify(row.key))!.values;
-      capture!({ target: input.target, identity, catalogue: target, schemaVersion: version[0][0].value,
-        columns: targetColumns, originalColumns, keyColumns: targetKeys, rows: syncRows });
-    }
-  }
+  const compared = await compareForSqliteTarget(a, b, { driver: right, endpoint: input.target, catalogue: target,
+    columns: targetColumns, keys: targetKeys, input, scope: matched }, control, !transferScope && (!filtered || matched) ? capture : undefined);
   return { ...compared, snapshot: oneFile ? 'one-file' : 'two-files', columns, keyColumns: sourceKeys,
     ...(filtered ? { filterScope: matched ? 'either-side' : 'independent' } : {}), differences: input.summaryOnly ? [] : compared.differences };
 }
