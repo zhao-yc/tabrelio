@@ -5,7 +5,7 @@ import { addTransferRowDigest } from '../../src/engine/transferRowDigest';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
 import { canReverseCrossEngineCompareBatch, crossEngineCompareBatchSelectionSchema, crossEngineCompareFillSchema, crossEngineComparePageSize, crossEngineCompareSelectionPageSchema,
   crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema,
-  reverseCrossEngineCompareRequest } from '../../src/shared/postgresMysqlTransfer';
+  reverseCrossEngineCompareRequest, type CrossEngineSyncRow } from '../../src/shared/postgresMysqlTransfer';
 import { validateCommand } from '../../src/shared/validation';
 
 const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex');
@@ -66,6 +66,49 @@ describe('跨库反向核对请求', () => {
 });
 
 describe('跨库数据核对快照', () => {
+  it('刷新按完整差异重新定位，原行号被占用、完整旧值变化及类别切换均不会误选', async () => {
+    const fields = [{ source: 'id', target: 'serial' }, { source: 'note', target: 'memo' }];
+    const request = crossEngineTransferCompareSchema.parse({
+      source: { connectionId: 'pg', database: 'source' }, target: { connectionId: 'my', database: 'target' },
+      taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd', tables: [{ source: '"public"."orders"', target: 'invoice', fields, compareKey: ['serial'] }],
+    });
+    const row = (id: number, note: string) => packCompareRow([hex(String(id)), hex(note)]);
+    const change = (id: number, target: string) => ({ source: row(id, '来源'), target: row(id, target), fieldIndexes: Uint8Array.of(1) });
+    const before = (fresh: boolean): CompletedCrossEngineCompare => ({
+      sync: { input: { ...request, taskId: fresh ? '1b0603c1-e367-4cc8-ba97-6fe4023c427e' : request.taskId }, targetKey: fresh ? 'fresh' : 'old' },
+      tables: [{ ...request.tables[0], equal: 0, sourceOnly: fresh ? 5 : 3, targetOnly: fresh ? 1 : 2, changed: fresh ? 3 : 2, canSync: true }],
+      details: [{
+        source: { rows: fresh ? [row(9, '同一旧行号'), row(2, large + '后'), row(1, '保留'), row(6, '重复'), row(6, '重复')]
+          : [row(1, '保留'), row(2, large + '前'), row(6, '重复')], formats: ['text', 'text'] },
+        target: { rows: fresh ? [row(8, '保留')] : [row(3, '将切换类别'), row(8, '保留')], formats: ['text', 'text'] },
+        changed: fresh ? [change(3, '将切换类别'), change(4, large + '后'), change(5, '保留')] : [change(4, large + '前'), change(5, '保留')],
+        sync: { stamp: '目标身份', sourceStamp: '来源身份', target: { records: 4, bytes: 30, digest: fresh ? 'fresh' : 'old' } },
+      }],
+    });
+    const choice = (side: CrossEngineSyncRow['side'], rowIndex: number): CrossEngineSyncRow => ({ tableIndex: 0, side, rowIndex });
+    const rows = [choice('target', 1), choice('source', 0), choice('source', 1), choice('source', 2),
+      choice('target', 0), choice('changed', 0), choice('changed', 1)];
+    const store = new CrossEngineCompareSnapshots();
+    const { snapshotId } = await store.capture('窗口', 4, async () => before(false));
+    const previousSelection = { snapshotId: snapshotId!, rows };
+    expect(validateCommand('mysql.dataTransfer.crossCompare', { ...request, previousSelection })).toEqual({ ...request, previousSelection });
+    expect(() => validateCommand('mysql.dataTransfer.crossCompare', { ...request, previousSelection: { ...previousSelection, rows: [rows[0], rows[0]] } })).toThrow();
+    expect((await store.capture('另一窗口', 4, async () => before(true), undefined, previousSelection)).restoredSelection).toEqual([]);
+    const refreshed = await store.capture('窗口', 4, async () => before(true), undefined, previousSelection);
+    expect(refreshed.restoredSelection).toEqual([choice('target', 0), choice('source', 2), choice('changed', 2)]);
+    expect(() => store.page({ ...first, snapshotId: snapshotId! }, '窗口', 4)).toThrow('快照已失效');
+    const selected = { snapshotId: refreshed.snapshotId!, rows: refreshed.restoredSelection! };
+    const changedScope = before(true);
+    changedScope.sync!.input = { ...changedScope.sync!.input, target: { ...request.target, database: 'other' } };
+    expect((await store.capture('窗口', 4, async () => changedScope, undefined, selected)).restoredSelection).toEqual([]);
+    const changedTable = before(true);
+    changedTable.details[0].sync!.stamp = '重建后的目标';
+    const sameScope = await store.capture('窗口', 4, async () => before(true));
+    const selectedAgain = { ...selected, snapshotId: sameScope.snapshotId! };
+    expect((await store.capture('窗口', 4, async () => changedTable, undefined, selectedAgain)).restoredSelection).toEqual([]);
+    store.clear();
+  });
+
   it('按完整复合键搜索全部差异，并保留原始页与完整记录的序号', async () => {
     const store = new CrossEngineCompareSnapshots();
     const fields = [{ source: 'a', target: 'account' }, { source: 'old_id', target: 'id' }, { source: 'note', target: 'memo' }];

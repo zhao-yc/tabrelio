@@ -5671,6 +5671,77 @@ for (const reverse of [false, true]) {
 }
 
 for (const reverse of [false, true]) {
+  test(`刷新跨库数据核对 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 仅同步仍匹配的差异`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), stem = reverse ? 'refresh_data_reverse' : 'refresh_data_forward';
+    const pairs = [stem, stem + '_other'].map(table => {
+      const pgTable = `"public"."${table}"`;
+      return { table, pgTable, source: reverse ? table : pgTable, target: reverse ? pgTable : table };
+    });
+    const [primary, secondary] = pairs;
+    let networkTarget: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect();
+      const mysql = networkTarget = await network(mysqlDb);
+      for (const { pgTable, table } of pairs) {
+        await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, note varchar(24))`);
+        await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, note varchar(24)) ENGINE=InnoDB`);
+      }
+      const sourceSql = (sql: string) => reverse ? mysql.query(sql) : postgres.query(sql);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql.query(sql);
+      await sourceSql(`INSERT INTO ${primary.source} VALUES (2,'新增'),(3,'新增旧值'),(5,'来源更新'),(7,'保留更新')`);
+      await sourceSql(`INSERT INTO ${secondary.source} VALUES (100,'第二张表')`);
+      await targetSql(`INSERT INTO ${primary.target} VALUES (5,'更新旧值'),(7,'待替换'),(8,'确认删除'),(9,'删除旧值')`);
+      const dialog = await open(reverse, 'data');
+      for (const { source, target } of pairs) {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source);
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+        await dialog.getByText(text.compareKey, { exact: true }).last().click();
+        await dialog.getByRole('checkbox', { name: 'id → id', exact: true }).last().check();
+      }
+      await dialog.getByRole('button', { name: text.compareData, exact: true }).click();
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const batch = comparison.getByRole('group', { name: text.batchCompareSelection, exact: true });
+      const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+      const review = comparison.getByRole('button', { name: text.compareSyncPreview, exact: true });
+      const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+      await batch.getByRole('button', { name: text.batchCompareSelect, exact: true }).click();
+      await expect(comparison.getByText(text.compareSyncSelected(5, 100), { exact: true })).toBeVisible();
+      await batch.getByLabel(text.differenceSide, { exact: true }).selectOption('target');
+      await batch.getByRole('button', { name: text.batchCompareSelectDeletes, exact: true }).click();
+      await expect(comparison.getByText(text.compareSyncSelected(7, 100), { exact: true })).toBeVisible();
+      await review.click();
+      await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
+      await expect(apply).toBeEnabled();
+
+      await sourceSql(`INSERT INTO ${primary.source} VALUES (1,'刷新后新增')`);
+      await sourceSql(`UPDATE ${primary.source} SET note='已改的来源' WHERE id=3`);
+      await targetSql(`UPDATE ${primary.target} SET note='已改的目标' WHERE id IN (5,9)`);
+      await comparison.getByRole('button', { name: text.refreshComparison, exact: true }).click();
+      await expect(dialog.getByText(text.comparisonRefreshed(4, 3), { exact: true })).toBeVisible();
+      await expect(comparison.getByText(text.compareSyncSelected(4, 100), { exact: true })).toBeVisible();
+      await expect(preview).toHaveCount(0);
+      await expect(apply).toHaveCount(0);
+      await review.click();
+      const confirmation = preview.getByLabel(text.replaceConfirmation, { exact: true });
+      await expect(confirmation).toHaveValue('');
+      await expect(apply).toBeDisabled();
+      await confirmation.fill(reverse ? name : mysqlDb);
+      await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(3, 1));
+      const read = async (table: string) => reverse ? (await postgres.query(`SELECT * FROM ${table} ORDER BY id`)).rows
+        : (await mysql.query(`SELECT * FROM ${table} ORDER BY id`))[0];
+      expect(await read(primary.target)).toEqual([{ id: 2, note: '新增' }, { id: 5, note: '已改的目标' },
+        { id: 7, note: '保留更新' }, { id: 9, note: '已改的目标' }]);
+      expect(await read(secondary.target)).toEqual([{ id: 100, note: '第二张表' }]);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), networkTarget?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨页补选差异并同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，保留其它表与待删除勾选`, async ({}, info) => {
     test.setTimeout(120000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);

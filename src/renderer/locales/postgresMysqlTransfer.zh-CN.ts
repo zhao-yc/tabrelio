@@ -92,6 +92,9 @@ export const postgresMysqlTransferZh = {
   comparePrimaryKeysReady: (count: number) => `已为 ${count} 对未设核对键的表采用目标主键。`,
   comparisonScope: '核对使用两侧各自的筛选。替换模式沿用目标替换筛选。按整行核对时，重复记录按出现次数计入。',
   comparisonEqual: '所选范围内的映射值一致。', comparisonDifferent: '所选范围内的映射值存在差异。',
+  refreshComparison: '刷新数据核对',
+  comparisonRefreshed: (kept: number, cleared: number) => cleared ? `数据核对已刷新，保留 ${kept} 条勾选，已取消 ${cleared} 条变化或失效的勾选。`
+    : kept ? `数据核对已刷新，保留 ${kept} 条勾选。` : '数据核对已刷新。',
   compareSyncSelection: '选择同步记录', compareSyncRow: (row: number) => `选择同步第 ${row} 条差异`,
   compareSyncHint: '可勾选待新增、更新或删除的差异。同步使用本次核对保存的来源值，核对键须对应目标的完整主键或唯一索引。',
   compareSyncUnavailable: {

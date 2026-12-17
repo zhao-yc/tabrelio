@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossEngineCompareReport, type CrossEngineCompareReportConnection,
   type CrossEngineCompareReportInput } from '../shared/crossEngineCompareReport';
 import { dataCompareReportBytes } from '../shared/dataCompareReport';
@@ -7,7 +7,7 @@ import { crossEngineBatchSides, crossEngineComparePageSize, crossEngineSyncByteL
   type CrossEngineCompareBatchSelectionInput, type CrossEngineCompareBatchSelectionResult, type CrossEngineCompareFillInput,
   type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
   type CrossEngineCompareRecord, type CrossEngineCompareRecordInput, type CrossEngineCompareSelectedRow, type CrossEngineCompareSelectionPageInput,
-  type CrossEngineTransferCompareResult,
+  type CrossEngineComparePreviousSelection, type CrossEngineTransferCompareResult,
   type CrossEngineSyncPreviewInput, type CrossEngineSyncRow, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareTable } from '../shared/postgresMysqlTransfer';
 import type { CrossSyncProof, CrossSyncSelection, CrossSyncTable } from './crossEngineCompareSync';
 import type { TransferValues } from './mysqlDataTransfer';
@@ -113,6 +113,60 @@ function differenceRows(table: CompareTableSnapshot, side: CrossEngineSyncRow['s
   return side === 'changed' ? table.changed ?? [] : table[side].rows;
 }
 
+type SelectionGroup = Pick<CrossEngineSyncRow, 'tableIndex' | 'side'> & {
+  tableIdentity: string;
+  positions: Map<string, number | null>;
+};
+
+function selectionScope(snapshot: CompletedCrossEngineCompare) {
+  const input = snapshot.sync?.input;
+  if (input) return JSON.stringify([input.source, input.target, 'direction' in input, input.tables]);
+}
+
+function selectionTableIdentity(table: CompareTableSnapshot | undefined) {
+  const proof = table?.sync;
+  if (proof) return JSON.stringify([proof.sourceStamp, proof.stamp, proof.mysqlId]);
+}
+
+/** 用完整原值区分差异。更新必须核对源值、目标旧值和变化列，行号只用于查阅。 */
+function differenceFingerprint(row: PackedCompareRow | PackedChangedRow) {
+  const digest = (packed: PackedCompareRow) => createHash('sha256').update(packed.copies + ':').update(packed.bytes).digest('base64url');
+  return 'fieldIndexes' in row ? `${digest(row.source)}.${digest(row.target)}.${row.fieldIndexes.join(',')}` : digest(row);
+}
+
+/** 释放原快照之前只取已选项的摘要，保持原有快照内存上限。 */
+function selectionEvidence(previous: Snapshot | undefined, selected: readonly CrossEngineSyncRow[]) {
+  const scope = previous && selectionScope(previous);
+  if (!previous || !scope) return;
+  const groups = new Map<string, SelectionGroup>();
+  for (const [position, entry] of selected.entries()) {
+    const { tableIndex, side, rowIndex } = entry;
+    const table = previous.details[tableIndex], tableIdentity = selectionTableIdentity(table);
+    const row = table && tableIdentity && differenceRows(table, side)[rowIndex];
+    if (!row || !tableIdentity) continue;
+    const id = scopeId(entry);
+    let group = groups.get(id);
+    if (!group) { group = { tableIndex, side, tableIdentity, positions: new Map() }; groups.set(id, group); }
+    const fingerprint = differenceFingerprint(row);
+    group.positions.set(fingerprint, group.positions.has(fingerprint) ? null : position);
+  }
+  return { scope, groups };
+}
+
+function restoreSelection(fresh: CompletedCrossEngineCompare, evidence: ReturnType<typeof selectionEvidence>): CrossEngineSyncRow[] {
+  if (!evidence || selectionScope(fresh) !== evidence.scope) return [];
+  const matched = new Map<number, CrossEngineSyncRow | null>();
+  for (const { tableIndex, side, tableIdentity, positions } of evidence.groups.values()) {
+    const table = fresh.details[tableIndex];
+    if (selectionTableIdentity(table) !== tableIdentity) continue;
+    for (const [rowIndex, row] of differenceRows(table, side).entries()) {
+      const position = positions.get(differenceFingerprint(row));
+      if (typeof position === 'number') matched.set(position, matched.has(position) ? null : { tableIndex, side, rowIndex });
+    }
+  }
+  return [...matched].sort(([a], [b]) => a - b).flatMap(([, entry]) => entry ? [entry] : []);
+}
+
 function syncScope(snapshot: Snapshot, { tableIndex, side }: Pick<CrossEngineSyncRow, 'tableIndex' | 'side'>) {
   const table = snapshot.details[tableIndex], pair = snapshot.sync?.input.tables[tableIndex];
   if (!table?.sync || !pair?.compareKey) throw Error('所选表须按键核对并能确认目标身份');
@@ -135,17 +189,19 @@ export class CrossEngineCompareSnapshots {
   private running = false;
 
   async capture(owner: string, revision: number, read: () => Promise<CompletedCrossEngineCompare>,
-    reportRoute?: CompareReportRoute): Promise<CrossEngineTransferCompareResult> {
+    reportRoute?: CompareReportRoute, previousSelection?: CrossEngineComparePreviousSelection): Promise<CrossEngineTransferCompareResult> {
     if (this.running) throw Error('已有跨库数据核对任务正在运行');
     this.running = true;
     try {
+      const evidence = previousSelection && this.previousEvidence(previousSelection, owner, revision);
       for (const [id, snapshot] of this.snapshots) if (snapshot.owner === owner) this.release(id, owner);
       // 给本次两端读流预留内存。命中空闲上限时释放最早的其他快照。
       if (this.snapshots.size >= snapshotLimit) this.remove(this.snapshots.keys().next().value!);
-      const { tables, details, sync } = await read();
+      const fresh = await read();
+      const restored = previousSelection ? { restoredSelection: restoreSelection(fresh, evidence) } : {};
       const id = randomUUID(), timer = setTimeout(() => this.remove(id), idleTime).unref();
-      this.snapshots.set(id, { owner, revision, tables, details, sync, reportRoute, timer });
-      return { snapshotId: id, tables };
+      this.snapshots.set(id, { ...fresh, owner, revision, reportRoute, timer });
+      return { snapshotId: id, tables: fresh.tables, ...restored };
     } finally { this.running = false; }
   }
 
@@ -367,6 +423,11 @@ export class CrossEngineCompareSnapshots {
 
   clear() {
     for (const id of this.snapshots.keys()) this.remove(id);
+  }
+
+  private previousEvidence(input: CrossEngineComparePreviousSelection, owner: string, revision: number) {
+    const previous = this.snapshots.get(input.snapshotId);
+    if (previous?.owner === owner && previous.revision === revision) return selectionEvidence(previous, input.rows);
   }
 
   private selection(input: Pick<CrossEngineComparePageInput, 'snapshotId' | 'tableIndex' | 'side'>, owner: string, revision: number) {

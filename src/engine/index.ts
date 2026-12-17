@@ -55,7 +55,7 @@ import { applyCrossEngineStructure, applyCrossEngineStructureBatch, compareCross
 import { CrossEngineCompareSnapshots } from './crossEngineCompareSnapshots';
 import { crossEngineCompareReportInputSchema } from '../shared/crossEngineCompareReport';
 import { crossEngineCompareBatchSelectionSchema, crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineStructureExportSchema, crossEngineSyncPreviewSchema,
-  crossEngineTransferCompareSchema } from '../shared/postgresMysqlTransfer';
+  crossEngineTransferCompareCommandSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
 import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
@@ -670,7 +670,7 @@ export class Engine {
           ? { kind: 'batch' as const, request: crossEngineStructureBatchApplySchema.parse(value) }
           : command === 'mysql.dataTransfer.crossCompareStructure'
           ? { kind: 'structure' as const, request: crossEngineStructureCompareSchema.parse(value) }
-          : { kind: 'data' as const, request: crossEngineTransferCompareSchema.parse(value) };
+          : { kind: 'data' as const, request: crossEngineTransferCompareCommandSchema.parse(value) };
         const { request } = comparison, reverse = 'direction' in request;
         const mysql = reverse ? sourceProfile : targetProfile, postgres = reverse ? targetProfile : sourceProfile;
         const endpoint = reverse ? request.source : request.target, pgEndpoint = reverse ? request.target : request.source;
@@ -715,8 +715,9 @@ export class Engine {
         const pgReport = { connection: postgres.name, dialect: postgres.dialect };
         const myReport = { connection: mysql.name, dialect: mysql.dialect };
         const reportRoute = reverse ? { source: myReport, target: pgReport } : { source: pgReport, target: myReport };
+        const { previousSelection, ...current } = comparison.request;
         return this.crossEngineCompareSnapshots.capture(owner, connectionRevision, () =>
-          run(context => compareCrossEngineTransfer(context, comparison.request, postgres)), reportRoute);
+          run(context => compareCrossEngineTransfer(context, current, postgres)), reportRoute, previousSelection);
       }
       case 'mysql.dataTransfer.crossCompareReport': {
         const { owner, connectionRevision, ...request } = input;

@@ -260,7 +260,10 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     if (snapshotId) void invoke('mysql.dataTransfer.crossCompareRelease', { snapshotId }).catch(() => undefined);
   }
   function clearComparison() {
-    releaseComparison(); setComparisonRun(undefined); setComparisonTable(undefined); setSelectedChanges(new Map()); setFillResult(undefined); setReportStatus('');
+    releaseComparison(); resetComparisonView();
+  }
+  function resetComparisonView() {
+    setComparisonRun(undefined); setComparisonTable(undefined); setSelectedChanges(new Map()); setFillResult(undefined); setReportStatus('');
     setReviewingSelection(false); setBatchSelectionFeedback(undefined);
   }
   useEffect(() => {
@@ -885,26 +888,42 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
 
   /** 核对结果绑定本次读取的两端，换向后按新方向创建快照。 */
-  function runComparison(request: CrossEngineTransferCompareInput, continuing = false) {
+  function runComparison(request: CrossEngineTransferCompareInput, mode: 'compare' | 'remaining' | 'refresh' = 'compare') {
+    const snapshotId = comparisonRun?.result.snapshotId;
+    const previousSelection = mode === 'refresh' && snapshotId && selectedChanges.size
+      ? { snapshotId, rows: [...selectedChanges.values()] } : undefined;
     if (syncRoute) { release(); setPreview(undefined); setSyncRoute(undefined); setConfirmation(''); }
-    if (receipt?.comparison && !continuing) setReceipt(undefined);
-    clearComparison();
+    if (receipt?.comparison && mode !== 'remaining') setReceipt(undefined);
+    // 同方向刷新由引擎先读取原勾选摘要，再替换比较快照。界面同步关闭旧预览。
+    if (previousSelection) resetComparisonView();
+    else clearComparison();
     startTransferTask(async () => {
-      const observed = await invoke('mysql.dataTransfer.crossCompare', request);
+      const observed = await invoke('mysql.dataTransfer.crossCompare', { ...request, previousSelection })
+        .finally(() => { if (previousSelection) releaseComparison(); });
       comparisonLease.current = observed.snapshotId;
       if (alive.current) {
         setComparisonRun({ request, result: observed });
         setReverseScope(canReverseCrossEngineCompareBatch(request) ? '' : '0');
-        if (continuing) setReceipt(undefined);
+        if (mode === 'remaining') setReceipt(undefined);
+        if (mode === 'refresh') {
+          const restored = observed.restoredSelection ?? [];
+          setSelectedChanges(new Map(restored.map(row => [crossEngineSyncRowId(row), row])));
+          setReportStatus(text.comparisonRefreshed(restored.length, (previousSelection?.rows.length ?? 0) - restored.length));
+        }
       } else releaseComparison();
     }, request.taskId);
+  }
+
+  function refreshDataComparison() {
+    if (active.current || routeDraft || !comparisonRun) return;
+    runComparison({ ...comparisonRun.request, taskId: uid() }, 'refresh');
   }
 
   /** 提交后使用原核对条件发起新的只读任务，失败时保留回执和重试入口。 */
   function compareRemaining() {
     const request = receipt?.comparison;
     if (active.current || routeDraft || result?.status !== 'committed' || !request) return;
-    runComparison({ ...request, taskId: uid() }, true);
+    runComparison({ ...request, taskId: uid() }, 'remaining');
   }
 
   /** 勾选范围变化后，先释放按旧范围生成的同步预览。 */
@@ -1362,6 +1381,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
             {comparison.tables.map((table, index) => <option key={table.target} value={index}>{table.source} → {table.target}</option>)}
           </select>
         </Field>}
+        <button type="button" disabled={locked} onClick={refreshDataComparison}>{text.refreshComparison}</button>
         <button type="button" disabled={locked} onClick={reverseComparison}>{text.reverseCompare}</button>
         <button type="button" disabled={locked || !comparison.snapshotId} onClick={() => exportComparisonReport()}>{reportText.save}</button>
       </div>

@@ -133,10 +133,9 @@ const forwardCompareTable = forwardReadTable.extend({ targetFilter: filter.optio
 const reverseCompareTable = reverseReadTable.extend({ targetFilter: filter.optional(), compareKey }).refine(mappedCompareKey, compareKeyError);
 
 // 核对请求由读取范围、字段映射和可选的核对键组成。
-export const crossEngineTransferCompareSchema = z.union([
-  endpoints.extend({ ...task, tables: transferTables(forwardCompareTable, true) }).refine(filtersInBudget, filterBudgetError),
-  reverseEndpoints.extend({ ...task, tables: transferTables(reverseCompareTable) }).refine(filtersInBudget, filterBudgetError),
-]);
+const crossEngineForwardCompare = endpoints.extend({ ...task, tables: transferTables(forwardCompareTable, true) }).refine(filtersInBudget, filterBudgetError);
+const crossEngineReverseCompare = reverseEndpoints.extend({ ...task, tables: transferTables(reverseCompareTable) }).refine(filtersInBudget, filterBudgetError);
+export const crossEngineTransferCompareSchema = z.union([crossEngineForwardCompare, crossEngineReverseCompare]);
 export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransferCompareSchema>;
 
 const dataCompareArea = { family: z.literal('cross-engine'), area: z.literal('data') };
@@ -268,6 +267,7 @@ export interface CrossEngineTransferCompareTable {
 export interface CrossEngineTransferCompareResult {
   snapshotId?: string;
   tables: CrossEngineTransferCompareTable[];
+  restoredSelection?: CrossEngineSyncRow[];
 }
 export const crossEngineCompareReleaseSchema = z.object({ snapshotId: z.uuid() }).strict();
 const crossEngineCompareDetailSchema = crossEngineCompareReleaseSchema.extend({
@@ -290,6 +290,12 @@ const crossEngineSyncRows = z.array(crossEngineSyncRow).max(crossEngineSyncLimit
 const crossEngineSyncSelection = crossEngineCompareReleaseSchema.extend({
   rows: crossEngineSyncRows.min(1),
 });
+export const crossEngineTransferCompareCommandSchema = z.union([
+  crossEngineForwardCompare.safeExtend({ previousSelection: crossEngineSyncSelection.optional() }),
+  crossEngineReverseCompare.safeExtend({ previousSelection: crossEngineSyncSelection.optional() }),
+]);
+export type CrossEngineTransferCompareCommand = z.infer<typeof crossEngineTransferCompareCommandSchema>;
+export type CrossEngineComparePreviousSelection = z.infer<typeof crossEngineSyncSelection>;
 export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows, keySearch });
 const crossEngineBatchCategories = ['writes', 'source', 'changed', 'target'] as const;
 export type CrossEngineBatchCategory = typeof crossEngineBatchCategories[number];
