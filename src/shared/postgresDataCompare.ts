@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
+import { dataSyncFieldSelection, validDataSyncFieldSelection } from './dataCompareSyncSelection';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from './dataCompareFilterScope';
 import { networkCompareRequestFilterSchema } from './dataComparePairFilter';
 import type { CellValue } from './contracts';
@@ -38,6 +39,7 @@ export interface PostgresDataCompareRow {
 export interface PostgresDataCompareOutput {
   sharedSnapshot: boolean;
   syncSnapshotId?: string;
+  syncUpdateFields?: number[];
   filterScope?: DataCompareFilterScope;
   columns: { name: string; type: string }[];
   keyColumns: string[];
@@ -65,7 +67,9 @@ export const postgresDataSyncLimits = { selected: 100, bytes: 1024 * 1024, lifet
 export const postgresDataSyncPreviewSchema = z.object({
   snapshotId: z.uuid(),
   selected: z.array(z.number().int().min(0).max(postgresDataCompareLimits.rows * 2 - 1)).min(1).max(postgresDataSyncLimits.selected),
-}).strict().refine(value => new Set(value.selected).size === value.selected.length, '同步选择不能重复');
+  updateFields: dataSyncFieldSelection,
+}).strict().refine(value => new Set(value.selected).size === value.selected.length, '同步选择不能重复')
+  .refine(validDataSyncFieldSelection, '只能为已勾选的差异指定更新字段');
 export const postgresDataSyncApplySchema = z.object({
   snapshotId: z.uuid(), previewId: z.uuid(), taskId: z.uuid(), confirmation: z.string().min(1).max(1024),
 }).strict();

@@ -11,13 +11,20 @@ import { readPostgresPartitionSyncScope, type PostgresPartitionSyncScope } from 
 import { compareMappedTableData, compareTableData, matchedTablePositions, tableDataKey, type TableDataRead, type TableDataSnapshot } from '../tableDataDifferences';
 
 export interface PostgresCompareVersion { tid: string; version: string; tableOid: string; }
-export interface PostgresSyncRow { before?: CellValue[]; after?: CellValue[]; version?: PostgresCompareVersion; }
+export interface PostgresSyncRow { before?: CellValue[]; after?: CellValue[]; version?: PostgresCompareVersion; updateFields?: number[]; }
 export interface PostgresSyncEvidence {
   relation: Awaited<ReturnType<typeof readRelation>>;
   partition?: PostgresPartitionSyncScope;
   columns: string[];
   mappedKeys?: string[];
   rows: PostgresSyncRow[];
+}
+
+export function postgresSyncUpdateFields({ columns, relation, mappedKeys }: PostgresSyncEvidence) {
+  const keys = mappedKeys ?? relation.keys;
+  if (!relation.syncCapabilities.update) return [];
+  return columns.flatMap((name, index) => !keys.includes(name) && relation.columns.some(column => column.name === name && !column.generated)
+    ? [index] : []);
 }
 interface Snapshot extends TableDataSnapshot {
   sync?: Pick<PostgresSyncEvidence, 'relation' | 'partition'> & { versions: PostgresCompareVersion[] };

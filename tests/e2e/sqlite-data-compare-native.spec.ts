@@ -1,4 +1,5 @@
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareBatchProfilesZh as batchProfiles, dataCompareProfilesZh as profiles } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mkdir } from 'node:fs/promises';
@@ -319,9 +320,10 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     if (!await modal.getByLabel(mapping.source, { exact: true }).isVisible()) await modal.getByText(mapping.title, { exact: true }).click();
     await mapField('code', 'identifier', true);
     await mapField('raw', 'payload', false);
+    await mapField('scope', 'scope', false);
     const readMapped = () => {
       const db = new DatabaseSync(right, { readOnly: true });
-      try { return db.prepare('SELECT CAST(identifier AS TEXT) AS id, hex(payload) AS value, local_note FROM mapped_target WHERE identifier=9223372036854775807').get(); }
+      try { return db.prepare('SELECT CAST(identifier AS TEXT) AS id, hex(payload) AS value, local_note, scope FROM mapped_target WHERE identifier=9223372036854775807').get(); }
       finally { db.close(); }
     };
     const prepareMapped = async () => {
@@ -329,20 +331,23 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
       await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
       await expect(modal.getByRole('status')).toContainText('字段值不同 1');
       await modal.getByRole('checkbox', { name: sync.select + ' INTEGER 9223372036854775807', exact: true }).check();
+      await modal.getByRole('button', { name: text.detail, exact: true }).click();
+      await modal.getByRole('checkbox', { name: resultText.updateField('scope'), exact: true }).uncheck();
+      await expect(modal.getByRole('checkbox', { name: resultText.updateField('payload'), exact: true })).toBeDisabled();
       await modal.getByRole('button', { name: sync.preview, exact: true }).click();
-      await expect(review.getByRole('listitem')).toHaveText(['更新　INTEGER 9223372036854775807']);
+      await expect(review.getByRole('listitem')).toContainText(resultText.updateFieldSummary(['payload']));
       await modal.getByLabel(sync.confirm, { exact: true }).fill('main.mapped_target');
     };
     await prepareMapped();
     seed(right, "UPDATE mapped_target SET local_note='预览后编辑' WHERE identifier=9223372036854775807");
     await apply.click();
     await expect(modal.getByRole('alert')).toContainText('原记录已被其他操作修改');
-    expect(readMapped()).toEqual({ id: '9223372036854775807', value: '00FF81', local_note: '预览后编辑' });
+    expect(readMapped()).toEqual({ id: '9223372036854775807', value: '00FF81', local_note: '预览后编辑', scope: '未命中' });
     await prepareMapped();
     await page.screenshot({ path: info.outputPath('SQLite自定义字段单表同步.png') });
     await apply.click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认提交' })).toBeVisible();
-    expect(readMapped()).toEqual({ id: '9223372036854775807', value: '00FF80', local_note: '预览后编辑' });
+    expect(readMapped()).toEqual({ id: '9223372036854775807', value: '00FF80', local_note: '预览后编辑', scope: '未命中' });
     const outside = new DatabaseSync(right, { readOnly: true });
     try {
       expect(outside.prepare("SELECT count(*) AS total FROM mapped_target WHERE local_note='范围外' AND payload=X'CD'").get()?.total).toBe(10001);

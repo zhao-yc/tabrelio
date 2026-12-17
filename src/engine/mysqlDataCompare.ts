@@ -1,5 +1,6 @@
 import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataCompareMapping';
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
+import { selectDataSyncRows } from '../shared/dataCompareSyncSelection';
 import { randomUUID } from 'node:crypto';
 import type { CellValue, TaskEvent } from '../shared/contracts';
 import { batchSyncActionsForPair, batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, selectBatchSyncGroups, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
@@ -14,7 +15,7 @@ import { execute, type ManagedConnection } from './connection';
 import { identifier, qualified } from './sql';
 import { compareMappedTableData, compareTableData, tableCompareKeyScope, tableDataKey, type TableCompareKeyScope, type TableDataSnapshot } from './tableDataDifferences';
 import { MysqlCompareBudgetError, readMysqlCompareKeys, readMysqlCompareRows, type MysqlCompareContext } from './mysqlCompareRows';
-import { applyMysqlDataSyncGroups, mysqlMappedSyncSupported, mysqlSyncSupported, readMysqlSyncTarget,
+import { applyMysqlDataSyncGroups, mysqlMappedSyncSupported, mysqlSyncSupported, mysqlSyncUpdateFields, readMysqlSyncTarget,
   reviewMysqlSyncGroup, type MysqlSyncEvidence, type MysqlSyncGroup, type MysqlSyncRow, type MysqlSyncTarget } from './mysqlDataSync';
 
 interface QueryContext {
@@ -243,7 +244,7 @@ export class MysqlDataCompareTasks {
     const id = randomUUID();
     this.sync = { ...scope, id, expires: Date.now() + syncLimits.lifetimeMs, source: input.source, target: input.target, evidence };
     setTimeout(() => { if (this.sync?.id === id) this.sync = undefined; }, syncLimits.lifetimeMs).unref();
-    return { ...result, syncSnapshotId: id };
+    return { ...result, syncSnapshotId: id, syncUpdateFields: mysqlSyncUpdateFields(evidence) };
   }
 
   async previewBatch(raw: unknown, scope: Scope): Promise<BatchSyncPreview<CellValue> | null> {
@@ -309,9 +310,10 @@ export class MysqlDataCompareTasks {
   preview(raw: unknown, scope: Scope): PostgresDataSyncPreview {
     const input = postgresDataSyncPreviewSchema.parse(raw), record = this.requireSync(scope, input.snapshotId);
     record.preview = undefined;
-    const rows = input.selected.map(index => record.evidence.rows[index]);
-    if (rows.some(row => !row) || Buffer.byteLength(JSON.stringify(rows)) > syncLimits.bytes)
-      throw Error('同步选择无效或超过 1 MiB，请减少所选行');
+    const { evidence } = record;
+    const originals = evidence.mapped?.originals.map(column => column.name) ?? evidence.columns;
+    const rows = selectDataSyncRows(evidence.rows, input.selected, input.updateFields, evidence.columns, originals,
+      mysqlSyncUpdateFields(evidence), syncLimits.bytes);
     const counts = { insert: 0, update: 0, delete: 0 };
     for (const row of rows) counts[!row.before ? 'insert' : !row.after ? 'delete' : 'update']++;
     const report = { previewId: randomUUID(), confirmation: qualified(record.target.database, record.target.table), counts };

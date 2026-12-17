@@ -26,7 +26,7 @@ import { mysqlDataCompareZh, mysqlDataSyncZh } from '../shared/mysqlDataCompare'
 import { postgresDataCompareZh, postgresDataSyncZh, postgresDataSyncLimits,
   type PostgresDataCompareInput, type PostgresDataSyncApplyInput, type PostgresDataSyncPreview, type PostgresDataSyncPreviewInput } from '../shared/postgresDataCompare';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, type buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
+import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, sqliteSyncUpdateFields, type buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
 import type { SqliteEditClaim } from './sqliteTableEdit';
 import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
 import { sameConnectionFamily } from '../shared/connectionDialect';
@@ -1844,7 +1844,7 @@ async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvoc
     sqliteSynchronization = record;
     const snapshotId = record.id;
     setTimeout(() => { if (sqliteSynchronization?.id === snapshotId) sqliteSynchronization = undefined; }, sqliteDataSyncLimits.lifetimeMs).unref();
-    return { ...output, syncSnapshotId: snapshotId };
+    return { ...output, syncSnapshotId: snapshotId, syncUpdateFields: sqliteSyncUpdateFields(evidence) };
   });
 }
 
@@ -1951,7 +1951,7 @@ function previewSqliteSync(input: SqliteDataSyncPreviewInput, owner: MainInvocat
   record.preview = undefined;
   const profile = store.resolveConnection(record.evidence.target.connectionId);
   if (profile.dialect !== 'sqlite') throw Error(sqliteDataSyncZh.stale);
-  const claim = buildSqliteSyncClaim(record.evidence, input.selected, profile);
+  const claim = buildSqliteSyncClaim(record.evidence, input.selected, profile, input.updateFields);
   const id = randomUUID();
   record.preview = { id, claim };
   return { previewId: id, confirmation: claim.confirmation, counts: claim.counts };

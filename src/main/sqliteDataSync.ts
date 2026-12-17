@@ -3,6 +3,7 @@ import type { SqliteConnectionProfile } from '../shared/contracts';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
 import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
 import { displaySqliteCompareValue } from '../shared/dataCompareValues';
+import { selectDataSyncRows, type DataSyncFieldSelection } from '../shared/dataCompareSyncSelection';
 import { sqliteCompareCondition } from '../shared/dataComparePairFilter';
 import type { SqliteDataCompareEndpoint, SqliteDataCompareInput, SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { sqliteDataSyncLimits as limits } from '../shared/sqliteDataCompare';
@@ -21,12 +22,16 @@ export interface SqliteSyncEvidence {
   rows: { key: SqliteValue[]; before?: SqliteValue[]; after?: SqliteValue[] }[];
 }
 
+export function sqliteSyncUpdateFields(evidence: SqliteSyncEvidence) {
+  return evidence.columns.flatMap((name, index) => evidence.keyColumns.includes(name) ? [] : [index]);
+}
+
 /** 预览仅使用可信比较快照里的键和完整原值。确认前没有数据库写操作。 */
-export function buildSqliteSyncClaim(evidence: SqliteSyncEvidence, selected: readonly number[], profile: SqliteConnectionProfile): SqliteEditClaim {
+export function buildSqliteSyncClaim(evidence: SqliteSyncEvidence, selected: readonly number[], profile: SqliteConnectionProfile,
+  updateFields?: DataSyncFieldSelection): SqliteEditClaim {
   if (profile.id !== evidence.target.connectionId || profile.sqlite.readOnly) throw Error('SQLite 同步目标连接为只读或已变化');
-  const selectedRows = selected.map(index => evidence.rows[index]);
-  if (selectedRows.some(row => !row) || Buffer.byteLength(JSON.stringify(selectedRows)) > limits.bytes)
-    throw Error('SQLite 同步选择无效或超过 1 MiB，请减少所选行');
+  const selectedRows = selectDataSyncRows(evidence.rows, selected, updateFields, evidence.columns, evidence.originalColumns,
+    sqliteSyncUpdateFields(evidence), limits.bytes);
   const columns = evidence.originalColumns.map(name => {
     const column = evidence.catalogue.columns.find(item => item.name === name)!;
     return { name, declaredType: column.declaredType, generated: false, nullable: true, hasDefault: false };

@@ -1,19 +1,22 @@
 import { useMemo, useState } from 'react';
 import { createDataCompareKeyMatcher, dataCompareKeySearchLimit } from '../../shared/dataCompareValues';
+import type { DataSyncFieldSelection } from '../../shared/dataCompareSyncSelection';
 import { dataCompareResultZh as text } from '../locales/dataCompareResult.zh-CN';
 import { Field } from './ui';
 
 export const dataCompareDifferenceKinds = ['source-only', 'target-only', 'different'] as const;
 type DifferenceKind = typeof dataCompareDifferenceKinds[number];
-type Difference = { kind: DifferenceKind; key: readonly unknown[] };
+type Difference = { kind: DifferenceKind; key: readonly unknown[]; cells: readonly { column: number }[] };
 type DifferenceFilter = { kind: DifferenceKind | 'all'; key: string };
 const emptyFilter: DifferenceFilter = { kind: 'all', key: '' };
 
 export function useDataCompareResultView<Value, Row extends Difference & { key: readonly Value[] }>(
   rows: readonly Row[] | undefined, display: (value: Value) => string, pageSize: number, selectionLimit: number,
+  writableFields?: readonly number[],
 ) {
   const [filter, setFilter] = useState(emptyFilter);
   const [marked, setMarked] = useState<ReadonlySet<Row>>(() => new Set());
+  const [updateFields, setUpdateFields] = useState<ReadonlyMap<Row, number[]>>(() => new Map());
   const [review, setReview] = useState(false);
   const [pageIndex, setPageIndex] = useState(0);
   const [detail, setDetail] = useState<Row>();
@@ -38,19 +41,68 @@ export function useDataCompareResultView<Value, Row extends Difference & { key: 
   /** 勾选保存原结果行引用。不同页或筛选仍指向同一份快照中的原始序号。 */
   function mark(items: readonly Row[], value: boolean) {
     if (!value && review && detail && items.includes(detail)) setDetail(undefined);
+    if (!value) setUpdateFields(previous => {
+      const next = new Map(previous);
+      for (const row of items) next.delete(row);
+      return next;
+    });
     setMarked(previous => {
       const next = new Set(previous);
       for (const row of items) { if (value) next.add(row); else next.delete(row); }
       return next.size > selectionLimit ? previous : next;
     });
   }
-  function clearSelection() { setMarked(new Set()); if (review) changeReview(false); }
-  function reset() { setMarked(new Set()); setReview(false); changeFilter(emptyFilter); }
+  function clearSelection() { setMarked(new Set()); setUpdateFields(new Map()); if (review) changeReview(false); }
+  function reset() { clearSelection(); changeFilter(emptyFilter); }
+  const choices = detail?.kind === 'different' && marked.has(detail) && writableFields
+    ? detail.cells.flatMap(({ column }) => writableFields.includes(column) ? [column] : []) : [];
+  const fieldChoice = detail && choices.length > 1 ? {
+    choices, selected: updateFields.get(detail) ?? choices,
+    toggle(field: number, checked: boolean) {
+      setUpdateFields(previous => {
+        const next = new Map(previous), selected = previous.get(detail) ?? choices;
+        const fields = choices.filter(column => column === field ? checked : selected.includes(column));
+        if (fields.length === choices.length) next.delete(detail);
+        else if (fields.length) next.set(detail, fields);
+        return next;
+      });
+    },
+  } : undefined;
+
+  function selectionForSync() {
+    const selected: number[] = [], fieldMasks: DataSyncFieldSelection = [];
+    rows?.forEach((row, rowIndex) => {
+      if (!marked.has(row)) return;
+      selected.push(rowIndex);
+      const fields = updateFields.get(row);
+      if (fields) fieldMasks.push({ rowIndex, fields });
+    });
+    return { selected, ...(fieldMasks.length ? { updateFields: fieldMasks } : {}) };
+  }
 
   return {
     filter, filterActive, review, marked, matches, hidden, page, pages, visible, pageRows, unmarked, pageUnmarked,
-    detail, setDetail, goToPage, changeFilter, changeReview, mark, clearSelection, reset, selectionLimit,
+    detail, setDetail, goToPage, changeFilter, changeReview, mark, clearSelection, reset, selectionLimit, fieldChoice, updateFields, selectionForSync,
   };
+}
+
+export function DataCompareUpdateFields({ choice, name, locked }: {
+  choice?: { choices: number[]; selected: number[]; toggle(field: number, checked: boolean): void };
+  name(field: number): string;
+  locked: boolean;
+}) {
+  if (!choice) return null;
+  return <fieldset disabled={locked}>
+    <legend>{text.chooseUpdateFields}</legend>
+    <div className="sqlite-data-sync-preview-choice">
+      {choice.choices.map(field => {
+        const selected = choice.selected.includes(field);
+        return <label key={field}><input type="checkbox" checked={selected} aria-label={text.updateField(name(field))}
+          disabled={selected && choice.selected.length === 1} onChange={event => choice.toggle(field, event.target.checked)}/>
+          {name(field)}</label>;
+      })}
+    </div>
+  </fieldset>;
 }
 
 export function DataCompareResultControls<Value, Row extends Difference & { key: readonly Value[] }>({

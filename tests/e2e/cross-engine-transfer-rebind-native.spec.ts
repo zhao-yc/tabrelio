@@ -9,7 +9,8 @@ import type { ConnectionProfile } from '../../src/shared/contracts';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh as reportText, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
 import { crossEngineStructureReportFormat, crossEngineStructureReportZh as structureReportText,
   type CrossEngineStructureReport } from '../../src/shared/crossEngineStructureReport';
-import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
+import { postgresDataCompareZh as endpoint, postgresDataSyncZh as sameSync } from '../../src/shared/postgresDataCompare';
+import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { dataSyncReceiptZh as syncReceiptText } from '../../src/shared/dataSyncReceipt';
 import { dataSyncSqlReviewZh as sqlReviewText } from '../../src/shared/dataSyncSqlReview';
 import { crossEngineDataCompareMenu, crossEngineStructureMenu, crossEngineSyncLimit, mysqlPostgresTransferTitle, postgresMysqlTransferMenu,
@@ -71,6 +72,73 @@ function fixture(info: TestInfo) {
 }
 
 for (const reverse of [false, true]) {
+  test(`同类数据比较仅更新选定字段 ${reverse ? 'MySQL族' : 'PostgreSQL'}`, async ({}, info) => {
+    test.setTimeout(100000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const client = reverse ? await network(mysqlDb) : pg(name);
+    const title = reverse ? mysqlDataCompareZh.title : endpoint.title;
+    const columns = 'id INT PRIMARY KEY, qty INT, factor INT, total INT GENERATED ALWAYS AS (qty * factor) STORED, memo VARCHAR(30)' +
+      (reverse ? ', stamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP' : '');
+    const table = (side: string) => reverse ? 'same_fields_' + side : `"public"."same_fields_${side}"`;
+    const query = (sql: string) => client instanceof Client ? client.query(sql) : client.query(sql);
+    const read = async () => {
+      const result = await query(`SELECT qty,factor,total,memo${reverse ? ',CAST(stamp AS CHAR) AS stamp' : ''} FROM ${table('right')}`);
+      return Array.isArray(result) ? result[0] : result.rows;
+    };
+    try {
+      if (client instanceof Client) await client.connect();
+      for (const side of ['left', 'right']) {
+        await query(`CREATE TABLE ${table(side)} (${columns})`);
+        const source = side === 'left', stamp = reverse ? source ? ",'2023-04-01 00:00:00'" : ",'2023-01-01 00:00:00'" : '';
+        await query(`INSERT INTO ${table(side)} (id,qty,factor,memo${reverse ? ',stamp' : ''})
+          VALUES (1,${source ? "20,3,'来源'" : "10,2,'目标'"}${stamp})`);
+      }
+      const cross = await open(false, 'data');
+      await cross.getByRole('button', { name: text.close, exact: true }).click();
+      await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: title, exact: true })).click();
+      const modal = page.getByRole('dialog', { name: title, exact: true });
+      const database = reverse ? mysqlDb : name;
+      for (const [label, side] of [[endpoint.source, 'left'], [endpoint.target, 'right']]) {
+        const connection = modal.getByLabel(label + endpoint.connection, { exact: true });
+        await connection.selectOption({ label: reverse ? '隔离 ' + process.env.DBARK_TRANSFER_TARGET_DIALECT : '隔离 PostgreSQL' });
+        await modal.getByLabel(label + endpoint.database, { exact: true }).selectOption(database);
+        await modal.getByLabel(label + endpoint.table, { exact: true }).selectOption(table(side));
+      }
+      const makePreview = async () => {
+        await modal.getByRole('button', { name: endpoint.run, exact: true }).click();
+        await modal.getByRole('checkbox', { name: new RegExp('^' + sameSync.select + ' ') }).check();
+        await modal.getByRole('button', { name: endpoint.details, exact: true }).click();
+        await expect(modal.getByRole('checkbox', { name: reviewText.updateField('total'), exact: true })).toHaveCount(0);
+        for (const field of reverse ? ['factor', 'memo', 'stamp'] : ['factor', 'memo'])
+          await modal.getByRole('checkbox', { name: reviewText.updateField(field), exact: true }).uncheck();
+        await expect(modal.getByRole('checkbox', { name: reviewText.updateField('qty'), exact: true })).toBeDisabled();
+        await modal.getByRole('button', { name: sameSync.preview, exact: true }).click();
+        await expect(modal.getByText(reviewText.updateFieldSummary(['qty']), { exact: true })).toBeVisible();
+        await modal.getByLabel(sameSync.confirm, { exact: true }).fill(reverse ? `\`${database}\`.\`same_fields_right\`` : database + '.' + table('right'));
+      };
+      const apply = modal.getByRole('button', { name: sameSync.apply, exact: true });
+      await makePreview();
+      await query(`UPDATE ${table('right')} SET memo='预览后改动' WHERE id=1`);
+      await apply.click();
+      await expect(modal.getByRole('alert')).toContainText(reverse ? '右侧原值已变化' : '原记录已被修改、删除或替换');
+      expect(await read()).toMatchObject([{ qty: 10, factor: 2, total: 20, memo: '预览后改动' }]);
+      const before = await read() as { stamp?: string }[];
+      await makePreview();
+      const sqlFile = info.outputPath('同类字段同步.sql');
+      await stubCrossEngineSqlSave(info, sqlFile, false, true);
+      await modal.getByRole('button', { name: sqlReviewText.exportSql, exact: true }).click();
+      await expect(modal.getByRole('status').filter({ hasText: sqlReviewText.exportedSql('同类字段同步.sql') })).toBeVisible();
+      const sql = await readFile(sqlFile, 'utf8');
+      expect(sql).toMatch(/SET ["`]qty["`] =/);
+      expect(sql).not.toMatch(/SET .*["`](?:factor|memo)["`]\s*=/);
+      await apply.click();
+      await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
+      expect(await read()).toEqual([{ qty: 20, factor: 2, total: 40, memo: '预览后改动', ...(reverse ? { stamp: before[0].stamp } : {}) }]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await client.end(); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库建表传输后保留筛选并核对已建表 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
     test.setTimeout(150000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);

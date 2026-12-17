@@ -15,7 +15,8 @@ import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
 import { useWorkspace } from '../store';
 import { dataSyncSqlReviewZh } from '../../shared/dataSyncSqlReview';
 import { StructureScriptExport } from './StructureScriptExport';
-import { DataCompareResultControls, dataCompareDifferenceKinds as kinds, useDataCompareResultView } from './DataCompareResultControls';
+import { DataCompareResultControls, DataCompareUpdateFields, dataCompareDifferenceKinds as kinds, useDataCompareResultView } from './DataCompareResultControls';
+import { dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { emptySqliteCompareFilter, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { errorMessage, invoke, uid } from '../lib';
@@ -65,7 +66,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [output, setOutput] = useState<SqliteDataCompareOutput>();
-  const view = useDataCompareResultView(output?.differences, display, limits.page, sqliteDataSyncLimits.selected);
+  const view = useDataCompareResultView(output?.differences, display, limits.page, sqliteDataSyncLimits.selected, output?.syncUpdateFields);
+  const targetField = (index: number) => mapping[index]?.target ?? output?.columns[index] ?? '';
   const reportSave = useDataCompareReportSave();
   const [receiptTaskId, setReceiptTaskId] = useState<string>();
   const receipt = useWorkspace(state => state.tasks.find(task => task.id === receiptTaskId)?.dataSyncReceipt);
@@ -141,9 +143,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   async function previewSync() {
     if (!output?.syncSnapshotId || !marked.size || !canConfigure()) return;
     configurationVersion.current++;
-    const selected = output.differences.flatMap((row, index) => marked.has(row) ? [index] : []);
     syncRunning.current = true; setSyncBusy(true); setError(''); setConfirmation('');
-    try { setPreview(await invoke('sqlite.compareSync.preview', { snapshotId: output.syncSnapshotId, selected })); }
+    try { setPreview(await invoke('sqlite.compareSync.preview', { snapshotId: output.syncSnapshotId, ...view.selectionForSync() })); }
     catch (reason) { setError(errorMessage(reason)); }
     finally { syncRunning.current = false; setSyncBusy(false); }
   }
@@ -193,7 +194,11 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
           <p>{connections.find(item => item.id === target.connectionId)?.name}　{preview.confirmation}</p>
           <p>{syncText.insert} {preview.counts.insert} · {syncText.update} {preview.counts.update} · {syncText.delete} {preview.counts.delete}</p>
           <div className="sqlite-data-sync-preview-rows">
-            <ul>{[...marked].map((row, index) => <li key={index}>{syncActions[row.kind]}　{sqliteCompareKeyLabel(row.key)}</li>)}</ul>
+            <ul>{[...marked].map((row, index) => {
+              const fields = view.updateFields.get(row);
+              return <li key={index}>{syncActions[row.kind]}　{sqliteCompareKeyLabel(row.key)}
+                {fields && <small>　{resultText.updateFieldSummary(fields.map(targetField))}</small>}</li>;
+            })}</ul>
           </div>
           <Field label={syncText.confirm}><input aria-label={syncText.confirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
         </fieldset>}
@@ -211,7 +216,9 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
             <span>{page + 1} / {pages}</span>
             <button disabled={locked || page + 1 >= pages} onClick={() => goToPage(page + 1)}>{text.next}</button></div>
           {selected && <div ref={detail}><pre>{keyTitle}　{selected.key.map(display).join(' / ')}</pre><table aria-label={text.detail}><thead><tr><th>{text.field}</th><th>{text.source}</th><th>{text.target}</th></tr></thead>
-            <tbody>{selected.cells.map(cell => <tr key={cell.column}><th>{output.columns[cell.column]}{mapping[cell.column] && ' → ' + mapping[cell.column].target}</th><td><pre>{display(cell.source)}</pre></td><td><pre>{display(cell.target)}</pre></td></tr>)}</tbody></table></div>}
+            <tbody>{selected.cells.map(cell => <tr key={cell.column}><th>{output.columns[cell.column]}{mapping[cell.column] && ' → ' + mapping[cell.column].target}</th><td><pre>{display(cell.source)}</pre></td><td><pre>{display(cell.target)}</pre></td></tr>)}</tbody></table>
+            <DataCompareUpdateFields choice={view.fieldChoice} name={targetField} locked={locked}/>
+          </div>}
         </> : <p>{text.noDiff}</p>}
       </>}
     </div>

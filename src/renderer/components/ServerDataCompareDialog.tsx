@@ -20,7 +20,8 @@ import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
 import { useWorkspace } from '../store';
 import { dataSyncSqlReviewZh } from '../../shared/dataSyncSqlReview';
 import { StructureScriptExport } from './StructureScriptExport';
-import { DataCompareResultControls, dataCompareDifferenceKinds as kinds, useDataCompareResultView } from './DataCompareResultControls';
+import { DataCompareResultControls, DataCompareUpdateFields, dataCompareDifferenceKinds as kinds, useDataCompareResultView } from './DataCompareResultControls';
+import { dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { networkCompareFilterSchema, reverseCompareFilter, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { emptyNetworkCompareFilter, NetworkCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
@@ -100,7 +101,8 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const [filter, setFilter] = useState(initialPair?.filter && 'text' in initialPair.filter ? initialPair.filter : emptyNetworkCompareFilter);
   const [report, setReport] = useState<PostgresDataCompareOutput>(), [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const view = useDataCompareResultView(report?.differences, keyDisplays[dialect], limits.page, postgresDataSyncLimits.selected);
+  const view = useDataCompareResultView(report?.differences, keyDisplays[dialect], limits.page, postgresDataSyncLimits.selected, report?.syncUpdateFields);
+  const targetField = (index: number) => mapping[index]?.target ?? report?.columns[index].name ?? '';
   const reportSave = useDataCompareReportSave();
   const [receiptTaskId, setReceiptTaskId] = useState<string>();
   const receipt = useWorkspace(state => state.tasks.find(task => task.id === receiptTaskId)?.dataSyncReceipt);
@@ -186,9 +188,9 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   async function previewSync() {
     if (!report?.syncSnapshotId || !marked.size || !canConfigure()) return;
     configurationVersion.current++;
-    const selected = report.differences.flatMap((row, index) => marked.has(row) ? [index] : []);
     syncing.current = true; setSyncBusy(true); setError(''); setConfirmation('');
-    try { setPreview(await invoke(postgres ? 'postgres.compareData.syncPreview' : 'mysql.compareData.syncPreview', { snapshotId: report.syncSnapshotId, selected })); }
+    try { setPreview(await invoke(postgres ? 'postgres.compareData.syncPreview' : 'mysql.compareData.syncPreview',
+      { snapshotId: report.syncSnapshotId, ...view.selectionForSync() })); }
     catch (reason) { setError(errorMessage(reason)); }
     finally { syncing.current = false; setSyncBusy(false); }
   }
@@ -242,7 +244,11 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
           <p>{connections.find(item => item.id === target.connectionId)?.name}　{preview.confirmation}</p>
           <p>{sync.insert} {preview.counts.insert} · {sync.update} {preview.counts.update} · {sync.delete} {preview.counts.delete}</p>
           <div className="sqlite-data-sync-preview-rows">
-            <ul>{[...marked].map((row, index) => <li key={index}>{syncActions[row.kind]}　{keyLabel(row, dialect)}</li>)}</ul>
+            <ul>{[...marked].map((row, index) => {
+              const fields = view.updateFields.get(row);
+              return <li key={index}>{syncActions[row.kind]}　{keyLabel(row, dialect)}
+                {fields && <small>　{resultText.updateFieldSummary(fields.map(targetField))}</small>}</li>;
+            })}</ul>
           </div>
           <Field label={sync.confirm}><input aria-label={sync.confirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
         </fieldset>}
@@ -270,6 +276,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
                 <td><pre>{display(source, dialect)}</pre></td><td><pre>{display(target, dialect)}</pre></td>
               </tr>)}
             </tbody></table>
+            <DataCompareUpdateFields choice={view.fieldChoice} name={targetField} locked={locked}/>
           </div>}
         </> : <p>{text.noDiff}</p>}
       </>}

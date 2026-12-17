@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
+import { dataSyncFieldSelection, validDataSyncFieldSelection } from './dataCompareSyncSelection';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from './dataCompareFilterScope';
 import { sqliteTableBrowseLimits, sqliteTableFilterSchema, sqliteTablePageSchema } from './sqliteTableBrowse';
 import type { SqliteValue } from '../engine/sqlite/protocol';
@@ -29,6 +30,7 @@ export interface SqliteDataCompareRow {
 export interface SqliteDataCompareOutput {
   snapshot: 'one-file' | 'two-files';
   syncSnapshotId?: string;
+  syncUpdateFields?: number[];
   filterScope?: DataCompareFilterScope;
   keyColumns: string[];
   columns: string[];
@@ -59,7 +61,9 @@ export const sqliteDataCompareZh = {
 export const sqliteDataSyncLimits = { selected: 100, bytes: 1024 * 1024, lifetimeMs: 5 * 60_000 } as const;
 export const sqliteDataSyncPreviewSchema = z.object({
   snapshotId: fields.taskId, selected: z.array(z.number().int().min(0).max(sqliteDataCompareLimits.rows * 2 - 1)).min(1).max(sqliteDataSyncLimits.selected),
-}).strict().refine(value => new Set(value.selected).size === value.selected.length, '同步选择不能重复');
+  updateFields: dataSyncFieldSelection,
+}).strict().refine(value => new Set(value.selected).size === value.selected.length, '同步选择不能重复')
+  .refine(validDataSyncFieldSelection, '只能为已勾选的差异指定更新字段');
 export type SqliteDataSyncPreviewInput = z.infer<typeof sqliteDataSyncPreviewSchema>;
 export interface SqliteDataSyncPreview {
   previewId: string; confirmation: string;

@@ -81,7 +81,9 @@ import { postgresRestoreDatabaseName, type PostgresSqlFileResult } from '../../s
 import { readPostgresRestoreTarget, type PostgresRestoreTargetFacts } from './restoreTarget';
 import type { PostgresCompletionInput, PostgresCompletionResult } from '../../shared/postgresCompletion';
 import { parsePostgresAnalyze, parsePostgresExplain, postgresAnalyzeSql, postgresExplainSql } from '../../shared/postgresExplain';
-import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, readPostgresCompareTable, type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
+import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, postgresSyncUpdateFields, readPostgresCompareTable,
+  type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
+import { selectDataSyncRows } from '../../shared/dataCompareSyncSelection';
 import { postgresCompareKeyScope } from './compareKeys';
 import { applyPostgresTransfer, preparePostgresTransfer, preparePostgresTransferBatch, stagePostgresTransfer } from './tableTransfer';
 import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
@@ -1040,7 +1042,7 @@ export class PostgresEngine {
     const id = randomUUID(), expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
     this.syncSnapshot = { id, owner: raw.owner, revision: raw.connectionRevision, source, target, evidence, expires };
     setTimeout(() => { if (this.syncSnapshot?.id === id) this.syncSnapshot = undefined; }, postgresDataSyncLimits.lifetimeMs).unref();
-    return { ...report, syncSnapshotId: id };
+    return { ...report, syncSnapshotId: id, syncUpdateFields: postgresSyncUpdateFields(evidence) };
   }
 
   private async previewBatchSync(raw: Input) {
@@ -1110,14 +1112,14 @@ export class PostgresEngine {
     return dataSyncSqlReviewText(target.database, this.tables.reviewSyncGroups([{ evidence, table: target.table, rows: preview.rows }]));
   }
 
-  /** 只接受原快照中行的编号。预览一次领取，网络错误也不能用旧令牌重放。 */
+  /** 从原快照读取行和所选字段。预览一次领取，网络错误也不能用旧令牌重放。 */
   private previewSync(raw: Input): PostgresDataSyncPreview {
-    const input = postgresDataSyncPreviewSchema.parse({ snapshotId: raw.snapshotId, selected: raw.selected });
+    const input = postgresDataSyncPreviewSchema.parse({ snapshotId: raw.snapshotId, selected: raw.selected, updateFields: raw.updateFields });
     const record = this.requireSyncSnapshot(raw, input.snapshotId);
     record.preview = undefined;
-    const rows = input.selected.map(index => record.evidence.rows[index]);
-    if (rows.some(row => !row) || Buffer.byteLength(JSON.stringify(rows)) > postgresDataSyncLimits.bytes)
-      throw Error('同步选择无效或超过 1 MiB，请减少所选行');
+    const { evidence } = record;
+    const rows = selectDataSyncRows(evidence.rows, input.selected, input.updateFields, evidence.columns, evidence.columns,
+      postgresSyncUpdateFields(evidence), postgresDataSyncLimits.bytes);
     const counts = { insert: 0, update: 0, delete: 0 };
     for (const row of rows) {
       const kind = !row.before ? 'insert' : !row.after ? 'delete' : 'update';

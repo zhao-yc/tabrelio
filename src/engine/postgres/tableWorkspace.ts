@@ -1387,7 +1387,7 @@ export class PostgresTableWorkspace {
     const keyTypes = keys?.map(column => column.type) ?? [];
     const keyPositions = keys?.map(column => evidence.columns.indexOf(column.name)) ?? [];
     const selected: MappedSyncKeys['selected'] = new Map();
-    const writes: Write[] = rows.map(({ before, after, version }) => {
+    const writes: Write[] = rows.map(({ before, after, version, updateFields }) => {
       if (before && !version) throw Error('PostgreSQL 同步缺少右侧原行版本');
       if (version && partition && !partition.leaves.has(version.tableOid)) throw Error('PostgreSQL 原行不属于所选目标分区');
       const original = before && version ? { ...version, digest: digest(project(before)), key: '' } : undefined;
@@ -1419,9 +1419,13 @@ export class PostgresTableWorkspace {
       if (!columns.length) throw Error(keys ? 'PostgreSQL 所选映射差异没有可更新的非键字段' : 'PostgreSQL 所选差异仅涉及数据库生成的值');
       const values: unknown[] = columns.map(({ key }) => bind(expected[key]));
       const assignments = columns.map(({ column }, index) => postgresIdentifier(column.name) + ' = $' + (index + 1));
-      return { kind: 'update', original, values, expected, updated: columns.map(({ column }) => column.name),
+      // 局部更新保留所有普通字段的回读核对，生成列由右侧用实际输入重新计算。
+      const checked = updateFields && fields.flatMap((column, index) => column.generated ? [] : [{ column, key: 'c' + index }]);
+      const returning = checked ? checked.map(({ column }) => postgresIdentifier(column.name)).join(', ') : projection;
+      const proof = checked ? Object.fromEntries(checked.map(({ key }, index) => ['c' + index, expected[key]])) : expected;
+      return { kind: 'update', original, values, expected: proof, updated: columns.map(({ column }) => column.name),
         sql: 'UPDATE ' + only(relation) + ' SET ' + assignments.join(', ') +
-          ' WHERE ' + rowPredicate(values, original, !!partition) + ' RETURNING ' + projection };
+          ' WHERE ' + rowPredicate(values, original, !!partition) + ' RETURNING ' + returning };
     });
     // 同批先删除已选的旧行，释放其唯一键后再更新和插入。全部仍在同一事务中。
     const order = { delete: 0, update: 1, insert: 2 };

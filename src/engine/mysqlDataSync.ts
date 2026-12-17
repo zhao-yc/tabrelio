@@ -13,12 +13,18 @@ import { readMysqlCompareKeys, type MysqlCompareColumn, type MysqlCompareContext
 import { orderMysqlSyncWrites } from './mysqlSyncForeignKeys';
 
 export type MysqlSyncTarget = Awaited<ReturnType<typeof readTarget>>;
-export interface MysqlSyncRow { before?: CellValue[]; after?: CellValue[]; }
+export interface MysqlSyncRow { before?: CellValue[]; after?: CellValue[]; updateFields?: number[]; }
 export interface MysqlSyncEvidence {
   metadata: MysqlSyncTarget; columns: string[]; rows: MysqlSyncRow[];
   mapped?: { keys: string[]; originals: MysqlCompareColumn[] };
 }
 export const readMysqlSyncTarget = readTarget;
+
+export function mysqlSyncUpdateFields({ metadata, columns, mapped }: MysqlSyncEvidence) {
+  const keys = mapped?.keys ?? metadata.source.editableKey;
+  return columns.flatMap((name, index) => !keys.includes(name) && metadata.source.columns.some(column => column.name === name && !column.generated)
+    ? [index] : []);
+}
 
 const types = /^(?:tinyint|smallint|mediumint|int|bigint|decimal|float|double|real|bit|date|year|time|datetime|timestamp|char|varchar|tinytext|text|mediumtext|longtext|binary|varbinary|tinyblob|blob|mediumblob|longblob|json|enum|set)\b/i;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -42,15 +48,18 @@ function compileGroup({ evidence, rows }: MysqlSyncGroup, dialect: 'mysql' | 'ma
     columns: base.columns.filter(column => columns.includes(column.name)), editableKey: mapped.keys } : base;
   const info = compileInfo(evidence.metadata.source);
   const toRow = (names: string[], values: CellValue[]) => Object.fromEntries(names.map((name, index) => [name, values[index]]));
-  const selected = rows.map(({ before, after }) => ({
+  const selected = rows.map(({ before, after, updateFields }) => ({
     before: before && toRow(originals, before), after: after && toRow(columns, after),
+    fields: updateFields && new Set(updateFields.map(index => columns[index])),
   }));
   const order = (row: typeof selected[number]) => !row.after ? 0 : row.before ? 1 : 2;
   selected.sort((a, b) => order(a) - order(b));
-  const changes: RowChange[] = selected.map(({ before, after }) => {
+  const changes: RowChange[] = selected.map(({ before, after, fields }) => {
     if (!after) return { kind: 'delete', before: before! };
-    const writable = info.columns.filter(column => !column.generated && (!mapped || !before ||
-      !mapped.keys.includes(column.name) && !same(before[column.name], after[column.name])));
+    // 局部更新时用目标旧值给自动更新时间列显式赋值，避免它随其它列的更新而漂移。
+    const writable = info.columns.filter(column => !column.generated && (fields
+      ? fields.has(column.name) || /\bon\s+update\b/i.test(column.extra)
+      : !mapped || !before || !mapped.keys.includes(column.name) && !same(before[column.name], after[column.name])));
     const values = Object.fromEntries(writable.map(column => {
       validateLosslessImport(column, after[column.name], dialect);
       return [column.name, after[column.name]];
@@ -76,7 +85,8 @@ function prepareGroup(context: MysqlCompareContext, group: MysqlSyncGroup) {
   const { target, evidence } = group, { mapped, columns } = evidence;
   const { info, compileInfo, selected, changes } = compileGroup(group, context.managed.status.dialect);
   const table = qualified(target.database, target.table), projection = evidence.columns.map(identifier).join(', ');
-  const reread = async (key: DataRow, expected: DataRow | undefined, locked: boolean) => {
+  const generated = new Set(info.columns.filter(column => column.generated).map(column => column.name));
+  const reread = async (key: DataRow, expected: DataRow | undefined, locked: boolean, partial = false) => {
     const keys = info.primaryKey.map(name => info.columns.find(column => column.name === name)!);
     const predicate = keys.map(column => identifier(column.name) + ' <=> ' + typedCellPlaceholder(column, key[column.name])).join(' AND ');
     const params = keys.map(column => deserializeCell(key[column.name]));
@@ -84,7 +94,7 @@ function prepareGroup(context: MysqlCompareContext, group: MysqlSyncGroup) {
     try {
       const result = await context.page('SELECT ' + projection + ' FROM ' + table + ' WHERE ' + predicate + ' LIMIT 2' + (locked ? ' FOR UPDATE' : ''), params);
       if (result.hasMore || result.rows.length !== (expected ? 1 : 0) || (expected &&
-        !evidence.columns.every(name => same(expected[name], result.rows[0][name]))))
+        !evidence.columns.every(name => partial && generated.has(name) || same(expected[name], result.rows[0][name]))))
         throw Error(locked ? '右侧原值已变化，请重新比较' : '右侧写入回读值与冻结左侧值不一致');
     } finally { end(); }
   };
@@ -131,7 +141,7 @@ function prepareGroup(context: MysqlCompareContext, group: MysqlSyncGroup) {
     },
     afterWrite: mapped ? undefined : (index: number) => {
       const row = selected[index];
-      return reread(row.after ?? row.before!, row.after, false);
+      return reread(row.after ?? row.before!, row.after, false, !!row.fields);
     },
     verifyWrites: mapped ? () => verifyMapped('after') : undefined,
   };
