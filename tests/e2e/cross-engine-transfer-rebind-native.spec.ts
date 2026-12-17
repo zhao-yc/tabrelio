@@ -6541,8 +6541,8 @@ for (const reverse of [false, true]) {
       const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
       await sourceSql(`INSERT INTO ${primary.source} VALUES (1,'新标题一','共同备注',11),(2,'共同标题',NULL,22),(3,'新标题三','新备注',33),(5,'空备注','',55)`);
       await targetSql(`INSERT INTO ${primary.target} VALUES (1,'旧标题一','共同备注',11),(2,'共同标题','旧说明',22),(3,'旧标题三','旧备注',33),(5,'空备注','旧说明',55)`);
-      await sourceSql(`INSERT INTO ${secondary.source} VALUES (4,'另一表',NULL,44)`);
-      await targetSql(`INSERT INTO ${secondary.target} VALUES (4,'另一表','另一表旧备注',44)`);
+      await sourceSql(`INSERT INTO ${secondary.source} VALUES (4,'来源另一表',NULL,45),(6,'来源另一行','相同',67)`);
+      await targetSql(`INSERT INTO ${secondary.target} VALUES (4,'目标另一表','另一表旧备注',44),(6,'目标另一行','相同',66)`);
       const markReferences = prefix + '_references';
       if (!reverse) {
         await mysql.query(`ALTER TABLE ${primary.target} ADD UNIQUE INDEX changed_mark (mark)`);
@@ -6593,6 +6593,13 @@ for (const reverse of [false, true]) {
       await batch.getByRole('searchbox', { name: text.batchCompareChangedFields, exact: true }).fill('NOTE');
       await batch.getByRole('button', { name: text.batchCompareSelect, exact: true }).click();
       await expect(batch.getByText(text.batchCompareAdded(1, 4, 0), { exact: true })).toBeVisible();
+      await batch.getByRole('searchbox', { name: text.batchCompareChangedFields, exact: true }).clear();
+      await batch.getByText(text.batchCompareChooseUpdateFields, { exact: true }).click();
+      const updateFields = batch.getByLabel(text.batchCompareAddUpdateField, { exact: true });
+      await updateFields.selectOption('note');
+      await updateFields.selectOption('mark');
+      await batch.getByRole('button', { name: text.batchCompareApplyUpdateFields(2), exact: true }).click();
+      await expect(batch.getByText(text.batchCompareRestrictedAdded(1, 1, 0), { exact: true })).toBeVisible();
       await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
       const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
       const targetRow = preview.getByRole('cell', { name: `${primary.source} → ${primary.target}`, exact: true }).locator('..');
@@ -6611,7 +6618,7 @@ for (const reverse of [false, true]) {
         }).sort();
       };
       expect(writeFields(primary.target)).toEqual([targetTitle, 'note'].sort());
-      expect(writeFields(secondary.target)).toEqual(['note']);
+      expect(writeFields(secondary.target)).toEqual(['mark', 'note,mark']);
       await dialog.getByRole('button', { name: text.compareSyncApply, exact: true }).click();
       await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toBeVisible();
       const read = async (table: string) => {
@@ -6625,7 +6632,10 @@ for (const reverse of [false, true]) {
         { id: 5, title: '空备注', note: '', mark: 55 },
       ];
       expect(await read(primary.target)).toEqual(expectedPrimary);
-      expect(await read(secondary.target)).toEqual([{ id: 4, title: '另一表', note: null, mark: 44 }]);
+      expect(await read(secondary.target)).toEqual([
+        { id: 4, title: '目标另一表', note: null, mark: 45 },
+        { id: 6, title: '目标另一行', note: '相同', mark: 67 },
+      ]);
       if (!reverse) {
         const references = await mysql.query(`SELECT id,mark FROM ${markReferences}`);
         expect(references[0]).toEqual([{ id: 1, mark: 22 }]);

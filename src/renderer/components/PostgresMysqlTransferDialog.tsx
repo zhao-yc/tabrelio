@@ -1039,7 +1039,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     updateSelectedChanges(current => new Map([...current].filter(([, row]) => row.tableIndex !== tableIndex || row.side !== side)));
   }
 
-  /** 批选只增删当前快照中的行位置，实际改动勾选后才释放旧预览。 */
+  /** 批选在当前快照范围内调整记录和更新字段，实际改动后才释放旧预览。 */
   function adjustBatchChanges(input: Omit<CrossEngineCompareBatchSelectionInput, 'snapshotId' | 'selected'>) {
     const snapshotId = comparisonRun?.result.snapshotId;
     if (active.current || routeDraft || !snapshotId) return;
@@ -1047,13 +1047,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     void run(async () => {
       const response = await invoke('mysql.dataTransfer.crossCompareBatchSelection', { ...input, snapshotId, selected: [...selectedChanges.values()] });
       if (!alive.current) return;
-      if (response.added.length || response.removed.length) updateSelectedChanges(current => {
+      const changed = [...response.added, ...(response.updated ?? [])];
+      if (changed.length || response.removed.length) updateSelectedChanges(current => {
         const next = new Map(current);
-        for (const row of response.added) next.set(crossEngineSyncRowId(row), row);
+        for (const row of changed) next.set(crossEngineSyncRowId(row), row);
         for (const row of response.removed) next.delete(crossEngineSyncRowId(row));
         return next;
       });
-      setBatchSelectionFeedback({ ...response, mode: input.mode });
+      setBatchSelectionFeedback({ ...response, mode: input.mode, updateFieldNames: input.updateFieldNames });
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 

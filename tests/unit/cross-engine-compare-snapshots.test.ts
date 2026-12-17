@@ -66,6 +66,40 @@ describe('跨库反向核对请求', () => {
 });
 
 describe('跨库数据核对快照', () => {
+  it('跨表按完整目标字段名定位不同映射列，跳过生成列、近似名和筛选范围外的选择', async () => {
+    const store = new CrossEngineCompareSnapshots();
+    const input = crossEngineTransferCompareSchema.parse({ source: { connectionId: 'pg', database: 'left' },
+      target: { connectionId: 'my', database: 'right' }, taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd',
+      tables: [['id', 'status', 'memo', 'title'], ['id', 'title', 'memo', 'status'], ['id', 'Status', 'memo', 'status_detail']]
+        .map((names, index) => ({ source: `"public"."items_${index}"`, target: `items_${index}`, compareKey: ['id'],
+          fields: names.map((target, field) => ({ source: `field_${field}`, target })) })) });
+    const target = { records: 2, bytes: 80, digest: '0' };
+    const change = (id: number, value: string) => ({
+      source: packCompareRow([hex(String(id)), hex(value), hex('新备注'), hex('新值')]),
+      target: packCompareRow([hex(String(id)), hex('旧值'), hex('旧备注'), hex('旧字段')]),
+      fieldIndexes: Uint8Array.of(1, 2, 3),
+    });
+    const { snapshotId } = await store.capture('窗口', 1, async () => ({
+      tables: input.tables.map((pair, index) => ({ ...pair, equal: 0, sourceOnly: 0, targetOnly: 0, changed: index === 0 ? 2 : 1,
+        canSync: true, readOnlyFields: index === 2 ? [2] : undefined })),
+      details: input.tables.map((pair, index) => ({
+        source: { rows: [], formats: ['text', 'text', 'text', 'text'] }, target: { rows: [], formats: ['text', 'text', 'text', 'text'] },
+        changed: index === 0 ? [change(1, '命中'), change(2, '范围外')] : [change(1, '命中')],
+        sync: { stamp: '目标', sourceStamp: '来源', target, comparison: { fields: pair.fields, writable: index === 2 ? [0, 1, 3] : [0, 1, 2, 3], target } },
+      })),
+      sync: { input, targetKey: '00'.repeat(32) },
+    }));
+    const row = (tableIndex: number, rowIndex: number) => ({ tableIndex, rowIndex, side: 'changed' as const });
+    const request = crossEngineCompareBatchSelectionSchema.parse({ snapshotId, tableIndexes: [2, 1, 0], category: 'changed', mode: 'add',
+      valueSearch: { query: '命中', endpoint: 'source' }, updateFieldNames: ['status', 'memo'],
+      selected: [row(0, 0), row(0, 1), row(2, 0)] });
+    expect(store.batchSelection(request, '窗口', 1)).toEqual({
+      added: [{ ...row(1, 0), updateFields: [2, 3] }], updated: [{ ...row(0, 0), updateFields: [1, 2] }], removed: [], matched: 2, remaining: 0,
+    });
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareBatchSelection', { ...request, mode: 'remove' })).toThrow();
+    store.clear();
+  });
+
   it('按单字段跨页补选时限制已选匹配项，并按保留的目标旧值计量', async () => {
     const store = new CrossEngineCompareSnapshots();
     const fields = ['id', 'note', 'title', 'generated'].map(name => ({ source: name, target: name }));

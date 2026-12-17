@@ -338,7 +338,11 @@ export const crossEngineCompareBatchSelectionSchema = crossEngineCompareReleaseS
   category: z.enum(crossEngineBatchCategories), mode: z.enum(['add', 'remove']), selected: crossEngineSyncRows, keySearch,
   valueSearch: differenceValueSearch.omit({ fieldIndex: true }).optional(),
   changedFieldSearch: z.string().max(128).trim().min(1).optional(),
-}).refine(input => !input.changedFieldSearch || input.category === 'changed', '按变化字段批选须选择同键值不同');
+  updateFieldNames: z.array(column).min(1).max(limits.tables * limits.columns)
+    .refine(names => new Set(names).size === names.length, '更新字段名称不能重复').optional(),
+}).refine(input => !input.changedFieldSearch || input.category === 'changed', '按变化字段批选须选择同键值不同')
+  .refine(input => !input.updateFieldNames || input.category === 'changed' && input.mode === 'add' && !input.changedFieldSearch,
+    '跨表指定更新字段须选择同键值不同，并按所选字段补选');
 export const crossEngineCompareSelectionPageSchema = crossEngineSyncSelection.extend({
   page: z.number().int().nonnegative().max(Math.ceil(crossEngineSyncLimit / crossEngineComparePageSize) - 1),
 });
@@ -361,6 +365,12 @@ export type CrossEngineCompareBatchSelectionInput = z.infer<typeof crossEngineCo
 export interface CrossEngineCompareBatchSelectionResult extends CrossEngineCompareFillResult {
   removed: CrossEngineSyncRow[];
   matched: number;
+}
+
+/** 跨表按实际目标名称配对。同键核对的键与目标生成列不作为更新选项。 */
+export function crossEngineBatchWritableFields(table: CrossEngineTransferCompareTable) {
+  return table.fields.flatMap(({ target }, index) => !table.readOnlyFields?.includes(index) && !table.compareKey?.includes(target)
+    ? [{ target, index }] : []);
 }
 export type CrossEngineComparePageInput = z.infer<typeof crossEngineComparePageSchema>;
 export type CrossEngineCompareSearch = Pick<CrossEngineComparePageInput, 'keySearch' | 'valueSearch' | 'changedFieldIndex'>;

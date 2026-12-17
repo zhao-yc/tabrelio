@@ -3,7 +3,7 @@ import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossE
   type CrossEngineCompareReportInput } from '../shared/crossEngineCompareReport';
 import { dataCompareReportBytes } from '../shared/dataCompareReport';
 import { createDataCompareKeyMatcher } from '../shared/dataCompareValues';
-import { crossEngineBatchSides, crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLimit,
+import { crossEngineBatchSides, crossEngineBatchWritableFields, crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLimit,
   type CrossEngineCompareBatchSelectionInput, type CrossEngineCompareBatchSelectionResult, type CrossEngineCompareFillInput,
   type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput, type CrossEngineCompareSearch,
   type CrossEngineCompareRecord, type CrossEngineCompareRecordInput, type CrossEngineCompareSelectedRow, type CrossEngineCompareSelectionPageInput,
@@ -129,7 +129,9 @@ function previewDifference(row: PackedCompareRow | PackedChangedRow, table: Comp
 }
 
 type CompareReportRoute = { source: CrossEngineCompareReportConnection; target: CrossEngineCompareReportConnection };
-type SelectionScope = Pick<CrossEngineCompareFillInput, 'tableIndex' | 'side'> & CrossEngineCompareSearch & { changedFieldSearch?: string };
+type SelectionScope = Pick<CrossEngineCompareFillInput, 'tableIndex' | 'side'> & CrossEngineCompareSearch & {
+  changedFieldSearch?: string; onlyUpdateFields?: number[];
+};
 const scopeId = ({ tableIndex, side }: SelectionScope) => `${tableIndex}/${side}`;
 interface Snapshot extends CompletedCrossEngineCompare {
   owner: string;
@@ -209,13 +211,17 @@ function syncableDifference(entry: PackedCompareRow | PackedChangedRow, proof: C
   return !writable || !('fieldIndexes' in entry) || entry.fieldIndexes.some(index => writable.includes(index));
 }
 
-/** 仅在还有其它可写差异时保存字段选择，单字段更新继续使用默认的行选择及预算。 */
-function selectUpdateField(entry: CrossEngineSyncRow, row: PackedCompareRow | PackedChangedRow, proof: CrossSyncProof, field: number) {
+/** 只写入选定字段中实际变化的可写字段。全部可写差异均命中时沿用默认的行选择和预算。 */
+function selectUpdateFields(entry: CrossEngineSyncRow, row: PackedCompareRow | PackedChangedRow, proof: CrossSyncProof, fields?: number[]) {
+  if (!fields || !('fieldIndexes' in row)) return entry;
   const writable = proof.comparison?.writable;
-  const restricted = 'fieldIndexes' in row && row.fieldIndexes.some(index => index !== field && (!writable || writable.includes(index)));
+  const changed = [...row.fieldIndexes].filter(index => !writable || writable.includes(index));
+  const included = changed.filter(index => fields.includes(index));
+  if (!included.length) throw Error('此记录没有选定字段的可写差异');
+  const next = included.length < changed.length ? included : undefined;
   const selected = entry.updateFields;
-  if (restricted ? selected?.length === 1 && selected[0] === field : !selected) return entry;
-  return { ...entry, updateFields: restricted ? [field] : undefined };
+  if (next ? next.length === selected?.length && next.every((index, position) => index === selected[position]) : !selected) return entry;
+  return { ...entry, updateFields: next };
 }
 
 /** 批选和预览按同一规则计量。筛选更新同时计入需要复核的目标原值。 */
@@ -377,80 +383,93 @@ export class CrossEngineCompareSnapshots {
   /** 跨页补选当前表和类别的匹配项，仍按原始序号计量并保留范围外的勾选。 */
   fillSelection(input: CrossEngineCompareFillInput, owner: string, revision: number): CrossEngineCompareFillResult {
     const snapshot = this.get(input.snapshotId, owner, revision);
-    if (!input.onlyChangedField) {
-      const { added, remaining } = this.adjustSelection(snapshot, [input], input.selected, 'add');
-      return { added, remaining };
+    let scope: SelectionScope = input;
+    if (input.onlyChangedField) {
+      const { tableIndex, changedFieldIndex: field } = input;
+      const { proof } = syncScope(snapshot, input);
+      if (field === undefined || snapshot.tables[tableIndex].readOnlyFields?.includes(field) ||
+        proof.comparison && !proof.comparison.writable.includes(field)) throw Error('所筛选的字段不可写入，请重新选择');
+      scope = { ...input, onlyUpdateFields: [field] };
     }
-    const { tableIndex, changedFieldIndex: field } = input;
-    const { proof, table, rows } = syncScope(snapshot, input);
-    if (field === undefined || snapshot.tables[tableIndex].readOnlyFields?.includes(field) ||
-      proof.comparison && !proof.comparison.writable.includes(field)) throw Error('所筛选的字段不可写入，请重新选择');
-    const matched = new Set(this.matchingIndexes(snapshot, input, rows, table));
-    const updated: CrossEngineSyncRow[] = [];
-    // 先计算已选匹配项的新范围，再用余下预算补选。超出预算时不返回任何改动。
-    const selected = input.selected.map(entry => {
-      if (entry.tableIndex !== tableIndex || entry.side !== input.side || !matched.has(entry.rowIndex)) return entry;
-      const next = selectUpdateField(entry, rows[entry.rowIndex], proof, field);
-      if (next !== entry) updated.push(next);
-      return next;
-    });
-    const { added, remaining } = this.adjustSelection(snapshot, [input], selected, 'add', field);
-    return { added, updated, remaining };
+    const { added, remaining, updated } = this.adjustSelection(snapshot, [scope], input.selected, 'add');
+    return { added, remaining, ...(updated ? { updated } : {}) };
   }
 
   /** 先按核对表对顺序，再按原有差异行顺序处理。各表共享原有的行数和原值预算。 */
   batchSelection(input: CrossEngineCompareBatchSelectionInput, owner: string, revision: number): CrossEngineCompareBatchSelectionResult {
     const snapshot = this.get(input.snapshotId, owner, revision);
     const sides = crossEngineBatchSides(input.category);
-    const scopes = [...input.tableIndexes].sort((left, right) => left - right).flatMap(tableIndex =>
+    const scopes: SelectionScope[] = [...input.tableIndexes].sort((left, right) => left - right).flatMap(tableIndex =>
       sides.map(side => ({
         tableIndex, side, keySearch: input.keySearch, valueSearch: input.valueSearch, changedFieldSearch: input.changedFieldSearch,
       })));
-    return this.adjustSelection(snapshot, scopes, input.selected, input.mode);
+    const names = input.updateFieldNames && new Set(input.updateFieldNames);
+    const matches = names ? scopes.flatMap(scope => {
+      const { proof } = syncScope(snapshot, scope);
+      const writable = proof.comparison?.writable;
+      const onlyUpdateFields = crossEngineBatchWritableFields(snapshot.tables[scope.tableIndex]).flatMap(({ target, index }) =>
+        names.has(target) && (!writable || writable.includes(index)) ? [index] : []);
+      return onlyUpdateFields.length ? [{ ...scope, onlyUpdateFields }] : [];
+    }) : scopes;
+    return this.adjustSelection(snapshot, matches, input.selected, input.mode);
   }
 
-  /** 先核对所有旧勾选的快照位置。取消时允许先解除人工选入的超额记录。 */
+  /** 先按各表的字段范围调整已选匹配项，再计入原值预算并补选。超预算时不返回部分改动。 */
   private adjustSelection(snapshot: Snapshot, scopes: readonly SelectionScope[], selected: readonly CrossEngineSyncRow[],
-    mode: CrossEngineCompareBatchSelectionInput['mode'], onlyUpdateField?: number): CrossEngineCompareBatchSelectionResult {
-    const markedByScope = new Map<string, Set<number>>();
-    let bytes = 0;
+    mode: CrossEngineCompareBatchSelectionInput['mode']): CrossEngineCompareBatchSelectionResult {
+    const markedByScope = new Map<string, Map<number, CrossEngineSyncRow>>();
     for (const entry of selected) {
+      const id = scopeId(entry), marked = markedByScope.get(id) ?? new Map<number, CrossEngineSyncRow>();
+      marked.set(entry.rowIndex, entry);
+      markedByScope.set(id, marked);
+    }
+    const updated: CrossEngineSyncRow[] = [];
+    const groups = scopes.map(scope => {
+      const { proof, table, rows } = syncScope(snapshot, scope);
+      let indexes = this.matchingIndexes(snapshot, scope, rows, table);
+      if (proof.comparison && scope.side === 'changed') indexes = indexes ? indexes.filter(index => syncableDifference(rows[index], proof)) :
+        rows.flatMap((row, index) => syncableDifference(row, proof) ? [index] : []);
+      const marked = markedByScope.get(scopeId(scope));
+      const selectedMatches = marked ? indexes ? indexes.filter(index => marked.has(index)) : [...marked.keys()] : [];
+      if (mode === 'add' && scope.onlyUpdateFields && marked) for (const rowIndex of selectedMatches) {
+        const entry = marked.get(rowIndex)!;
+        const next = selectUpdateFields(entry, rows[rowIndex], proof, scope.onlyUpdateFields);
+        if (next !== entry) {
+          marked.set(rowIndex, next);
+          updated.push(next);
+        }
+      }
+      return { scope, proof, rows, indexes, marked, selectedMatches };
+    });
+    let bytes = 0;
+    for (const marked of markedByScope.values()) for (const entry of marked.values()) {
       const { proof, rows } = syncScope(snapshot, entry);
       bytes += syncRow(rows[entry.rowIndex], proof, !!entry.updateFields).bytes;
       if (mode === 'add' && bytes > crossEngineSyncByteLimit) throw Error(selectionTooLarge);
-      const id = scopeId(entry), marked = markedByScope.get(id) ?? new Set<number>();
-      marked.add(entry.rowIndex);
-      markedByScope.set(id, marked);
     }
     const added: CrossEngineSyncRow[] = [], removed: CrossEngineSyncRow[] = [];
     let matched = 0, alreadySelected = 0;
-    for (const scope of scopes) {
-      const { tableIndex, side } = scope;
-      const { proof, table, rows } = syncScope(snapshot, scope);
-      let indexes = this.matchingIndexes(snapshot, scope, rows, table);
-      if (proof.comparison && side === 'changed') indexes = indexes ? indexes.filter(index => syncableDifference(rows[index], proof)) :
-        rows.flatMap((row, index) => syncableDifference(row, proof) ? [index] : []);
-      const groups = indexes?.length ?? rows.length;
-      const marked = markedByScope.get(scopeId(scope));
-      const selectedMatches = marked ? indexes ? indexes.filter(index => marked.has(index)) : [...marked] : [];
-      matched += groups;
+    for (const { scope: { tableIndex, side, onlyUpdateFields }, proof, rows, indexes, marked, selectedMatches } of groups) {
+      const count = indexes?.length ?? rows.length;
+      matched += count;
       alreadySelected += selectedMatches.length;
       if (mode === 'remove') {
         for (const rowIndex of selectedMatches) removed.push({ tableIndex, side, rowIndex });
         continue;
       }
-      for (let index = 0; index < groups && selected.length + added.length < crossEngineSyncLimit; index++) {
+      for (let index = 0; index < count && selected.length + added.length < crossEngineSyncLimit; index++) {
         const rowIndex = indexes?.[index] ?? index;
         if (marked?.has(rowIndex)) continue;
         const row = rows[rowIndex], entry: CrossEngineSyncRow = { tableIndex, side, rowIndex };
-        const next = onlyUpdateField === undefined ? entry : selectUpdateField(entry, row, proof, onlyUpdateField);
+        const next = selectUpdateFields(entry, row, proof, onlyUpdateFields);
         const size = syncRow(row, proof, !!next.updateFields).bytes;
         if (bytes + size > crossEngineSyncByteLimit) continue;
         bytes += size;
         added.push(next);
       }
     }
-    return { added, removed, matched, remaining: matched - alreadySelected - added.length + removed.length };
+    return { added, removed, matched, remaining: matched - alreadySelected - added.length + removed.length,
+      ...(updated.length ? { updated } : {}) };
   }
 
   /** 仅接收快照中的行号和字段位置，匹配键及写入值始终从已保存的原值读取。 */
@@ -528,21 +547,22 @@ export class CrossEngineCompareSnapshots {
   }
 
   /** 组合键、值和实际变化字段并保留原差异序号。每份快照只缓存最近一次筛选。 */
-  private matchingIndexes(snapshot: Snapshot, { tableIndex, side, keySearch, valueSearch, changedFieldIndex, changedFieldSearch }: SelectionScope,
+  private matchingIndexes(snapshot: Snapshot, { tableIndex, side, keySearch, valueSearch, changedFieldIndex, changedFieldSearch, onlyUpdateFields }: SelectionScope,
     rows: readonly (PackedCompareRow | PackedChangedRow)[], table: CompareTableSnapshot) {
     const keyQuery = keySearch?.trim().toLowerCase(), valueQuery = valueSearch?.query.trim().toLowerCase();
     const fieldQuery = changedFieldSearch?.trim().toLowerCase();
-    const byChangedField = changedFieldIndex !== undefined || !!fieldQuery;
+    const byChangedField = !!onlyUpdateFields || changedFieldIndex !== undefined || !!fieldQuery;
     if (!keyQuery && !valueQuery && !byChangedField) return;
     if (byChangedField && side !== 'changed') throw Error('按变化字段筛选须选择同键值不同');
     const { fieldIndex, endpoint } = valueSearch ?? {};
-    const key = JSON.stringify([keyQuery, valueQuery, fieldIndex, endpoint, changedFieldIndex, fieldQuery]);
+    const key = JSON.stringify([keyQuery, valueQuery, fieldIndex, endpoint, changedFieldIndex, fieldQuery, onlyUpdateFields]);
     const cached = snapshot.filterMatches;
     if (cached?.tableIndex === tableIndex && cached.side === side && cached.key === key) return cached.indexes;
     const summary = snapshot.tables[tableIndex], formats = table[side === 'target' ? 'target' : 'source'].formats;
     if (fieldIndex !== undefined && !summary.fields[fieldIndex]) throw Error('搜索字段已变化，请重新核对');
     if (changedFieldIndex !== undefined && !summary.fields[changedFieldIndex]) throw Error('所筛选的变化字段不存在，请重新核对');
-    const wantedChanges = changedFieldIndex !== undefined ? new Set([changedFieldIndex]) : fieldQuery
+    const restrictedFields = onlyUpdateFields ?? (changedFieldIndex === undefined ? undefined : [changedFieldIndex]);
+    const wantedChanges = restrictedFields ? new Set(restrictedFields) : fieldQuery
       ? new Set(summary.fields.flatMap(({ target }, index) => target.toLowerCase().includes(fieldQuery) ? [index] : [])) : undefined;
     const matchesKey = keyQuery ? matchingKey(summary, formats, keyQuery) : undefined;
     const searchSource = side !== 'target' && endpoint !== 'target';

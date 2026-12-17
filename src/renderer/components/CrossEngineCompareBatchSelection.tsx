@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import { dataCompareKeySearchLimit } from '../../shared/dataCompareValues';
-import { crossEngineBatchSides, crossEngineSyncLimit, type CrossEngineBatchCategory, type CrossEngineCompareBatchSelectionInput,
+import { crossEngineBatchSides, crossEngineBatchWritableFields, crossEngineSyncLimit, type CrossEngineBatchCategory, type CrossEngineCompareBatchSelectionInput,
   type CrossEngineCompareBatchSelectionResult, type CrossEngineSyncRow, type CrossEngineTransferCompareTable } from '../../shared/postgresMysqlTransfer';
 import { postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
 import { Field } from './ui';
 
 type BatchSelection = Omit<CrossEngineCompareBatchSelectionInput, 'snapshotId' | 'selected'>;
-export type CrossEngineBatchSelectionFeedback = Pick<BatchSelection, 'mode'> & CrossEngineCompareBatchSelectionResult;
+export type CrossEngineBatchSelectionFeedback = Pick<BatchSelection, 'mode' | 'updateFieldNames'> & CrossEngineCompareBatchSelectionResult;
 
 export function CrossEngineCompareBatchSelection({ tables, selected, locked, feedback, onAdjust, onScopeChange }: {
   tables: readonly CrossEngineTransferCompareTable[]; selected: ReadonlyMap<string, CrossEngineSyncRow>; locked: boolean;
@@ -18,6 +18,7 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
   const [keySearch, setKeySearch] = useState('');
   const [valueSearch, setValueSearch] = useState('');
   const [changedFieldSearch, setChangedFieldSearch] = useState('');
+  const [updateFieldNames, setUpdateFieldNames] = useState<string[]>([]);
   const [category, setCategory] = useState<CrossEngineBatchCategory>('writes');
   const needle = tableSearch.trim().toLowerCase(), sides = crossEngineBatchSides(category);
   const tableIndexes = tables.flatMap((table, index) => {
@@ -26,10 +27,17 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
       [table.source, table.target].some(name => name.toLowerCase().includes(needle)) ? [index] : [];
   });
   const canClear = [...selected.values()].some(row => tableIndexes.includes(row.tableIndex) && sides.includes(row.side));
-  const adjust = (mode: BatchSelection['mode']) => {
+  const writableNames = new Set(category === 'changed'
+    ? tableIndexes.flatMap(index => crossEngineBatchWritableFields(tables[index]).map(({ target }) => target))
+    : []);
+  const activeNames = updateFieldNames.filter(name => writableNames.has(name));
+  const fieldQuery = changedFieldSearch.trim().toLowerCase();
+  const available = [...writableNames].filter(name => !updateFieldNames.includes(name) && name.toLowerCase().includes(fieldQuery))
+    .sort((left, right) => left.localeCompare(right, 'zh-CN'));
+  const adjust = (mode: BatchSelection['mode'], fields?: string[]) => {
     const query = valueSearch.trim();
     onAdjust({ mode, category, tableIndexes, keySearch: keySearch.trim() || undefined, valueSearch: query ? { query } : undefined,
-      changedFieldSearch: category === 'changed' ? changedFieldSearch.trim() || undefined : undefined });
+      changedFieldSearch: category === 'changed' && !fields ? changedFieldSearch.trim() || undefined : undefined, updateFieldNames: fields });
   };
 
   return <fieldset disabled={locked}>
@@ -57,7 +65,30 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
       <button type="button" disabled={!canClear} onClick={() => adjust('remove')}>{text.batchCompareClear}</button>
     </div>
     <p>{text.batchCompareScope(tableIndexes.length)}</p>
-    {feedback && <p role="status">{feedback.mode === 'add' ? text.batchCompareAdded(feedback.added.length, feedback.matched, feedback.remaining) :
-      text.batchCompareRemoved(feedback.removed.length, feedback.matched)}</p>}
+    {category === 'changed' && !!writableNames.size && <details>
+      <summary>{text.batchCompareChooseUpdateFields}</summary>
+      <div className="schema-compare-pair-actions">
+        <Field label={text.batchCompareAddUpdateField}><select aria-label={text.batchCompareAddUpdateField} value=""
+          disabled={!available.length} onChange={event => {
+            const name = event.currentTarget.value;
+            setUpdateFieldNames(current => [...current, name]);
+            onScopeChange();
+          }}>
+          <option value="" disabled>{text.batchComparePickUpdateField}</option>
+          {available.map(name => <option key={name} value={name}>{name}</option>)}
+        </select></Field>
+        {updateFieldNames.map(name => <button type="button" key={name} aria-label={text.batchCompareRemoveUpdateField(name)}
+          onClick={() => {
+            setUpdateFieldNames(current => current.filter(field => field !== name));
+            onScopeChange();
+          }}>{writableNames.has(name) ? name : text.batchCompareUpdateFieldOutsideScope(name)} ×</button>)}
+        <button type="button" disabled={!activeNames.length} onClick={() => adjust('add', activeNames)}>
+          {text.batchCompareApplyUpdateFields(activeNames.length)}
+        </button>
+      </div>
+    </details>}
+    {feedback && <p role="status">{feedback.mode === 'remove' ? text.batchCompareRemoved(feedback.removed.length, feedback.matched) :
+      feedback.updateFieldNames ? text.batchCompareRestrictedAdded(feedback.added.length, feedback.updated?.length ?? 0, feedback.remaining) :
+        text.batchCompareAdded(feedback.added.length, feedback.matched, feedback.remaining)}</p>}
   </fieldset>;
 }
