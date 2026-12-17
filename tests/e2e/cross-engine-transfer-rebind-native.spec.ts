@@ -1651,6 +1651,7 @@ for (const reverse of [false, true]) {
     const pgState = 'public.' + table + '_state', pgFallback = 'public.' + table + '_fallback';
     const pgDefault = reverse ? '退役' : '完成', mysqlDefault = reverse ? '完成' : '退役';
     const primary = table + '_pk', unique = table + '_state_key', ordinary = table + '_order', standalone = table + '_lookup';
+    const active = table + '_active', unlabeled = table + '_unlabeled', memberPredicate = table + '_member_filter';
     let mysql: Awaited<ReturnType<typeof network>> | undefined;
     try {
       await postgres.connect(); mysql = await network(mysqlDb);
@@ -1659,13 +1660,16 @@ for (const reverse of [false, true]) {
         CREATE TABLE ${pgTable} (id INT, state ${pgState} DEFAULT '${pgDefault}',
           fallback ${pgFallback} NOT NULL DEFAULT '${reverse ? '第一' : '第二'}',
           CONSTRAINT ${primary} PRIMARY KEY (${reverse ? 'id,fallback' : 'id'})${reverse ? `,
-          CONSTRAINT ${unique} UNIQUE (state), guarded ${pgState} UNIQUE` : ''});
+          CONSTRAINT ${unique} UNIQUE (state), guarded ${pgState} UNIQUE, tag ${pgState}, "deleted at" TIMESTAMP` : ''});
         ${reverse ? `CREATE INDEX ${ordinary} ON ${pgTable} (state DESC NULLS LAST) INCLUDE (id);
           CREATE UNIQUE INDEX ${standalone} ON ${pgTable} (id,state);
+          CREATE INDEX ${active} ON ${pgTable} (state) WHERE "deleted at" IS NULL;
+          CREATE UNIQUE INDEX ${unlabeled} ON ${pgTable} (id) WHERE state IS NULL AND "deleted at" IS NULL;
+          CREATE INDEX ${memberPredicate} ON ${pgTable} (id) WHERE tag = '待办';
           CREATE TABLE "public"."${table}_child" (value ${pgState} REFERENCES ${pgTable}(guarded));` : ''}`);
       await mysql.query(`CREATE TABLE ${table} (id INT, state ENUM(${reverse ? after : before}) DEFAULT '${mysqlDefault}',
         fallback ENUM(${reverse ? "'第二','第一'" : "'第一','第二'"}) NOT NULL,
-        PRIMARY KEY (${reverse ? 'id,fallback' : 'id'})${reverse ? `, guarded ENUM(${after})` : ', INDEX state_usage(state)'})
+        PRIMARY KEY (${reverse ? 'id,fallback' : 'id'})${reverse ? `, guarded ENUM(${after}), tag ENUM(${after}), \`deleted at\` DATETIME(6)` : ', INDEX state_usage(state)'})
         ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
       const target = reverse ? pgTable : table;
       const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
@@ -1700,9 +1704,11 @@ for (const reverse of [false, true]) {
         await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
         if (reverse) {
           await expect(result.getByRole('checkbox', { name: /^guarded.*同步枚举成员/ })).toHaveCount(0);
+          await expect(result.getByRole('checkbox', { name: /^tag.*同步枚举成员/ })).toHaveCount(0);
           const notice = result.getByText(structureText.enumRebuildIndexes, { exact: false });
-          for (const index of [primary, unique, ordinary, standalone]) await expect(notice).toContainText(index);
+          for (const index of [primary, unique, ordinary, standalone, active, unlabeled]) await expect(notice).toContainText(index);
           await expect(notice).not.toContainText(`${table}_guarded_key`);
+          await expect(notice).not.toContainText(memberPredicate);
         }
         await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
       };
@@ -1715,6 +1721,7 @@ for (const reverse of [false, true]) {
         await expect(dialog.getByText(structureText.exportedReview('枚举索引重建审阅.sql'), { exact: true })).toBeVisible();
         const contents = await readFile(file, 'utf8');
         expect(contents).toMatch(new RegExp('重建 .+ 的索引 .+' + ordinary));
+        expect(contents).toMatch(new RegExp('重建 .+ 的索引 .+' + unlabeled));
         await postgres.query(`CREATE INDEX enum_late_partial ON ${pgTable} (state) WHERE state IS NOT NULL`);
         await apply.click();
         await expect(alert).toContainText('两端表结构已变化');
@@ -1748,6 +1755,11 @@ for (const reverse of [false, true]) {
         expect(await pgIndexes()).toEqual(originalIndexes);
         await expect(postgres.query(`INSERT INTO ${target} (id,state) VALUES (10,'完成')`)).rejects.toMatchObject({ code: '23505', constraint: unique });
         await expect(postgres.query(`INSERT INTO ${target} (id,state) VALUES (1,NULL)`)).rejects.toMatchObject({ code: '23505', constraint: primary });
+        await expect(postgres.query(`INSERT INTO ${target} (id,state,fallback) VALUES (4,NULL,'第二')`))
+          .rejects.toMatchObject({ code: '23505', constraint: unlabeled });
+        const excluded = await postgres.query(`INSERT INTO ${target} (id,state,fallback,"deleted at")
+          VALUES (4,NULL,'第二',TIMESTAMP '2026-01-01') RETURNING id`);
+        expect(excluded.rows).toEqual([{ id: 4 }]);
       } else expect(JSON.stringify(await definition())).toContain('state_usage');
       await compare.click();
       await expect(compare).toBeEnabled();

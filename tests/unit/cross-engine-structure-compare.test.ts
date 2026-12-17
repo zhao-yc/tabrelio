@@ -89,16 +89,33 @@ describe('跨库结构比较', () => {
   it('PostgreSQL 枚举重绑按原生身份核对普通索引和本表键约束', () => {
     const name = 'state_key';
     const keys = postgresEnumRebuildKeys({
+      columns: [{ name: 'state' }],
       indexes: [{ name, method: 'btree', definition: 'CREATE UNIQUE INDEX state_key ON demo (state)',
         unique: true, primary: false, valid: true, ready: true, constraint: name,
         parts: [{ column: 'state', key: true, descending: false, nullsFirst: false }] }],
       constraints: [{ name, kind: 'u', definition: 'UNIQUE (state)', deferrable: false, initiallyDeferred: false, validated: true, inherited: false }],
-    }, new Map([[name, '120']]), new Map([[name, '121']]), new Map([[name, true]]));
+    }, new Map([[name, '120']]), new Map([[name, '121']]), new Map([[name, true]]), new Map());
     const effects = { required: [{ category: 'constraint' as const, name, oid: '121' }], implicit: [], blocked: [], sequences: [], identities: [] };
     expect(canRebindPostgresEnum(effects, keys)).toBe(true);
     expect(canRebindPostgresEnum({ ...effects, required: [{ category: 'index', name, oid: '120' }] }, keys)).toBe(true);
     expect(canRebindPostgresEnum({ ...effects, required: [{ ...effects.required[0], oid: '120' }] }, keys)).toBe(false);
     expect(canRebindPostgresEnum({ ...effects, blocked: ['外键'] }, keys)).toBe(false);
+  });
+
+  it('把部分索引的空值筛选字段计入枚举依赖，拒绝带成员字面量的比较', () => {
+    const index = (name: string) => ({ name, method: 'btree', definition: 'CREATE INDEX ON demo (id)',
+      unique: false, primary: false, valid: true, ready: true, constraint: null,
+      parts: [{ column: 'id', key: true, descending: false, nullsFirst: false }] });
+    const keys = postgresEnumRebuildKeys({
+      columns: [{ name: 'id' }, { name: 'state' }, { name: 'deleted "at"' }],
+      indexes: [index('visible_rows'), index('member_rows'), index('function_rows')], constraints: [],
+    }, new Map([['visible_rows', '120'], ['member_rows', '121'], ['function_rows', '122']]), new Map(), new Map(), new Map([
+      ['visible_rows', '((state IS NOT NULL) AND ("deleted ""at""" IS NULL))'],
+      ['member_rows', "(state = 'open'::demo_state)"],
+      ['function_rows', '(state IS NULL OR pg_catalog.length(id::text) IS NOT NULL)'],
+    ]));
+    expect([...keys.indexes.keys()]).toEqual(['visible_rows']);
+    expect(keys.indexes.get('visible_rows')?.columns).toEqual(new Set(['id', 'state', 'deleted "at"']));
   });
 
   it('原生 UUID 按同一类型和规范默认值比较，并兼容 MariaDB 上已有的字符映射', () => {

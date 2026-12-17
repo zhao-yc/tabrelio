@@ -36,7 +36,7 @@ import { crossEngineForeignIdentity, crossEngineForeignParent, crossEngineForeig
   projectCrossEngineForeignKey,
   type CrossEngineForeignFact, type CrossEngineForeignPair } from './crossEngineStructureForeignKeys';
 import { canRebindPostgresEnum, postgresCrossEngineKeyNames, postgresEnumRebuildKeys,
-  readPostgresCrossEngineKeyNames, readPostgresStandardStructureKeys } from './crossEngineStructureKeys';
+  readPostgresCrossEngineIndexCatalogue, readPostgresCrossEngineKeyNames } from './crossEngineStructureKeys';
 import { assertNoNullForStructure, mysqlStructureModifiedColumn, prepareMysqlStructureRebuild } from './crossEngineStructureNullability';
 import { mysqlTimePrecision, postgresClockOrInterval } from './crossEngineTime';
 import { beginMysqlTransferSource, readTransferTable, withMysqlTransferEnumCatalogue, type TransferContext } from './mysqlDataTransfer';
@@ -164,8 +164,8 @@ function structureEnumMembers(target: Catalogue, existing: Column, source: Colum
   if (pg) {
     const plan = target.enumAdditions?.get(source.name);
     if (!plan) return;
-    const rebuildIndexes = [...(target.postgresEnumKeys?.indexes.values() ?? [])].flatMap(({ definition }) =>
-      definition.parts?.some(part => part.column === existing.name) ? [definition.name] : []);
+    const rebuildIndexes = [...(target.postgresEnumKeys?.indexes.values() ?? [])].flatMap(({ definition, columns }) =>
+      columns.has(existing.name) ? [definition.name] : []);
     return { ...field, members: { ...members, sql: plan.sql, ...(rebuildIndexes.length ? { rebuildIndexes } : {}) },
       clause: 'ALTER COLUMN ' + quoted + ' TYPE ' + type + ' USING (' + quoted + '::pg_catalog.text::' + type + ')' };
   }
@@ -341,7 +341,8 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
       checkText: checkText?.get(column.name) };
   });
   const deferrable = new Set(output.constraints.filter(item => item.deferrable).map(item => item.name));
-  const standard = output.indexes.length ? await readPostgresStandardStructureKeys(connection, oid) : new Map<string, boolean>();
+  const { standard, partial } = output.indexes.length ? await readPostgresCrossEngineIndexCatalogue(connection, oid) :
+    { standard: new Map<string, boolean>(), partial: new Map<string, string>() };
   const keys = output.indexes.map((index): Key => {
     const parts = index.parts?.filter(part => part.key) ?? [];
     const ordinary = !index.unique;
@@ -371,7 +372,7 @@ async function readPostgresCatalogue(connection: PostgresConnection, name: strin
     [{ name, expression: check.expression, enforced: check.enforced, validated, portable: !inherited && !check.noInherit,
       comment: check.comment ?? undefined, oid: checkIds.get(name) }] : []);
   return { dialect: 'postgresql', columns: fields, keys, foreignKeys, postgresForeignIds: foreignIds, checks, checkDialect: 'postgresql', utf8CheckText,
-    postgresEnumKeys: postgresEnumRebuildKeys(output, indexIds, keyIds, standard),
+    postgresEnumKeys: postgresEnumRebuildKeys(output, indexIds, keyIds, standard, partial),
     canAddChecks: !!output.editStamp, checksComplete: true,
     comment: output.comment ?? '', namespace, postgresRelationOid: oid,
     postgresColumnRename: !!output.editStamp && !output.triggers?.some(trigger => !trigger.internal),
