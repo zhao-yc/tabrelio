@@ -151,7 +151,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     const describe = (side: Selection) => ({ connection: connections.find(item => item.id === side.connectionId)?.name ?? '', database: 'main', table: side.table });
     return reportSave.save(captureDataCompareReport(output, mapping, view.visible, {
       engine: 'sqlite', source: describe(source), target: describe(target),
-      ...(output.filterScope ? { comparisonFilter: filter } : {}),
+      ...(transferScope ? { transferScope: { family: 'sqlite', range: transferScope } } : output.filterScope ? { comparisonFilter: filter } : {}),
       scope: view.review ? { mode: 'selected' } : { mode: 'filtered', ...view.filter },
     }));
   }
@@ -175,6 +175,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     finally { setReceiptTaskId(taskId); syncRunning.current = false; setSyncBusy(false); }
   }
   const locked = busy || syncBusy || !!preview || reportSave.pending;
+  const canSelect = !!(transferScope || output?.syncSnapshotId);
+  const selectLabel = transferScope ? reportText.selection : syncText.select;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
   if (structure && renderStructure) return renderStructure(structure, () => {
     clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
@@ -207,7 +209,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         {output.filterScope && <p>{output.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}
         <p role="status">{keyTitle}　{output.keyColumns.join('，')}　{[[text.sourceRows, output.sourceRows], [text.targetRows, output.targetRows], [text.equal, output.equal], ...kinds.map(item => [text[item], output.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>
         {output.syncSnapshotId ? <p>{mapping.length ? mappingText.sync : syncText.scope}　{syncText.count(marked.size)}</p> :
-          output.differences.length > 0 && <p>{mapping.length ? mappingText.sqliteSyncUnavailable : syncText.unavailable}</p>}
+          !transferScope && output.differences.length > 0 && <p>{mapping.length ? mappingText.sqliteSyncUnavailable : syncText.unavailable}</p>}
         {preview && <fieldset disabled={syncBusy}>
           <legend>{syncText.preview}</legend>
           <p>{connections.find(item => item.id === target.connectionId)?.name}　{preview.confirmation}</p>
@@ -221,12 +223,12 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
           </div>
           <Field label={syncText.confirm}><input aria-label={syncText.confirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
         </fieldset>}
-        <DataCompareResultControls view={view} labels={text} locked={locked} canSync={!!output.syncSnapshotId}
+        <DataCompareResultControls view={view} labels={text} locked={locked} canSelect={canSelect}
           columns={output.columns.map((source, index) => ({ source, target: targetField(index) }))}/>
         {pageRows.length ? <>
-          <table><thead><tr>{output.syncSnapshotId && <th>{syncText.select}</th>}<th>{text.kind}</th><th>{keyTitle}</th><th>{text.detail}</th></tr></thead>
+          <table><thead><tr>{canSelect && <th>{selectLabel}</th>}<th>{text.kind}</th><th>{keyTitle}</th><th>{text.detail}</th></tr></thead>
             <tbody>{pageRows.map((row, index) => <tr key={index}>
-              {output.syncSnapshotId && <td><input type="checkbox" aria-label={syncText.select + ' ' + sqliteCompareKeyLabel(row.key)}
+              {canSelect && <td><input type="checkbox" aria-label={selectLabel + ' ' + sqliteCompareKeyLabel(row.key)}
                 checked={marked.has(row)} disabled={locked || (!marked.has(row) && marked.size >= sqliteDataSyncLimits.selected)}
                 onChange={event => view.mark([row], event.target.checked)}/></td>}
               <td>{text[row.kind]}</td><td className="sqlite-data-compare-key">{sqliteCompareKeyLabel(row.key)}</td>
@@ -255,7 +257,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         <button disabled={syncBusy} onClick={() => { setPreview(undefined); setConfirmation(''); }}>{syncText.back}</button>
         <button className="danger" disabled={syncBusy || confirmation !== preview.confirmation} onClick={() => void applySync()}>{syncText.apply}</button>
       </> : output?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{syncText.preview}</button>}
-      {!transferScope && output && !preview && <button disabled={locked} onClick={() => void saveReport()}>
+      {output && !preview && <button disabled={locked} onClick={() => void saveReport()}>
         {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
       </button>}
       <span className="grow"/>

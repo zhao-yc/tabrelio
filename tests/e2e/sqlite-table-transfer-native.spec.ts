@@ -3,8 +3,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
 import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
+import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { dataTransferReceiptZh as receiptText } from '../../src/shared/dataTransferReceipt';
@@ -143,12 +146,39 @@ test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交
     await expect(pair).toContainText(comparison.equal + ' 1');
     await expect(pair).toContainText(comparison.leftOnly + ' 0');
     await expect(pair).toContainText(comparison.rightOnly + ' 0');
+    const transferScope = { family: 'sqlite', range: { sourceFilter: { filters: [{ column: 'id', operator: 'eq', value: { kind: 'integer', value: '1' } }] }, targetRange: 'keys' } };
+    const batchPath = await setDataCompareReportPath(desktop, info, '原范围核对.json', reportText.transferBatchName);
+    await compare.getByRole('button', { name: comparison.runAndExport, exact: true }).click();
+    await expect(compare.getByText(reportText.batchSaved(1, 0), { exact: true })).toBeVisible();
+    expect(dataCompareBatchReportSchema.parse(JSON.parse(readFileSync(batchPath, 'utf8')))).toMatchObject({ version: 2, comparisons: [
+      { status: 'compared', report: { version: 2, transferScope, target: { table: 'orders_archive' }, differences: [], totals: { equal: 1 } } },
+    ] });
     await pair.getByRole('button', { name: comparison.review, exact: true }).click();
     const detail = page.getByRole('dialog', { name: '比较 SQLite 表数据', exact: true });
     await detail.getByRole('button', { name: '比较数据', exact: true }).click();
     await expect(detail.getByText('没有符合当前筛选的差异', { exact: true })).toBeVisible();
+    const changed = new DatabaseSync(alternatePath);
+    try { changed.exec("UPDATE orders_archive SET note='目标改动' WHERE id=1"); } finally { changed.close(); }
+    await detail.getByRole('button', { name: '比较数据', exact: true }).click();
+    await detail.getByRole('checkbox', { name: new RegExp(reportText.selection) }).check();
+    await detail.getByRole('button', { name: resultText.review, exact: true }).click();
+    const singlePath = await setDataCompareReportPath(desktop, info, '单条传输差异.json', reportText.transferName);
+    await detail.getByRole('button', { name: reportText.saveSelected, exact: true }).click();
+    await expect(detail.getByText(reportText.saved(1), { exact: true })).toBeVisible();
+    expect(dataCompareReportSchema.parse(JSON.parse(readFileSync(singlePath, 'utf8')))).toMatchObject({ version: 2, transferScope,
+      scope: { mode: 'selected' }, differences: [{ kind: 'different', cells: [{ source: '选中', target: '目标改动' }] }] });
     await detail.getByRole('button', { name: '关闭', exact: true }).click();
     await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
+    const renamed = new DatabaseSync(alternatePath);
+    try { renamed.exec('ALTER TABLE orders_archive RENAME TO orders_renamed'); } finally { renamed.close(); }
+    await dialog.getByRole('button', { name: comparison.openTransferScope, exact: true }).click();
+    await expect(pair).toContainText('orders_archive');
+    const failedPath = await setDataCompareReportPath(desktop, info, '失效表对核对.json', reportText.transferBatchName);
+    await compare.getByRole('button', { name: comparison.runAndExport, exact: true }).click();
+    await expect(compare.getByText(reportText.batchSaved(1, 1), { exact: true })).toBeVisible();
+    expect(dataCompareBatchReportSchema.parse(JSON.parse(readFileSync(failedPath, 'utf8')))).toMatchObject({ version: 2, comparisons: [
+      { status: 'failed', engine: 'sqlite', source: { table: 'orders' }, target: { table: 'orders_archive' }, transferScope },
+    ] });
     await confirmOwnedDesktopExit(info);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
 });

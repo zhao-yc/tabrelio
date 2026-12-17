@@ -2,14 +2,17 @@ import { z } from 'zod';
 import { batchPairLimit } from './dataCompareBatch';
 import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
 import { dataCompareDifferenceFilterSchema } from './dataCompareDifferenceFilter';
+import { transferReviewScopeSchema } from './transferCompareScope';
 
 export const dataCompareReportFormat = 'tabrelio.data-comparison';
 export const dataCompareBatchReportFormat = 'tabrelio.data-comparison-batch';
+export const transferDataCompareReportVersion = 2;
 export const dataCompareReportBytes = 20 * 1024 * 1024;
 export const dataCompareReportZh = {
   save: '导出差异报告', saveSelected: '导出已选差异报告', saving: '正在保存差异报告…',
   defaultName: '表数据差异.json', fileType: 'JSON 差异报告', extension: '请选择 .json 格式的目标文件',
   batchName: '多表数据差异.json',
+  transferName: '传输范围核对报告.json', transferBatchName: '多表传输范围核对报告.json', selection: '选择导出的差异',
   budget: '差异报告超过 20 MiB，请缩小筛选范围后再导出', failed: '保存差异报告失败',
   batchBudget: '多表差异报告超过 20 MiB，请缩小各表的比较范围或分批导出',
   saved: (rows: number) => `已保存差异报告，包含 ${rows} 条差异`,
@@ -20,6 +23,9 @@ const text = z.string().max(1024);
 const name = text.min(1);
 const endpoint = z.object({ connection: text, database: name, table: name }).strict();
 const comparisonFilter = z.union([networkCompareFilterSchema, sqliteCompareFilterSchema]).optional();
+const transferScope = transferReviewScopeSchema.optional();
+const reportVersion = z.union([z.literal(1), z.literal(transferDataCompareReportVersion)]);
+const reportEngine = z.enum(['sqlite', 'postgresql', 'mysql-family']);
 const kind = z.enum(['source-only', 'target-only', 'different']);
 const count = z.number().int().nonnegative().max(20_000);
 const value = z.union([
@@ -31,10 +37,11 @@ const cell = z.object({ column: z.number().int().nonnegative(), source: value.op
 
 /** 报告只接受用户可见的对象身份及本次比较值。缺行省略该侧字段，SQL NULL 保留为 null。 */
 export const dataCompareReportSchema = z.object({
-  format: z.literal(dataCompareReportFormat), version: z.literal(1),
-  engine: z.enum(['sqlite', 'postgresql', 'mysql-family']), source: endpoint, target: endpoint,
+  format: z.literal(dataCompareReportFormat), version: reportVersion,
+  engine: reportEngine, source: endpoint, target: endpoint,
   snapshot: z.enum(['shared', 'separate']),
   comparisonFilter,
+  transferScope,
   filterScope: z.enum(['either-side', 'independent']).optional(),
   scope: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('selected') }).strict(),
@@ -45,7 +52,11 @@ export const dataCompareReportSchema = z.object({
   totals: z.object({ sourceRows: count, targetRows: count, equal: count,
     differences: z.object({ 'source-only': count, 'target-only': count, different: count }).strict() }).strict(),
   differences: z.array(z.object({ kind, key: z.array(value).min(1).max(4096), cells: z.array(cell).min(1).max(4096) }).strict()).max(20_000),
-}).strict().refine(({ scope, columns }) => scope.mode === 'selected' ||
+}).strict().refine(report => report.transferScope
+  ? report.version === transferDataCompareReportVersion && !report.comparisonFilter && !report.filterScope &&
+    (report.engine === 'sqlite') === (report.transferScope.family === 'sqlite')
+  : report.version === 1, '报告版本、数据库类型与传输范围不一致')
+  .refine(({ scope, columns }) => scope.mode === 'selected' ||
   (scope.changedColumn === undefined || scope.changedColumn < columns.length) &&
   (scope.valueSearch?.column === undefined || scope.valueSearch.column < columns.length), '差异报告的筛选字段与列映射不一致')
   .refine(report => report.differences.every(row => row.key.length === report.keyColumns.length && row.cells.every(cell =>
@@ -60,14 +71,19 @@ const batchComparison = z.discriminatedUnion('status', [
     report.scope.changedColumn === undefined && !report.scope.valueSearch &&
     report.differences.length === Object.values(report.totals.differences).reduce((total, count) => total + count, 0),
   '多表差异报告须包含该表对的全部比较结果') }).strict(),
-  z.object({ status: z.literal('failed'), source: endpoint, target: endpoint, comparisonFilter }).strict(),
+  z.object({ status: z.literal('failed'), source: endpoint, target: endpoint, comparisonFilter, transferScope, engine: reportEngine.optional() }).strict()
+    .refine(entry => entry.transferScope
+      ? !!entry.engine && !entry.comparisonFilter && (entry.engine === 'sqlite') === (entry.transferScope.family === 'sqlite')
+      : !entry.engine, '失败表对的数据库类型与传输范围不一致'),
 ]);
 
 /** 批次保持界面表对顺序，每份子报告单独声明读取快照和筛选范围。 */
 export const dataCompareBatchReportSchema = z.object({
-  format: z.literal(dataCompareBatchReportFormat), version: z.literal(1),
+  format: z.literal(dataCompareBatchReportFormat), version: reportVersion,
   comparisons: z.array(batchComparison).min(1).max(batchPairLimit),
-}).strict();
+}).strict().refine(({ version, comparisons }) => comparisons.every(entry => entry.status === 'compared'
+  ? entry.report.version === version : !!entry.transferScope === (version === transferDataCompareReportVersion)),
+'同一批报告须来自相同的比较方式');
 export const dataCompareReportDocumentSchema = z.union([dataCompareReportSchema, dataCompareBatchReportSchema]);
 
 export type DataCompareBatchReport = z.infer<typeof dataCompareBatchReportSchema>;

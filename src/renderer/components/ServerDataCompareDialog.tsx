@@ -194,7 +194,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     const describe = (side: Endpoint) => ({ connection: connections.find(item => item.id === side.connectionId)?.name ?? '', database: side.database, table: side.table });
     return reportSave.save(captureDataCompareReport(report, mapping, view.visible, {
       engine: postgres ? 'postgresql' : 'mysql-family', source: describe(source), target: describe(target),
-      ...(report.filterScope ? { comparisonFilter: filter } : {}),
+      ...(transferScope ? { transferScope: { family: 'network', range: transferScope } } : report.filterScope ? { comparisonFilter: filter } : {}),
       scope: view.review ? { mode: 'selected' } : { mode: 'filtered', ...view.filter },
     }));
   }
@@ -222,6 +222,8 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     finally { setReceiptTaskId(taskId); syncing.current = false; setSyncBusy(false); }
   }
   const locked = busy || syncBusy || !!preview || reportSave.pending;
+  const canSelect = !!(transferScope || report?.syncSnapshotId);
+  const selectLabel = transferScope ? reportText.selection : sync.select;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.key;
   const close = () => { if (!task.current && !syncing.current && !reportSave.active.current) onClose(); };
   if (structure && renderStructure) return renderStructure(structure, () => {
@@ -255,7 +257,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
         {report.filterScope && <p>{report.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}
         <p role="status">{keyTitle}　{report.keyColumns.join('，')}　{[[text.sourceRows, report.sourceRows], [text.targetRows, report.targetRows], [text.equal, report.equal], ...kinds.map(item => [text[item], report.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>
         {report.syncSnapshotId ? <p>{mapping.length ? mappingText.sync : postgres ? sync.scope : mysqlDataSyncZh.scope}　{sync.count(marked.size)}</p> :
-          report.differences.length > 0 && <p>{mapping.length ? (postgres ? mappingText.postgresSyncUnavailable : mappingText.mysqlSyncUnavailable) :
+          !transferScope && report.differences.length > 0 && <p>{mapping.length ? (postgres ? mappingText.postgresSyncUnavailable : mappingText.mysqlSyncUnavailable) :
             postgres ? sync.unavailable : mysqlDataSyncZh.unavailable}</p>}
         {preview && <fieldset ref={review} disabled={syncBusy}>
           <legend>{sync.preview}</legend>
@@ -270,12 +272,12 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
           </div>
           <Field label={sync.confirm}><input aria-label={sync.confirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
         </fieldset>}
-        <DataCompareResultControls view={view} labels={text} locked={locked} canSync={!!report.syncSnapshotId}
+        <DataCompareResultControls view={view} labels={text} locked={locked} canSelect={canSelect}
           columns={report.columns.map(({ name: source }, index) => ({ source, target: targetField(index) }))}/>
         {pageRows.length ? <>
-          <table><thead><tr>{report.syncSnapshotId && <th>{sync.select}</th>}<th>{text.kind}</th><th>{keyTitle}</th><th>{text.details}</th></tr></thead>
+          <table><thead><tr>{canSelect && <th>{selectLabel}</th>}<th>{text.kind}</th><th>{keyTitle}</th><th>{text.details}</th></tr></thead>
             <tbody>{pageRows.map((row, index) => <tr key={index}>
-              {report.syncSnapshotId && <td><input type="checkbox" aria-label={sync.select + ' ' + keyLabel(row, dialect)} checked={marked.has(row)}
+              {canSelect && <td><input type="checkbox" aria-label={selectLabel + ' ' + keyLabel(row, dialect)} checked={marked.has(row)}
                 disabled={locked || (!marked.has(row) && marked.size >= postgresDataSyncLimits.selected)}
                 onChange={event => view.mark([row], event.target.checked)}/></td>}
               <td>{text[row.kind]}</td><td className="sqlite-data-compare-key">{keyLabel(row, dialect)}</td>
@@ -311,7 +313,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
         <button disabled={syncBusy} onClick={() => { setPreview(undefined); setConfirmation(''); }}>{sync.back}</button>
         <button className="danger" disabled={syncBusy || confirmation !== preview.confirmation} onClick={() => void applySync()}>{sync.apply}</button>
       </> : report?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{sync.preview}</button>}
-      {!transferScope && report && !preview && <button disabled={locked} onClick={() => void saveReport()}>
+      {report && !preview && <button disabled={locked} onClick={() => void saveReport()}>
         {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
       </button>}
       <span className="grow"/>

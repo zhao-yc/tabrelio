@@ -1,12 +1,15 @@
+import { readFile } from 'node:fs/promises';
 import mysql from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataTransferTitle, type MysqlDataTransferPreviewInput } from '../../src/shared/mysqlDataTransfer';
 import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
 import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { dataCompareBatchReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { zh } from '../../src/renderer/locales/zh-CN';
-import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { confirmOwnedDesktopExit, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 const dialect = process.env.DBARK_TRANSFER_DIALECT;
@@ -311,6 +314,18 @@ test('按目标范围替换数据，保留未命中记录并校验其外键', as
     await expect(pair).toContainText(comparison.different + ' 1');
     await expect(pair).toContainText(comparison.leftOnly + ' 0');
     await expect(pair).toContainText(comparison.rightOnly + ' 1');
+    const rangeReport = await setDataCompareReportPath(desktop, info, '目标替换范围核对.json', reportText.transferBatchName);
+    await compare.getByRole('button', { name: comparison.runAndExport, exact: true }).click();
+    await expect(compare.getByText(reportText.batchSaved(1, 0), { exact: true })).toBeVisible();
+    const stored = dataCompareBatchReportSchema.parse(JSON.parse(await readFile(rangeReport, 'utf8')));
+    expect(stored).toMatchObject({ version: 2, comparisons: [{ status: 'compared', report: { engine: 'mysql-family',
+      transferScope: { family: 'network', range: { sourceFilter: { rules: [{ column: 'site', operator: '=', value: '1' }] },
+        targetRange: { rules: [{ column: 'tenant', operator: '=', value: '1' }] } } },
+      source: { table: 'incoming_orders' }, target: { table: 'live_orders' }, totals: { differences: { different: 1, 'source-only': 0, 'target-only': 1 } },
+    } }] });
+    const entry = stored.comparisons[0];
+    if (entry.status !== 'compared') throw Error('核对报告缺少比较结果');
+    expect(entry.report.differences.map(row => [row.kind, String(row.key[0])])).toEqual(expect.arrayContaining([['target-only', '12'], ['different', '1']]));
     await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
     await target.query('DELETE FROM live_orders WHERE id=12');
     await target.query('UPDATE live_orders SET tenant=1 WHERE id=1');

@@ -199,13 +199,13 @@ export function DataCompareUpdateFields({ choice, name, locked }: {
 }
 
 export function DataCompareResultControls<Row extends DataCompareResultRow>({
-  view, labels, columns, locked, canSync,
+  view, labels, columns, locked, canSelect,
 }: {
   view: ReturnType<typeof useDataCompareResultView<Row>>;
   labels: Record<DifferenceKind | 'kind' | 'all', string>;
   columns: readonly { source: string; target: string }[];
   locked: boolean;
-  canSync: boolean;
+  canSelect: boolean;
 }) {
   const { rowFilter: filter, valueDraft, changeValueFilter, filterActive, review, marked, changeFilter, hidden, matches, selectionLimit,
     unmarked, pageUnmarked, matchingUpdateField, fieldSelectionStatus } = view;
@@ -250,9 +250,9 @@ export function DataCompareResultControls<Row extends DataCompareResultRow>({
       }/>
       {filterActive && <p>{text.matches(matches.length)}{hidden > 0 && ' · ' + text.hidden(hidden)}</p>}
     </>}
-    {(canSync || filterActive) && <div className="sqlite-data-sync-preview-choice">
+    {(canSelect || filterActive) && <div className="sqlite-data-sync-preview-choice">
       {!review && filterActive && <button type="button" disabled={locked} onClick={view.clearFilter}>{text.clearFilter}</button>}
-      {canSync && <>
+      {canSelect && <>
         {!review && <>
           {view.pages > 1 && <button type="button" disabled={locked || !pageUnmarked.length || pageUnmarked.length > remaining}
             onClick={() => view.mark(pageUnmarked, true)}>{text.selectPage}</button>}

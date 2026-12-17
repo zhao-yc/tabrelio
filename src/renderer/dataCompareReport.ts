@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { mappedKeyNames, type DataCompareMapping } from '../shared/dataCompareMapping';
-import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportFormat, dataCompareReportZh as text, encodeDataCompareReport,
+import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportFormat, dataCompareReportZh as text, encodeDataCompareReport, transferDataCompareReportVersion,
   type DataCompareBatchReport, type DataCompareReport, type DataCompareReportDocument } from '../shared/dataCompareReport';
 import type { PostgresDataCompareOutput } from '../shared/postgresDataCompare';
 import type { SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { errorMessage, invoke } from './lib';
 
 type CompareOutput = SqliteDataCompareOutput | PostgresDataCompareOutput;
-type ReportContext = Pick<DataCompareReport, 'engine' | 'source' | 'target' | 'comparisonFilter' | 'scope'>;
+type ReportContext = Pick<DataCompareReport, 'engine' | 'source' | 'target' | 'comparisonFilter' | 'scope' | 'transferScope'>;
 
 /** 原差异使用列序号。报告固化两侧列名和联合键顺序，保留比较返回的原值。 */
 export function captureDataCompareReport(output: CompareOutput, mapping: DataCompareMapping,
@@ -15,7 +15,7 @@ export function captureDataCompareReport(output: CompareOutput, mapping: DataCom
   const shared = 'snapshot' in output ? output.snapshot === 'one-file' : output.sharedSnapshot;
   const targetKeys = mapping.length ? mappedKeyNames(mapping, 'target') : output.keyColumns;
   return {
-    format: dataCompareReportFormat, version: 1, ...context, snapshot: shared ? 'shared' : 'separate',
+    format: dataCompareReportFormat, version: context.transferScope ? transferDataCompareReportVersion : 1, ...context, snapshot: shared ? 'shared' : 'separate',
     ...(output.filterScope ? { filterScope: output.filterScope } : {}),
     columns: output.columns.map((column, index) => {
       const name = typeof column === 'string' ? column : column.name;
@@ -28,11 +28,14 @@ export function captureDataCompareReport(output: CompareOutput, mapping: DataCom
 }
 
 /** 逐对计量 UTF-8，只保留能进入报告的内容。超额时由调用者结束批次，避免保存不完整的文件。 */
-export function collectDataCompareBatchReport(maxBytes = dataCompareReportBytes) {
-  const document: DataCompareBatchReport = { format: dataCompareBatchReportFormat, version: 1, comparisons: [] };
+export function collectDataCompareBatchReport(maxBytes = dataCompareReportBytes, transferReview = false) {
+  const document: DataCompareBatchReport = { format: dataCompareBatchReportFormat,
+    version: transferReview ? transferDataCompareReportVersion : 1, comparisons: [] };
   const encoder = new TextEncoder();
   let bytes = encoder.encode(encodeDataCompareReport(document)).byteLength;
   function append(entry: DataCompareBatchReport['comparisons'][number]) {
+    const entryVersion = entry.status === 'compared' ? entry.report.version : entry.transferScope ? transferDataCompareReportVersion : 1;
+    if (entryVersion !== document.version) throw Error('同一批报告须来自相同的比较方式');
     // 子项末尾换行的一个字节等于数组分隔符。首项没有分隔符。
     const next = bytes + encoder.encode(encodeDataCompareReport(entry)).byteLength - (document.comparisons.length ? 0 : 1);
     if (next > maxBytes) throw Error(text.batchBudget);

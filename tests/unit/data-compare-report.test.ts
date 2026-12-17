@@ -9,6 +9,7 @@ import { dataCompareBatchReportFormat, dataCompareBatchReportSchema, dataCompare
   type DataCompareBatchReport } from '../../src/shared/dataCompareReport';
 import type { SqliteDataCompareOutput } from '../../src/shared/sqliteDataCompare';
 import { validateCommand } from '../../src/shared/validation';
+import type { TransferReviewScope } from '../../src/shared/transferCompareScope';
 
 const mapping: DataCompareMapping = [
   { source: 'code', target: 'ref', key: true }, { source: 'region', target: 'district', key: true },
@@ -83,6 +84,27 @@ describe('表数据比较报告', () => {
     expect(collected.document).toEqual(document);
     const partial = { ...compared, report: { ...report, differences: [report.differences[0]] } };
     expect(dataCompareBatchReportSchema.safeParse({ ...document, comparisons: [partial] }).success).toBe(false);
+  });
+
+  it('范围核对报告保留原筛选和异名映射，版本与普通比较分别校验', () => {
+    const transferScope: TransferReviewScope = { family: 'sqlite', range: {
+      sourceFilter: { mode: 'and', filters: [{ column: 'data', operator: 'eq', value: { kind: 'integer', value: '9007199254740993' } }] },
+      targetRange: 'keys',
+    } };
+    const report = captureDataCompareReport({ ...output, filterScope: undefined }, mapping, output.differences,
+      { ...context, transferScope, scope: { mode: 'filtered', key: '', kind: 'all' } });
+    expect(dataCompareReportSchema.parse(JSON.parse(encodeDataCompareReport(report)))).toMatchObject({ version: 2, transferScope,
+      keyColumns: [{ source: 'code', target: 'ref' }, { source: 'region', target: 'district' }] });
+    expect(dataCompareReportSchema.safeParse({ ...report, version: 1 }).success).toBe(false);
+    expect(dataCompareReportSchema.safeParse({ ...report, engine: 'postgresql' }).success).toBe(false);
+    expect(dataCompareReportSchema.safeParse({ ...report, comparisonFilter: { column: 'data', value: { kind: 'text', value: '样本' } } }).success).toBe(false);
+    const failure = { status: 'failed' as const, engine: 'sqlite' as const, source: { ...report.source, table: '失效表' }, target: report.target, transferScope };
+    const batch = collectDataCompareBatchReport(undefined, true);
+    batch.append(failure);
+    batch.append({ status: 'compared', report });
+    expect(validateCommand('dataCompare.report.save', { report: batch.document })).toEqual({ report: batch.document });
+    expect(dataCompareBatchReportSchema.safeParse({ ...batch.document, comparisons: [{ ...failure, transferScope: undefined }] }).success).toBe(false);
+    expect(() => collectDataCompareBatchReport().append(failure)).toThrow('相同的比较方式');
   });
 });
 

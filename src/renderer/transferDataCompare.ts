@@ -1,10 +1,10 @@
 import type { ComparePair, CompareScope, DataCompareBatchDraft } from '../shared/dataCompareBatch';
 import type { DataCompareMapping } from '../shared/dataCompareMapping';
 import type { PostgresTableTransferConfiguration, PostgresTableTransferOutcome } from '../shared/postgresTableTransfer';
-import type { NetworkTransferCompareScope, SqliteTransferCompareScope } from '../shared/transferCompareScope';
+import type { TransferReviewScope } from '../shared/transferCompareScope';
 import { comparisonTableName } from './structureDataCompare';
 
-export type TransferReviewScope = { family: 'sqlite'; range: SqliteTransferCompareScope } | { family: 'network'; range: NetworkTransferCompareScope };
+export type { TransferReviewScope } from '../shared/transferCompareScope';
 export type TransferReview = DataCompareBatchDraft & { transferScopes: ReadonlyMap<string, TransferReviewScope> };
 type ReviewedPair = ComparePair & { transferScope?: TransferReviewScope };
 

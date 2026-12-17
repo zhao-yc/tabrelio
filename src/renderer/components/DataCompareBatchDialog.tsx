@@ -190,7 +190,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       setCatalogues(result);
       if (seedPairs) {
         const missing = seedPairs.filter(pair => !result[0].includes(pair.source) || !result[1].includes(pair.target));
-        setPairs(seedPairs.filter(pair => !missing.includes(pair)));
+        // 传输回执的表对即使后来失效也属于待核对范围，导出时须能记录失败。
+        setPairs(transferScopes ? seedPairs : seedPairs.filter(pair => !missing.includes(pair)));
         setExcludedSyncSources(new Set(seedExcluded));
         if (missing.length) setCatalogueError(missing.map(pair => text.missing(pair.source, pair.target)).join(' '));
         return;
@@ -202,9 +203,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         setPairs([{ source: initialSource, target: initialTarget, ...(initialMapping ? { mapping: initialMapping } : {}),
           ...(initialFilter ? { filter: initialFilter } : {}) }]);
       }
-    }).catch(reason => { if (current && requestVersion === generation.current) setCatalogueError(errorMessage(reason)); });
+    }).catch(reason => {
+      if (!current || requestVersion !== generation.current) return;
+      setCatalogueError(errorMessage(reason));
+      if (transferScopes && seedPairs) setPairs(seedPairs);
+    });
     return () => { current = false; };
-  }, [family, leftId, leftDb, rightId, rightDb, initialSource, initialTarget, initialMapping, initialFilter, seedPairs, seedExcluded]);
+  }, [family, leftId, leftDb, rightId, rightDb, initialSource, initialTarget, initialMapping, initialFilter, seedPairs, seedExcluded, transferScopes]);
 
   const configuration = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs,
     ...(excludedSyncSources.size ? { excludedSyncSources: pairs.filter(pair => excludedSyncSources.has(pair.source)).map(pair => pair.source) } : {}) });
@@ -303,7 +308,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (hasOperation() || syncPreview || !configuration.success) return;
     generation.current++;
     const work: Active = { stopped: false };
-    const report = exportDetails ? collectDataCompareBatchReport() : undefined;
+    const report = exportDetails ? collectDataCompareBatchReport(undefined, !!transferScopes) : undefined;
     active.current = work;
     setRunning(true); setNotice(''); setError(''); setResults(new Map()); reportSave.clear();
     try {
@@ -324,11 +329,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         const describe = (endpoint: ComparePairEndpoints['source']) => ({
           connection: connections.find(item => item.id === endpoint.connectionId)?.name ?? '', database: endpoint.database, table: endpoint.table,
         });
-        const scope = { source: describe(targets.source), target: describe(targets.target), ...(pair.filter ? { comparisonFilter: pair.filter } : {}) };
+        const scope = { source: describe(targets.source), target: describe(targets.target),
+          ...(verification ? { transferScope: verification } : pair.filter ? { comparisonFilter: pair.filter } : {}) };
+        const engine = family === 'mysql' ? 'mysql-family' : family;
         // 驱动错误只留在当前窗口，报告记录失败的表对与原比较范围。
-        report.append('error' in compared ? { status: 'failed', ...scope } : {
+        report.append('error' in compared ? { status: 'failed', ...scope, ...(verification ? { engine } : {}) } : {
           status: 'compared', report: captureDataCompareReport(compared.output, pair.mapping ?? [], compared.output.differences, {
-            ...scope, engine: family === 'mysql' ? 'mysql-family' : family, scope: { mode: 'filtered', kind: 'all', key: '' },
+            ...scope, engine, scope: { mode: 'filtered', kind: 'all', key: '' },
           }),
         });
       }
@@ -854,7 +861,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     </div>
     <footer className="modal-footer sqlite-data-sync-preview-choice">
       <button className="primary" disabled={locked || !configuration.success} onClick={() => void run()}>{text.run}</button>
-      {!transferScopes && !syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run(true)}>
+      {!syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run(true)}>
         {reportSave.pending ? reportText.saving : text.runAndExport}
       </button>}
       {renderStructure && !syncPreview && <button type="button" disabled={locked || !configuration.success}

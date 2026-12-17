@@ -21,3 +21,9 @@ export const sqliteTransferCompareScopeSchema = z.object({
 }).strict();
 export type NetworkTransferCompareScope = z.infer<typeof networkTransferCompareScopeSchema>;
 export type SqliteTransferCompareScope = z.infer<typeof sqliteTransferCompareScopeSchema>;
+
+export const transferReviewScopeSchema = z.discriminatedUnion('family', [
+  z.object({ family: z.literal('sqlite'), range: sqliteTransferCompareScopeSchema }).strict(),
+  z.object({ family: z.literal('network'), range: networkTransferCompareScopeSchema }).strict(),
+]);
+export type TransferReviewScope = z.infer<typeof transferReviewScopeSchema>;

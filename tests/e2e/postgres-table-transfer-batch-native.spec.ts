@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import type { Locator, TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
@@ -10,12 +11,14 @@ import { postgresTableTransferZh as single, type PostgresTableTransferBatchConfi
   type PostgresTableTransferInput, type PostgresTableTransferPreview } from '../../src/shared/postgresTableTransfer';
 import { dataCompareMappingZh as mappingText } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareBatchReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { postgresBatchDataTransferProfilesZh as profileText } from '../../src/renderer/locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
 import { postgresTransferParentsZh as parentText } from '../../src/renderer/locales/postgresTransferParents.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_TABLE_TRANSFER_NATIVE !== '1', '仅运行隔离 PostgreSQL 批量传输');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -1684,6 +1687,15 @@ test('单表替换换库时保留字段映射和两侧筛选，核对新目标�
     await expect(paired).toContainText(comparison.equal + ' 2');
     await expect(paired).toContainText(comparison.different + ' 0');
     await expect(paired).toContainText(comparison.rightOnly + ' 1');
+    const rangeReport = await setDataCompareReportPath(ownedDesktopResources(info).application, info, 'PostgreSQL传输核对.json', reportText.transferBatchName);
+    await compare.getByRole('button', { name: comparison.runAndExport, exact: true }).click();
+    await expect(compare.getByText(reportText.batchSaved(1, 0), { exact: true })).toBeVisible();
+    expect(dataCompareBatchReportSchema.parse(JSON.parse(await readFile(rangeReport, 'utf8')))).toMatchObject({ version: 2, comparisons: [
+      { status: 'compared', report: { engine: 'postgresql', source: { table: sourceTable }, target: { table: targetTable },
+        transferScope: { family: 'network', range: { sourceFilter: { rules: [{ column: 'id', operator: '<', value: '3' }] },
+          targetRange: { rules: [{ column: 'item_id', operator: '<', value: '3' }] } } },
+        keyColumns: [{ source: 'id', target: 'item_id' }], differences: [{ kind: 'target-only' }] } },
+    ] });
     await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: single.close, exact: true }).click();

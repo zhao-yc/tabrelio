@@ -72,7 +72,7 @@ import type { TableFilteredDeletePreviewInput, TableFilteredDeleteApplyInput, Ta
 import { readBinaryCellFile, writeBinaryCellFile, writeOwnedLocalFile, writeTextCellFile } from './binaryCellFiles';
 import { convertSqliteJsonbCell } from './sqliteJsonb';
 import { privateAtomicFileIO } from '../engine/atomicFile';
-import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportZh, encodeDataCompareReport } from '../shared/dataCompareReport';
+import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportZh, encodeDataCompareReport, transferDataCompareReportVersion } from '../shared/dataCompareReport';
 import { crossEngineCompareReportZh } from '../shared/crossEngineCompareReport';
 import { crossEngineStructureReportZh } from '../shared/crossEngineStructureReport';
 import { CrossEngineStructureReports } from './crossEngineStructureReports';
@@ -2746,6 +2746,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         const report = crossReport?.json ?? (structureReport ? JSON.stringify(input.report) + '\n' :
           command === 'dataCompare.report.save' ? encodeDataCompareReport(input.report) : undefined);
         const batchReport = command === 'dataCompare.report.save' && input.report.format === dataCompareBatchReportFormat;
+        const transferReport = command === 'dataCompare.report.save' && input.report.version === transferDataCompareReportVersion;
         const structureBatchReport = structureReport && input.report.format === structureCompareBatchReportFormat;
         const reportText = structureReport ? structureCompareReportZh : dataCompareReportZh;
         const reportBytes = structureReport ? structureCompareReportBytes : dataCompareReportBytes;
@@ -2775,7 +2776,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
             { title: png.title, defaultPath: png.name, filters: [{ name: png.filter, extensions: ['png'] }] } :
             report ? { title: crossReportText?.save ?? (structureBatchReport ? structureCompareReportZh.batchSave : reportText.save),
               defaultPath: crossReportText?.defaultName ?? (
-                structureBatchReport ? structureCompareReportZh.batchName : batchReport ? dataCompareReportZh.batchName : reportText.defaultName),
+                structureBatchReport ? structureCompareReportZh.batchName : batchReport ? (transferReport ? dataCompareReportZh.transferBatchName : dataCompareReportZh.batchName)
+                  : transferReport ? dataCompareReportZh.transferName : reportText.defaultName),
               filters: [{ name: reportText.fileType, extensions: ['json'] }] } :
             command === 'cellFiles.saveText' ?
             { title: textCellFileTitle, defaultPath: 'cell.txt', filters: [{ name: 'UTF-8 文本', extensions: ['txt'] }, ...filters] } :
