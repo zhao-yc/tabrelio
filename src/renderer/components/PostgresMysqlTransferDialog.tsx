@@ -92,6 +92,7 @@ const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, databas
 type TransferRoute = { source: ReturnType<typeof scope>; target: ReturnType<typeof scope>; direction?: 'mysql-to-postgres' };
 type StructureRun = { request: CrossEngineStructureCompareInput; result: CrossEngineStructureComparison; derived: boolean;
   selected: ReadonlyMap<string, string[]>; refreshRequired?: true };
+type TransferFollowUp = { kind: 'transfer' | 'sync'; request: CrossEngineTransferCompareInput };
 const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.append, create: text.create, 'create-structure': text.createStructure, reference: text.reference,
   merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing, replace: text.replace };
 const existingWriteModes = ['append', 'merge', 'update-existing', 'skip-existing', 'replace'] as const;
@@ -243,7 +244,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const [reportStatus, setReportStatus] = useState('');
   const [comparisonTable, setComparisonTable] = useState<number>();
   const [confirmation, setConfirmation] = useState('');
-  const [receipt, setReceipt] = useState<{ result: PostgresMysqlTransferResult; comparison?: CrossEngineTransferCompareInput }>();
+  const [receipt, setReceipt] = useState<{ result: PostgresMysqlTransferResult; followUp?: TransferFollowUp }>();
   const result = receipt?.result;
   const [error, setError] = useState(''), [busy, setBusy] = useState(false), [task, setTask] = useState<string>();
   const active = useRef(false), alive = useRef(true), lease = useRef<string | undefined>(undefined);
@@ -893,7 +894,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     const previousSelection = mode === 'refresh' && snapshotId && selectedChanges.size
       ? { snapshotId, rows: [...selectedChanges.values()] } : undefined;
     if (syncRoute) { release(); setPreview(undefined); setSyncRoute(undefined); setConfirmation(''); }
-    if (receipt?.comparison && mode !== 'remaining') setReceipt(undefined);
+    if (receipt?.followUp?.kind === 'sync' && mode !== 'remaining') setReceipt(undefined);
     // 同方向刷新由引擎先读取原勾选摘要，再替换比较快照。界面同步关闭旧预览。
     if (previousSelection) resetComparisonView();
     else clearComparison();
@@ -919,11 +920,13 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     runComparison({ ...comparisonRun.request, taskId: uid() }, 'refresh');
   }
 
-  /** 提交后使用原核对条件发起新的只读任务，失败时保留回执和重试入口。 */
-  function compareRemaining() {
-    const request = receipt?.comparison;
-    if (active.current || routeDraft || result?.status !== 'committed' || !request) return;
-    runComparison({ ...request, taskId: uid() }, 'remaining');
+  /** 回执入口复用本次确切的配对范围。数据传输回执继续显示，便于与最新核对结果对照。 */
+  function compareReceipt() {
+    const followUp = receipt?.followUp;
+    if (active.current || routeDraft || result?.status !== 'committed' || !followUp) return;
+    const request = crossEngineTransferCompareSchema.safeParse({ ...followUp.request, taskId: uid() });
+    if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
+    runComparison(request.data, followUp.kind === 'sync' ? 'remaining' : 'compare');
   }
 
   /** 勾选范围变化后，先释放按旧范围生成的同步预览。 */
@@ -1006,6 +1009,10 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     // 同步须使用生成该预览的两端，普通传输仍使用当前表单。
     const route: TransferRoute = syncRoute ?? { source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}) };
     const comparison = syncRoute ? comparisonRun?.request : undefined;
+    // 在已建表转换为引用配对之前冻结核对范围。仅建结构和引用父表不计入数据传输核对。
+    const transferred = syncRoute ? [] : pairs.filter(pair => crossTransferReadsRows(pair.destination) &&
+      preview.tables.some(table => table.source === pair.source && table.target === pair.target && !table.referenceOnly && !table.creation?.structureOnly))
+      .map(comparePair);
     startTransferTask(async () => {
       setPreview(undefined);
       clearComparison();
@@ -1016,7 +1023,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
           ...(preview.confirmation ? { confirmation } : {}) };
         const outcome = await invoke('mysql.dataTransfer.crossApply', draft);
         if (alive.current) {
-          setReceipt({ result: outcome, comparison });
+          let followUp: TransferFollowUp | undefined;
+          if (outcome.status === 'committed') {
+            const committed = new Set(outcome.tables.map(table => table.target));
+            if (comparison) followUp = { kind: 'sync', request: comparison };
+            else if (transferred.length && transferred.every(table => committed.has(table.target)))
+              followUp = { kind: 'transfer', request: { ...route, taskId, tables: transferred } };
+          }
+          setReceipt({ result: outcome, followUp });
           if (outcome.status === 'committed' || outcome.status === 'incomplete' || outcome.status === 'publishedUnverified') onCommitted(route.target.connectionId);
           if (!syncRoute) await refreshCreatedPairs(outcome, () => {
             const id = uid(); setTask(id); return id;
@@ -1443,15 +1457,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
           onChange={event => setConfirmation(event.target.value)}/>
       </Field>}
     </section>}
-    {result?.status === 'committed' && <div role="status">{text.committed} · {receipt?.comparison && resultDeleted ?
+    {result?.status === 'committed' && <div role="status">{text.committed} · {receipt?.followUp?.kind === 'sync' && resultDeleted ?
       text.compareSyncWritten(result.tables.reduce((sum, item) => sum + item.records, 0), resultDeleted) : result.tables.some(table => table.created) ?
-      text.created(result.tables.filter(table => table.created).length, result.tables.reduce((sum, item) => sum + item.records, 0)) : generalTransfer || receipt?.comparison ?
+      text.created(result.tables.filter(table => table.created).length, result.tables.reduce((sum, item) => sum + item.records, 0)) : generalTransfer || receipt?.followUp?.kind === 'sync' ?
       text.written(result.tables.reduce((sum, item) => sum + item.records, 0)) : text.totalRows(result.tables.reduce((sum, item) => sum + item.records, 0))}
       {result.tables.filter((table): table is typeof table & { counts: FileImportConflictCounts } => !!table.counts)
         .map(table => <div key={table.target}>{table.target} · {text.keyCounts(table.counts)}</div>)}
       {result.tables.filter(table => table.deleted !== undefined).map(table =>
         <div key={table.target}>{table.target} · {text.replacementRows(table.deleted ?? 0, table.records)}</div>)}</div>}
-    {result?.status === 'committed' && receipt?.comparison && <button type="button" disabled={locked} onClick={compareRemaining}>{text.compareRemaining}</button>}
+    {result?.status === 'committed' && receipt?.followUp && <button type="button" disabled={locked} onClick={compareReceipt}>
+      {receipt.followUp.kind === 'sync' ? text.compareRemaining : text.compareTransferred}</button>}
     {result?.status === 'incomplete' && <p role="status">{text.mixedMysqlPublished(result.created)}</p>}
     {result && canRefreshCreated && <button type="button" disabled={locked} onClick={() => {
       void runPairRead((nextTaskId, current) => refreshCreatedPairs(result, nextTaskId, current))

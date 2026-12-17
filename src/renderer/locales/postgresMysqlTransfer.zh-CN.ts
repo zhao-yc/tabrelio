@@ -113,6 +113,7 @@ export const postgresMysqlTransferZh = {
   removeSelectedChange: (ordinal: number) => `取消勾选第 ${ordinal} 条已选差异`,
   noSelectedChanges: '当前没有已选差异。',
   compareRemaining: '沿用条件核对剩余差异',
+  compareTransferred: '核对本次传输范围',
   compareSyncSelected: (count: number, max: number) => `已选 ${count} 条差异，每批最多 ${max} 条、1 MiB 原值。`,
   fillCompareSelection: '按预算跨页勾选此类差异',
   fillCompareDeletes: '按预算跨页勾选待删除记录',

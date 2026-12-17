@@ -83,6 +83,7 @@ for (const reverse of [false, true]) {
     try {
       await postgres.connect(); mysql = await network(mysqlDb);
       const sourceQuery = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetQuery = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
       const targetRows = async (sql: string) => reverse ? (await postgres.query(sql)).rows : (await mysql!.query(sql))[0];
       await sourceQuery(`CREATE TABLE ${sourceName(source)} (id INT PRIMARY KEY, incoming VARCHAR(32), allowed INT)`);
       await sourceQuery(`INSERT INTO ${sourceName(source)} VALUES (1,'已写入',1),(3,'范围外',0)`);
@@ -108,6 +109,9 @@ for (const reverse of [false, true]) {
       await form.getByLabel(zh.table.text011).fill('1');
       await form.locator('button[type="submit"]').click();
       await add(shape, empty, 'create-structure');
+      const compareTransferred = dialog.getByRole('button', { name: text.compareTransferred, exact: true });
+      const dataResult = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const committed = dialog.getByRole('status').filter({ hasText: text.committed });
       const runTransfer = async () => {
         await dialog.getByRole('button', { name: text.previewTransfer, exact: true }).click();
         const apply = dialog.getByRole('button', { name: text.applyTransfer, exact: true });
@@ -117,6 +121,7 @@ for (const reverse of [false, true]) {
         await apply.click();
         await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toBeVisible({ timeout: 20000 });
       };
+      await expect(compareTransferred).toHaveCount(0);
       await runTransfer();
       const mode = (table: string) => dialog.getByLabel(`${targetName(table)} ${text.targetMode}`, { exact: true });
       for (const table of [copied, empty]) {
@@ -125,6 +130,17 @@ for (const reverse of [false, true]) {
       }
       await expect(dialog.getByLabel(`${targetName(copied)} incoming ${text.targetField}`, { exact: true })).toHaveValue('memo');
       await expect(dialog.getByRole('button', { name: text.preview, exact: true })).toBeDisabled();
+      // 核对失败时保留提交回执，恢复目标后可以用原范围重试。
+      const moved = copied + '_moved';
+      await targetQuery(`ALTER TABLE ${targetName(copied)} RENAME TO ${moved}`);
+      await compareTransferred.click();
+      await expect(dialog.getByRole('alert')).toBeVisible();
+      await expect(committed).toBeVisible();
+      await targetQuery(`ALTER TABLE ${targetName(moved)} RENAME TO ${copied}`);
+      await compareTransferred.click();
+      await expect(dataResult.getByRole('row').filter({ hasText: targetName(copied) }).getByRole('cell')).toHaveText(['1', '0', '0']);
+      await expect(dataResult.getByRole('row').filter({ hasText: targetName(empty) })).toHaveCount(0);
+      await expect(committed).toBeVisible();
       const compare = async () => {
         await dialog.getByRole('button', { name: text.compareTarget, exact: true }).click();
         const result = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
@@ -153,9 +169,20 @@ for (const reverse of [false, true]) {
       await dialog.getByRole('button', { name: text.applyBatchWriteMode(2), exact: true }).click();
       await expect(mode(copied)).toHaveValue('skip-existing');
       await expect(mode(empty)).toHaveValue('skip-existing');
+      await targetQuery(`INSERT INTO ${targetName(copied)} (id,memo) VALUES (99,'核对范围外')`);
+      const targetFilter = dialog.getByText(text.compareTargetFilter, { exact: true }).first();
+      await targetFilter.click();
+      const targetForm = targetFilter.locator('..').locator('form.filter-rule-form');
+      await targetForm.getByLabel(zh.table.text009).selectOption('id');
+      await targetForm.getByLabel(zh.table.filterOperatorLabel).selectOption('<');
+      await targetForm.getByLabel(zh.table.text011).fill('99');
+      await targetForm.locator('button[type="submit"]').click();
       await runTransfer();
+      await compareTransferred.click();
+      await expect(dataResult.getByRole('row').filter({ hasText: targetName(copied) }).getByRole('cell')).toHaveText(['2', '0', '0']);
+      await expect(dataResult.getByRole('row').filter({ hasText: targetName(empty) }).getByRole('cell')).toHaveText(['0', '0', '0']);
       expect(await targetRows(`SELECT id,memo FROM ${targetName(copied)} ORDER BY id`)).toEqual([
-        { id: 1, memo: '已写入' }, { id: 2, memo: '继续写入' },
+        { id: 1, memo: '已写入' }, { id: 2, memo: '继续写入' }, { id: 99, memo: '核对范围外' },
       ]);
       expect(await targetRows(`SELECT id FROM ${targetName(empty)}`)).toEqual([]);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
