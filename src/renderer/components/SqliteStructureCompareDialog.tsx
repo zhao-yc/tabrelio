@@ -34,6 +34,7 @@ import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { structureCompareReportFormat } from '../../shared/structureCompareReport';
 import { sqliteStructureReportRow, structureReportEndpoint } from '../structureCompareReport';
 import { SqliteStructureColumnPair } from './SqliteStructureColumnPair';
+import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import '../schemaCompare.css';
 
 type Scope = 'indexes' | 'columns' | 'checks' | 'uniques' | 'primary' | 'foreign' | 'triggers';
@@ -65,18 +66,22 @@ interface Props {
   onClose(): void;
 }
 
-export function SqliteStructureCompareDialog(props: Props) {
-  const [mode, setMode] = useState<'single' | 'batch' | 'views'>('single');
-  const [initial, setInitial] = useState<SqliteStructurePair>(), [detail, setDetail] = useState<SqliteStructurePair>();
+export function SqliteStructureCompareDialog({ initialBatch, ...props }: Props & { initialBatch?: DataCompareBatchConfiguration }) {
+  const [mode, setMode] = useState<'single' | 'batch' | 'views'>(initialBatch ? 'batch' : 'single');
+  const [initial, setInitial] = useState<SqliteStructurePair | undefined>(() => initialBatch && {
+    source: { connectionId: initialBatch.source.connectionId, table: '' }, target: { connectionId: initialBatch.target.connectionId, table: '' },
+  });
+  const [seedPairs, setSeedPairs] = useState(initialBatch?.pairs);
+  const [detail, setDetail] = useState<SqliteStructurePair>();
   const [batchViews, setBatchViews] = useState<SqliteViewSyncScope>();
   const [revision, setRevision] = useState(0);
   const invalidateBatch = () => setRevision(value => value + 1);
   if (mode === 'batch') return <>
-    <SqliteStructureBatchDialog connections={props.connections} versions={props.versions} initial={initial} visible={!detail && !batchViews}
+    <SqliteStructureBatchDialog connections={props.connections} versions={props.versions} initial={initial} initialPairs={seedPairs} visible={!detail && !batchViews}
       revision={revision} onDetail={setDetail} onViews={setBatchViews} onCreated={props.onCreated}
       onStructureApplied={props.onApplied} onObjectApplied={props.onObjectApplied} onObjectUncertain={props.onObjectUncertain}
       onCombinedTriggersApplied={props.onCombinedTriggersApplied}
-      onBack={() => setMode('single')} onClose={props.onClose}/>
+      onBack={() => { setSeedPairs(undefined); setMode('single'); }} onClose={props.onClose}/>
     {detail && <SqliteTableStructureCompareDialog {...props} initial={detail} onBack={() => setDetail(undefined)}
       onApplied={(...args) => { invalidateBatch(); props.onApplied(...args); }}
       onObjectApplied={(...args) => { invalidateBatch(); props.onObjectApplied(...args); }}

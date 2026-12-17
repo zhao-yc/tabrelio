@@ -2,6 +2,8 @@
 
 SQLite、PostgreSQL、MySQL 和 MariaDB 的批量结构同步结果可带入已核验表对，直接打开同类数据库的多表数据比较。复用实际连接和异名表配对，刷新目录后再比较整表或自定义范围。[使用说明](user-guide.md)
 
+同类数据库的单表和多表数据比较可按原连接、数据库及表对打开结构比较。批量比较失败时也可只核对指定表对。返回时沿用原数据映射和筛选，重新读取差异后可继续同步。[使用说明](user-guide.md)
+
 表数据页的「删除服务器全部筛选行」支持 macOS 原生 MySQL 8.4.13。在 `lower_case_table_names=2` 下会识别指向同一父表的 ASCII 大小写别名，限制性外键冲突会整批回滚，预览后新增的跨库级联引用会在实际删行前被拦截。[筛选删除及实库验收](development/table-filtered-delete-20261026.md)
 
 SQLite、PostgreSQL、MySQL 和 MariaDB 的多表结构比较可按当前配对顺序统一导出 JSON。报告保留可审阅差异、失败与未比较状态。PostgreSQL 可随表对导出已比较的视图。[多对象结构差异报告](development/schema-compare-connected-preview.md#导出多对象结构差异报告)

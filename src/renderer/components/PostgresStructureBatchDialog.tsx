@@ -153,9 +153,10 @@ function UnpairedTables({ names, label, create, createBatch, disabled }: {
 }
 
 /** 多表比较结果可直接选入同步清单；单表详情使用独立预览和确认。 */
-export function PostgresStructureBatchDialog({ connections, initial, onClose, onSingle, onDirtyChange, onRefresh, renderPair }: {
+export function PostgresStructureBatchDialog({ connections, initial, initialPairs, onClose, onSingle, onDirtyChange, onRefresh, renderPair }: {
   connections: readonly { id: string; name: string }[];
   initial: Sides;
+  initialPairs?: readonly Pick<ComparePair, 'source' | 'target'>[];
   onClose(): void;
   onSingle(sides: Sides): void;
   onDirtyChange(value: boolean): void;
@@ -174,7 +175,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [schemaDraft, setSchemaDraft] = useState(emptyPair);
   const [directorySelection, setDirectorySelection] = useState(emptyDirectorySelection);
   const schemaOptionsId = useId();
-  const [pairs, setPairs] = useState<TablePair[]>([]);
+  const [pairs, setPairs] = useState<TablePair[]>(() => initialPairs?.map(({ source, target }) => ({ source, target })) ?? []);
   const tablePairs = pairs.map(({ source, target }) => ({ source, target }));
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
@@ -342,6 +343,13 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     } catch (reason) { setError(errorMessage(reason)); }
     finally { active.current = undefined; setRunning(undefined); }
   }
+
+  useEffect(() => {
+    if (!initialPairs?.length) return;
+    let current = true;
+    queueMicrotask(() => { if (current) void load(); });
+    return () => { current = false; };
+  }, [initialPairs]);
 
   /** 匹配范围只影响目录候选，已加入的比较和同步清单保留原有配对。 */
   async function changeSchemaScope(next?: PostgresStructureSchemaPair) {
@@ -982,9 +990,9 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       <ErrorBox message={error}/>
     </div>
     <footer className="modal-footer">
-      {currentDataCheck && <button type="button" disabled={busy || !!preview}
+      {!initialPairs && currentDataCheck && <button type="button" disabled={busy || !!preview}
         onClick={() => { if (!active.current) setCheckingData(true); }}>{dataText.openFromStructure}</button>}
-      <button disabled={busy} onClick={close}>{postgresStructureCompareZh.close}</button>
+      <button disabled={busy} onClick={close}>{initialPairs ? dataText.backToDataComparison : postgresStructureCompareZh.close}</button>
       <button disabled={busy} onClick={() => onSingle(sides)}>{text.single}</button>
       {busy && running !== 'catalogue' && running !== 'dependencies' && <button disabled={stopping} onClick={stop}>{running === 'compare' ? text.stop : postgresStructureCompareZh.cancel}</button>}
       <button className="primary" disabled={busy || !canCompare} onClick={() => void compare()}>{text.run}</button>

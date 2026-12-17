@@ -460,8 +460,9 @@ async function previewSelectedTriggers(groups: { pair: SqliteStructurePair; chan
   } finally { if (!transferred) await Promise.all(catalogues.map(id => releaseCatalogue('triggers', id))); }
 }
 
-export function SqliteStructureBatchDialog({ connections, versions, initial, visible, revision, onDetail, onViews, onCreated, onStructureApplied, onObjectApplied, onObjectUncertain, onCombinedTriggersApplied, onBack, onClose }: {
+export function SqliteStructureBatchDialog({ connections, versions, initial, initialPairs, visible, revision, onDetail, onViews, onCreated, onStructureApplied, onObjectApplied, onObjectUncertain, onCombinedTriggersApplied, onBack, onClose }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>; initial?: SqliteStructurePair;
+  initialPairs?: readonly Pick<Row, 'source' | 'target'>[];
   visible: boolean; revision: number; onDetail(pair: SqliteStructurePair): void;
   onViews(scope: SqliteViewSyncScope): void;
   onCreated(result: SqliteTableCreateOutcome, version: number): void;
@@ -472,6 +473,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   onBack(): void; onClose(): void;
 }) {
   const [source, setSource] = useState(initial?.source.connectionId ?? ''), [target, setTarget] = useState(initial?.target.connectionId ?? '');
+  const seededPairs = useRef(initialPairs);
   const [loaded, setDirectory] = useState<Directory>();
   const [overrides, setOverrides] = useState(() => new Map<string, TargetChoice>(initial?.source.table && initial.target.table ? [[initial.source.table, initial.target.table]] : []));
   const [selected, setSelected] = useState<Set<string>>(() => new Set()), [search, setSearch] = useState('');
@@ -876,6 +878,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
   function changeEndpoint(update: () => void) {
     if (running.current || unknown) return;
+    seededPairs.current = undefined;
     clearPlan(); update(); setDirectory(undefined); clearComparison(); setOverrides(new Map()); setSelected(new Set()); setError(''); setReceipt('');
     setPage(0); setEditingPair(''); setIncludeMissingTriggers(false); setCopyDataSettings(new Map());
     setSelectedViews(new Map()); setViewSearch(''); setViewPage(0);
@@ -1032,7 +1035,18 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         clearPlan(); clearComparison(); setDirectory(undefined); setSelected(new Set()); setSelectedViews(new Map()); setViewSearch(''); setViewPage(0); setPage(0); setEditingPair('');
         setCopyDataSettings(new Map());
         const result = await readDirectory(source, target, scope);
-        if (current()) setDirectory(result);
+        if (current()) {
+          setDirectory(result);
+          const seed = seededPairs.current;
+          seededPairs.current = undefined;
+          if (seed) {
+            const sourceNames = new Set(result.source), targetNames = new Set(result.target);
+            const retained = seed.filter(pair => sourceNames.has(pair.source) && targetNames.has(pair.target));
+            setOverrides(new Map(seed.map(pair => [pair.source, targetNames.has(pair.target) ? pair.target : ''])));
+            setSelected(new Set(retained.map(pair => pair.source)));
+            if (retained.length < seed.length) setReceipt(dataText.missingStructurePairs(seed.length - retained.length));
+          }
+        }
       } else if (kind === 'swap') {
         await swapDirection(current, nextTask);
       } else if (kind === 'dependencies') {
@@ -1289,6 +1303,12 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       if (live.current && running.current === job) setError(errorMessage(reason));
     });
   }
+  useEffect(() => {
+    if (!initialPairs?.length) return;
+    let current = true;
+    queueMicrotask(() => { if (current) void run('directory'); });
+    return () => { current = false; };
+  }, [initialPairs]);
   const close = () => { if (!running.current) onClose(); };
   if (!visible) return null;
   const currentDataCheck = receipt ? currentStructureDataComparison(dataCheck, dataSource, dataTarget) : undefined;
@@ -1591,10 +1611,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       <ErrorBox message={unknown ? common.unknown : error}/>
     </div>
     <footer className="modal-footer">
-      {currentDataCheck && <button type="button" disabled={locked || !!preview}
+      {!initialPairs && currentDataCheck && <button type="button" disabled={locked || !!preview}
         onClick={() => { if (!running.current) setCheckingData(true); }}>{dataText.openFromStructure}</button>}
       <button disabled={locked} onClick={onBack}>{common.compareTables}</button>
-      <button disabled={busy} onClick={close}>{common.close}</button>
+      <button disabled={busy} onClick={close}>{initialPairs ? dataText.backToDataComparison : common.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{common.stop}</button>}
       <button className="primary" disabled={locked || !plan || !acknowledged || confirmation !== plan.confirmation} onClick={() => void run('apply')}>{reviewText.apply}</button>
     </footer>

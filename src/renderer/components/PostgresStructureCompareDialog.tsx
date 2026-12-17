@@ -16,6 +16,7 @@ import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { capturePostgresStructureReport } from '../structureCompareReport';
 import { restorePostgresStructureColumnPairs } from '../postgresStructureRenameProfiles';
+import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 
 type Endpoint = PostgresStructureCompareInput['source'];
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs' | 'createTablePairs'> & { columnPairs?: PostgresStructureSavedColumnPair[] };
@@ -26,12 +27,16 @@ type Props = {
   onRefresh(id: string, renamed?: boolean): void;
 };
 
-export function PostgresStructureCompareDialog(props: Props) {
-  const [batch, setBatch] = useState<Sides>();
+export function PostgresStructureCompareDialog({ initialBatch, ...props }: Props & { initialBatch?: DataCompareBatchConfiguration }) {
+  const [batch, setBatch] = useState<Sides | undefined>(() => initialBatch && {
+    source: { ...initialBatch.source, table: '' }, target: { ...initialBatch.target, table: '' },
+  });
+  const [seedPairs, setSeedPairs] = useState(initialBatch?.pairs);
   const [single, setSingle] = useState<Sides>();
   const [views, setViews] = useState<Sides>();
   if (views) return <PostgresViewCompareDialog {...props} initial={views} onBack={() => { setSingle(views); setViews(undefined); }}/>;
-  if (batch) return <PostgresStructureBatchDialog {...props} initial={batch} onSingle={sides => { setSingle(sides); setBatch(undefined); }}
+  if (batch) return <PostgresStructureBatchDialog {...props} initial={batch} initialPairs={seedPairs}
+    onSingle={sides => { setSingle(sides); setBatch(undefined); setSeedPairs(undefined); }}
   renderPair={(sides, back, invalidate, stage, staged) => <PostgresStructurePairDialog {...props} initial={sides} fixedPair onStage={stage} staged={staged}
       onClose={back} onUncertain={invalidate} onRefresh={(connectionId, renamed) => { invalidate(renamed); props.onRefresh(connectionId); }}/>}/>;
   return <PostgresStructurePairDialog {...props} initial={single} onBatch={setBatch} onViews={setViews}/>;

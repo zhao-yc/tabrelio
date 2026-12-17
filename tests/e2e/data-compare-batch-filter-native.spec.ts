@@ -11,12 +11,16 @@ import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareRepor
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
+import { sqliteColumnsMessages } from '../../src/shared/sqliteColumns';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mysqlBatchSyncZh, postgresBatchSyncZh, sqliteBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
+import { sqliteStructureBatchZh as sqliteStructure } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { postgresStructureBatchZh as postgresStructure } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
+import { schemaCompareBatchZh as mysqlStructure } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -79,6 +83,11 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       await db.exec('CREATE TABLE ' + table + ' (id INTEGER' + (mysqlFamily && mappedTarget ? ' NOT NULL' : ' PRIMARY KEY') +
         ', ' + (mappedTarget ? 'district' : 'region') + ' INTEGER NOT NULL, note VARCHAR(32)' + constraint + ')' + (mysqlFamily ? ' ENGINE=InnoDB' : ''));
     }
+    const tableEngine = mysqlFamily ? ' ENGINE=InnoDB' : '';
+    await left.exec("CREATE TABLE handoff_left (id INTEGER PRIMARY KEY, label VARCHAR(32) DEFAULT '缺省')" + tableEngine);
+    await right.exec('CREATE TABLE handoff_right (id INTEGER PRIMARY KEY)' + tableEngine);
+    await left.exec("INSERT INTO handoff_left VALUES (7, '来源')");
+    await right.exec('INSERT INTO handoff_right VALUES (7)');
     await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
     await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
     await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
@@ -766,6 +775,61 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await single.getByText(receiptText.singleDetail, { exact: true }).click();
     await expect(single.getByRole('table', { name: receiptText.selectedScope })).toContainText('beta');
     await single.getByRole('button', { name: text.close, exact: true }).click();
+
+    // 只把既有表对交给结构比较，失败行也可单独核对。返回数据比较时沿用原筛选和映射。
+    for (const name of ['gamma', 'delta']) {
+      if (await pair(name).count()) await pair(name).getByRole('button', { name: batch.remove, exact: true }).click();
+    }
+    await overview.getByLabel(batch.source, { exact: true }).selectOption(relation('handoff_left'));
+    await overview.getByLabel(batch.target, { exact: true }).selectOption(relation('handoff_right'));
+    await overview.getByRole('button', { name: batch.add, exact: true }).click();
+    const structure = page.getByRole('dialog', {
+      name: sqlite ? sqliteStructure.title : postgres ? postgresStructure.title : mysqlStructure.title, exact: true,
+    });
+    const structureRow = (name: string) => structure.getByRole('row').filter({ has: sqlite
+      ? page.getByRole('checkbox', { name: sqliteStructure.select(name), exact: true })
+      : page.getByRole('cell', { name: relation(name), exact: true }) });
+    const goBackFromStructure = structure.getByRole('button', { name: batch.backToDataComparison, exact: true });
+    await overview.getByRole('button', { name: batch.comparePairedStructures, exact: true }).click();
+    await expect(structureRow('handoff_left')).toContainText(relation('handoff_right'));
+    await expect(structureRow('alpha')).toBeVisible();
+    await expect(structureRow('beta')).toBeVisible();
+    if (sqlite) {
+      await expect(structureRow('alpha').getByRole('checkbox', { name: sqliteStructure.select('alpha'), exact: true })).toBeChecked();
+      await expect(structureRow('handoff_left').getByRole('checkbox', { name: sqliteStructure.select('handoff_left'), exact: true })).toBeChecked();
+    }
+    await goBackFromStructure.click();
+    await expect(overview.getByText(batch.returnedFromStructure, { exact: true })).toBeVisible();
+    await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region', 'district'), exact: true })).toBeVisible();
+    await expect(pair('alpha').getByRole('button', { name: batch.customFields(3), exact: true })).toBeVisible();
+
+    await run.click();
+    await expect(pair('handoff_left')).toContainText(batch.failed);
+    await pair('handoff_left').getByRole('button', { name: batch.comparePairStructure(relation('handoff_left'), relation('handoff_right')), exact: true }).click();
+    await expect(structureRow('handoff_left')).toContainText(relation('handoff_right'));
+    if (sqlite) {
+      await expect(structureRow('alpha').getByRole('checkbox', { name: sqliteStructure.select('alpha'), exact: true })).not.toBeChecked();
+      await structure.getByRole('button', { name: sqliteStructure.compare, exact: true }).click();
+      await structureRow('handoff_left').getByText(sqliteStructure.columnChanges, { exact: true }).click();
+      await structureRow('handoff_left').getByRole('checkbox', { name: sqliteStructure.selectColumn('handoff_left', 'label'), exact: true }).check();
+      await structure.getByRole('button', { name: sqliteStructure.previewColumns, exact: true }).click();
+      const confirmTarget = structure.getByLabel(sqliteStructure.columnConfirmation, { exact: true });
+      await expect(confirmTarget).toHaveAttribute('placeholder', 'main.handoff_right');
+      await confirmTarget.fill('main.handoff_right');
+      await structure.getByRole('button', { name: sqliteStructure.applyColumns, exact: true }).click();
+      await expect(structure.getByRole('status').getByText(sqliteColumnsMessages.committed, { exact: true })).toBeVisible();
+      expect(await right.read('SELECT label FROM handoff_right WHERE id=7')).toEqual([{ label: '缺省' }]);
+    } else {
+      await expect(structureRow('alpha')).toHaveCount(0);
+      await structure.getByRole('button', { name: postgres ? postgresStructure.run : mysqlStructure.run, exact: true }).click();
+      await expect(structure.getByText(postgres ? postgresStructure.finished : mysqlStructure.finished, { exact: true })).toBeVisible();
+    }
+    await goBackFromStructure.click();
+    await expect(pair('handoff_left')).toContainText(batch.pending);
+    if (sqlite) {
+      await run.click();
+      await expect(pair('handoff_left')).toContainText(batch.different + ' 1');
+    }
 
     await overview.getByRole('button', { name: batch.return, exact: true }).click();
     await single.getByRole('button', { name: text.close, exact: true }).click();

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { currentStructureDataComparison, structureDataComparison } from '../../src/renderer/structureDataCompare';
+import { comparisonTableBatch, currentStructureDataComparison, structureDataComparison } from '../../src/renderer/structureDataCompare';
 
 describe('从结构同步进入数据比较', () => {
   const source = { connectionId: 'left', database: '源库' };
@@ -28,5 +28,12 @@ describe('从结构同步进入数据比较', () => {
     expect(structureDataComparison('sqlite', left, right, [{ source: 'table_a', target: 'archived' },
       { source: 'table_b', target: 'archived' }], ['archived'])).toBeUndefined();
     expect(structureDataComparison('sqlite', left, left, [{ source: 'self', target: 'self' }], ['self'])).toBeUndefined();
+  });
+
+  it('从数据比较带入全部表对而不把筛选、比较键或同步操作解释成结构设置', () => {
+    const pairs = [{ source: 'alpha', target: 'archive', mapping: [{ source: 'key_left', target: 'key_right', key: true }],
+      filter: { column: 'key_left', text: '样本' }, syncActions: ['update'] }, { source: 'beta', target: 'backup' }];
+    expect(comparisonTableBatch('mysql', source, target, pairs)).toEqual({ family: 'mysql', source, target,
+      pairs: [{ source: 'alpha', target: 'archive' }, { source: 'beta', target: 'backup' }] });
   });
 });

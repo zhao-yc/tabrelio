@@ -19,6 +19,8 @@ import { DataCompareResultControls, DataCompareUpdateFields, dataCompareDifferen
 import { dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { emptySqliteCompareFilter, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
+import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
+import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
 import '../sqliteDataCompare.css';
@@ -58,10 +60,15 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
   </fieldset>;
 }
 
-export function SqliteDataCompareDialog({ connections, onClose, initialPair }: { connections: readonly Connection[]; onClose(): void; initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter } }) {
+export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure }: {
+  connections: readonly Connection[]; onClose(): void;
+  initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
+  renderStructure?: RenderComparedStructure;
+}) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState<Selection>(initialPair?.source ?? initial), [target, setTarget] = useState<Selection>(initialPair?.target ?? initial);
   const [batch, setBatch] = useState(false);
+  const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
@@ -167,9 +174,12 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   }
   const locked = busy || syncBusy || !!preview || reportSave.pending;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
+  if (structure && renderStructure) return renderStructure(structure, () => {
+    clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
+  });
   if (batch) return <DataCompareBatchDialog family={family} initial={{ source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
     ...(mapping.length ? { mapping } : {}), filter: sqliteCompareFilterSchema.safeParse(filter).success ? filter : undefined }} connections={connections} onClose={() => setBatch(false)}
-    renderPair={(pair, back) => <SqliteDataCompareDialog connections={connections} onClose={back} initialPair={pair}/>}/>;
+    renderStructure={renderStructure} renderPair={(pair, back) => <SqliteDataCompareDialog connections={connections} onClose={back} initialPair={pair}/>}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
       <p>{text.intro}</p>
@@ -231,6 +241,10 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
       </>}
     </div>
     <footer className="modal-footer"><button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
+      {renderStructure && !preview && <button type="button" disabled={!distinct || locked} onClick={() => {
+        if (canConfigure()) setStructure(comparisonTableBatch(family, { ...source, database: 'main' }, { ...target, database: 'main' },
+          [{ source: source.table, target: target.table }]));
+      }}>{batchText.compareTableStructure}</button>}
       {busy && <button onClick={() => {
         if (running.current) void invoke('sqlite.compareData.cancel', { taskId: running.current }).catch(reason => setError(errorMessage(reason)));
       }}>{text.cancel}</button>}{preview ? <>

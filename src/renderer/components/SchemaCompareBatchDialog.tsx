@@ -95,10 +95,11 @@ function stopBatch(work: Work, cancel: SchemaCompareServices['cancel']): void {
   });
 }
 
-export function SchemaCompareBatchDialog({ connections, services, initial, onClose, onSingle, onRefresh, renderPair, renderCreate }: {
+export function SchemaCompareBatchDialog({ connections, services, initial, initialPairs, onClose, onSingle, onRefresh, renderPair, renderCreate }: {
   connections: readonly { id: string; name: string; database?: string }[];
   services: SchemaCompareServices;
   initial: SchemaCompareSides;
+  initialPairs?: readonly Pick<ComparePair, 'source' | 'target'>[];
   onClose(): void;
   onSingle(sides: SchemaCompareSides): void;
   onRefresh?(connectionId: string): void;
@@ -111,7 +112,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [catalogue, setCatalogue] = useState<Catalogue>();
   const [catalogueRevision, setCatalogueRevision] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [pairs, setPairs] = useState<ComparePair[]>([]);
+  const [pairs, setPairs] = useState<ComparePair[]>(() => initialPairs?.map(({ source, target }) => ({ source, target })) ?? []);
   const [savedColumns, setSavedColumns] = useState(() => new Map<ComparePair, SchemaCompareSavedColumnPair[]>());
   const [viewPairs, setViewPairs] = useState<ComparePair[]>([]);
   const [creations, setCreations] = useState<SchemaCompareCreation[]>([]);
@@ -235,6 +236,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         const leftNames = new Set(innoDBNames(left)), rightNames = new Set(innoDBNames(right));
         const leftViews = viewNames(left), rightViews = viewNames(right);
         const retained = new Set(pairs.filter(pair => leftNames.has(pair.source) && rightNames.has(pair.target)));
+        if (initialPairs && retained.size < pairs.length) setNotice(dataText.missingStructurePairs(pairs.length - retained.size));
         setPairs([...retained]);
         setSavedColumns(previous => new Map([...previous].filter(([pair]) => retained.has(pair))));
         setViewPairs(previous => previous.filter(pair => leftViews.has(pair.source)).map(pair => ({ ...pair,
@@ -247,6 +249,13 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       if (directoryOwner.current === owner) { directoryOwner.current = null; setLoading(false); }
     }
   }
+
+  useEffect(() => {
+    if (!initialPairs?.length) return;
+    let current = true;
+    queueMicrotask(() => { if (current) void load(); });
+    return () => { current = false; };
+  }, [initialPairs]);
 
   /** 载入与换向只核对配对意图，字段漂移时保留之前的结果和预览。 */
   async function checkSavedColumns(owner: object, left: SchemaCompareScope, right: SchemaCompareScope,
@@ -963,7 +972,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       </section>}
     </div>
     <footer className="modal-footer">
-      {currentDataCheck && <button type="button" disabled={busy || !!batchPreview}
+      {!initialPairs && currentDataCheck && <button type="button" disabled={busy || !!batchPreview}
         onClick={() => { if (!active.current && !directoryOwner.current && !writeOwner.current) setCheckingData(true); }}>{dataText.openFromStructure}</button>}
       <button className="primary" disabled={busy || !catalogue || !pairs.length || staged.length >= schemaCompareLimits.snapshots} onClick={() => void run()}>{text.run}</button>
       <button disabled={(!running && !preparing && !findingDependencies) || stopping} onClick={stop}>
@@ -971,7 +980,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       </button>
       <span className="grow"/>
       <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current && !writeOwner.current) onSingle({ source, target }); }}>{text.single}</button>
-      <button disabled={busy} onClick={close}>{singleText.close}</button>
+      <button disabled={busy} onClick={close}>{initialPairs ? dataText.backToDataComparison : singleText.close}</button>
     </footer>
   </Modal>;
 }
