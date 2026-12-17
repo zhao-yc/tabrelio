@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { dataCompareBatchConfigurationSchema } from '../../src/shared/dataCompareBatch';
 import { postgresTransferReviewScope, postgresTransferredTableComparison, transferFieldPairs } from '../../src/renderer/transferDataCompare';
 import { postgresDataCompareSchema } from '../../src/shared/postgresDataCompare';
+import { dataTransferReceiptSchema } from '../../src/shared/dataTransferReceipt';
+import { bindTransferReceiptReview, transferReceiptReview } from '../../src/renderer/transferReceiptReview';
 
 describe('从数据传输结果复核整表', () => {
   const source = { connectionId: 'left', database: '来源库' };
@@ -41,5 +43,44 @@ describe('从数据传输结果复核整表', () => {
     expect(postgresDataCompareSchema.safeParse(input).success).toBe(false);
     expect(postgresDataCompareSchema.safeParse({ ...input, readOnly: true }).success).toBe(true);
     expect(postgresDataCompareSchema.safeParse({ ...input, readOnly: true, filter: { column: 'region', text: '北区' } }).success).toBe(false);
+  });
+});
+
+describe('从任务中心回执重新核对传输表', () => {
+  const mysql = { id: 'left', name: '改名后的连接', dialect: 'mysql' as const, group: '', color: '', host: 'localhost', port: 3306, user: 'test' };
+  const mariadb = { ...mysql, id: 'right', dialect: 'mariadb' as const };
+  const receipt = dataTransferReceiptSchema.parse({ kind: 'mysql-family', outcome: 'completed', dataOutcome: 'committed',
+    source: { connection: '原来源', database: 'before', dialect: 'mysql' },
+    target: { connection: '原目标', database: 'after', dialect: 'mariadb' },
+    tables: [
+      { name: 'archive', sourceName: 'orders', structure: 'created', rows: 6 },
+      { name: 'empty', structure: 'existing', rows: 0 },
+      { name: 'structure_only', structure: 'created', rows: null },
+      { name: 'summary', kind: 'view', structure: 'created', rows: null },
+      { name: 'unverified', structure: 'unverified', rows: 4 },
+    ] });
+
+  it('恢复已提交的异名和零行表对，要求按原方言显式绑定当前连接', () => {
+    const review = transferReceiptReview(receipt)!;
+    expect(bindTransferReceiptReview(review, mysql, mariadb)).toEqual({ family: 'mysql',
+      source: { connectionId: 'left', database: 'before' }, target: { connectionId: 'right', database: 'after' },
+      pairs: [{ source: 'orders', target: 'archive' }, { source: 'empty', target: 'empty' }],
+    });
+    expect(bindTransferReceiptReview(review, mariadb, mysql)).toBeUndefined();
+    expect(bindTransferReceiptReview(review, mysql, { ...mariadb, pendingFiles: ['tlsCa'] })).toBeUndefined();
+    expect(transferReceiptReview({ ...receipt, outcome: 'unknown' })).toBeUndefined();
+    expect(transferReceiptReview({ ...receipt, tables: receipt.tables.filter(table => table.rows === null) })).toBeUndefined();
+  });
+
+  it('保留 PostgreSQL 限定名称，允许同库异名表但拦截表与自身比较', () => {
+    const postgres = { ...mysql, dialect: 'postgresql' as const };
+    const endpoint = { connection: '原配置', database: 'store', dialect: 'postgresql' as const };
+    const pg = dataTransferReceiptSchema.parse({ kind: 'postgresql-single', outcome: 'completed', source: endpoint, target: endpoint,
+      tables: [{ name: '"a.b"."to"', sourceName: 'orders', structure: 'existing', rows: 1 }] });
+    expect(bindTransferReceiptReview(transferReceiptReview(pg)!, postgres, postgres)?.pairs).toEqual([
+      { source: '"public"."orders"', target: '"a.b"."to"' },
+    ]);
+    const self = { ...pg, tables: [{ ...pg.tables[0], name: '"public"."orders"' }] };
+    expect(bindTransferReceiptReview(transferReceiptReview(self)!, postgres, postgres)).toBeUndefined();
   });
 });

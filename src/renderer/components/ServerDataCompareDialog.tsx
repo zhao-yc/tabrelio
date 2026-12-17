@@ -96,13 +96,15 @@ function keyLabel(row: PostgresDataCompareRow, dialect: Dialect) {
   return label.length <= 200 ? label : label.slice(0, 200) + '…';
 }
 
-export function ServerDataCompareDialog({ connections, onClose, initialPair, dialect, renderStructure, renderTransfer, transferScope }: {
+export function ServerDataCompareDialog({ connections, onClose, initialPair, dialect, renderStructure, renderTransfer, transferScope, readOnly = false }: {
   connections: readonly Connection[]; onClose(): void; dialect: Dialect;
   initialPair?: { source: Endpoint; target: Endpoint; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
   renderTransfer?: RenderComparedTransfer;
   transferScope?: NetworkTransferCompareScope;
+  readOnly?: boolean;
 }) {
+  const fixedReview = readOnly || !!transferScope;
   const text = compareLabels[dialect], postgres = dialect === 'postgres';
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
   const [source, setSource] = useState<Endpoint>(initialPair?.source ?? initial), [target, setTarget] = useState<Endpoint>(initialPair?.target ?? initial);
@@ -171,7 +173,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     if (filter.targetColumn && !filter.text) { setError(batchText.invalidFilter); return; }
     const previousSelection = report?.syncSnapshotId && marked.size ? { snapshotId: report.syncSnapshotId, ...view.selectionForSync() } : undefined;
     const parsed = (postgres ? postgresDataCompareSchema : mysqlDataCompareSchema).safeParse({ ...options, taskId: uid(),
-      ...(transferScope ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
+      ...(fixedReview ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
     if (!parsed.success) { setError(errorMessage(parsed.error)); return; }
     const active = { id: parsed.data.taskId, cancelled: false };
     task.current = active; setBusy(true); clear(!!report);
@@ -203,7 +205,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   }
 
   async function previewSync() {
-    if (!report?.syncSnapshotId || !marked.size || !canConfigure()) return;
+    if (fixedReview || !report?.syncSnapshotId || !marked.size || !canConfigure()) return;
     configurationVersion.current++;
     syncing.current = true; setSyncBusy(true); setError(''); setConfirmation('');
     try { setPreview(await invoke(postgres ? 'postgres.compareData.syncPreview' : 'mysql.compareData.syncPreview',
@@ -212,7 +214,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     finally { syncing.current = false; setSyncBusy(false); }
   }
   async function applySync() {
-    if (!report?.syncSnapshotId || !preview || confirmation !== preview.confirmation || syncing.current) return;
+    if (fixedReview || !report?.syncSnapshotId || !preview || confirmation !== preview.confirmation || syncing.current) return;
     const taskId = uid();
     syncing.current = true; setSyncBusy(true);
     try {
@@ -225,8 +227,8 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     finally { setReceiptTaskId(taskId); syncing.current = false; setSyncBusy(false); }
   }
   const locked = busy || syncBusy || !!preview || reportSave.pending;
-  const canSelect = !!(transferScope || report?.syncSnapshotId);
-  const selectLabel = transferScope ? reportText.selection : sync.select;
+  const canSelect = fixedReview || !!report?.syncSnapshotId;
+  const selectLabel = fixedReview ? reportText.selection : sync.select;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.key;
   const close = () => { if (!task.current && !syncing.current && !reportSave.active.current) onClose(); };
   if (structure && renderStructure) return renderStructure(structure, () => {
@@ -240,15 +242,15 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     renderStructure={renderStructure} renderTransfer={renderTransfer} renderPair={(pair, back) => <ServerDataCompareDialog dialect={dialect} connections={connections} onClose={back} initialPair={pair} renderTransfer={renderTransfer}/>}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
-      <p>{text.intro}</p>
+      <p>{readOnly ? batchText.fromTransferReceipt : text.intro}</p>
       <div className="sqlite-data-compare-pair">
-        <CompareEndpoint dialect={dialect} label={text.source} connections={connections} disabled={locked || !!transferScope} value={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
-        <CompareEndpoint dialect={dialect} label={text.target} connections={connections} disabled={locked || !!transferScope} value={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
+        <CompareEndpoint dialect={dialect} label={text.source} connections={connections} disabled={locked || fixedReview} value={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
+        <CompareEndpoint dialect={dialect} label={text.target} connections={connections} disabled={locked || fixedReview} value={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
       </div>
-      {transferScope ? <p>{batchText.fromTransferScope}</p> : <NetworkCompareFilterFields value={filter} labels={text} disabled={locked} change={next => { setFilter(next); clear(); }}/>}
+      {transferScope ? <p>{batchText.fromTransferScope}</p> : !readOnly && <NetworkCompareFilterFields value={filter} labels={text} disabled={locked} change={next => { setFilter(next); clear(); }}/>}
       {distinct && <DataCompareMapping key={JSON.stringify([source.connectionId, source.database, source.table, target.connectionId, target.database, target.table])} family={family} source={source} target={target}
         disabled={locked} mapping={mapping} change={next => { setMapping(next); clear(); }}/>}
-      {!transferScope && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
+      {!fixedReview && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyConfiguration}/>}
       <ErrorBox message={error}/>
       <ErrorBox message={reportSave.error}/>
@@ -263,7 +265,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
         {report.filterScope && <p>{report.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}
         <p role="status">{keyTitle}　{report.keyColumns.join('，')}　{[[text.sourceRows, report.sourceRows], [text.targetRows, report.targetRows], [text.equal, report.equal], ...kinds.map(item => [text[item], report.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>
         {report.syncSnapshotId ? <p>{mapping.length ? mappingText.sync : postgres ? sync.scope : mysqlDataSyncZh.scope}　{sync.count(marked.size)}</p> :
-          !transferScope && report.differences.length > 0 && <p>{mapping.length ? (postgres ? mappingText.postgresSyncUnavailable : mappingText.mysqlSyncUnavailable) :
+          !fixedReview && report.differences.length > 0 && <p>{mapping.length ? (postgres ? mappingText.postgresSyncUnavailable : mappingText.mysqlSyncUnavailable) :
             postgres ? sync.unavailable : mysqlDataSyncZh.unavailable}</p>}
         {preview && <fieldset ref={review} disabled={syncBusy}>
           <legend>{sync.preview}</legend>
@@ -324,7 +326,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
           save={() => invoke('dataSync.exportSqlReview', { mode: 'single', family: postgres ? 'postgres' : 'mysql', previewId: preview.previewId })}/>
         <button disabled={syncBusy} onClick={() => { setPreview(undefined); setConfirmation(''); }}>{sync.back}</button>
         <button className="danger" disabled={syncBusy || confirmation !== preview.confirmation} onClick={() => void applySync()}>{sync.apply}</button>
-      </> : report?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{sync.preview}</button>}
+      </> : !fixedReview && report?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{sync.preview}</button>}
       {report && !preview && <button disabled={locked} onClick={() => void saveReport()}>
         {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
       </button>}
@@ -336,7 +338,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
         }
         clear(); setBatch(true);
       }}>{batchText.open}</button>}
-      {!transferScope && <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button>}
+      {!fixedReview && <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button>}
       <button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{text.close}</button>
     </footer>
   </Modal>;

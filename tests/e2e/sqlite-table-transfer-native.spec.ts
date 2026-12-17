@@ -7,7 +7,7 @@ import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
 import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
-import { sqliteDataCompareZh as compareText } from '../../src/shared/sqliteDataCompare';
+import { sqliteDataCompareZh as compareText, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
@@ -396,6 +396,39 @@ test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({
     const mixed = center.locator('article').filter({ hasText: receiptText.completed }).filter({ hasText: '归档汇总' });
     await mixed.getByText(receiptText.detail, { exact: true }).click();
     await expect(mixed.getByRole('row').filter({ hasText: '归档汇总' })).toContainText(receiptText.structures.created);
+    await expect(center.locator('article').filter({ hasText: 'static_view' }).getByRole('button', { name: receiptText.review })).toHaveCount(0);
+    await mixed.getByRole('button', { name: receiptText.review, exact: true }).click();
+    const bind = taskPage.getByRole('dialog', { name: receiptText.review, exact: true });
+    const connect = bind.getByRole('button', { name: receiptText.openReview, exact: true });
+    await expect(connect).toBeDisabled();
+    await expect(bind.getByText('来源 · transfer-source / main', { exact: true })).toBeVisible();
+    await bind.getByLabel(receiptText.reviewSource, { exact: true }).selectOption('transfer-source');
+    await bind.getByLabel(receiptText.reviewTarget, { exact: true }).selectOption('transfer-target');
+    await connect.click();
+
+    const history = taskPage.getByRole('dialog', { name: comparison.title, exact: true });
+    const historyTable = history.getByRole('table', { name: comparison.result, exact: true });
+    await expect(historyTable.getByRole('row')).toHaveCount(3);
+    const archived = historyTable.getByRole('row').filter({ hasText: 'carrier_archive' });
+    await expect(historyTable.getByRole('columnheader', { name: comparison.syncActions })).toHaveCount(0);
+    await history.getByRole('button', { name: comparison.run, exact: true }).click();
+    await expect(archived).toContainText('相同 1 · 仅左侧 0 · 仅右侧 1');
+    await archived.getByRole('button', { name: comparison.review, exact: true }).click();
+    const single = taskPage.getByRole('dialog', { name: compareText.title, exact: true });
+    await expect(single.getByLabel(compareText.source + compareText.connection, { exact: true })).toBeDisabled();
+    await single.getByRole('button', { name: compareText.run, exact: true }).click();
+    await expect(single.getByRole('status').filter({ hasText: '仅右侧 1' })).toBeVisible();
+    await expect(single.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true })).toHaveCount(0);
+    const historyReport = await setDataCompareReportPath(desktop, info, '历史核对.json', reportText.defaultName);
+    await single.getByRole('button', { name: reportText.save, exact: true }).click();
+    await expect(single.getByRole('status').filter({ hasText: reportText.saved(1) })).toBeVisible();
+    expect(dataCompareReportSchema.parse(JSON.parse(readFileSync(historyReport, 'utf8')))).toMatchObject({ version: 1,
+      source: { table: 'carrier' }, target: { table: 'carrier_archive' }, differences: [{ kind: 'target-only' }],
+    });
+    await single.getByRole('button', { name: compareText.close, exact: true }).click();
+    await history.getByRole('button', { name: comparison.returnToReceiptBinding, exact: true }).click();
+    await bind.getByRole('button', { name: receiptText.returnToTasks, exact: true }).click();
+    await expect(mixed.getByRole('row').filter({ hasText: '归档汇总' })).toBeVisible();
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);

@@ -1,0 +1,48 @@
+import { useState } from 'react';
+import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
+import { dataTransferReceiptZh as text } from '../../shared/dataTransferReceipt';
+import { useWorkspace } from '../store';
+import { bindTransferReceiptReview, transferReceiptConnectionMatches, type TransferReceiptReview } from '../transferReceiptReview';
+import { PairedDataCompareDialog } from './PairedDataCompareDialog';
+import { ErrorBox, Field, Modal } from './ui';
+
+export function TransferReceiptReviewDialog({ review, onClose }: { review: TransferReceiptReview; onClose(): void }) {
+  const connections = useWorkspace(state => state.connections);
+  const [selection, setSelection] = useState({ source: '', target: '' });
+  const [configuration, setConfiguration] = useState<DataCompareBatchConfiguration>();
+  const source = connections.find(connection => connection.id === selection.source);
+  const target = connections.find(connection => connection.id === selection.target);
+  const bound = source && target && bindTransferReceiptReview(review, source, target);
+  if (configuration) return <PairedDataCompareDialog configuration={configuration} connections={connections}
+    readOnly onClose={() => setConfiguration(undefined)}/>;
+  return <Modal title={text.review} onClose={onClose}>
+    <div className="modal-content">
+      <p>{text.reviewIntro}</p>
+      <div className="sqlite-data-compare-pair">
+        {(['source', 'target'] as const).map(side => {
+          const endpoint = review[side];
+          const choices = connections.filter(connection => transferReceiptConnectionMatches(connection, endpoint));
+          const label = side === 'source' ? text.reviewSource : text.reviewTarget;
+          return <div key={side}>
+            <p>{text[side]} · {endpoint.connection} / {endpoint.database}</p>
+            <Field label={label}>
+              <select aria-label={label} value={selection[side]} onChange={event => setSelection({ ...selection, [side]: event.target.value })}>
+                <option value="">{text.chooseConnection}</option>
+                {choices.map(connection => <option key={connection.id} value={connection.id}>
+                  {[connection.name, connection.group, connection.dialect === 'sqlite' ? connection.sqlite.fileName : `${connection.host}:${connection.port}`]
+                    .filter(Boolean).join(' · ')}
+                </option>)}
+              </select>
+            </Field>
+            {!choices.length && <p>{text.noConnections}</p>}
+          </div>;
+        })}
+      </div>
+      <ErrorBox message={source && target && !bound ? text.invalidReview : undefined}/>
+    </div>
+    <footer className="modal-footer">
+      <button className="primary" disabled={!bound} onClick={() => { if (bound) setConfiguration(bound); }}>{text.openReview}</button>
+      <button onClick={onClose}>{text.returnToTasks}</button>
+    </footer>
+  </Modal>;
+}

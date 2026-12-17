@@ -1,11 +1,17 @@
 import { dataTransferReceiptZh as text, type DataTransferReceipt } from '../../shared/dataTransferReceipt';
+import { transferReceiptReview, type TransferReceiptReview } from '../transferReceiptReview';
 
 const engine = { mysql: 'MySQL', mariadb: 'MariaDB', postgresql: 'PostgreSQL', sqlite: 'SQLite' } as const;
 const endpoint = ({ connection, database, dialect }: DataTransferReceipt['target']) => `${engine[dialect]} · ${connection} / ${database}`;
 
-export function DataTransferReceiptSummary({ receipt }: { receipt?: DataTransferReceipt }) {
+export function DataTransferReceiptSummary({ receipt, onReview, defaultOpen }: {
+  receipt?: DataTransferReceipt;
+  onReview(review: TransferReceiptReview): void;
+  defaultOpen?: boolean;
+}) {
   if (!receipt) return null;
-  return <details>
+  const review = transferReceiptReview(receipt);
+  return <details open={defaultOpen}>
     <summary>{text.detail}</summary>
     <p>{text.source} · {endpoint(receipt.source)}</p>
     <p>{text.target} · {endpoint(receipt.target)}</p>
@@ -23,5 +29,6 @@ export function DataTransferReceiptSummary({ receipt }: { receipt?: DataTransfer
     </table>}
     {!!receipt.triggers?.length && <ul aria-label={text.triggers}>{receipt.triggers.map(trigger =>
       <li key={trigger.name}>{trigger.table} · {trigger.name} · {text.verification[trigger.status]}</li>)}</ul>}
+    {review && <button type="button" onClick={() => onReview(review)}>{text.review}</button>}
   </details>;
 }

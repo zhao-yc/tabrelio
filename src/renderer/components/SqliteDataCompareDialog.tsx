@@ -62,13 +62,15 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
   </fieldset>;
 }
 
-export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderTransfer, transferScope }: {
+export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderTransfer, transferScope, readOnly = false }: {
   connections: readonly Connection[]; onClose(): void;
   initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
   renderTransfer?: RenderComparedTransfer;
   transferScope?: SqliteTransferCompareScope;
+  readOnly?: boolean;
 }) {
+  const fixedReview = readOnly || !!transferScope;
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState<Selection>(initialPair?.source ?? initial), [target, setTarget] = useState<Selection>(initialPair?.target ?? initial);
   const [batch, setBatch] = useState(false);
@@ -140,7 +142,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     try {
       const next = await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
         ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}),
-        ...(transferScope ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
+        ...(fixedReview ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
       view.finishRefresh(output, next);
       setOutput(next);
     }
@@ -159,7 +161,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     }));
   }
   async function previewSync() {
-    if (!output?.syncSnapshotId || !marked.size || !canConfigure()) return;
+    if (fixedReview || !output?.syncSnapshotId || !marked.size || !canConfigure()) return;
     configurationVersion.current++;
     syncRunning.current = true; setSyncBusy(true); setError(''); setConfirmation('');
     try { setPreview(await invoke('sqlite.compareSync.preview', { snapshotId: output.syncSnapshotId, ...view.selectionForSync() })); }
@@ -167,7 +169,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     finally { syncRunning.current = false; setSyncBusy(false); }
   }
   async function applySync() {
-    if (!preview || confirmation !== preview.confirmation || syncRunning.current) return;
+    if (fixedReview || !preview || confirmation !== preview.confirmation || syncRunning.current) return;
     const taskId = uid();
     syncRunning.current = true; setSyncBusy(true);
     try {
@@ -178,8 +180,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     finally { setReceiptTaskId(taskId); syncRunning.current = false; setSyncBusy(false); }
   }
   const locked = busy || syncBusy || !!preview || reportSave.pending;
-  const canSelect = !!(transferScope || output?.syncSnapshotId);
-  const selectLabel = transferScope ? reportText.selection : syncText.select;
+  const canSelect = fixedReview || !!output?.syncSnapshotId;
+  const selectLabel = fixedReview ? reportText.selection : syncText.select;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
   if (structure && renderStructure) return renderStructure(structure, () => {
     clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
@@ -192,15 +194,15 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     renderStructure={renderStructure} renderTransfer={renderTransfer} renderPair={(pair, back) => <SqliteDataCompareDialog connections={connections} onClose={back} initialPair={pair} renderTransfer={renderTransfer}/>}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
-      <p>{text.intro}</p>
+      <p>{readOnly ? batchText.fromTransferReceipt : text.intro}</p>
       <div className="sqlite-data-compare-pair">
-        <SqliteCompareEndpoint label={text.source} connections={connections} disabled={locked || !!transferScope} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
-        <SqliteCompareEndpoint label={text.target} connections={connections} disabled={locked || !!transferScope} selection={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
+        <SqliteCompareEndpoint label={text.source} connections={connections} disabled={locked || fixedReview} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
+        <SqliteCompareEndpoint label={text.target} connections={connections} disabled={locked || fixedReview} selection={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
       </div>
-      {transferScope ? <p>{batchText.fromTransferScope}</p> : <SqliteCompareFilterFields value={filter} disabled={locked} change={next => { setFilter(next); clear(); }}/>}
+      {transferScope ? <p>{batchText.fromTransferScope}</p> : !readOnly && <SqliteCompareFilterFields value={filter} disabled={locked} change={next => { setFilter(next); clear(); }}/>}
       {distinct && <DataCompareMapping key={JSON.stringify([source.connectionId, source.table, target.connectionId, target.table])} family={family} source={{ ...source, database: 'main' }} target={{ ...target, database: 'main' }}
         disabled={locked} mapping={mapping} change={next => { setMapping(next); clear(); }}/>}
-      {!transferScope && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
+      {!fixedReview && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyConfiguration}/>}
       <ErrorBox message={error}/>
       <ErrorBox message={reportSave.error}/>
@@ -215,7 +217,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         {output.filterScope && <p>{output.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}
         <p role="status">{keyTitle}　{output.keyColumns.join('，')}　{[[text.sourceRows, output.sourceRows], [text.targetRows, output.targetRows], [text.equal, output.equal], ...kinds.map(item => [text[item], output.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>
         {output.syncSnapshotId ? <p>{mapping.length ? mappingText.sync : syncText.scope}　{syncText.count(marked.size)}</p> :
-          !transferScope && output.differences.length > 0 && <p>{mapping.length ? mappingText.sqliteSyncUnavailable : syncText.unavailable}</p>}
+          !fixedReview && output.differences.length > 0 && <p>{mapping.length ? mappingText.sqliteSyncUnavailable : syncText.unavailable}</p>}
         {preview && <fieldset disabled={syncBusy}>
           <legend>{syncText.preview}</legend>
           <p>{connections.find(item => item.id === target.connectionId)?.name}　{preview.confirmation}</p>
@@ -268,7 +270,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
           save={() => invoke('dataSync.exportSqlReview', { mode: 'single', family: 'sqlite', previewId: preview.previewId })}/>
         <button disabled={syncBusy} onClick={() => { setPreview(undefined); setConfirmation(''); }}>{syncText.back}</button>
         <button className="danger" disabled={syncBusy || confirmation !== preview.confirmation} onClick={() => void applySync()}>{syncText.apply}</button>
-      </> : output?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{syncText.preview}</button>}
+      </> : !fixedReview && output?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{syncText.preview}</button>}
       {output && !preview && <button disabled={locked} onClick={() => void saveReport()}>
         {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
       </button>}
@@ -280,7 +282,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         }
         clear(); setBatch(true);
       }}>{batchText.open}</button>}
-      {!transferScope && <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button>}
+      {!fixedReview && <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button>}
       <button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{text.close}</button></footer>
   </Modal>;
 }
