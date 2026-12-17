@@ -4,6 +4,7 @@ import { mappedColumns } from '../../shared/dataCompareMapping';
 import { postgresDataCompareZh } from '../../shared/postgresDataCompare';
 import { sqliteNetworkCompareProfileScope, sqliteNetworkCompareScopeSchema, type SqliteNetworkCompareProfile, type SqliteNetworkCompareScope } from '../../shared/sqliteNetworkCompare';
 import { readDataCompareFields } from '../dataCompareFields';
+import type { RenderComparedTransfer } from '../comparedTableTransfer';
 import { dataCompareBatchZh as text } from '../locales/dataCompareBatch.zh-CN';
 import { sqliteNetworkCompareProfilesZh as profileText } from '../locales/dataCompareProfiles.zh-CN';
 import { DataCompareProfiles } from './DataCompareProfiles';
@@ -13,7 +14,9 @@ import { Field, Modal } from './ui';
 
 const blanks = { connectionId: '', table: '' };
 
-export function SqliteNetworkCompareDialog({ connections, onClose }: { connections: readonly ConnectionProfile[]; onClose(): void }) {
+export function SqliteNetworkCompareDialog({ connections, renderTransfer, onClose }: {
+  connections: readonly ConnectionProfile[]; renderTransfer?: RenderComparedTransfer; onClose(): void;
+}) {
   const sqliteConnections = connections.filter(item => item.dialect === 'sqlite' && !!item.sqlite.filePath && !item.pendingFiles?.length);
   const postgres = connections.filter(item => item.dialect === 'postgresql' && !item.pendingFiles?.length);
   const mysql = connections.filter(item => (item.dialect === 'mysql' || item.dialect === 'mariadb') && !item.pendingFiles?.length);
@@ -63,7 +66,7 @@ export function SqliteNetworkCompareDialog({ connections, onClose }: { connectio
     const { sqlite, network, sqliteSide } = comparison.scope;
     const pair = sqliteSide === 'source' ? { source: sqlite, target: network } : { source: network, target: sqlite };
     return <SqliteDataCompareDialog key={comparison.version} connections={connections} initialPair={{ ...pair, mapping: comparison.profile?.mapping }}
-      networkReview={comparison.scope} initialNetworkFilters={comparison.profile?.filters} onApplyNetworkProfile={loadProfile}
+      networkReview={comparison.scope} initialNetworkFilters={comparison.profile?.filters} onApplyNetworkProfile={loadProfile} renderTransfer={renderTransfer}
       selectedNetworkTables onClose={() => { generation.current++; setComparison(undefined); }}/>;
   }
   const scope = sqliteNetworkCompareScopeSchema.safeParse({ sqliteSide, sqlite: { connectionId: sqlite.connectionId, table: sqlite.table, database: 'main' },

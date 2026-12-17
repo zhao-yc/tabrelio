@@ -7,13 +7,15 @@ import { sqliteDataCompareZh as compareText } from '../../src/shared/sqliteDataC
 import { sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { createConnection } from 'mysql2/promise';
+import { createConnection, type RowDataPacket } from 'mysql2/promise';
 import { Client } from 'pg';
 import { mysqlSqliteImportZh, postgresSqliteImportZh } from '../../src/renderer/locales/sqliteTableImport.zh-CN';
 import { sqliteTableCreateZh as text } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { sqliteNetworkCompareProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
+import { sqliteMysqlTransferZh as mysqlTransfer } from '../../src/renderer/locales/sqliteMysqlTransfer.zh-CN';
+import { postgresTableImportZh as pgImport, sqlitePostgresImportZh as pgTransfer } from '../../src/renderer/locales/postgresTableImport.zh-CN';
 import { sqliteTableBrowseZh as sqliteFilters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
@@ -287,6 +289,52 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await direct.getByRole('button', { name: profileText.apply, exact: true }).click();
     await expect(direct.getByRole('alert')).toContainText(profileText.staleFilter('网络库侧', 'picked'));
     await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 0 · 仅左侧 0 · 仅右侧 1 · 字段值不同 1');
+
+    // 比较可打开另一个现有目标的传输草稿，只携带左侧条件和显式配对。
+    await query(`CREATE TABLE draft_target(ref BIGINT PRIMARY KEY, label VARCHAR(64) NOT NULL,
+      amount INTEGER NOT NULL DEFAULT 42, flag INTEGER NOT NULL DEFAULT 0)${pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'}`);
+    const sql = `SELECT ${pg ? 'ref::text' : 'CAST(ref AS CHAR)'} AS ref,label,amount FROM draft_target ORDER BY ref`;
+    const transferred = async () => postgres ? (await postgres.query(sql)).rows : (await mysql!.query<RowDataPacket[]>(sql))[0];
+    await direct.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+    await direct.getByLabel(compareText.target + compareText.table, { exact: true }).selectOption(pg ? '"public"."draft_target"' : 'draft_target');
+    await direct.getByRole('button', { name: batch.openNetworkComparison, exact: true }).click();
+    for (const [source, target] of [['id', 'ref'], ['备注', 'label']]) {
+      await direct.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await direct.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await direct.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await expect(direct.getByRole('button', { name: batch.openTransferDraft, exact: true })).toBeEnabled();
+    await key.check();
+    await direct.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
+    await sqliteScope.getByRole('button', { name: sqliteFilters.addFilter, exact: true }).click();
+    await sqliteScope.getByLabel(sqliteFilters.filterColumn(1), { exact: true }).selectOption('id');
+    await sqliteScope.getByLabel(sqliteFilters.filterKind(1), { exact: true }).selectOption('integer');
+    await sqliteScope.getByLabel(sqliteFilters.filterValue(1), { exact: true }).fill('9007199254740993');
+    await direct.locator('summary').filter({ hasText: batch.serverCompareFilter }).click();
+    await serverScope.getByLabel(zh.table.text009).selectOption('flag');
+    await serverScope.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+    await serverScope.getByLabel(zh.table.text011).fill('123');
+    await serverScope.getByRole('button', { name: zh.table.text013, exact: true }).click();
+    await direct.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
+    const draft = page.getByRole('dialog', { name: mysqlTransfer.entry, exact: true });
+    await expect(draft.getByLabel(pg ? pgTransfer.table : mysqlTransfer.sourceTable, { exact: true })).toHaveValue('complete_copy');
+    if (!pg) {
+      await expect(draft.getByLabel(mysqlTransfer.field('label'), { exact: true })).toHaveValue('备注');
+      await expect(draft.getByLabel(mysqlTransfer.field('amount'), { exact: true })).toHaveValue('');
+    }
+    expect(await transferred()).toEqual([]);
+    await draft.getByRole('button', { name: pg ? pgTransfer.preview : mysqlTransfer.preview, exact: true }).click();
+    if (pg) await expect(draft.getByText(pgImport.records(1), { exact: false })).toBeVisible();
+    else await expect(draft.getByText(mysqlTransfer.previewed(1), { exact: true })).toBeVisible();
+    expect(await transferred()).toEqual([]);
+    await draft.getByRole('button', { name: pg ? pgImport.confirm : mysqlTransfer.apply, exact: true }).click();
+    await expect.poll(transferred).toEqual([{ ref: '9007199254740993', label: '来源 1', amount: 42 }]);
+    if (!pg) {
+      await expect(draft.getByText(mysqlTransfer.committed(1), { exact: false })).toBeVisible();
+      await draft.getByRole('button', { name: mysqlTransfer.close, exact: true }).click();
+    }
+    await expect(key).toBeChecked();
+    await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toHaveCount(0);
   } finally {
     await postgres?.end();
     await mysql?.end();

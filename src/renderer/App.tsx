@@ -18,6 +18,7 @@ import { SqliteStructureCompareDialog } from './components/SqliteStructureCompar
 import type { DataCompareBatchConfiguration } from '../shared/dataCompareBatch';
 import type { RenderComparedStructure } from './structureDataCompare';
 import type { RenderComparedTransfer } from './comparedTableTransfer';
+import { ComparedSqliteOutboundTransfer } from './components/ComparedSqliteOutboundTransfer';
 import { DatabaseBackupArchiveDialog } from './components/DatabaseBackupArchiveDialog';
 import { PostgresTableBackupDialog } from './components/PostgresTableBackupDialog';
 import { PostgresSqlFileDialog } from './components/PostgresSqlFileDialog';
@@ -1572,6 +1573,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const renderComparedStructure: RenderComparedStructure = (batch, back) => renderStructureWorkspace(batch.family, back, batch);
   const renderComparedTransfer: RenderComparedTransfer = (draft, back) => {
     const refresh = (id: string) => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
+    if (draft.family === 'sqlite-outbound') return <ComparedSqliteOutboundTransfer draft={draft.configuration}
+      onCommitted={() => markStructureTarget(draft.configuration.target, true)} onClose={back}/>;
     if (draft.family === 'sqlite') return <SqliteTableTransferDialog initialDraft={draft.configuration}
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={back}/>;
@@ -1784,7 +1787,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {serverDataCompare && <ServerDataCompareDialog dialect={serverDataCompare} renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => !profile.pendingFiles?.length &&
       (serverDataCompare === 'postgres' ? profile.dialect === 'postgresql' : profile.dialect === 'mysql' || profile.dialect === 'mariadb'))} onClose={() => setServerDataCompare(undefined)}/>}
     {sqliteDataCompare && <SqliteDataCompareDialog renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)} onClose={() => setSqliteDataCompare(false)}/>}
-    {sqliteNetworkDataCompare && <SqliteNetworkCompareDialog connections={connections} onClose={() => setSqliteNetworkDataCompare(false)}/>}
+    {sqliteNetworkDataCompare && <SqliteNetworkCompareDialog connections={connections} renderTransfer={renderComparedTransfer}
+      onClose={() => setSqliteNetworkDataCompare(false)}/>}
     {sqliteStructureCompare && renderStructureWorkspace('sqlite', () => setSqliteStructureCompare(false))}
     {sqliteTableTransfer && <SqliteTableTransferDialog
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}

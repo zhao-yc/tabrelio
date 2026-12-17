@@ -24,16 +24,21 @@ const readFields = (connectionId: string, table: string) => invoke('metadata.tab
   .then(info => info.columns.map(field => field.name));
 
 /** 目录和预览只属于当前表页；写入阶段由主进程复核原预览，窗口只展示真实回执。 */
-export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onClose, onCommitted }: {
+export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onClose, onCommitted, initialDraft }: {
   target: MysqlDataTransferEndpoint; table: string; tabId: string; isCurrent(): boolean; onClose(): void; onCommitted(): void;
+  initialDraft?: Extract<SqliteOutboundTransferConfiguration, { dialect: 'mysql' }>;
 }) {
   const connections = useWorkspace(state => state.connections);
-  const [connectionId, setConnectionId] = useState(''), [sourceTable, setSourceTable] = useState('');
+  const [connectionId, setConnectionId] = useState(initialDraft?.source.connectionId ?? '');
+  const [sourceTable, setSourceTable] = useState(initialDraft?.source.table ?? '');
   const sourceVersion = useWorkspace(state => state.connectionVersions[connectionId] ?? 0);
   const targetVersion = useWorkspace(state => state.connectionVersions[target.connectionId] ?? 0);
   const [tables, setTables] = useState<string[]>(), [sourceFields, setSourceFields] = useState<string[]>();
   const [targetInfo, setTargetInfo] = useState<TableInfo>();
-  const [filter, setFilter] = useState(emptyFilter), [mapping, setMapping] = useState<Record<string, string>>({});
+  const [filter, setFilter] = useState(() => initialDraft
+    ? { mode: initialDraft.source.mode, filters: sqliteFilterDrafts(initialDraft.source.filters, uid) } : emptyFilter());
+  const [mapping, setMapping] = useState<Record<string, string>>(() =>
+    Object.fromEntries(initialDraft?.mapping.map(pair => [pair.target, pair.source]) ?? []));
   const [mode, setMode] = useState<SqliteMysqlTransferPreviewInput['mode']>('append'), [keyName, setKeyName] = useState('');
   const [preview, setPreview] = useState<PostgresMysqlTransferPreview>();
   const [busy, setBusy] = useState<'preview' | 'apply'>(), [error, setError] = useState(''), [receipt, setReceipt] = useState('');
@@ -42,7 +47,8 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
   const readingProfile = useRef<object>(undefined), [profileBusy, setProfileBusy] = useState(false);
   const [loaded, setLoaded] = useState<{ selected: DataTransferProfileSummary; configuration: SqliteOutboundTransferConfiguration }>();
   const targetColumns = targetInfo?.columns.filter(field => !field.generated) ?? [];
-  const sourceFor = (name: string) => Object.hasOwn(mapping, name) ? mapping[name] : !loaded && sourceFields?.includes(name) ? name : '';
+  const sourceFor = (name: string) => Object.hasOwn(mapping, name) ? mapping[name]
+    : !initialDraft && !loaded && sourceFields?.includes(name) ? name : '';
   const fields = targetColumns.flatMap(({ name }) => {
     const source = sourceFor(name);
     return source && sourceFields?.includes(source) ? [{ source, target: name }] : [];
@@ -51,7 +57,10 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
   const key = keys.find(key => key.name === keyName) ?? keys[0];
   const source = { database: 'main' as const, connectionId };
   const savedKey = loaded?.configuration.conflict?.key;
+  const unavailableDraftFields = !!initialDraft && sourceFields && targetInfo && Object.entries(mapping)
+    .some(([target, source]) => source && !fields.some(field => field.source === source && field.target === target));
   const canPreview = !!targetInfo && !!tables?.includes(sourceTable) && !!fields.length && (mode === 'append' || !!key) &&
+    !unavailableDraftFields &&
     (!savedKey || !!key && sqliteOutboundKeyMatches(key, savedKey)) &&
     (!loaded || loaded.configuration.mapping.every(item => fields.some(field => field.source === item.source && field.target === item.target))) &&
     new Set(fields.map(field => field.source)).size === fields.length;
@@ -138,7 +147,8 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
   }
 
   async function run(action: 'preview' | 'apply') {
-    if (active.current || readingProfile.current || !isCurrent() || (action === 'preview' ? !canPreview : !preview)) return;
+    if (active.current || readingProfile.current || (action === 'preview' ? !canPreview : !preview)) return;
+    if (!isCurrent()) { if (initialDraft) setError(profileText.draftUnavailable); return; }
     const taskId = crypto.randomUUID();
     const operation = { id: taskId, sent: false, cancelled: false };
     active.current = operation;
@@ -193,14 +203,15 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
   return <Modal title={text.entry} wide onClose={() => { if (!active.current && !readingProfile.current) onClose(); }}>
     <div className="modal-content">
       <p>{target.database}.{table}</p>
-      <SqliteOutboundTransferProfiles options={profileOptions} disabled={frozen} onApply={applyProfile}/>
-      <Field label={text.sourceConnection}><select aria-label={text.sourceConnection} value={connectionId} disabled={frozen} onChange={event => {
+      {initialDraft && <p>{profileText.comparisonDraft}</p>}
+      <SqliteOutboundTransferProfiles options={profileOptions} disabled={frozen} onApply={initialDraft ? undefined : applyProfile}/>
+      <Field label={text.sourceConnection}><select aria-label={text.sourceConnection} value={connectionId} disabled={frozen || !!initialDraft} onChange={event => {
         setLoaded(undefined); setConnectionId(event.target.value); setSourceTable(''); setSourceFields(undefined); setMapping({}); setFilter(emptyFilter()); setError('');
       }}>
         <option value="">—</option>{connections.filter(connection => connection.dialect === 'sqlite')
           .map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}
       </select></Field>
-      <Field label={text.sourceTable}><select aria-label={text.sourceTable} value={sourceTable} disabled={frozen || !tables?.length} onChange={event => {
+      <Field label={text.sourceTable}><select aria-label={text.sourceTable} value={sourceTable} disabled={frozen || !!initialDraft || !tables?.length} onChange={event => {
         setLoaded(undefined); setSourceTable(event.target.value); setSourceFields(undefined); setMapping({}); setFilter(emptyFilter()); setError('');
       }}>
         <option value="">—</option>{tables?.map(name => <option key={name} value={name}>{name}</option>)}
@@ -210,6 +221,12 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
         connectionId={connectionId} table={sourceTable} title={text.sourceFilter} draft={filter} disabled={frozen} onChange={setFilter}/>}
       {loaded && !canPreview && tables && sourceFields && targetInfo && <ErrorBox
         message={savedKey && (!key || !sqliteOutboundKeyMatches(key, savedKey)) ? profileText.keyChanged : profileText.fieldsChanged}/>}
+      {unavailableDraftFields && <>
+        <ErrorBox message={profileText.fieldsChanged}/>
+        <button type="button" disabled={frozen} onClick={() => setMapping(Object.fromEntries(fields.map(pair => [pair.target, pair.source])))}>
+          {profileText.removeUnavailableMapping}
+        </button>
+      </>}
       {loaded && !preview && !receipt && <button type="button" disabled={frozen}
         onClick={() => { setLoaded(undefined); setError(''); }}>{profileText.discard}</button>}
       {sourceFields && !!targetColumns.length && <details open>

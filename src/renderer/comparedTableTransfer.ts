@@ -6,12 +6,16 @@ import { postgresTableTransferBatchConfigurationSchema, postgresTableTransferCon
   type PostgresTableTransferBatchConfiguration, type PostgresTableTransferConfiguration } from '../shared/postgresTableTransfer';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
 import { sqliteTableTransferConfigurationSchema, type SqliteTableTransferConfiguration } from '../shared/sqliteTableCreate';
+import { sqliteOutboundTransferConfigurationSchema, type SqliteOutboundTransferConfiguration } from '../shared/sqliteOutboundTransferProfiles';
+import type { SqliteNetworkCompareInput, SqliteNetworkCompareScope } from '../shared/sqliteNetworkCompare';
+import type { DataCompareMapping } from '../shared/dataCompareMapping';
 
 export type ComparedTransferDraft =
   | { family: 'sqlite'; configuration: SqliteTableTransferConfiguration }
   | { family: 'mysql'; configuration: MysqlDataTransferConfiguration }
   | { family: 'postgresql'; configuration: PostgresTableTransferConfiguration }
-  | { family: 'postgresql-batch'; configuration: PostgresTableTransferBatchConfiguration };
+  | { family: 'postgresql-batch'; configuration: PostgresTableTransferBatchConfiguration }
+  | { family: 'sqlite-outbound'; configuration: SqliteOutboundTransferConfiguration };
 export type RenderComparedTransfer = (draft: ComparedTransferDraft, back: () => void) => ReactNode;
 
 function postgresName(value: string) {
@@ -62,4 +66,16 @@ export function comparedSingleTransfer(family: DataCompareBatchConfiguration['fa
     source: { connectionId: source.connectionId, database: source.database }, target: { connectionId: target.connectionId, database: target.database },
     pairs: [{ source: source.table, target: target.table, mapping, filter }],
   }));
+}
+
+/** 左侧 SQLite 条件限定来源。匹配键与右侧条件只用于比较，草稿仍由用户选择写入方式。 */
+export function comparedSqliteOutboundTransfer(scope: SqliteNetworkCompareScope, mapping: DataCompareMapping,
+  filter?: NonNullable<SqliteNetworkCompareInput['filters']>['sqlite']): ComparedTransferDraft {
+  if (scope.sqliteSide !== 'source') throw Error('当前比较方向需要 SQLite 作为传输来源');
+  const { connectionId, database, table } = scope.network;
+  return { family: 'sqlite-outbound', configuration: sqliteOutboundTransferConfigurationSchema.parse({
+    dialect: 'family' in scope.network ? 'mysql' : 'postgresql',
+    source: { ...scope.sqlite, ...(filter ?? { mode: 'and', filters: [] }) }, target: { connectionId, database, table },
+    mapping: mapping.map(({ source, target }) => ({ source, target })),
+  }) };
 }

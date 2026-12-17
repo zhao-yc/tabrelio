@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { comparedSingleTransfer, comparedTransferDraft } from '../../src/renderer/comparedTableTransfer';
+import { comparedSingleTransfer, comparedSqliteOutboundTransfer, comparedTransferDraft } from '../../src/renderer/comparedTableTransfer';
 
 const leftScope = { connectionId: 'left', database: '来源库' };
 const rightScope = { connectionId: 'right', database: '目标库' };
@@ -42,5 +42,19 @@ describe('从数据比较创建传输草稿', () => {
       family: 'sqlite', configuration: { targetConnectionId: left.connectionId, copy: { sourceConnectionId: left.connectionId, mode: 'append' } },
     });
     expect(() => comparedSingleTransfer('sqlite', { source: left, target: { ...left, table: 'ORDERS' } })).toThrow('批内来源和目标不能重叠');
+  });
+
+  it.each(['postgresql', 'mysql'] as const)('从 SQLite 到 %s 只带入左侧条件和显式配对', dialect => {
+    const local = { ...source, database: 'main' as const };
+    const right = { ...target, table: dialect === 'postgresql' ? '"归 档"."批次"' : target.table };
+    const scope = { sqlite: local, sqliteSide: 'source' as const,
+      network: dialect === 'mysql' ? { ...right, family: 'mysql' as const } : right };
+    const exact = { mode: 'and' as const, filters: [{ column: 'id', operator: 'eq' as const,
+      value: { kind: 'integer' as const, value: '9007199254740993' } }] };
+    expect(comparedSqliteOutboundTransfer(scope, mapping, exact)).toEqual({ family: 'sqlite-outbound', configuration: {
+      dialect, source: { ...local, ...exact }, target: right,
+      mapping: [{ source: 'id', target: 'ref' }, { source: 'note', target: 'label' }],
+    } });
+    expect(() => comparedSqliteOutboundTransfer({ ...scope, sqliteSide: 'target' }, mapping, exact)).toThrow('SQLite 作为传输来源');
   });
 });

@@ -16,15 +16,17 @@ import { ErrorBox, Field, Modal } from './ui';
 const emptyFilter = (): SqliteTransferFilterDraft => ({ mode: 'and', filters: [] });
 
 /** 来源目录来自保存的 SQLite 连接。预览完成后沿用 PostgreSQL 的映射、匹配键和确认界面。 */
-export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, onOutcome }: {
+export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, onOutcome, initialDraft }: {
   target: PostgresTableTarget; page: PostgresTablePage; isCurrent(): boolean; onClose(): void;
   onOutcome(message: string, committed: boolean): void;
+  initialDraft?: Extract<SqliteOutboundTransferConfiguration, { dialect: 'postgresql' }>;
 }) {
   const connections = useWorkspace(state => state.connections);
-  const [connectionId, setConnectionId] = useState('');
-  const [table, setTable] = useState('');
+  const [connectionId, setConnectionId] = useState(initialDraft?.source.connectionId ?? '');
+  const [table, setTable] = useState(initialDraft?.source.table ?? '');
   const [catalogue, setCatalogue] = useState<{ connectionId: string; version: number; names: string[] }>();
-  const [filter, setFilter] = useState(emptyFilter);
+  const [filter, setFilter] = useState(() => initialDraft
+    ? { mode: initialDraft.source.mode, filters: sqliteFilterDrafts(initialDraft.source.filters, uid) } : emptyFilter());
   const [prepared, setPrepared] = useState<{ choice: PostgresTableImportChoice; mapping: Record<string, string>;
     conflict?: PostgresImportConflict; source: SqliteOutboundTransferConfiguration['source']; version: number }>();
   const [loaded, setLoaded] = useState<{ selected: DataTransferProfileSummary; configuration: SqliteOutboundTransferConfiguration }>();
@@ -73,7 +75,8 @@ export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, o
   }
 
   async function preview() {
-    if (!source || !names?.includes(table) || operation.current || readingProfile.current || !page.exportToken || !isCurrent()) return;
+    if (!source || !names?.includes(table) || operation.current || readingProfile.current || !page.exportToken) return;
+    if (!isCurrent()) { if (initialDraft) setError(profileText.draftUnavailable); return; }
     const active = { id: uid(), cancelled: false, sent: false };
     operation.current = active;
     setPreviewing(true); setError('');
@@ -93,10 +96,11 @@ export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, o
       if ((useWorkspace.getState().connectionVersions[connectionId] ?? 0) !== version) throw Error(profileText.sourceChanged);
       let conflict: PostgresImportConflict | undefined;
       let mapping: Record<string, string>;
-      if (loaded) {
+      const savedConfiguration = loaded?.configuration ?? initialDraft;
+      if (savedConfiguration) {
         const columns = new Map(page.columns.filter(isPostgresSqlExportColumn).map(column => [column.key, column.name]));
         const writable = new Set(columns.values());
-        const { mapping: savedMapping, conflict: saved } = loaded.configuration;
+        const { mapping: savedMapping, conflict: saved } = savedConfiguration;
         if (savedMapping.some(item => !result.header.includes(item.source) || !writable.has(item.target)))
           throw Error(profileText.fieldsChanged);
         if (saved) {
@@ -132,14 +136,14 @@ export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, o
   const locked = previewing || profileBusy;
   return <Modal title={text.title} wide onClose={() => { if (!operation.current && !readingProfile.current) onClose(); }}>
     <div className="modal-content">
-      <SqliteOutboundTransferProfiles disabled={locked} onApply={applyProfile}/>
-      <Field label={text.source}><select aria-label={text.source} value={connectionId} disabled={locked} onChange={event => {
+      {initialDraft ? <p>{profileText.comparisonDraft}</p> : <SqliteOutboundTransferProfiles disabled={locked} onApply={applyProfile}/>}
+      <Field label={text.source}><select aria-label={text.source} value={connectionId} disabled={locked || !!initialDraft} onChange={event => {
         setLoaded(undefined); setConnectionId(event.target.value); setTable(''); setCatalogue(undefined); setFilter(emptyFilter()); setError('');
       }}>
         <option value="">—</option>{connections.filter(connection => connection.dialect === 'sqlite')
           .map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}
       </select></Field>
-      <Field label={text.table}><select aria-label={text.table} value={table} disabled={locked || !names?.length} onChange={event => {
+      <Field label={text.table}><select aria-label={text.table} value={table} disabled={locked || !!initialDraft || !names?.length} onChange={event => {
         setLoaded(undefined); setTable(event.target.value); setFilter(emptyFilter()); setError('');
       }}>
         <option value="">—</option>{names?.map(name => <option key={name} value={name}>{name}</option>)}

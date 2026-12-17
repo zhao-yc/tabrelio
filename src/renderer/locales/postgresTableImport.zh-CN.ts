@@ -34,6 +34,7 @@ export const sqlitePostgresImportZh = {
   table: 'SQLite 来源表',
   filter: '筛选 SQLite 来源记录',
   loading: '正在读取 SQLite 表目录…',
+  targetLoading: '正在核对 PostgreSQL 目标表…',
   noTables: '该 SQLite 连接没有可传输的普通表。',
   preview: '读取来源并预览',
   reading: '正在读取 SQLite 来源快照…',
