@@ -1520,7 +1520,7 @@ for (const reverse of [false, true]) {
       const differences = result.getByRole('table', { name: structureText.columnDifferences, exact: true });
       await expect(differences.getByRole('row').filter({ hasText: /^ordered/ })).toContainText(structureText.columnChanges.type);
       await result.getByText(structureText.syncFields, { exact: true }).click();
-      await expect(result.getByRole('checkbox', { name: /^ordered/ })).toHaveCount(0);
+      await expect(result.getByRole('checkbox', { name: /^ordered.*按来源顺序同步枚举成员/ })).toBeVisible();
       await result.getByRole('checkbox', { name: /^state.*设置默认值$/ }).check();
       await result.getByRole('checkbox', { name: /^state.*更新字段备注$/ }).check();
       await result.getByRole('checkbox', { name: /^cleared.*清除默认值$/ }).check();
@@ -1600,7 +1600,7 @@ for (const reverse of [false, true]) {
       await result.getByRole('button', { name: structureText.exportReview, exact: true }).click();
       await expect(dialog.getByText(structureText.exportedReview('追加枚举审阅.sql'), { exact: true })).toBeVisible();
       const contents = await readFile(file, 'utf8');
-      expect(contents).toContain('追加枚举成员须在应用内持锁');
+      expect(contents).toContain('同步枚举成员须在应用内持锁');
       expect(contents).toContain('复验🚀');
       expect(contents.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
       const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
@@ -1615,7 +1615,7 @@ for (const reverse of [false, true]) {
         await preview();
       }
       await apply.click();
-      const success = dialog.getByRole('status').filter({ hasText: structureText.widened(1) });
+      const success = dialog.getByRole('status').filter({ hasText: structureText.enumMembersChanged(1) });
       await expect(success.or(alert).first()).toBeVisible({ timeout: 15000 });
       expect(await alert.allTextContents()).toEqual([]);
       await targetSql(`INSERT INTO ${target} (id) VALUES (3)`);
@@ -1636,6 +1636,86 @@ for (const reverse of [false, true]) {
       }
       await compare.click();
       await expect(result.getByRole('checkbox', { name: /追加枚举成员/ })).toHaveCount(0);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
+for (const reverse of [false, true]) {
+  test(`跨库对齐枚举成员 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 核对存量标签和默认值`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = 'align_enum_' + (reverse ? 'pg' : 'net'), pgTable = `"public"."${table}"`;
+    const before = "'退役','待办','','1','完成'", after = "'完成','增量🚀','','待办','1'";
+    const pgState = 'public.' + table + '_state', pgFallback = 'public.' + table + '_fallback';
+    const pgDefault = reverse ? '退役' : '完成', mysqlDefault = reverse ? '完成' : '退役';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TYPE ${pgState} AS ENUM (${reverse ? before : after});
+        CREATE TYPE ${pgFallback} AS ENUM (${reverse ? "'第一','第二'" : "'第二','第一'"});
+        CREATE TABLE ${pgTable} (id INT PRIMARY KEY, state ${pgState} DEFAULT '${pgDefault}',
+          fallback ${pgFallback} NOT NULL DEFAULT '${reverse ? '第一' : '第二'}');`);
+      await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, state ENUM(${reverse ? after : before}) DEFAULT '${mysqlDefault}',
+        fallback ENUM(${reverse ? "'第二','第一'" : "'第一','第二'"}) NOT NULL${reverse ? '' : ', INDEX state_usage(state)'})
+        ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+      const target = reverse ? pgTable : table;
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const rowsOf = async (sql: string) => {
+        const read = await targetSql(sql);
+        return 'rows' in read ? read.rows : read[0];
+      };
+      const definition = () => rowsOf(reverse ? `SELECT pg_typeof(state)::text AS state, pg_typeof(fallback)::text AS fallback FROM ${target} LIMIT 1` :
+        `SHOW CREATE TABLE ${target}`);
+      await targetSql(`INSERT INTO ${target} (id,state) VALUES (1,'待办'),(2,'1'),(3,''),(4,NULL)`);
+      const original = await definition();
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true }), alert = dialog.getByRole('alert');
+      const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+      const preview = async () => {
+        await compare.click();
+        await expect(compare).toBeEnabled();
+        const heading = result.getByText(structureText.syncEnums, { exact: true }).or(result.getByText(structureText.syncFields, { exact: true })).first();
+        if (await heading.locator('..').getAttribute('open') === null) await heading.click();
+        const state = result.getByRole('checkbox', { name: /^state.*按来源顺序同步枚举成员/ });
+        await expect(state).toHaveAccessibleName(/完成.*增量🚀.*待办.*默认值设为 "完成"/);
+        await state.check();
+        await result.getByRole('checkbox', { name: /^fallback.*按来源顺序同步枚举成员/ }).check();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      await preview();
+      const apply = result.getByRole('button', { name: structureText.applySync, exact: true });
+      // 预览后新增使用待删除成员的记录。即使同批另一个字段可变更，也必须先拒绝整批。
+      await targetSql(`INSERT INTO ${target} (id,state) VALUES (9,'退役')`);
+      await apply.click();
+      await expect(alert).toContainText('仍含将移除的枚举成员或历史无效值');
+      expect(await definition()).toEqual(original);
+      await targetSql(`DELETE FROM ${target} WHERE id=9`);
+      await preview();
+      await apply.click();
+      const success = dialog.getByRole('status').filter({ hasText: structureText.enumMembersChanged(2) });
+      await expect(success.or(alert).first()).toBeVisible({ timeout: 15000 });
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(success).toContainText(structureText.defaultsChanged(1));
+      await targetSql(`INSERT INTO ${target} (id) VALUES (5)`);
+      await targetSql(`INSERT INTO ${target} (id,state) VALUES (6,'增量🚀')`);
+      const value = reverse ? 'state::text' : 'CAST(state AS CHAR CHARACTER SET utf8mb4)';
+      const fallback = reverse ? 'fallback::text' : 'CAST(fallback AS CHAR CHARACTER SET utf8mb4)';
+      expect(await rowsOf(`SELECT id,${value} AS value,${fallback} AS fallback FROM ${target} ORDER BY id`)).toEqual([
+        { id: 1, value: '待办', fallback: '第一' }, { id: 2, value: '1', fallback: '第一' }, { id: 3, value: '', fallback: '第一' },
+        { id: 4, value: null, fallback: '第一' }, { id: 5, value: '完成', fallback: '第一' }, { id: 6, value: '增量🚀', fallback: '第一' },
+      ]);
+      expect(await rowsOf(`SELECT id FROM ${target} WHERE state IS NOT NULL ORDER BY state`))
+        .toEqual([5, 6, 3, 1, 2].map(id => ({ id })));
+      if (!reverse) expect(JSON.stringify(await definition())).toContain('state_usage');
+      await compare.click();
+      await expect(compare).toBeEnabled();
+      await expect(result.getByRole('checkbox', { name: /按来源顺序同步枚举成员/ })).toHaveCount(0);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
     await confirmOwnedDesktopExit(info);

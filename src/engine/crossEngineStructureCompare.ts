@@ -115,11 +115,12 @@ function keyFacts({ kind: _kind, replaceable: _replaceable, constraint: _constra
 const sameEnumLabels = (left: readonly string[], right: readonly string[] | undefined) =>
   !!right && left.length === right.length && left.every((label, index) => label === right[index]);
 
-/** 在成员末尾追加新标签，旧标签的原值及序号都能原样保留。 */
-function enumAppendLabels(source: Column | undefined, target: Column | undefined) {
-  const labels = source?.enumLabels, previous = target?.enumLabels;
-  if (source?.plain && target?.plain && labels && previous?.length && labels.length > previous.length &&
-      previous.every((label, index) => label === labels[index]) && new Set(labels).size === labels.length) return [...labels];
+/** 只有两侧可核验的标量枚举才能生成成员变更。按声明顺序逐项比较标签。 */
+function enumMemberChange(source: Column | undefined, target: Column | undefined) {
+  const labels = source?.enumLabels, before = target?.enumLabels;
+  if (!source?.plain || !target?.plain || !labels?.length || !before?.length || sameEnumLabels(labels, before) ||
+      new Set(labels).size !== labels.length) return;
+  return { before: [...before], labels: [...labels], append: before.every((label, index) => label === labels[index]) };
 }
 
 /** 只重述当前模式能无损表示的枚举，避免备注或可空性变更影响其余成员。 */
@@ -131,34 +132,44 @@ function mysqlEnumRestate(column: Column, emptyStringIsNull?: boolean): ColumnTy
 
 function selectedEnumAdditions(target: Catalogue, changes: readonly CrossEngineStructureOperation[]) {
   return changes.flatMap(change => {
-    const plan = change.kind === 'add' || change.kind === 'widen' && change.enumAppend ? target.enumAdditions?.get(change.name) : undefined;
+    const plan = change.kind === 'add' || change.kind === 'enum-members' ? target.enumAdditions?.get(change.name) : undefined;
     return plan ? [plan] : [];
   });
 }
 
-/** PostgreSQL 只重绑当前列。InnoDB 沿用目标编码及原有标签序号。 */
-function structureEnumAppend(target: Catalogue, existing: Column, source: Column, quoted: string, type: string | undefined,
-  canCopy: boolean): Extract<CrossEngineStructureOperation, { kind: 'widen' }> | undefined {
-  const labels = enumAppendLabels(source, existing);
-  if (!labels || !type || existing.defaultValue?.kind === 'manual') return;
-  const field = { kind: 'widen' as const, id: 'append-enum:' + source.position, name: source.name, target: existing.name, type };
-  const enumAppend = { labels, previousCount: existing.enumLabels!.length };
-  if (target.dialect === 'postgresql') {
+/** PostgreSQL 仅重绑所选列。InnoDB 复制时保留存量标签，类型次序则按新声明生效。 */
+function structureEnumMembers(target: Catalogue, existing: Column, source: Column, quoted: string, type: string | undefined,
+  canCopy: boolean): Extract<CrossEngineStructureOperation, { kind: 'enum-members' }> | undefined {
+  const members = enumMemberChange(source, existing);
+  if (!members || !type || existing.defaultValue?.kind === 'manual') return;
+  const { labels, before } = members;
+  const pg = target.dialect === 'postgresql';
+  const oldImplicit = !pg && !existing.nullable && !existing.defaultValue;
+  const textDefault = (value: string) => ({ kind: 'text' as const, value });
+  const oldDefault = existing.defaultValue ?? (oldImplicit ? textDefault(before[0]) : undefined);
+  const retain = !oldDefault || oldDefault.kind === 'text' && labels.includes(oldDefault.value);
+  // 有效的旧默认值继续使用。InnoDB 的隐式首成员发生移动时，将原默认值显式写回。
+  // 若旧默认值已被移除，采用可移植的来源默认值，或沿用目标库的 NULL／首成员规则。
+  const value = retain ? oldDefault : source.defaultValue ??
+    (pg ? source.nullable ? undefined : textDefault(labels[0]) : existing.nullable ? undefined : textDefault(labels[0]));
+  const literal = value && targetStructureDefaultSql(target, value, type, labels);
+  if (value && !literal) return;
+  const replace = !retain || pg && !!value || oldImplicit && before[0] !== labels[0];
+  const replacementDefault = replace ? { value, literal: pg ? literal : undefined, ...(retain ? { retain: true as const } : {}) } : undefined;
+  const field = { kind: 'enum-members' as const, id: (members.append ? 'append-enum:' : 'enum-members:') + source.position,
+    name: source.name, target: existing.name, type, replacementDefault };
+  if (pg) {
     const plan = target.enumAdditions?.get(source.name);
     if (!plan) return;
-    const value = existing.defaultValue;
-    const literal = value && targetStructureDefaultSql(target, value, type, labels);
-    if (value && !literal) return;
-    return { ...field, enumAppend: { ...enumAppend, sql: plan.sql },
-      clause: 'ALTER COLUMN ' + quoted + ' TYPE ' + type + ' USING (' + quoted + '::pg_catalog.text::' + type + ')',
-      ...(literal ? { replacementDefault: { value, literal, retain: true } } : {}) };
+    return { ...field, members: { ...members, sql: plan.sql },
+      clause: 'ALTER COLUMN ' + quoted + ' TYPE ' + type + ' USING (' + quoted + '::pg_catalog.text::' + type + ')' };
   }
   const document = target.mysql?.document, column = document?.columnsByName.get(existing.name);
   if (!canCopy || !document || !column?.access.type.editable || existing.charset !== 'utf8mb4' || existing.collation !== 'utf8mb4_bin') return;
   const native = mysqlEnumRestate({ ...existing, enumLabels: labels }, target.emptyStringIsNull);
   if (!native) return;
-  return { ...field, enumAppend, clause: mysqlStructureModifiedColumn(document, column,
-    { type: native, currentNullable: existing.nullable, retainedDefault: existing.defaultValue },
+  return { ...field, members, clause: mysqlStructureModifiedColumn(document, column,
+    { type: native, currentNullable: existing.nullable, retainedDefault: existing.defaultValue, defaultChange: replacementDefault },
     { charset: existing.charset, collation: existing.collation }) };
 }
 
@@ -604,7 +615,7 @@ function structureCombinations(document: TableColumnDefinitionDocument, existing
       currentNullable: existing.nullable,
       defaultChange: resizing?.replacementDefault ?? set.find(change => change.kind === 'default'),
       retainedDefault: existing.defaultValue,
-      type: resizing?.enumAppend ? { kind: 'enumeration', type: 'ENUM', values: resizing.enumAppend.labels } :
+      type: resizing?.kind === 'enum-members' ? { kind: 'enumeration', type: 'ENUM', values: resizing.members.labels } :
         resizing ? crossEngineMysqlCapacityType(resizing.type) : enumType,
       comment: set.find(change => change.kind === 'column-comment')?.value,
     }, encoding);
@@ -790,11 +801,11 @@ function structurePlan(scope: Scope, child: ComparedPair, owner: Owner, related:
       if (sourceColumn.plain && projection && existing.plain) {
         const typeChanged = diff.changes.includes('type');
         const canCopy = canRebuild && canRestate;
-        const resizing = typeChanged ? structureEnumAppend(target, existing, sourceColumn, quoted, projection.type, canCopy) ??
+        const resizing = typeChanged ? structureEnumMembers(target, existing, sourceColumn, quoted, projection.type, canCopy) ??
           structureCapacityChange(target, existing, sourceColumn, quoted, diff, canCopy, value) : undefined;
-        if (resizing?.enumAppend) diff.note = undefined;
+        if (resizing?.kind === 'enum-members' && diff.note === '目标枚举成员或顺序需核对') diff.note = undefined;
         if (resizing) selected.push(resizing);
-        if (!typeChanged || resizing && !resizing.enumAppend) {
+        if (!typeChanged || resizing && resizing.kind !== 'enum-members') {
           const jsonDefault = value?.kind === 'json' || existing.defaultValue?.kind === 'json';
           if (diff.changes.includes('default') && !resizing?.replacementDefault && (!jsonDefault || pg || canRestate)) {
             const timestamp = value?.kind === 'timestamp' ? value : undefined;
@@ -938,7 +949,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
     const createStatements: string[] = [], foreignStatements: string[] = [], renameStatements: string[] = [];
     const pgCreations: MysqlPostgresCreation[] = [];
     const enumAdditions: TransferEnumPlan<PostgresEnumDefinition>[] = [];
-    let strict = false, narrows = false, converts = false, appendsEnums = false, reorders = false, drops = false, dropsIndexes = false, dropsConstraints = false;
+    let strict = false, narrows = false, converts = false, changesEnums = false, reorders = false, drops = false, dropsIndexes = false, dropsConstraints = false;
     let swapsForeignKeys = false, rewiresForeignKeys = false, bytes = 0;
     for (const selection of selections) {
       context.checkCancelled();
@@ -964,7 +975,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       }
       narrows ||= changes.some(change => change.kind === 'narrow');
       converts ||= changes.some(change => change.kind === 'convert');
-      appendsEnums ||= changes.some(change => change.kind === 'widen' && change.enumAppend);
+      changesEnums ||= changes.some(change => change.kind === 'enum-members');
       reorders ||= changes.some(change => change.kind === 'reorder-columns');
       drops ||= changes.some(change => change.kind === 'drop-column');
       dropsIndexes ||= changes.some(change => change.kind === 'drop-index');
@@ -987,7 +998,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       return ['-- Tabrelio 跨库结构同步 SQL 审阅稿', comment('目标数据库 ' + database),
         ...(narrows ? ['-- 缩容须在应用内锁定目标表并实时核对原值。'] : []),
         ...(converts ? ['-- 数值类型转换须在应用内锁定目标表并实时核对原值。'] : []),
-        ...(appendsEnums ? ['-- 追加枚举成员须在应用内持锁核对原成员顺序、目标列和依赖。'] : []),
+        ...(changesEnums ? ['-- 同步枚举成员须在应用内持锁核对存量标签、目标列和依赖。'] : []),
         ...(reorders ? ['-- 调整字段顺序须在应用内锁定目标表并重新核对字段定义和依赖。'] : []),
         ...(drops ? ['-- 删除字段须在应用内锁定目标表并重新核对字段依赖。'] : []),
         ...(dropsIndexes ? ['-- 删除索引须在应用内锁定目标表并重新核对索引依赖。'] : []),
@@ -1115,20 +1126,20 @@ async function readCrossEnginePair(context: TransferContext, connection: Postgre
     const missing = new Set(table.columns.filter(diff => diff.changes.includes('source-only')).map(diff => diff.source?.name));
     const sources = new Map(network.columns.map(column => [column.name, column]));
     const targets = new Map(postgres.columns.map(column => [column.name, column]));
-    const appends = table.columns.flatMap(diff => {
+    const rebinds = table.columns.flatMap(diff => {
       const origin = diff.source && sources.get(diff.source.name), existing = diff.target && targets.get(diff.target.name);
-      return origin && existing && postgres.postgresColumnRename && enumAppendLabels(origin, existing) ? [[origin.name, existing.name] as const] : [];
+      return origin && existing && postgres.postgresColumnRename && enumMemberChange(origin, existing) ? [[origin.name, existing.name] as const] : [];
     });
     const ordinary = new Set(postgres.columns.filter(column => column.plain).map(column => column.name));
     const candidates = table.columns.flatMap(diff => !diff.source && diff.target && ordinary.has(diff.target.name) ? [diff.target.name] : []);
     const effects = postgres.postgresRelationOid ? await readPostgresColumnDropEffects(connection, postgres.postgresRelationOid,
-      [...candidates, ...appends.map(([, name]) => name)]) : undefined;
+      [...candidates, ...rebinds.map(([, name]) => name)]) : undefined;
     // 重绑到另一枚举类型时，保留旧类型和其它引用。带索引、约束或其它依赖的列暂不生成重绑计划。
     const free = new Set([...(effects ?? [])].filter(([, effect]) => !effect.required.length && !effect.blocked.length && !effect.sequences.length)
       .map(([name]) => name));
-    const appendSources = new Set(appends.filter(([, name]) => free.has(name)).map(([name]) => name));
+    const rebindSources = new Set(rebinds.filter(([, name]) => free.has(name)).map(([name]) => name));
     const definitions = network.columns.flatMap(column => {
-      if ((!missing.has(column.name) && !appendSources.has(column.name)) || !column.plain ||
+      if ((!missing.has(column.name) && !rebindSources.has(column.name)) || !column.plain ||
           !column.enumLabels?.every(label => postgresDdlText.safeParse(label).success)) return [];
       const definition = mysqlPostgresEnumDefinition({ ...column, typeName: 'ENUM' }, schema);
       return definition ? [{ column: column.name, definition }] : [];
@@ -1408,7 +1419,7 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   }));
   const nullability = new Map(changes.filter(change => change.kind === 'nullability').map(change => [change.target, change.nullable]));
   const resizing = new Map(changes.filter(isCrossEngineStructureTypeChange).map(change => [change.target, change.type]));
-  const appendedEnums = new Map(changes.flatMap(change => change.kind === 'widen' && change.enumAppend ? [[change.target, change] as const] : []));
+  const changedEnums = new Map(changes.flatMap(change => change.kind === 'enum-members' ? [[change.target, change] as const] : []));
   const remarks = new Map(changes.filter(change => change.kind === 'column-comment').map(change => [change.target, change.value]));
   const tableRemark = changes.find(change => change.kind === 'table-comment');
   const keys = new Map(changes.filter(change => change.kind === 'key').map(change => [change.target, change]));
@@ -1418,23 +1429,23 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   for (const key of keys.values()) for (const name of key.checkNotNull) nullability.set(name, false);
   // 反向建表投影随容量变化。对所选字段核对等价原生类型，其余属性按原值比较。
   const decoded = (column: Column, type: string): Column => ({ ...column, type: portableTypeKey(type, after.dialect), projection: undefined });
-  for (const [name, change] of appendedEnums) {
+  for (const [name, change] of changedEnums) {
     const actual = after.columns.find(column => column.name === name), plan = before.enumAdditions?.get(change.name);
-    if (!actual || !sameEnumLabels(change.enumAppend!.labels, actual.enumLabels) ||
+    if (!actual || !sameEnumLabels(change.members.labels, actual.enumLabels) ||
         after.dialect === 'postgresql' && (!plan || !actual.postgresEnum || !postgresEnumMatchesPlan(plan, actual.postgresEnum)))
       throw new CrossEngineStructureReadbackError('目标枚举成员的顺序或类型绑定与预览不一致');
   }
   const expected = before.columns.filter(column => !drops.has(column.name)).map((column, index) => {
     const type = resizing.get(column.name);
-    const append = appendedEnums.get(column.name);
+    const enumChange = changedEnums.get(column.name);
     return { ...(type ? decoded(column, type) : column), nullable: nullability.get(column.name) ?? column.nullable,
-      ...(append ? { type: append.type, enumLabels: append.enumAppend!.labels, postgresEnum: undefined } : {}),
+      ...(enumChange ? { type: enumChange.type, enumLabels: enumChange.members.labels, postgresEnum: undefined } : {}),
       position: index + 1, comment: remarks.get(column.name) ?? column.comment,
       defaultValue: defaults.has(column.name) ? defaults.get(column.name) : column.defaultValue };
   });
   const original = after.columns.slice(0, expected.length).map((column, index) => {
-    const append = appendedEnums.get(column.name);
-    const projected = append ? { ...decoded(column, append.type), type: append.type, postgresEnum: undefined } :
+    const enumChange = changedEnums.get(column.name);
+    const projected = enumChange ? { ...decoded(column, enumChange.type), type: enumChange.type, postgresEnum: undefined } :
       resizing.has(column.name) ? decoded(column, column.type) : column;
     const value = expected[index].defaultValue;
     return value?.kind === 'json' && sameStructureDefault(value, column.defaultValue) ? { ...projected, defaultValue: value } : projected;
@@ -1543,8 +1554,10 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   const replacedPrimaryKey = [...keys.values()].some(change => change.key === 'primary' && change.replace);
   const narrowed = changes.filter(change => change.kind === 'narrow').length;
   const converted = changes.filter(change => change.kind === 'convert').length;
-  const retainedDefaults = changes.filter(change => change.kind === 'widen' && change.replacementDefault?.retain).length;
-  return { added: additions.length, changedDefaults: defaults.size - retainedDefaults, changedNullability: nullability.size, widened: resizing.size - narrowed - converted,
+  const retainedDefaults = [...changedEnums.values()].filter(change => change.replacementDefault?.retain).length;
+  return { added: additions.length, changedDefaults: defaults.size - retainedDefaults, changedNullability: nullability.size,
+    widened: resizing.size - narrowed - converted - changedEnums.size,
+    ...(changedEnums.size ? { changedEnumMembers: changedEnums.size } : {}),
     ...(drops.size ? { droppedColumns: drops.size } : {}),
     ...(droppedIndexes.size ? { droppedIndexes: droppedIndexes.size } : {}),
     ...(droppedForeignKeys.size ? { droppedForeignKeys: droppedForeignKeys.size } : {}),
@@ -1668,7 +1681,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
               (changesNeeded.has(pair) ? 'ACCESS EXCLUSIVE' : 'SHARE ROW EXCLUSIVE') + ' MODE', undefined, noRows);
           }
           const plans = resolve(await readBound(connection));
-          if (plans.some(({ changes }) => changes.some(change => needsCrossEngineStructureValueCheck(change) ||
+          if (plans.some(({ changes }) => changes.some(change => needsCrossEngineStructureValueCheck(change) || change.kind === 'enum-members' && !change.members.append ||
               change.kind === 'nullability' && !change.nullable || change.kind === 'key' && change.checkNotNull.length))) {
             await connection.query('SET LOCAL row_security = off', undefined, noRows);
             for (const [index, { changes, pair, target }] of plans.entries()) {

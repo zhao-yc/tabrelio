@@ -53,9 +53,9 @@ describe('跨库结构比较', () => {
 
   it('枚举追加先准备新类型并保留目标默认值，InnoDB 复制表前拦截错误序号', async () => {
     const create = `CREATE TYPE "public"."extended" AS ENUM ('旧', '新')`;
-    const append = { kind: 'widen' as const, id: 'append-enum:1', name: 'state', target: 'state', type: '"public"."extended"',
+    const append = { kind: 'enum-members' as const, id: 'append-enum:1', name: 'state', target: 'state', type: '"public"."extended"',
       clause: 'ALTER COLUMN "state" TYPE "public"."extended" USING ("state"::pg_catalog.text::"public"."extended")',
-      enumAppend: { labels: ['旧', '新'], previousCount: 1, sql: [create] },
+      members: { before: ['旧'], labels: ['旧', '新'], append: true, sql: [create] },
       replacementDefault: { value: { kind: 'text' as const, value: '旧' }, literal: `'旧'::"public"."extended"`, retain: true as const } };
     const plan: CrossEngineStructurePlan = { stamp: 'stamp', confirmation: 'base.public.x', tableSql: 'ONLY "public"."x"', mysql: false, fields: [append] };
     expect(crossEngineStructureReviewOnly([append.id])).toBe(true);
@@ -65,9 +65,25 @@ describe('跨库结构比较', () => {
       'ALTER TABLE ONLY "public"."x"\n  ALTER COLUMN "state" SET DEFAULT ' + append.replacementDefault.literal,
     ]);
     await expect(assertCrossEngineCapacityValues([append], [{ ...facts, name: 'state', type: "enum('旧')" }], 'x', false, async sql => {
-      expect(sql).toContain('`state` + 0 = 0');
+      expect(sql).toContain('`state` + 0 IN (0)');
       return [{ c0: '1' }];
     })).rejects.toThrow('目标字段「state」存在无法无损存入新类型的值');
+  });
+
+  it('枚举对齐按旧序号和确切标签字节拦截仍在使用的待删成员', async () => {
+    const align = { kind: 'enum-members' as const, id: 'enum-members:1', name: 'state', target: 'local"state', type: 'new_enum', clause: '',
+      members: { before: ['Ready', '旧', '', "d'été"], labels: ['', 'Ready', '新'], append: false } };
+    expect(crossEngineStructureReviewOnly([align.id])).toBe(true);
+    const columns = [{ ...facts, name: align.target, type: 'old_enum' }];
+    await expect(assertCrossEngineCapacityValues([align], columns, '`x`', false, async sql => {
+      expect(sql).toContain('`local"state` + 0 IN (0, 2, 4)');
+      return [{ c0: 1 }];
+    })).rejects.toThrow('仍含将移除的枚举成员');
+    await assertCrossEngineCapacityValues([align], columns, 'ONLY "public"."x"', true, async sql => {
+      expect(sql).toContain('pg_catalog.convert_to("local""state"::pg_catalog.text, \'UTF8\')');
+      expect(sql).toContain("IN (pg_catalog.decode('e697a7', 'hex'), pg_catalog.decode('6427c3a974c3a9', 'hex'))");
+      return [];
+    });
   });
 
   it('原生 UUID 按同一类型和规范默认值比较，并兼容 MariaDB 上已有的字符映射', () => {

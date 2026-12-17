@@ -43,6 +43,13 @@ export function numericCapacityPredicate(column: string, before: ExactSchemaNume
     : limits;
 }
 
+/** 用旧序号匹配将删除的 ENUM 成员，并拦截不属于任何合法标签的错误序号 0。 */
+export function mysqlEnumOrdinalPredicate(column: string, before: readonly string[], after: readonly string[]) {
+  const retained = new Set(after);
+  const removed = before.flatMap((value, index) => retained.has(value) ? [] : [index + 1]);
+  return column + ' + 0 IN (' + [0, ...removed].join(', ') + ')';
+}
+
 /** 锁内核对实际值，防止严格模式允许的截断和舍入。 */
 export async function assertSchemaColumnValues(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
@@ -65,11 +72,10 @@ export async function assertSchemaColumnValues(context: StructureTaskContext, so
     const retained = renameChanges?.type && !renameChanges.default && original?.default.kind === 'literal' ? original.default.value : undefined;
     if (before?.kind === 'enumeration' && after.kind === 'enumeration') {
       // 用旧序号检查成员，避免不区分大小写的排序规则把删除成员误认作新标签。
-      const retained = new Set(after.values), removed = before.values.flatMap((value, index) => retained.has(value) ? [] : [index]);
       if (after.type === 'ENUM') {
-        // 序号 0 是历史非法值，和明确声明的空字符串候选值分开处理。
-        return [{ name, columnMembers: true, sql: column + ' + 0 IN (' + [0, ...removed.map(index => index + 1)].join(', ') + ')' }];
+        return [{ name, columnMembers: true, sql: mysqlEnumOrdinalPredicate(column, before.values, after.values) }];
       }
+      const retained = new Set(after.values), removed = before.values.flatMap((value, index) => retained.has(value) ? [] : [index]);
       const mask = removed.reduce((bits, index) => bits | 1n << BigInt(index), 0n);
       return mask === 0n ? [] : [{ name, columnMembers: true, sql: '((' + column + ' + 0) & ' + mask + ') <> 0' }];
     }

@@ -83,8 +83,9 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   const hasTimeDefault = plan.fields.some(field => field.kind === 'default' && field.value?.kind === 'timestamp');
   const hasNullability = plan.fields.some(field => field.kind === 'nullability');
   const hasNarrowing = plan.fields.some(field => field.kind === 'narrow');
-  const hasEnumAppend = plan.fields.some(field => field.kind === 'widen' && field.enumAppend);
-  const hasCapacity = hasNarrowing || plan.fields.some(field => field.kind === 'widen' && !field.enumAppend);
+  const hasEnum = plan.fields.some(field => field.kind === 'enum-members');
+  const hasEnumAlignment = plan.fields.some(field => field.kind === 'enum-members' && !field.members.append);
+  const hasCapacity = hasNarrowing || plan.fields.some(field => field.kind === 'widen');
   const hasConversion = plan.fields.some(field => field.kind === 'convert');
   const reviewOnly = crossEngineStructureReviewOnly(selected);
   const hasComments = plan.fields.some(field => field.kind === 'column-comment' || field.kind === 'table-comment');
@@ -95,11 +96,11 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   const headings = [hasCreation && text.createMissing, hasAddition && text.addMissing, hasRename && text.renameColumns, hasDrop && text.dropExtra,
     reorder && text.reorderColumns,
     hasDropIndexes && text.dropExtraIndexes, hasDropConstraints && text.dropExtraConstraints, hasDefault && text.syncDefaults,
-    hasNullability && text.syncNullability, hasCapacity && text.syncCapacity, hasEnumAppend && text.syncEnums,
+    hasNullability && text.syncNullability, hasCapacity && text.syncCapacity, hasEnum && text.syncEnums,
     hasConversion && text.syncNumericTypes, hasComments && text.syncComments,
     hasKeys && text.syncKeys, hasIndexes && text.syncIndexes, hasForeign && text.syncForeignKeys, hasChecks && text.syncChecks].filter(Boolean);
   const heading = headings.length > 1 ? text.syncFields : headings[0];
-  const sync = hasRename || reorder || hasDrop || hasDropIndexes || hasDropConstraints || hasDefault || hasNullability || hasCapacity || hasEnumAppend || hasConversion || hasComments ||
+  const sync = hasRename || reorder || hasDrop || hasDropIndexes || hasDropConstraints || hasDefault || hasNullability || hasCapacity || hasEnum || hasConversion || hasComments ||
     hasKeys || hasIndexes || hasForeign || hasChecks;
   const missingParents = crossEngineMissingParents(plan, selected, new Set());
   const conflict = crossEngineStructureChangeConflict(plan, selected);
@@ -112,7 +113,8 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
     {hasDefault && <p>{text.defaultScope}</p>}
     {hasTimeDefault && <p>{text.timestampDefaultScope}</p>}
     {hasNullability && <p>{plan.mysql ? text.mysqlNullabilityScope + ' ' : ''}{text.nullabilityScope}</p>}
-    {(hasCapacity || hasConversion || hasEnumAppend) && <p>{plan.mysql ? text.mysqlCapacityScope : text.postgresCapacityScope}</p>}
+    {(hasCapacity || hasConversion || hasEnum) && <p>{plan.mysql ? text.mysqlCapacityScope : text.postgresCapacityScope}</p>}
+    {hasEnumAlignment && <p>{text.enumMembersScope}</p>}
     {hasNarrowing && <p>{text.narrowScope}</p>}
     {hasConversion && <p>{text.convertScope}</p>}
     {hasComments && plan.mysql && <p>{text.mysqlCommentScope}</p>}
@@ -144,11 +146,13 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
               field.requires.some(id => id.startsWith('narrow:')) ?
               text.defaultRequiresNarrowing : text.defaultRequiresWidening}）` : ''}</span>}
           {field.kind === 'nullability' && <span>· {field.nullable ? text.allowNull : text.requireValue}</span>}
-          {isCrossEngineStructureTypeChange(field) &&
-            <span>· {field.enumAppend ? text.appendEnum : { widen: text.widenTo, narrow: text.narrowTo, convert: text.convertTo }[field.kind]} <code>{field.enumAppend ?
-              field.enumAppend.labels.slice(field.enumAppend.previousCount).map(label => JSON.stringify(label)).join('、') : field.type}</code></span>}
+          {field.kind === 'enum-members' ? <span>· {field.members.append ? text.appendEnum : text.alignEnum}{' '}
+            <code>{field.members.labels.slice(field.members.append ? field.members.before.length : 0).map(label => JSON.stringify(label)).join('、')}</code>
+          </span> : isCrossEngineStructureTypeChange(field) &&
+            <span>· {{ widen: text.widenTo, narrow: text.narrowTo, convert: text.convertTo }[field.kind]} <code>{field.type}</code></span>}
           {isCrossEngineStructureTypeChange(field) && field.replacementDefault && !field.replacementDefault.retain &&
-            <span>{field.replacementDefault.value ? text.resizeSetSourceDefault : text.resizeDropDefault}</span>}
+            <span>{field.kind === 'enum-members' && field.replacementDefault.value?.kind === 'text' ? text.enumSetDefault(field.replacementDefault.value.value) :
+              field.replacementDefault.value ? text.resizeSetSourceDefault : text.resizeDropDefault}</span>}
           {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :

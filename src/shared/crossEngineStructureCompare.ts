@@ -112,8 +112,8 @@ export const crossEngineStructureChangeLimit = 32;
 
 type StructureFieldOperation = { id: string; name: string; target: string; copyTable?: true };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
-type StructureTypeOperation = ({ kind: 'widen'; enumAppend?: { labels: string[]; previousCount: number; sql?: string[] } } |
-  (({ kind: 'narrow' } | { kind: 'convert' }) & { enumAppend?: never })) & { clause: string; type: string;
+type StructureTypeOperation = ({ kind: 'widen' } | { kind: 'narrow' } | { kind: 'convert' } |
+  { kind: 'enum-members'; members: { before: string[]; labels: string[]; append: boolean; sql?: string[] } }) & { clause: string; type: string;
   replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string; retain?: true }; comment?: never };
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
@@ -143,7 +143,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
 );
 export function isCrossEngineStructureTypeChange(field: CrossEngineStructureOperation | undefined):
   field is StructureFieldOperation & StructureTypeOperation {
-  return field?.kind === 'widen' || field?.kind === 'narrow' || field?.kind === 'convert';
+  return field?.kind === 'widen' || field?.kind === 'narrow' || field?.kind === 'convert' || field?.kind === 'enum-members';
 }
 
 export function needsCrossEngineStructureValueCheck(field: CrossEngineStructureOperation):
@@ -153,11 +153,11 @@ export function needsCrossEngineStructureValueCheck(field: CrossEngineStructureO
 
 /** 需要应用内持锁复核的变更，写盘时生成注释版审阅稿。 */
 export function crossEngineStructureReviewOnly(selected: readonly string[]) {
-  return selected.some(id => /^(?:append-enum|narrow|convert|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign|rewire-foreign):/.test(id));
+  return selected.some(id => /^(?:append-enum|enum-members|narrow|convert|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign|rewire-foreign):/.test(id));
 }
 
 export const crossEngineStructureEnumSql = (field: CrossEngineStructureOperation): readonly string[] =>
-  field.kind === 'add' ? field.enumSql ?? [] : field.kind === 'widen' ? field.enumAppend?.sql ?? [] : [];
+  field.kind === 'add' ? field.enumSql ?? [] : field.kind === 'enum-members' ? field.members.sql ?? [] : [];
 
 export interface CrossEngineStructurePlan {
   stamp: string;
@@ -184,6 +184,7 @@ export interface CrossEngineStructureApplyResult {
   widened: number;
   narrowed?: number;
   converted?: number;
+  changedEnumMembers?: number;
   changedColumnComments: number;
   changedTableComment: boolean;
   addedKeys: number;

@@ -7,7 +7,7 @@ import { assertInnoDbIndexCapacity, readInnoDbIndexCharsetWidths } from './innod
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { editableColumnType } from './tableColumnDefinition';
-import { numericCapacityPredicate } from './schemaCompareCapacity';
+import { mysqlEnumOrdinalPredicate, numericCapacityPredicate } from './schemaCompareCapacity';
 import { postgresIdentifier } from '../shared/postgresSql';
 import { identifier } from './sql';
 
@@ -53,14 +53,21 @@ export function crossEngineCapacityPlan(before: string, after: string) {
 export async function assertCrossEngineCapacityValues(changes: readonly CrossEngineStructureOperation[],
   columns: readonly CrossEngineStructureColumn[], table: string, pg: boolean,
   read: (sql: string) => Promise<readonly Record<string, unknown>[]>): Promise<void> {
-  const edits = changes.filter(field => needsCrossEngineStructureValueCheck(field) || !pg && field.kind === 'widen' && field.enumAppend);
+  const edits = changes.filter(field => needsCrossEngineStructureValueCheck(field) || field.kind === 'enum-members' && (!pg || !field.members.append));
   if (!edits.length) return;
   const types = new Map(columns.map(column => [column.name, column.type]));
   const predicates = edits.map(field => {
     const oldType = types.get(field.target);
     const column = (pg ? postgresIdentifier : identifier)(field.target);
-    // 非严格模式可能留下错误序号 0。禁止重建时把它当作合法空标签。
-    if (field.kind === 'widen' && field.enumAppend) return `${column} + 0 = 0`;
+    if (field.kind === 'enum-members') {
+      const { before, labels } = field.members;
+      if (!pg) return mysqlEnumOrdinalPredicate(column, before, labels);
+      // 以 UTF-8 字节核对将移除的标签，避免数据库排序规则把不同标签视作相同。
+      const retained = new Set(labels);
+      const removed = before.filter(label => !retained.has(label)).map(label =>
+        `pg_catalog.decode('${Buffer.from(label, 'utf8').toString('hex')}', 'hex')`);
+      return removed.length ? `pg_catalog.convert_to(${column}::pg_catalog.text, 'UTF8') IN (${removed.join(', ')})` : 'FALSE';
+    }
     if (!needsCrossEngineStructureValueCheck(field)) throw Error('无法核对目标字段的值域');
     const plan = oldType ? crossEngineCapacityPlan(oldType, field.type) : undefined;
     if (plan?.kind !== field.kind) throw Error('目标字段容量已变化，请重新比较');
@@ -88,14 +95,17 @@ export async function assertCrossEngineCapacityValues(changes: readonly CrossEng
   const raw = rows[0].c0;
   const matched = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
   if (rows.length !== 1 || !Number.isInteger(matched) || matched < 1 || matched > edits.length) throw Error('无法核对字段值域预检结果');
-  throw Error('目标字段「' + edits[matched - 1].target + '」存在无法无损存入新类型的值，未提交结构变更');
+  const field = edits[matched - 1];
+  if (field.kind === 'enum-members' && !field.members.append)
+    throw Error('目标字段「' + field.target + '」仍含将移除的枚举成员或历史无效值，未提交结构变更');
+  throw Error('目标字段「' + field.target + '」存在无法无损存入新类型的值，未提交结构变更');
 }
 
 /** 检查类型变更影响的旧键和本批新增的键，字节预算按目标最终列定义计算。 */
 export async function assertCrossEngineCapacityIndexes(context: StructureTaskContext, document: TableColumnDefinitionDocument,
   database: string, table: string, changes: readonly CrossEngineStructureOperation[], charsets: ReadonlyMap<string, string | null | undefined>): Promise<void> {
   const types = new Map(changes.filter(isCrossEngineStructureTypeChange).map(field => [field.target, field.type]));
-  const enums = new Map(changes.flatMap(field => field.kind === 'widen' && field.enumAppend ? [[field.target, field.enumAppend.labels] as const] : []));
+  const enums = new Map(changes.flatMap(field => field.kind === 'enum-members' ? [[field.target, field.members.labels] as const] : []));
   const added = new Map(changes.filter(field => field.kind === 'add').map(field => [field.target, field]));
   const newKeys = changes.filter(field => field.kind === 'key').map(key => ({ name: key.target, parts: key.columns.map(columnName => ({ columnName })) }));
   const supports = new Map(changes.flatMap(change => change.kind === 'foreign' && change.support ? [[change.support.name, change.support]] : []));
