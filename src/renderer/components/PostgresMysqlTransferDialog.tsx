@@ -28,7 +28,7 @@ import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, cro
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
 import { structureSyncReceiptZh as receiptText } from '../../shared/structureSyncReceipt';
-import { retainCrossEngineStructureSelection } from '../crossEngineStructureSelection';
+import { appliedCrossEngineStructureFields, crossEngineStructureComparisonAfterSync, retainCrossEngineStructureSelection } from '../crossEngineStructureSelection';
 import { readCrossEngineParents } from '../crossEngineTransferDependencies';
 import { suggestCrossEngineMixedPairs, suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
 import { errorMessage, invoke, uid } from '../lib';
@@ -92,6 +92,7 @@ const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, databas
 type TransferRoute = { source: ReturnType<typeof scope>; target: ReturnType<typeof scope>; direction?: 'mysql-to-postgres' };
 type StructureRun = { request: CrossEngineStructureCompareInput; result: CrossEngineStructureComparison; derived: boolean;
   selected: ReadonlyMap<string, string[]>; refreshRequired?: true };
+type StructureFollowUp = ReturnType<typeof crossEngineStructureComparisonAfterSync> & { derived: boolean };
 type TransferFollowUp = { kind: 'transfer' | 'sync'; request: CrossEngineTransferCompareInput };
 const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.append, create: text.create, 'create-structure': text.createStructure, reference: text.reference,
   merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing, replace: text.replace };
@@ -239,7 +240,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const [comparisonRun, setComparisonRun] = useState<{ request: CrossEngineTransferCompareInput; result: CrossEngineTransferCompareResult }>();
   const [structureRun, setStructureRun] = useState<StructureRun>();
   const [structureStatus, setStructureStatus] = useState('');
-  const [structureBatch, setStructureBatch] = useState<{ result: CrossEngineStructureBatchResult; targets: string[] }>();
+  const [structureApplied, setStructureApplied] = useState<{ message: string; followUp: StructureFollowUp }>();
+  const [structureBatch, setStructureBatch] = useState<{ result: CrossEngineStructureBatchResult; targets: string[]; followUp: StructureFollowUp }>();
   const [reverseScope, setReverseScope] = useState('');
   const [reportStatus, setReportStatus] = useState('');
   const [comparisonTable, setComparisonTable] = useState<number>();
@@ -284,7 +286,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
 
   function invalidate() {
     release(); setPreview(undefined); setSyncRoute(undefined); clearComparison(); setStructureRun(undefined);
-    setConfirmation(''); setReceipt(undefined); setError(''); setPairNotice(''); setStructureStatus(''); setStructureBatch(undefined);
+    setConfirmation(''); setReceipt(undefined); setError(''); setPairNotice(''); setStructureStatus('');
+    setStructureApplied(undefined); setStructureBatch(undefined);
   }
   async function run(action: () => Promise<void | false>, taskId?: string) {
     if (active.current) return false;
@@ -716,6 +719,14 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     runStructureComparison({ ...structureRun.request, taskId: uid() }, structureRun.derived, structureRun);
   }
 
+  function compareStructureReceipt(followUp: StructureFollowUp) {
+    if (active.current || routeDraft || !followUp.request.tables.length) return;
+    const request = crossEngineStructureCompareSchema.safeParse({ ...followUp.request, taskId: uid() });
+    if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
+    setStructureRun(undefined);
+    runStructureComparison(request.data, followUp.derived);
+  }
+
   function runStructureComparison(request: CrossEngineStructureCompareInput, derived = false, previous?: StructureRun) {
     // 刷新失败时保留旧差异供查看和重试，旧签名与确认不能用于导出或写入。
     if (previous) setStructureRun({ ...previous, refreshRequired: true });
@@ -753,29 +764,18 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     swapped: boolean, taskId: string) {
     const selectedIds = new Set(selected);
     const changes = plan.fields.filter(field => selectedIds.has(field.id));
-    const renames = new Map(changes.flatMap(change => change.kind === 'rename-column' ? [[change.from, change.target] as const] : []));
-    const sourceName = (name: string) => swapped ? renames.get(name) ?? name : name;
-    const targetName = (name: string) => swapped ? name : renames.get(name) ?? name;
+    const renames = changes.filter(change => change.kind === 'rename-column');
     const renameFilter = (filter: PostgresAdvancedTableFilter, name: (column: string) => string) =>
       ({ ...filter, rules: filter.rules.map(rule => ({ ...rule, column: name(rule.column) })) });
-    const affected = swapped && renames.size ? pairs.filter(other => other.source === pair.source) : [pair];
+    const affected = swapped && renames.length ? pairs.filter(other => other.source === pair.source) : [pair];
     const refreshed = new Map<Pair, Pair>();
     for (const current of affected) {
-      const fields = new Map(current.fields.map(field => [sourceName(field.source), targetName(field.target)]));
-      const assigned = new Set(fields.values());
-      if (current === pair) for (const change of changes) {
-        if (change.kind !== 'add') continue;
-        const [from, to] = swapped ? [change.target, change.name] : [change.name, change.target];
-        if (!fields.get(from) && !assigned.has(to)) {
-          fields.set(from, to);
-          assigned.add(to);
-        }
-      }
+      const { fields, sourceName, targetName } = appliedCrossEngineStructureFields(current.fields, current === pair ? changes : renames, swapped);
       const key = current.keys.find(key => key.name === current.selectedKey);
       const compareFilter = current.compareTargetFilter;
       const convertingCreation = current === pair && created;
       const updated = await readConfiguredPair(reverse, { source, target }, {
-        ...current, fields: [...fields].map(([source, target]) => ({ source, target })),
+        ...current, fields,
         sourceFilter: renameFilter(current.sourceFilter, sourceName),
         replacement: { ...current.replacement, filter: renameFilter(current.replacement.filter, targetName) },
         compareKey: current.compareKey?.map(targetName),
@@ -790,7 +790,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
 
   function applyStructure(index: number, selected: string[], confirmation: CrossEngineStructureConfirmation) {
     if (active.current || routeDraft || !structureRun || structureRun.refreshRequired) return;
-    const { request, result } = structureRun;
+    const { request, result, derived } = structureRun;
     const table = request.tables[index], plan = result.tables[index]?.plan;
     const pair = originalStructurePair(request, index);
     if (!pair || !plan || !table || confirmation.confirmation !== plan.confirmation) return;
@@ -803,7 +803,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       const outcome = await invoke('mysql.dataTransfer.crossApplyStructure', apply.data);
       if (!alive.current) return;
       onCommitted(request.target.connectionId);
-      setStructureStatus([
+      const followUp = crossEngineStructureComparisonAfterSync(request, result, [{ tableIndex: index, stamp: plan.stamp, selected }],
+        [{ tableIndex: index, stage: 'verified', changes: outcome, warnings: null }]);
+      const message = [
         outcome.created ? structureText.created : '',
         outcome.added ? structureText.added(outcome.added) : '',
         outcome.renamedColumns ? structureText.renamedColumns(outcome.renamedColumns) : '',
@@ -828,7 +830,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         outcome.replacedForeignKeys ? structureText.replacedForeignKeys(outcome.replacedForeignKeys) : '',
         outcome.addedChecks ? structureText.addedChecks(outcome.addedChecks) : '',
         outcome.changedChecks ? structureText.changedChecks(outcome.changedChecks) : '',
-      ].filter(Boolean).join(' '));
+      ].filter(Boolean).join(' ');
+      setStructureApplied({ message, followUp: { ...followUp, derived } });
       const refreshTask = uid();
       setTask(refreshTask);
       try {
@@ -862,7 +865,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
 
   function applyStructureBatch(selections: CrossEngineStructureTableSelection[], confirmation: CrossEngineStructureConfirmation) {
     if (active.current || routeDraft || !structureRun || structureRun.refreshRequired) return;
-    const { request, result } = structureRun;
+    const { request, result, derived } = structureRun;
     const taskId = uid();
     const apply = crossEngineStructureBatchApplySchema.safeParse({ ...request, taskId, ...confirmation,
       selections: selections.map(selection => ({ ...selection,
@@ -876,7 +879,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       const receipt = await invoke('mysql.dataTransfer.crossApplyStructureBatch', apply.data);
       if (!alive.current) return;
       setTask(undefined);
-      setStructureBatch({ result: receipt, targets: request.tables.map(table => table.target) });
+      const followUp = crossEngineStructureComparisonAfterSync(request, result, selections, receipt.tables);
+      setStructureBatch({ result: receipt, targets: request.tables.map(table => table.target), followUp: { ...followUp, derived } });
       if (receipt.tables.some(row => row.stage === 'verified' || row.stage === 'unverified')) onCommitted(request.target.connectionId);
       let refreshFailed = false;
       // 逐表回读成功后更新映射。被拒绝、回滚和未发送的表继续保留原配对。
@@ -1130,6 +1134,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const syncDeletes = !!syncPreview && !!preview?.tables.some(table => table.deleted);
   const showDeletionCount = syncDeletes || hasReplacement && !syncPreview;
   const resultDeleted = result?.status === 'committed' ? result.tables.reduce((sum, table) => sum + (table.deleted ?? 0), 0) : 0;
+  const structureFollowUp = structureApplied?.followUp ?? structureBatch?.followUp;
   const generalTransfer = hasCreations || hasKeyed || hasReplacement;
   const mixedMysql = !reverse && hasCreations && pairs.some(pair => !crossTransferCreatesTable(pair.destination));
   const canAdd = !!source.table && !!target.database && !!selectedTarget && pairs.length < limits.tables &&
@@ -1391,6 +1396,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     {structureRun?.request.tables.some(pair => pair.create) && pairs.some(pair => pair.destination === 'create') &&
       <p>{structureText.creationRequiresTransfer}</p>}
     {structureStatus && <div role="status">{structureStatus}</div>}
+    {structureApplied && <div role="status">{structureApplied.message}</div>}
     {structureBatch && <section className="schema-compare-results" aria-label={structureText.batchReceipt}>
       <p role="status">{structureBatch.result.outcome === 'verified' ? structureText.batchVerified(structureBatch.result.tables.length)
         : receiptText[structureBatch.result.outcome]}</p>
@@ -1408,6 +1414,11 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         </tr>)}</tbody>
       </table>
     </section>}
+    {structureFollowUp && <div className="schema-compare-pair-actions">
+      {!!structureFollowUp.request.tables.length && <button type="button" disabled={locked}
+        onClick={() => compareStructureReceipt(structureFollowUp)}>{structureText.compareAfterSync}</button>}
+      {!!structureFollowUp.omitted && <p>{structureText.compareAfterSyncOmitted(structureFollowUp.omitted)}</p>}
+    </div>}
     {comparisonRun && comparison && <section className="schema-compare-results" aria-label={text.comparisonTitle}>
       <p role="status">{comparisonHasDifferences ? text.comparisonDifferent : text.comparisonEqual}</p>
       <p>{text.comparisonDirection(describeEndpoint(comparisonRun.request.source), describeEndpoint(comparisonRun.request.target))}</p>

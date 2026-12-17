@@ -1,12 +1,14 @@
 import { expect, it } from 'vitest';
 import { planCrossEngineMysqlColumnOrder } from '../../src/engine/crossEngineMysqlColumnOrder';
 import { verifySchemaColumnOrder } from '../../src/engine/schemaCompareColumnRenames';
-import { chooseCrossEngineStructureDifferences, matchesCrossEngineDifference, retainCrossEngineStructureSelection } from '../../src/renderer/crossEngineStructureSelection';
+import { appliedCrossEngineStructureFields, chooseCrossEngineStructureDifferences, crossEngineStructureComparisonAfterSync,
+  matchesCrossEngineDifference, retainCrossEngineStructureSelection } from '../../src/renderer/crossEngineStructureSelection';
 import {
   crossEngineStructureChangeLimit, crossEngineStructureReviewOnly, crossEngineStructureStatements,
-  type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
+  type CrossEngineStructureApplyResult, type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
   type CrossEngineStructureTableComparison,
 } from '../../src/shared/crossEngineStructureCompare';
+import { crossEngineStructureCompareSchema } from '../../src/shared/postgresMysqlTransfer';
 import { comparisonSnapshot } from './schema-compare-fixtures';
 
 function pair(target: string, fields: CrossEngineStructureOperation[],
@@ -33,6 +35,42 @@ const tables = [
   pair('root', [create('root', 'parent')], [reference('parent')]),
   pair('other', [comment]),
 ];
+
+it('从回执按原方向和顺序重比，核验后的改名、补列及建表生效，未知结果不沿用旧状态', () => {
+  const rename: CrossEngineStructureOperation = { kind: 'rename-column', id: 'rename-column:2', name: 'ref_code',
+    from: 'legacy_code', target: 'ref_code', renameSql: 'ALTER TABLE child RENAME COLUMN legacy_code TO ref_code' };
+  const createParent = create('parent', 'root');
+  const request = crossEngineStructureCompareSchema.parse({
+    direction: 'mysql-to-postgres', source: { connectionId: 'mysql', database: 'source' },
+    target: { connectionId: 'pg', database: 'target' }, taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd', tables: [
+      { source: 'child', target: '"public"."child"', fields: [{ source: 'ref_code', target: 'legacy_code' }] },
+      { source: 'parent', target: '"public"."parent"', create: true, fields: [{ source: 'id', target: 'id' }] },
+      { source: 'root', target: '"public"."root"', create: true, fields: [{ source: 'id', target: 'id' }] },
+      { source: 'tail', target: '"public"."tail"' },
+    ],
+  });
+  const changes: CrossEngineStructureApplyResult = { added: 0, changedDefaults: 0, changedNullability: 0, widened: 0,
+    changedColumnComments: 0, changedTableComment: false, addedKeys: 0, addedIndexes: 0, replacedIndexes: 0, addedForeignKeys: 0 };
+  const comparison = { tables: [pair('child', [rename, add, comment]), pair('parent', [createParent])] };
+  const selections = [{ tableIndex: 0, stamp: 'child', selected: [rename.id, add.id] }, { tableIndex: 1, stamp: 'parent', selected: [createParent.id] }];
+  const followUp = crossEngineStructureComparisonAfterSync(request, comparison, selections, [
+    { tableIndex: 0, stage: 'verified', changes: { ...changes, renamedColumns: 1, added: 1 }, warnings: 0 },
+    { tableIndex: 1, stage: 'verified', changes: { ...changes, created: true }, warnings: 0 },
+    { tableIndex: 2, stage: 'unverified', warnings: null },
+    { tableIndex: 3, stage: 'not-sent', warnings: null },
+  ]);
+  expect(followUp.omitted).toBe(1);
+  expect(crossEngineStructureCompareSchema.parse(followUp.request)).toEqual({ ...request, tables: [
+    { ...request.tables[0], fields: [{ source: 'ref_code', target: 'ref_code' }, { source: 'ref', target: 'ref' }] },
+    { ...request.tables[1], create: undefined }, request.tables[3],
+  ] });
+  expect(request.tables[0].fields).toEqual([{ source: 'ref_code', target: 'legacy_code' }]);
+  expect(request.tables[1].create).toBe(true);
+  const inForm = appliedCrossEngineStructureFields([{ source: 'legacy_code', target: 'ref_code' }], [rename, add], true);
+  expect(inForm.fields).toEqual([{ source: 'ref_code', target: 'ref_code' }, { source: 'ref', target: 'ref' }]);
+  expect(inForm.sourceName('legacy_code')).toBe('ref_code');
+  expect(inForm.targetName('legacy_code')).toBe('legacy_code');
+});
 
 it('同方向刷新只保留相同计划，逐级取消依赖已变化父表的操作', () => {
   const [child, parent, root, other] = tables;

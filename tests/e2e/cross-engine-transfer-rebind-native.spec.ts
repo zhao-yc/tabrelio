@@ -973,6 +973,21 @@ test('反向单表结构改名刷新共用 PostgreSQL 来源的多个配对', as
       await expect(dialog.getByLabel(`${table} quantity ${text.targetField}`, { exact: true })).toHaveValue('quantity');
       await expect(headings.nth(index).locator('..')).toContainText('quantity');
     }
+    const recompare = dialog.getByRole('button', { name: structureText.compareAfterSync, exact: true });
+    await postgres.query(`ALTER TABLE ${source} RENAME TO rename_shared_source_moved`);
+    await recompare.click();
+    await expect(dialog.getByRole('alert')).toBeVisible();
+    await expect(dialog.getByRole('status').filter({ hasText: structureText.renamedColumns(1) })).toBeVisible();
+    await postgres.query('ALTER TABLE public.rename_shared_source_moved RENAME TO rename_shared_source');
+    await recompare.click();
+    const afterRename: CrossEngineStructureReport = JSON.parse(await saveCrossEngineReportFile(dialog,
+      result.getByRole('button', { name: structureReportText.save, exact: true }), info, '反向改名后重比', structureReportText, 1));
+    expect(afterRename.tables[0]).toMatchObject({ source: tables[0], target: source });
+    expect(afterRename.tables[0].columns).toEqual([]);
+    await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+    const renamed = result.getByRole('table', { name: structureText.columnDifferences }).getByRole('row').filter({ hasText: 'quantity' });
+    await expect(renamed.getByRole('cell').nth(2).getByText('quantity', { exact: true })).toBeVisible();
+    await expect(renamed.getByRole('cell').last()).toHaveText(structureText.same);
     expect((await postgres.query(`SELECT quantity FROM ${source}`)).rows).toEqual([{ quantity: 7 }]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
@@ -1722,6 +1737,18 @@ for (const reverse of [false, true]) {
       await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
       await expect(dialog.getByRole('status').filter({ hasText: structureText.added(1) })).toContainText(structureText.defaultsChanged(1));
       await expect(dialog.getByLabel(`${originalTarget(tables[0])} extra ${text.targetField}`, { exact: true })).toHaveValue('extra');
+      const compareReceipt = dialog.getByRole('button', { name: structureText.compareAfterSync, exact: true });
+      await compareReceipt.click();
+      const afterSingle: CrossEngineStructureReport = JSON.parse(await saveCrossEngineReportFile(dialog, saveReport, info,
+        '单表回执重比', structureReportText, 1));
+      expect(afterSingle).toMatchObject({ source: all.target, target: all.source,
+        tables: [{ source: originalTarget(tables[0]), target: formSource(tables[0]) }] });
+      expect(afterSingle.tables[0].columns.map(column => column.source?.name)).toEqual(['local_id']);
+      await result.getByRole('checkbox', { name: structureText.onlyDifferences, exact: true }).uncheck();
+      const added = result.getByRole('table', { name: structureText.columnDifferences }).getByRole('row').filter({ hasText: 'extra' });
+      await expect(added.getByRole('cell').nth(2).getByText('extra', { exact: true })).toBeVisible();
+      await expect(added.getByRole('cell').last()).toHaveText(structureText.same);
+      await expect(dialog.getByRole('status').filter({ hasText: structureText.added(1) })).toContainText(structureText.defaultsChanged(1));
 
       await compare();
       await reverseRange.selectOption('');
@@ -1734,8 +1761,14 @@ for (const reverse of [false, true]) {
       await expect(batch).toContainText(structureText.batchSqlScope(2, reverse));
       await batch.getByRole('textbox', { name: structureText.confirmBatchDatabase }).fill(reverse ? mysqlDb : name);
       await batch.getByRole('button', { name: structureText.applyBatch }).click();
-      await expect(dialog.getByRole('region', { name: structureText.batchReceipt }).getByRole('status'))
-        .toHaveText(structureText.batchVerified(2));
+      const batchStatus = dialog.getByRole('region', { name: structureText.batchReceipt }).getByRole('status');
+      await expect(batchStatus).toHaveText(structureText.batchVerified(2));
+      await compareReceipt.click();
+      const afterBatch: CrossEngineStructureReport = JSON.parse(await saveCrossEngineReportFile(dialog, saveReport, info,
+        '批量回执重比', structureReportText, 3));
+      expect(afterBatch.tables.map(table => [table.source, table.target])).toEqual(tables.map(table => [originalTarget(table), formSource(table)]));
+      await expect(batchStatus).toHaveText(structureText.batchVerified(2));
+      await expect(result.getByRole('button', { name: structureText.previewBatchSql, exact: true })).toHaveCount(0);
       for (const table of tables) {
         await expect(dialog.getByLabel(`${originalTarget(table)} extra ${text.targetField}`, { exact: true })).toHaveValue('extra');
         const write = `INSERT INTO ${formSource(table)}(id) VALUES (2)`;
@@ -4189,6 +4222,16 @@ for (const reverse of [false, true]) {
       expect(await nativeExtras()).toEqual(reverse ? [] : [names[0]]);
       await expect.poll(async () => (await stored()).find(task => task?.outcome === (reverse ? 'rolled-back' : 'incomplete'))
         ?.tables.map(table => table.stage)).toEqual(partial);
+      await dialog.getByRole('button', { name: structureText.compareAfterSync, exact: true }).click();
+      const afterPartial: CrossEngineStructureReport = JSON.parse(await saveCrossEngineReportFile(dialog,
+        compare.getByRole('button', { name: structureReportText.save, exact: true }), info, '中止后原范围重比', structureReportText, 3));
+      expect(afterPartial.tables.map(table => table.target)).toEqual(displayed);
+      for (const [index, table] of afterPartial.tables.entries()) {
+        const extra = table.columns.find(column => column.source?.name === 'extra');
+        if (index === 0 && !reverse) expect(extra).toBeUndefined();
+        else expect(extra).toMatchObject({ changes: ['source-only'] });
+      }
+      expect(await shown()).toEqual(partial.map(stage => receiptText.stages[stage]));
 
       await writeTarget(`UPDATE ${displayed[1]} SET code=8 WHERE id=2`);
       await (await preview(reverse ? [0,1,2] : [1,2])).click();
@@ -4852,7 +4895,13 @@ test('跨库同批补建 InnoDB 表及同步已有表，保留已发布表和逐
       .toEqual([[existing, false, 'rejected'], [child, true, 'verified'], [parent, true, 'verified']]);
     expect((await mysql.query('SHOW TABLES LIKE ?', ['\\_tabrelio\\_stage\\_%']))[0]).toEqual([]);
 
-    await openComparison();
+    await dialog.getByRole('button', { name: structureText.compareAfterSync, exact: true }).click();
+    const afterPublication: CrossEngineStructureReport = JSON.parse(await saveCrossEngineReportFile(dialog,
+      comparison.getByRole('button', { name: structureReportText.save, exact: true }), info, '部分发布后重比', structureReportText, 4));
+    expect(afterPublication.tables.map(table => [table.target, !!table.creation])).toEqual(
+      [existing, anchor, child, parent].map(table => [table, false]));
+    await expect(receipt.getByRole('status')).toHaveText(receiptText.incomplete);
+    await openPair(existing);
     await chooseExisting();
     await comparison.getByRole('button', { name: structureText.previewSync, exact: true }).click();
     await comparison.getByRole('textbox', { name: structureText.confirmTarget, exact: true }).fill(`${mysqlDb}.${existing}`);

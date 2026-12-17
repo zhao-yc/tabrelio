@@ -187,6 +187,8 @@ export const crossEngineStructureZh = {
   applyBatch: '确认同步所选表',
   batchReceipt: '跨库批量结构同步结果',
   batchVerified: (tables: number) => `已同步并回读核对 ${tables} 张目标表。`,
+  compareAfterSync: '按本次范围重新比较结构',
+  compareAfterSyncOmitted: (count: number) => `${count} 张结果待核对的表暂未纳入，请先核对实际目录。`,
   confirmTarget: '输入完整目标表名',
   applyAddition: '确认补列',
   applySync: '确认结构同步',

@@ -1,7 +1,8 @@
 import {
   crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureStatements,
-  type CrossEngineStructureOperation, type CrossEngineStructureTableComparison,
+  type CrossEngineStructureBatchRow, type CrossEngineStructureComparison, type CrossEngineStructureOperation, type CrossEngineStructureTableComparison,
 } from '../shared/crossEngineStructureCompare';
+import type { CrossEngineStructureCompareInput, CrossEngineStructureTableSelection } from '../shared/postgresMysqlTransfer';
 
 export type CrossEngineDifferenceCategory = 'all' | 'create' | 'columns' | 'rename-column' | 'reorder-columns' | 'drop-column' | 'drop-index' | 'drop-constraint' |
   'keys' | 'foreign' | 'check' | 'comments';
@@ -36,6 +37,41 @@ export function matchesCrossEngineDifference(field: CrossEngineStructureOperatio
 type BulkChoice =
   | { selection: ReadonlyMap<string, string[]>; changed: number; dependencies: number }
   | { error: 'limit' | 'plan' | 'parent'; table: string };
+
+/** 按已回读的改名和补列更新字段映射。换向时，原传输清单的来源才是本次同步的目标。 */
+export function appliedCrossEngineStructureFields(fields: readonly { source: string; target: string }[],
+  changes: readonly CrossEngineStructureOperation[], swapped = false) {
+  const renames = new Map(changes.flatMap(change => change.kind === 'rename-column' ? [[change.from, change.target] as const] : []));
+  const sourceName = (name: string) => swapped ? renames.get(name) ?? name : name;
+  const targetName = (name: string) => swapped ? name : renames.get(name) ?? name;
+  const mapped = new Map(fields.map(field => [sourceName(field.source), targetName(field.target)]));
+  const assigned = new Set(mapped.values());
+  for (const change of changes) {
+    if (change.kind !== 'add') continue;
+    const [from, to] = swapped ? [change.target, change.name] : [change.name, change.target];
+    if (!mapped.get(from) && !assigned.has(to)) { mapped.set(from, to); assigned.add(to); }
+  }
+  return { fields: [...mapped].map(([source, target]) => ({ source, target })), sourceName, targetName };
+}
+
+/** 保留原比较方向和顺序。只投影已核验的操作，待核对的对象不能沿用旧字段或缺表假设。 */
+export function crossEngineStructureComparisonAfterSync(request: CrossEngineStructureCompareInput, comparison: CrossEngineStructureComparison,
+  selections: readonly CrossEngineStructureTableSelection[], rows: readonly CrossEngineStructureBatchRow[]) {
+  const byIndex = new Map(rows.map(row => [row.tableIndex, row]));
+  const selected = new Map(selections.map(selection => [selection.tableIndex, selection.selected]));
+  const tables = request.tables.flatMap((pair, index) => {
+    const row = byIndex.get(index);
+    if (row?.stage === 'submitted' || row?.stage === 'unverified') return [];
+    if (row?.stage !== 'verified') return [pair];
+    const plan = comparison.tables[index]?.plan, ids = selected.get(index);
+    if (!plan || !ids) return [];
+    const changes = plan.fields.filter(field => ids.includes(field.id));
+    const { fields } = appliedCrossEngineStructureFields(pair.fields ?? [], changes);
+    const { create, ...existing } = pair;
+    return [{ ...existing, fields: fields.length ? fields : undefined, ...(row.changes.created ? {} : { create }) }];
+  });
+  return { request: { ...request, tables }, omitted: request.tables.length - tables.length };
+}
 
 /** 计划签名覆盖两端目录、实际操作及引用表。刷新后逐轮移除依赖已失效的勾选。 */
 export function retainCrossEngineStructureSelection(tables: readonly CrossEngineStructureTableComparison[],
