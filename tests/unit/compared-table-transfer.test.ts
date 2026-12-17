@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { comparedSingleTransfer, comparedSqliteOutboundTransfer, comparedTransferDraft } from '../../src/renderer/comparedTableTransfer';
+import { comparedSingleTransfer, comparedSqliteInboundTransfer, comparedSqliteOutboundTransfer, comparedTransferDraft } from '../../src/renderer/comparedTableTransfer';
+import type { PostgresAdvancedTableFilter } from '../../src/shared/postgresTable';
+import { sqliteNetworkSourceFilter } from '../../src/shared/sqliteNetworkImportProfiles';
 
 const leftScope = { connectionId: 'left', database: '来源库' };
 const rightScope = { connectionId: 'right', database: '目标库' };
@@ -56,5 +58,20 @@ describe('从数据比较创建传输草稿', () => {
       mapping: [{ source: 'id', target: 'ref' }, { source: 'note', target: 'label' }],
     } });
     expect(() => comparedSqliteOutboundTransfer({ ...scope, sqliteSide: 'target' }, mapping, exact)).toThrow('SQLite 作为传输来源');
+  });
+
+  it.each(['postgresql', 'mysql'] as const)('从 %s 到 SQLite 完整保留分组和已启用条件', dialect => {
+    const local = { ...target, database: 'main' as const };
+    const network = dialect === 'mysql' ? { ...source, family: 'mysql' as const } : { ...source, table: '"public"."orders"' };
+    const grouped: PostgresAdvancedTableFilter = { mode: 'all', group: { mode: 'all', children: [0, { mode: 'any', children: [1, 2] }] }, rules: [
+      { column: 'active', operator: '=', value: '1' }, { column: 'id', operator: '=', value: '9007199254740993' },
+      { column: 'id', operator: '=', value: '9007199254740994', enabled: false },
+    ] };
+    const draft = comparedSqliteInboundTransfer({ sqlite: local, network, sqliteSide: 'target' }, mapping, grouped);
+    expect(draft).toMatchObject({ family: 'sqlite-inbound', configuration: { target: local,
+      source: network, mapping: [{ source: 'id', target: 'ref' }, { source: 'note', target: 'label' }],
+    } });
+    if (draft.family !== 'sqlite-inbound') throw Error('需要网络库写入 SQLite 草稿');
+    expect(sqliteNetworkSourceFilter(draft.configuration.source)).toEqual(grouped);
   });
 });

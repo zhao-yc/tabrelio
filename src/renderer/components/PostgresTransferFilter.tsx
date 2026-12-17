@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
+import type { PostgresAdvancedTableFilter } from '../../shared/postgresTable';
 import { postgresTableTransferZh as text, type PostgresTableTransferEndpoint } from '../../shared/postgresTableTransfer';
 import { readDataCompareFields } from '../dataCompareFields';
 import { errorMessage } from '../lib';
 import { TableFilterPanel } from './TableFilterPanel';
+import { CrossEngineFilterPanel } from './CrossEngineFilterPanel';
 import { ErrorBox, Field } from './ui';
 
 export type PostgresReplacementScope = '' | 'all' | 'filtered';
@@ -37,10 +39,28 @@ export function PostgresTransferReplacement({ endpoint, family, scope, filters, 
   </>;
 }
 
-export function PostgresTransferFilter({ endpoint, family = 'postgresql', label, loading, filters, mode, disabled, onFiltersChange, onModeChange }: {
-  endpoint: PostgresTableTransferEndpoint; label: string; loading: string; filters: FilterRule[]; mode: FilterMode; disabled: boolean;
+type TransferFilterScope = {
+  endpoint: PostgresTableTransferEndpoint; label: string; loading: string;
   family?: 'postgresql' | 'mysql';
+};
+
+export function PostgresTransferFilter({ filters, mode, disabled, onFiltersChange, onModeChange, ...scope }: TransferFilterScope & {
+  filters: FilterRule[]; mode: FilterMode; disabled: boolean;
   onFiltersChange(value: FilterRule[]): boolean; onModeChange(value: FilterMode): boolean;
+}) {
+  return <TransferFilterDetails {...scope}>{columns => <TableFilterPanel columns={columns} filters={filters} mode={mode}
+    disabled={disabled} applyOnInputEnter onFiltersChange={onFiltersChange} onModeChange={onModeChange}/>}</TransferFilterDetails>;
+}
+
+export function GroupedTransferFilter({ value, disabled, onChange, ...scope }: TransferFilterScope & {
+  value: PostgresAdvancedTableFilter; disabled: boolean; onChange(value: PostgresAdvancedTableFilter): boolean;
+}) {
+  return <TransferFilterDetails {...scope}>{columns => <CrossEngineFilterPanel columns={columns} value={value}
+    disabled={disabled} applyOnInputEnter onChange={onChange}/>}</TransferFilterDetails>;
+}
+
+function TransferFilterDetails({ endpoint, family = 'postgresql', label, loading, children }: TransferFilterScope & {
+  children(columns: string[]): ReactNode;
 }) {
   const [opened, setOpened] = useState(false);
   const [columns, setColumns] = useState<string[]>();
@@ -59,8 +79,7 @@ export function PostgresTransferFilter({ endpoint, family = 'postgresql', label,
   return <details onToggle={event => setOpened(event.currentTarget.open)}>
     <summary>{label}</summary>
     {opened && !columns && !error && <p>{loading}</p>}
-    {columns && <TableFilterPanel columns={columns} filters={filters} mode={mode} disabled={disabled}
-      applyOnInputEnter onFiltersChange={onFiltersChange} onModeChange={onModeChange}/>}
+    {columns && children(columns)}
     <ErrorBox message={error}/>
   </details>;
 }

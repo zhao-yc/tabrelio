@@ -18,7 +18,7 @@ import { SqliteStructureCompareDialog } from './components/SqliteStructureCompar
 import type { DataCompareBatchConfiguration } from '../shared/dataCompareBatch';
 import type { RenderComparedStructure } from './structureDataCompare';
 import type { RenderComparedTransfer } from './comparedTableTransfer';
-import { ComparedSqliteOutboundTransfer } from './components/ComparedSqliteOutboundTransfer';
+import { ComparedSqliteTransfer } from './components/ComparedSqliteTransfer';
 import { DatabaseBackupArchiveDialog } from './components/DatabaseBackupArchiveDialog';
 import { PostgresTableBackupDialog } from './components/PostgresTableBackupDialog';
 import { PostgresSqlFileDialog } from './components/PostgresSqlFileDialog';
@@ -293,6 +293,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [serverDataCompare, setServerDataCompare] = useState<'postgres' | 'mysql'>();
   const [sqliteDataCompare, setSqliteDataCompare] = useState(false);
   const [sqliteNetworkDataCompare, setSqliteNetworkDataCompare] = useState(false);
+  const [sqliteComparedTransferDirty, setSqliteComparedTransferDirty] = useState(false);
   const [sqliteTableTransfer, setSqliteTableTransfer] = useState(false);
   const [sqliteStructureCompare, setSqliteStructureCompare] = useState(false);
   const [routineInvocationTarget, setRoutineInvocationTarget] = useState<RoutineInvocationTarget | null>(null);
@@ -432,7 +433,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     return () => { unsubscribeTasks?.(); unsubscribeMenu?.(); };
   }, []);
   useEffect(() => { document.documentElement.dataset.theme = settings.theme; }, [settings.theme]);
-  const hasDirty = stagedNetworkBusy || postgresMysqlTransferBusy || postgresTableTransferBusy || postgresStructureCompareBusy || dataSearchEditDirty || !!importNewTable || importNewTableEdits || databaseDropEdits || copyDataEdits || tableCreateEdits || copyStructureEdits || databaseCreateEdits || dropEdits || truncateEdits || counterEdits || renameEdits || encodingEdits || databaseEncodingEdits || checksEdits || commentEdits || columnEdits || indexEdits || sqliteObjectsEdits || sqliteMaintenanceEdits || sqliteRenameEdits || sqliteRebuildEdits || sqliteColumnEdits || sqliteIndexEdits || foreignKeyEdits || Object.values(state.dirtyTabs).some(Boolean) || settings.tabs.some(tab => !!tab.fileSourceBinding && state.queryFileDirty[tab.id] !== false);
+  const hasDirty = sqliteComparedTransferDirty || stagedNetworkBusy || postgresMysqlTransferBusy || postgresTableTransferBusy || postgresStructureCompareBusy || dataSearchEditDirty || !!importNewTable || importNewTableEdits || databaseDropEdits || copyDataEdits || tableCreateEdits || copyStructureEdits || databaseCreateEdits || dropEdits || truncateEdits || counterEdits || renameEdits || encodingEdits || databaseEncodingEdits || checksEdits || commentEdits || columnEdits || indexEdits || sqliteObjectsEdits || sqliteMaintenanceEdits || sqliteRenameEdits || sqliteRebuildEdits || sqliteColumnEdits || sqliteIndexEdits || foreignKeyEdits || Object.values(state.dirtyTabs).some(Boolean) || settings.tabs.some(tab => !!tab.fileSourceBinding && state.queryFileDirty[tab.id] !== false);
   useEffect(() => { if (ready) void invoke('app.setDirty', { dirty: hasDirty }).catch(reason => useWorkspace.getState().notify(errorMessage(reason), true)); }, [hasDirty, ready]);
   useEffect(() => {
     if (!notice || notice.error) return;
@@ -1573,8 +1574,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const renderComparedStructure: RenderComparedStructure = (batch, back) => renderStructureWorkspace(batch.family, back, batch);
   const renderComparedTransfer: RenderComparedTransfer = (draft, back) => {
     const refresh = (id: string) => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
-    if (draft.family === 'sqlite-outbound') return <ComparedSqliteOutboundTransfer draft={draft.configuration}
-      onCommitted={() => markStructureTarget(draft.configuration.target, true)} onClose={back}/>;
+    if (draft.family === 'sqlite-outbound' || draft.family === 'sqlite-inbound') return <ComparedSqliteTransfer draft={draft}
+      onDirtyChange={setSqliteComparedTransferDirty} onCommitted={() => markStructureTarget(draft.configuration.target, true)} onClose={back}/>;
     if (draft.family === 'sqlite') return <SqliteTableTransferDialog initialDraft={draft.configuration}
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={back}/>;

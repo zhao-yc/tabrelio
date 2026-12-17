@@ -339,7 +339,7 @@ export class SqliteTableImportMain {
     if (!publication || !this.ports.same(publication.owner, owner)) throw Error(stale);
     this.publications.delete(value as object);
     const output = value as SqliteTableImportInspectOutput | SqliteTableImportPreviewOutput;
-    const inspection = command === 'sqlite.tableImport.inspect' || command === 'sqlite.tableImport.inspectRecords' || command === 'sqlite.tableImport.inspectPostgres';
+    const inspection = isSqliteTableImportInspection(command);
     if (inspection === ('ok' in output)) throw Error(stale);
     if ('ok' in output && !output.ok) { publication.check(); this.ports.assert(owner); return; }
     const id = 'ok' in output ? output.previewId : output.inspectionId;
@@ -363,4 +363,10 @@ export class SqliteTableImportMain {
       default: throw Error('SQLite导入命令未声明');
     }
   }
+}
+
+/** 各种文件及数据库来源检查共用同一发布校验。 */
+export function isSqliteTableImportInspection(command: string): boolean {
+  return command === 'sqlite.tableImport.inspect' || command === 'sqlite.tableImport.inspectRecords' ||
+    command === 'sqlite.tableImport.inspectPostgres' || command === 'sqlite.tableImport.inspectMysql';
 }

@@ -31,7 +31,7 @@ import { ImportPresets } from './ImportPresets';
 import { importPresetsZh as presetsText } from '../locales/importPresets.zh-CN';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import { sqliteNetworkImportConfigurationSchema, verifySqliteNetworkImportConfiguration,
-  type SqliteNetworkImportConfiguration } from '../../shared/sqliteNetworkImportProfiles';
+  type SqliteNetworkImportConfiguration, type SqliteNetworkImportDraft } from '../../shared/sqliteNetworkImportProfiles';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { useWorkspace } from '../store';
@@ -96,7 +96,7 @@ export const sqliteTableImportServices: SqliteTableImportServices = {
   choose: input => invoke('files.choose', input), inspect: input => invoke('sqlite.tableImport.inspect', input), preview: input => invoke('sqlite.tableImport.preview', input), apply: input => invoke('sqlite.tableImport.apply', input), release: input => invoke('sqlite.tableImport.release', input), cancel: taskId => invoke('query.cancel', { taskId }), subscribe: listener => window.dbark.onTask(listener),
 };
 export interface SqliteTableImportInitialSource { file: FileChoice; sourceId: string; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; csvDelimiter?: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; csvHasHeader?: boolean; csvRowRange?: ImportRecordRange; xmlOptions?: SqliteXmlImportOptions; txtOptions?: TxtImportOptions; excelOptions?: ExcelImportOptions; }
-interface Props { source: SqliteTableImportSource; initialSource?: SqliteTableImportInitialSource; databaseFamily?: 'postgresql' | 'mysql'; services?: SqliteTableImportServices; onActivity(delta: 1 | -1): void; onDirtyChange?(dirty: boolean): void; onClose(): void; onCommitted?(output: SqliteTableImportOutcome, sourceChanged: boolean): void; onCleanupError(message: string): void; }
+interface Props { source: SqliteTableImportSource; initialSource?: SqliteTableImportInitialSource; initialDatabase?: SqliteNetworkImportDraft; databaseFamily?: 'postgresql' | 'mysql'; services?: SqliteTableImportServices; onActivity(delta: 1 | -1): void; onDirtyChange?(dirty: boolean): void; onClose(): void; onCommitted?(output: SqliteTableImportOutcome, sourceChanged: boolean): void; onCleanupError(message: string): void; }
 type Mapping = { id: string; source: string | null; target: string; kind: SqliteTableImportMapping['kind'] };
 type Draft = {
   networkProfile?: { selected: DataTransferProfileSummary; configuration: SqliteNetworkImportConfiguration };
@@ -106,24 +106,25 @@ type Draft = {
 type Operation = { kind: 'choose' | 'inspect' | 'preview' | 'apply'; id?: string; draft: Draft; generation: number; readonly expectedRows?: number; cancelled: boolean; sent: boolean; resultReceived?: boolean; receivedOutcome?: SqliteTableImportOutcome; commitBoundary: boolean; fact?: SqliteImportWriteFact; cancel?: Promise<void>; promise?: Promise<void>; committed?: SqliteTableImportOutcome; committedNotified?: boolean; };
 
 /** 完整文件检查与显式映射分阶段进行；只有一次明确确认才能提交原表的独立事务。 */
-export function SqliteTableImportDialog({ source, initialSource, databaseFamily, services = sqliteTableImportServices, ...callbacks }: Props) {
-  const owner = useRef({ source, initialSource, databaseFamily, services, callbacks }).current;
+export function SqliteTableImportDialog({ source, initialSource, initialDatabase, databaseFamily, services = sqliteTableImportServices, ...callbacks }: Props) {
+  const owner = useRef({ source, initialSource, initialDatabase, databaseFamily, services, callbacks }).current;
   const databaseText = owner.databaseFamily === 'mysql' ? mysqlSqliteImportZh : postgresSqliteImportZh;
-  const [databaseSource, setDatabaseSource] = useState<PostgresSqliteSource | MysqlSqliteSource>();
-  const [databaseSeed, setDatabaseSeed] = useState<{ id: string; source: NonNullable<typeof databaseSource> }>();
+  const [databaseSource, setDatabaseSource] = useState<PostgresSqliteSource | MysqlSqliteSource | undefined>(initialDatabase?.source);
+  const [databaseSeed, setDatabaseSeed] = useState<{ id: string; source: NonNullable<typeof databaseSource> } | undefined>(() =>
+    initialDatabase && { id: source.id, source: initialDatabase.source });
   const databaseVersion = useWorkspace(state => state.connectionVersions[databaseSource?.connectionId ?? ''] ?? 0);
   // 只固定同一检查能力及原文件选项；仍需用户对真实新表重新检查、映射和预检。
   const seed = useRef(initialSource ? sqliteTableImportInspectSchema.safeParse({ ...source.target, sourceId: initialSource.sourceId, fileToken: initialSource.file.token, format: initialSource.format, encoding: initialSource.encoding, ...(initialSource.format === 'csv' ? { csvDelimiter: initialSource.csvDelimiter ?? ',', csvHasHeader: initialSource.csvHasHeader ?? true, ...csvRangeOption(initialSource.csvRowRange) } : {}), ...(initialSource.format === 'xml' ? { xmlOptions: initialSource.xmlOptions } : {}), ...(initialSource.format === 'txt' ? { txtOptions: initialSource.txtOptions } : {}), ...(initialSource.format === 'xlsx' ? { excelOptions: initialSource.excelOptions } : {}), taskId: 'initial-source-validation' }) : undefined).current;
   const [draft, setDraft] = useState<Draft>(() => ({ format: seed?.success ? seed.data.format : 'csv', encoding: seed?.success ? seed.data.encoding : 'utf8', delimiter: seed?.success ? seed.data.csvDelimiter ?? ',' : ',', header: seed?.success ? seed.data.csvHasHeader ?? true : true, csvRowRange: seed?.success ? seed.data.csvRowRange : undefined, xmlOptions: seed?.success && seed.data.xmlOptions ? seed.data.xmlOptions : sqliteXmlImportDefaults, txtOptions: seed?.success && seed.data.txtOptions ? seed.data.txtOptions : txtImportDefaults, excelOptions: seed?.success && seed.data.excelOptions ? seed.data.excelOptions : excelImportDefaults, ...(seed?.success ? { file: { ...initialSource!.file } } : {}), mapping: [], confirmation: '', locked: false })), live = useRef(draft); live.current = draft;
   const [busy, setBusy] = useState(false), [closing, setClosing] = useState(false), [discard, setDiscard] = useState(false), [stale, setStale] = useState(false), [error, setError] = useState(''), [message, setMessage] = useState(''), [progress, setProgress] = useState<TaskEvent>(), [timeRevision, tick] = useState(0);
-  const mounted = useRef(true), closed = useRef(false), invalid = useRef(false), generation = useRef(0), operation = useRef<Operation | undefined>(undefined), consumed = useRef(new Set<string>()), closedProps = useRef({ source, services, initialSource }); closedProps.current = { source, services, initialSource };
-  const propsEpoch = useRef(0), observedProps = useRef({ source, services, initialSource });
-  if (observedProps.current.source !== source || observedProps.current.services !== services || observedProps.current.initialSource !== initialSource) { observedProps.current = { source, services, initialSource }; propsEpoch.current++; }
+  const mounted = useRef(true), closed = useRef(false), invalid = useRef(false), generation = useRef(0), operation = useRef<Operation | undefined>(undefined), consumed = useRef(new Set<string>()), closedProps = useRef({ source, services, initialSource, initialDatabase }); closedProps.current = { source, services, initialSource, initialDatabase };
+  const propsEpoch = useRef(0), observedProps = useRef({ source, services, initialSource, initialDatabase });
+  if (observedProps.current.source !== source || observedProps.current.services !== services || observedProps.current.initialSource !== initialSource || observedProps.current.initialDatabase !== initialDatabase) { observedProps.current = { source, services, initialSource, initialDatabase }; propsEpoch.current++; }
   const presetOperation = useRef(false), [presetBusy, setPresetBusy] = useState(false);
   const batches = useRef(new Set<string>()), inspections = useRef(new Set<string>()), previews = useRef(new Set<string>()), releases = useRef(new Map<string, Promise<void>>());
   const renderTicket = {}, committed = useRef<object | undefined>(undefined);
   useLayoutEffect(() => { committed.current = renderTicket; return () => { if (committed.current === renderTicket) committed.current = undefined; }; });
-  if (owner.source !== source || owner.services !== services || owner.initialSource !== initialSource || owner.databaseFamily !== databaseFamily || seed && !seed.success) invalid.current = true;
+  if (owner.source !== source || owner.services !== services || owner.initialSource !== initialSource || owner.initialDatabase !== initialDatabase || owner.databaseFamily !== databaseFamily || seed && !seed.success) invalid.current = true;
   const sameTarget = (value: { connectionId: string; database: string; table: string }) => value.connectionId === owner.source.target.connectionId && value.database === 'main' && value.table === owner.source.target.table;
   function current(): boolean { if (!mounted.current || closed.current || invalid.current) return false; if (!owner.source.current()) invalid.current = true; return !invalid.current; }
   function localCurrent(): boolean { return mounted.current && !closed.current && committed.current === renderTicket && live.current === draft; }
@@ -367,6 +368,19 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
             verifiedMatch = verifySqliteNetworkImportConfiguration(saved.configuration, value);
             restored = saved.configuration.mapping;
           } catch (reason) { await releaseOne('inspectionId', value.inspectionId); throw reason; }
+        } else if (owner.initialDatabase) {
+          // 对照本次来源的真实字段和转换，失效配对不能自动丢弃或按同名补入。
+          const kinds = new Map(value.sourceColumns.map((name, index) => [name, value.transferKinds?.[index]]));
+          const targets = new Set(value.columns.filter(column => !column.generated).map(column => column.name));
+          restored = [];
+          for (const pair of owner.initialDatabase.mapping) {
+            const kind = kinds.get(pair.source);
+            if (!kind || !targets.has(pair.target)) {
+              await releaseOne('inspectionId', value.inspectionId);
+              throw Error(networkProfileText.compareFieldsChanged);
+            }
+            restored.push({ ...pair, kind });
+          }
         } else if (value.transferKinds) {
           const kinds = value.transferKinds;
           restored = matchImportColumns('name', value.sourceColumns, value.columns.filter(column => !column.generated))
@@ -538,10 +552,12 @@ export function SqliteTableImportDialog({ source, initialSource, databaseFamily,
   return <Modal title={owner.databaseFamily ? databaseText.title : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-import" aria-busy={busy || closing || presetBusy}>
     <p>{owner.source.target.connectionId} / {owner.source.target.database} / {owner.source.target.table}</p><UsageHelp><p>{owner.databaseFamily ? databaseText.note : text.inspectHint}</p>{owner.databaseFamily && <p>{databaseText.jsonb}</p>}<p>{text.mappingHint}</p><p>{draft.format === 'xml' ? draft.xmlOptions?.documentResult === undefined ? xmlImportZh.hint : xmlImportZh.documentHint : text.nullHint}</p><p>{text.triggerHint}</p></UsageHelp>{owner.source.readOnly && <p className="warning-text">{text.readonly}</p>}{(!valid || stale) && !draft.outcome?.fact.commitAcknowledged && <ErrorBox message={text.stale}/>}
     {owner.databaseFamily ? <>
+      {owner.initialDatabase && <p>{networkProfileText.comparisonDraft}</p>}
       <TransferNamedProfiles kind="sqlite_network" options={networkOptions} disabled={configurationDisabled || owner.source.readOnly}
-        limits={dataTransferProfileLimits} text={networkProfileText} list={listNetworkProfiles} mutate={mutateNetworkProfiles} onApply={applyNetworkProfile}/>
+        allowApply={!owner.initialDatabase} limits={dataTransferProfileLimits} text={networkProfileText}
+        list={listNetworkProfiles} mutate={mutateNetworkProfiles} onApply={applyNetworkProfile}/>
       <SqliteDatabaseImportSource key={databaseSeed?.id} initial={databaseSeed?.source} family={owner.databaseFamily}
-        disabled={configurationDisabled} onChange={configureDatabase}/>
+        disabled={configurationDisabled} fixedEndpoint={!!owner.initialDatabase} onChange={configureDatabase}/>
       <button type="button" disabled={disabled || !databaseSource} onClick={inspect}>{databaseText.inspect}</button>
       {draft.networkProfile && !inspection && <button type="button" disabled={disabled} onClick={() => {
         if (!editable()) return;

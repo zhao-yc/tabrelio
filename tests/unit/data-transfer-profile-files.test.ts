@@ -66,7 +66,10 @@ const cases = [
   { kind: 'sqlite_network', read: 'readSqliteNetworkImportProfile', save: 'mutateSqliteNetworkImportProfiles', configuration: networkConfiguration },
   { kind: 'sqlite_network', read: 'readSqliteNetworkImportProfile', save: 'mutateSqliteNetworkImportProfiles', configuration: {
     ...networkConfiguration,
-    source: { ...mysql, family: 'mysql', table: 'ledger', filter: { table: 'ledger', filterMode: 'all', filters: filter.rules } },
+    source: { ...mysql, family: 'mysql', table: 'ledger', filter: { table: 'ledger', filterMode: 'all',
+      filters: [...filter.rules, { column: 'state', operator: '=', value: '活动' }, { column: 'state', operator: '=', value: '保留' }],
+      group: { mode: 'all', children: [0, { mode: 'any', children: [1, 2] }] },
+    } },
   } },
   { kind: 'sqlite_outbound', read: 'readSqliteOutboundTransferProfile', save: 'mutateSqliteOutboundTransferProfiles', configuration: {
     ...outbound, dialect: 'postgresql', target: { ...pgTarget, table: '"archive"."ledger"' },

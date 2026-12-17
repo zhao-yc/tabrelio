@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
-import { SqliteTableImportMain } from '../../src/main/sqliteTableImportMain';
+import { isSqliteTableImportInspection, SqliteTableImportMain } from '../../src/main/sqliteTableImportMain';
 import type { ColumnsInvocation } from '../../src/main/columnsMainCapabilities';
 import type { SelectedFile } from '../../src/main/fileTokens';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../../src/shared/contracts';
@@ -18,7 +18,8 @@ afterEach(() => vi.useRealTimers());
 const clone = <T,>(value: T): T => structuredClone(value);
 const mapping = [{ source: '内容', target: 'note', kind: 'text' as const }];
 /** 私有端口保留真实Main来源/回执逻辑；实际文件和事务另由backend/native覆盖。 */
-function fixture(readOnly = false, records = 777, batch?: ConstructorParameters<typeof SqliteTableImportMain>[0]['batch']) {
+type ImportPorts = ConstructorParameters<typeof SqliteTableImportMain>[0];
+function fixture(readOnly = false, records = 777, batch?: ImportPorts['batch'], transferSnapshot?: ImportPorts['transferSnapshot']) {
   let document = {}, revision = 1, epoch = {}, closing = false, next = 0;
   const owner = { owner: { document, contents: new EventEmitter() } } as ColumnsInvocation;
   const profile: SqliteConnectionProfile = { id: 'sqlite-connection', name: '合成SQLite', group: '', color: '#123456', dialect: 'sqlite', sqlite: { filePath: 'D:/synthetic/target.sqlite', readOnly, busyTimeoutMs: 0 } };
@@ -37,7 +38,7 @@ function fixture(readOnly = false, records = 777, batch?: ConstructorParameters<
     assert(value) { if (value.owner.document !== document) throw Error('原文档已变化'); }, same: (left, right) => left.owner.document === right.owner.document,
     revision: () => revision, epoch: () => epoch, available: () => {}, closing: () => closing, profile: id => id === profile.id ? profile : undefined,
     file(token, format) { if (token !== 'selected-source' || file.purpose !== 'import' || file.format !== format) throw Error('来源文件未授权'); return file; },
-    batch, request, task: id => tasks.get(id), replace: task => { tasks.set(task.id, task); }, save,
+    batch, transferSnapshot, request, task: id => tasks.get(id), replace: task => { tasks.set(task.id, task); }, save,
     event(event) { events.push(clone(event)); const task = tasks.get(event.taskId); if (task) { const next = { ...task, status: event.status, progress: event.progress, message: task.sqliteWrite ? sqliteImportFactMessage(task.sqliteWrite) : persistedTaskMessage(task.kind as any, event) }; tasks.set(task.id, next); saved.set(task.id, clone(next)); } },
   });
   const inspect = (taskId = 'inspect-task') => main.request(owner, 'sqlite.tableImport.inspect', { ...target, fileToken: 'selected-source', format: 'csv', encoding: 'utf8', taskId }) as Promise<SqliteTableImportInspectOutput>;
@@ -80,6 +81,22 @@ it.each(['inspect', 'preview'] as const)('最终%s发布前连接换代，拒绝
   f.revise(); expect(() => f.main.assertPublication(f.owner, output, 'sqlite.tableImport.' + stage)).toThrow();
   const id = stage === 'inspect' ? inspected.inspectionId : 'previewId' in output ? output.previewId : undefined;
   expect(f.request.mock.calls.some(([command, input]) => command === 'sqlite.tableImport.release' && input[stage === 'inspect' ? 'inspectionId' : 'previewId'] === id)).toBe(true);
+});
+it('MySQL 来源检查使用相同的发布门，拒绝换代并回收原检查能力', async () => {
+  const source = { bytes: 200, sha256: 'a'.repeat(64) };
+  const transferSnapshot = vi.fn<NonNullable<ImportPorts['transferSnapshot']>>(async () => ({
+    source, sourceColumns: ['内容'], schema: '源目录', kinds: ['text'], records: 1, sample: [], sampleOmitted: true, rowDigest: 'b'.repeat(64),
+  }));
+  const f = fixture(false, 1, undefined, transferSnapshot), result = { ...f.inspection(), transferKinds: ['text'] };
+  f.request.mockResolvedValueOnce(result);
+  const command = 'sqlite.tableImport.inspectMysql';
+  expect(isSqliteTableImportInspection(command)).toBe(true);
+  const inspected = await f.main.request(f.owner, command, { ...f.target, taskId: 'mysql-inspect', source: {
+    family: 'mysql', connectionId: 'network', database: 'source', table: 'ledger',
+  } });
+  f.revise();
+  expect(() => f.main.assertPublication(f.owner, inspected, command)).toThrow();
+  expect(f.request).toHaveBeenLastCalledWith('sqlite.tableImport.release', { inspectionId: result.inspectionId });
 });
 it.each(['filePath', 'profile', 'operationId', 'recordWriteFact', 'assertCurrent'])('公开inspect拒绝夹带私有字段%s，零runtime请求', async key => {
   const f = fixture(); await expect(f.main.request(f.owner, 'sqlite.tableImport.inspect', { ...f.target, fileToken: 'selected-source', format: 'csv', encoding: 'utf8', taskId: 'bad', [key]: '/untrusted' })).rejects.toThrow(); expect(f.request).not.toHaveBeenCalled();

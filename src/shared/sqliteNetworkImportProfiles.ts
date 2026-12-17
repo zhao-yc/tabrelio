@@ -1,17 +1,44 @@
 import { z } from 'zod';
 import { dataTransferProfileSchemas, type DataTransferProfileMutation } from './dataTransferProfiles';
 import { sqliteImportDatabaseTargetSchema } from './postgresSqliteTransfer';
-import { sqliteDatabaseSourceSchema } from './sqliteTableCreate';
+import { sqliteDatabaseSourceSchema, type SqliteDatabaseSource } from './sqliteTableCreate';
+import { dataCompareMappingLimit, dataFieldMappingSchema } from './dataCompareMapping';
+import { isPostgresTableFiltered, type PostgresAdvancedTableFilter } from './postgresTable';
+import type { MysqlSqliteSource } from './mysqlSqliteTransfer';
+import type { PostgresSqliteSource } from './postgresSqliteTransfer';
 import { buildSqliteTableImportPlan, sqliteImportConflictSelectionSchema, sqliteImportMatchKeySchema,
   sqliteTableImportMappingSchema, type SqliteTableImportInspectOutput } from './sqliteTableImport';
 
-export const sqliteNetworkImportConfigurationSchema = z.object({
-  source: sqliteDatabaseSourceSchema.refine(source => 'family' in source || !source.filter?.group,
-    '此传输入口只支持平铺的来源筛选'),
+const networkImportEndpoints = {
+  source: sqliteDatabaseSourceSchema,
   target: sqliteImportDatabaseTargetSchema.omit({ taskId: true }),
+};
+export const sqliteNetworkImportConfigurationSchema = z.object({
+  ...networkImportEndpoints,
   mapping: sqliteTableImportMappingSchema,
   conflict: z.object({ mode: sqliteImportConflictSelectionSchema.shape.mode, key: sqliteImportMatchKeySchema }).strict().optional(),
 }).strict();
+
+const draftMapping = z.array(dataFieldMappingSchema.element.omit({ key: true })).min(1).max(dataCompareMappingLimit)
+  .refine(items => new Set(items.map(item => item.source)).size === items.length &&
+    new Set(items.map(item => item.target)).size === items.length, '同一字段不能重复配对');
+export const sqliteNetworkImportDraftSchema = z.object({ ...networkImportEndpoints, mapping: draftMapping }).strict();
+export type SqliteNetworkImportDraft = z.infer<typeof sqliteNetworkImportDraftSchema>;
+
+/** 转换筛选合同只换字段名，分组与启停状态沿用原查询语义。 */
+export function sqliteNetworkSourceFilter(source?: SqliteDatabaseSource): PostgresAdvancedTableFilter | undefined {
+  const filter = source?.filter;
+  return filter && ('filters' in filter ? { rules: filter.filters, mode: filter.filterMode, group: filter.group } : filter);
+}
+
+export function sqliteNetworkSourceWithFilter(endpoint: Omit<MysqlSqliteSource, 'filter'> | Omit<PostgresSqliteSource, 'filter'>,
+  filter?: PostgresAdvancedTableFilter): SqliteDatabaseSource {
+  const { connectionId, database, table } = endpoint, scope = { connectionId, database, table };
+  const active = filter && isPostgresTableFiltered(filter) ? filter : undefined;
+  return 'family' in endpoint ? { ...scope, family: 'mysql', ...(active ? { filter: {
+    table, filters: active.rules, filterMode: active.mode, group: active.group,
+  } } : {}) } : { ...scope, ...(active ? { filter: active } : {}) };
+}
 
 export type SqliteNetworkImportConfiguration = z.infer<typeof sqliteNetworkImportConfigurationSchema>;
 export type SqliteNetworkImportProfileMutation = DataTransferProfileMutation<SqliteNetworkImportConfiguration>;

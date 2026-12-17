@@ -12,6 +12,10 @@ export const sqliteNetworkImportProfilesZh = {
   wrongFamily: '请从与该方案来源类型对应的传输入口打开。',
   sourceChanged: '来源连接已变化，请核对连接并重新检查。',
   discard: '放弃已载入的方案',
+  comparisonDraft: '已带入左侧来源筛选和字段配对。检查来源时会重新读取记录和列类型。',
+  compareFieldsChanged: '比较时选定的来源字段或 SQLite 目标字段已经变化，请返回比较重新配对。',
+  compareTargetLoading: '正在核对 SQLite 目标表…',
+  compareTargetUnavailable: '当前 SQLite 表不可写、连接已变化，或目标表有未提交的修改或活动作业。',
 };
 
 /** 现有SQLite表的完整文件检查、映射、预检与原子写入文案。 */

@@ -47,7 +47,7 @@ export async function readMysqlSqliteSnapshot(context: TransferContext, request:
     context.checkCancelled();
     return { ...emptySqliteTransferRows, ...definition };
   }
-  const where = comparison?.filter ? crossEngineMysqlWhere(table, comparison.filter) : filter && transferRowsWhere(table, filter);
+  const where = comparison?.filter ? crossEngineMysqlWhere(table, comparison.filter) : filter && transferRowsWhere(table, filter, filter.group);
   const source: TransferRowTable = { ...table, columns: columns.map(column =>
     column.typeName === 'ENUM' || column.typeName === 'SET'
       ? { ...column, expression: 'HEX(CAST(' + identifier(column.name) + ' AS CHAR CHARACTER SET utf8mb4))' }

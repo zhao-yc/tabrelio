@@ -9,13 +9,16 @@ import { sqliteTableTransferConfigurationSchema, type SqliteTableTransferConfigu
 import { sqliteOutboundTransferConfigurationSchema, type SqliteOutboundTransferConfiguration } from '../shared/sqliteOutboundTransferProfiles';
 import type { SqliteNetworkCompareInput, SqliteNetworkCompareScope } from '../shared/sqliteNetworkCompare';
 import type { DataCompareMapping } from '../shared/dataCompareMapping';
+import { sqliteNetworkImportDraftSchema, sqliteNetworkSourceWithFilter, type SqliteNetworkImportDraft } from '../shared/sqliteNetworkImportProfiles';
 
 export type ComparedTransferDraft =
   | { family: 'sqlite'; configuration: SqliteTableTransferConfiguration }
   | { family: 'mysql'; configuration: MysqlDataTransferConfiguration }
   | { family: 'postgresql'; configuration: PostgresTableTransferConfiguration }
   | { family: 'postgresql-batch'; configuration: PostgresTableTransferBatchConfiguration }
-  | { family: 'sqlite-outbound'; configuration: SqliteOutboundTransferConfiguration };
+  | { family: 'sqlite-outbound'; configuration: SqliteOutboundTransferConfiguration }
+  | { family: 'sqlite-inbound'; configuration: SqliteNetworkImportDraft };
+export type ComparedSqliteTransferDraft = Extract<ComparedTransferDraft, { family: 'sqlite-outbound' | 'sqlite-inbound' }>;
 export type RenderComparedTransfer = (draft: ComparedTransferDraft, back: () => void) => ReactNode;
 
 function postgresName(value: string) {
@@ -76,6 +79,16 @@ export function comparedSqliteOutboundTransfer(scope: SqliteNetworkCompareScope,
   return { family: 'sqlite-outbound', configuration: sqliteOutboundTransferConfigurationSchema.parse({
     dialect: 'family' in scope.network ? 'mysql' : 'postgresql',
     source: { ...scope.sqlite, ...(filter ?? { mode: 'and', filters: [] }) }, target: { connectionId, database, table },
+    mapping: mapping.map(({ source, target }) => ({ source, target })),
+  }) };
+}
+
+/** 保留网络库的完整来源表达式，SQLite 目标侧筛选不参与导入。转换类型由导入检查补齐。 */
+export function comparedSqliteInboundTransfer(scope: SqliteNetworkCompareScope, mapping: DataCompareMapping,
+  filter?: NonNullable<SqliteNetworkCompareInput['filters']>['network']): ComparedTransferDraft {
+  if (scope.sqliteSide !== 'target') throw Error('当前比较方向需要 SQLite 作为传输目标');
+  return { family: 'sqlite-inbound', configuration: sqliteNetworkImportDraftSchema.parse({
+    source: sqliteNetworkSourceWithFilter(scope.network, filter), target: scope.sqlite,
     mapping: mapping.map(({ source, target }) => ({ source, target })),
   }) };
 }

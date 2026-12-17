@@ -137,7 +137,7 @@ import { SqliteIndexesMain } from './sqliteIndexesMain';
 import { SqliteTableRebuildMain } from './sqliteTableRebuildMain';
 import { SqliteColumnsMain } from './sqliteColumnsMain';
 import { assertSqliteImportSource } from './sqliteTableImport';
-import { SqliteTableImportMain } from './sqliteTableImportMain';
+import { isSqliteTableImportInspection, SqliteTableImportMain } from './sqliteTableImportMain';
 import { sqliteImportFactMessage } from '../shared/sqliteTableImportFact';
 import { sqliteCreateFactMessage } from '../shared/sqliteTableCreateFact';
 import { sqliteIndexesFactMessage } from '../shared/sqliteIndexesFact';
@@ -5300,7 +5300,7 @@ else {
           }
           if (sqliteImportRequest) {
             columnsMain.assertCapturedOwner(columns);
-            if (payload.command === 'sqlite.tableImport.inspect' || payload.command === 'sqlite.tableImport.inspectRecords' || payload.command === 'sqlite.tableImport.inspectPostgres' ||
+            if (isSqliteTableImportInspection(payload.command) ||
                 payload.command === 'sqlite.tableImport.preview' || payload.command === 'sqlite.tableImport.previewRecords' || payload.command === 'sqlite.importSource.inspect')
               sqliteTableImports.assertPublication(columns!, result, payload.command);
           }

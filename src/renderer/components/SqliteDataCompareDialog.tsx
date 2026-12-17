@@ -23,7 +23,7 @@ import { dataCompareResultZh as resultText } from '../locales/dataCompareResult.
 import { emptySqliteCompareFilter, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
-import { comparedSingleTransfer, comparedSqliteOutboundTransfer, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
+import { comparedSingleTransfer, comparedSqliteInboundTransfer, comparedSqliteOutboundTransfer, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
 import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
@@ -127,7 +127,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   const hasFilter = !!(filter.column || filter.targetColumn);
   const family = 'sqlite';
   const networkFamily = networkReview && ('family' in networkReview.network ? 'mysql' : 'postgresql');
-  const outbound = selectedNetworkTables && networkReview?.sqliteSide === 'source';
+  const fixedSqliteTarget = useWorkspace(state => networkReview?.sqliteSide === 'target' && state.connections.some(profile =>
+    profile.id === networkReview.sqlite.connectionId && profile.dialect === 'sqlite' && profile.sqlite.readOnly));
   const describe = (endpoint: Selection, side: 'source' | 'target') => ({
     connection: connections.find(item => item.id === endpoint.connectionId)?.name ?? '',
     database: networkReview && networkReview.sqliteSide !== side ? networkReview.network.database : 'main', table: endpoint.table,
@@ -139,13 +140,19 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   });
   const canConfigure = () => !running.current && !syncRunning.current && !reportSave.active.current && !preview && version === configurationVersion.current;
 
-  /** 保存方案和执行比较共用原生条件，避免持久化空条件或无效的值。 */
-  function networkConditions(): SqliteNetworkCompareInput['filters'] {
+  /** SQLite 侧仅转换已启用的条件，草稿中的值按原生规则校验。 */
+  function sqliteConditions() {
     if (!networkReview) return;
     const active = sqliteRange.filters.filter(item => item.enabled !== false);
-    const local = active.length ? sqliteTableDraft(networkReview.sqlite, 1, sqliteRange.mode, active, []) : undefined;
-    const network = isPostgresTableFiltered(serverRange) ? serverRange : undefined;
-    if (local || network) return { ...(local ? { sqlite: { filters: local.filters, mode: local.mode } } : {}), network };
+    if (!active.length) return;
+    const { filters, mode } = sqliteTableDraft(networkReview.sqlite, 1, sqliteRange.mode, active, []);
+    return { filters, mode };
+  }
+
+  const serverConditions = isPostgresTableFiltered(serverRange) ? serverRange : undefined;
+  function networkConditions(): SqliteNetworkCompareInput['filters'] {
+    const sqlite = sqliteConditions();
+    if (sqlite || serverConditions) return { sqlite, network: serverConditions };
   }
 
   function networkProfile() {
@@ -311,13 +318,14 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
       </>}
     </div>
     <footer className="modal-footer"><button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
-      {renderTransfer && (!networkReview || outbound) && !preview && <button type="button"
-        disabled={locked || (outbound ? !distinct || !mapping.length : !ready)} onClick={() => {
+      {renderTransfer && (!networkReview || selectedNetworkTables) && !preview && <button type="button"
+        disabled={locked || fixedSqliteTarget || (networkReview ? !distinct || !mapping.length : !ready)} onClick={() => {
         if (!canConfigure()) return;
         try {
-          const draft = networkReview ? comparedSqliteOutboundTransfer(networkReview, mapping, networkConditions()?.sqlite) :
-            comparedSingleTransfer(family, { source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
-              mapping: mapping.length ? mapping : undefined, filter: hasFilter ? filter : undefined });
+          const draft = !networkReview ? comparedSingleTransfer(family, { source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
+            mapping: mapping.length ? mapping : undefined, filter: hasFilter ? filter : undefined }) : networkReview.sqliteSide === 'source'
+            ? comparedSqliteOutboundTransfer(networkReview, mapping, sqliteConditions())
+            : comparedSqliteInboundTransfer(networkReview, mapping, serverConditions);
           // 迟到的方案载入不能替换已打开的传输窗口。
           configurationVersion.current++;
           setTransferDraft(draft);
