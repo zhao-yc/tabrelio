@@ -3,6 +3,7 @@ import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint, type MysqlDataTransferFieldMapping,
   type MysqlDataTransferMatchKey, type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
+import { crossSyncExpectedUpdate } from './crossEngineCompareSync';
 import { readTransferRows, transferColumnExpression, transferInsertBatches, transferParameter, transferValuePlaceholder, writeTransferRows,
   type TransferContext, type TransferRows, type TransferRowTable, type TransferTable, type TransferValues } from './mysqlDataTransfer';
 import type { ExistingTransferTarget } from './mysqlDataTransferExisting';
@@ -35,6 +36,7 @@ interface MergeFacts {
   skippedSourceRows?: number;
 }
 export interface MergeTargetState extends MergeFacts { rows: Map<string, MergeRow>; nullKeyRows: Map<string, number>; }
+export interface MergeSelectedUpdate { fields: number[]; before?: TransferValues; }
 type Budget = { rows: number; bytes: number };
 const hash = (key: Buffer, values: TransferValues) => createHmac('sha256', key).update(JSON.stringify(values)).digest('base64');
 const extract = (row: TransferValues, indexes: readonly number[]) => indexes.map(index => row[index]);
@@ -241,12 +243,12 @@ function mergeUpdateStatement(endpoint: MysqlDataTransferEndpoint, plan: MergeCo
 
 /** 所选差异按实际变化列生成独立语句。普通按键传输仍使用预先确定的整组映射列。 */
 function transferMergeUpdates(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, rows: TransferValues[], key: Buffer,
-  selected?: ReadonlyMap<string, number[]>) {
+  selected?: ReadonlyMap<string, MergeSelectedUpdate>) {
   if (!rows.length) return [];
   if (!selected) return [{ ...mergeUpdateStatement(endpoint, plan, rows), records: rows.length }];
   const groups = new Map<number[], TransferValues[]>();
   for (const row of rows) {
-    const columns = selected.get(transferMergeKey(key, row, plan.keys)!);
+    const columns = selected.get(transferMergeKey(key, row, plan.keys)!)?.fields;
     if (!columns?.length) throw Error('所选记录的更新字段与预览不一致');
     const group = groups.get(columns);
     if (group) group.push(row);
@@ -265,7 +267,7 @@ export function transferMergeDeleteStatement(endpoint: MysqlDataTransferEndpoint
 
 /** 从预览已核对的原生键拆分批次，沿用正式写入的参数及转换，同时保留原匹配证据。 */
 export function transferMergeReviewBatch(endpoint: MysqlDataTransferEndpoint, plan: MergeColumns, state: MergeTargetState,
-  batch: TransferValues[], key: Buffer, selected?: ReadonlyMap<string, number[]>) {
+  batch: TransferValues[], key: Buffer, selected?: ReadonlyMap<string, MergeSelectedUpdate>) {
   const inserts: TransferValues[] = [], updates: TransferValues[] = [];
   for (const row of batch) {
     const id = transferMergeKey(key, row, plan.keys);
@@ -301,14 +303,16 @@ export async function deleteTransferMergeRows(context: StructureTaskContext, end
 /** 先按已锁定的主键拆分 UPDATE 和 INSERT。其他唯一索引冲突由服务器拒绝。 */
 export async function writeTransferMergeRows(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
   state: MergeTargetState, batch: readonly TransferValues[], key: Buffer, writing: () => void,
-  selected?: ReadonlyMap<string, number[]>): Promise<void> {
+  selected?: ReadonlyMap<string, MergeSelectedUpdate>): Promise<void> {
   const inserts: TransferValues[] = [], updates: TransferValues[] = [];
   for (const row of batch) {
     const id = transferMergeKey(key, row, plan.keys);
     if (id === undefined) throw Error('来源记录的匹配键含 NULL');
     const before = state.rows.get(id);
     if (before ? plan.mode === 'insertMissing' : plan.mode === 'updateExisting') continue;
-    const projected = hash(key, before ? extract(row, plan.matchedSource) : row);
+    const update = before && selected?.get(id);
+    const expected = update?.before ? crossSyncExpectedUpdate(row, update.fields, update.before) : row;
+    const projected = hash(key, before ? extract(expected, plan.matchedSource) : row);
     if (!before) { inserts.push(row); state.rows.set(id, { projected }); continue; }
     if (before.untouched || before.projected) throw Error('合并的匹配键与预览不一致');
     before.projected = projected;

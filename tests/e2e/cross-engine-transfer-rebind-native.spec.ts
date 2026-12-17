@@ -6639,7 +6639,7 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
-  test(`跨库数据同步含生成列 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 仅写入普通字段`, async ({}, info) => {
+  test(`跨库数据同步含生成列 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 逐条选择更新字段`, async ({}, info) => {
     test.setTimeout(120000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);
     const postgres = pg(name), table = reverse ? 'generated_readonly_pg' : 'generated_readonly_mysql';
@@ -6695,6 +6695,14 @@ for (const reverse of [false, true]) {
       await expect(rowOf(2).getByRole('checkbox')).toHaveCount(0);
       await details.getByRole('button', { name: text.fillCompareSelection, exact: true }).click();
       await expect(details.getByText(text.compareSelectionFilled(1, 0), { exact: true })).toBeVisible();
+      await rowOf(1).getByRole('button', { name: text.openRecord(1), exact: true }).click();
+      const qty = details.getByRole('checkbox', { name: text.syncUpdateField('qty'), exact: true });
+      const note = details.getByRole('checkbox', { name: text.syncUpdateField('note'), exact: true });
+      await expect(qty).toBeChecked();
+      await expect(note).toBeChecked();
+      await expect(details.getByRole('checkbox', { name: text.syncUpdateField('total'), exact: true })).toHaveCount(0);
+      await note.uncheck();
+      await expect(qty).toBeDisabled();
       await details.getByLabel(text.differenceSide).selectOption('source');
       await rowOf(3).getByRole('checkbox').check();
       await details.getByLabel(text.differenceSide).selectOption('target');
@@ -6713,13 +6721,13 @@ for (const reverse of [false, true]) {
       await expect(preview.getByRole('status')).toContainText(sqlReviewText.exportedSql('生成列仅核对.sql'));
       const reviewSql = await readFile(reviewFile, 'utf8');
       expect(reviewSql).toMatch(/(?:"qty"|`qty`)\s*=/);
-      expect(reviewSql).toMatch(/(?:"note"|`note`)\s*=/);
+      expect(reviewSql).not.toMatch(/(?:"note"|`note`)\s*=/);
       expect(reviewSql).not.toMatch(/(?:"total"|`total`)/);
       await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
       await apply.click();
       await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(2, 1));
       const committed = [
-        { id: 1, qty: 20, factor: 2, total: 40, note: '新备注' },
+        { id: 1, qty: 20, factor: 2, total: 40, note: '旧备注' },
         { id: 2, qty: 10, factor: 2, total: 20, note: '相同' },
         { id: 3, qty: 7, factor: 2, total: 14, note: '新增' },
       ];

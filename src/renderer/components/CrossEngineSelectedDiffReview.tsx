@@ -10,9 +10,9 @@ import { ErrorBox } from './ui';
 
 type SelectedRows = ReadonlyMap<string, CrossEngineSyncRow>;
 
-export function CrossEngineSelectedDiffReview({ snapshotId, tables, selected, locked, onRemove, onExport }: {
+export function CrossEngineSelectedDiffReview({ snapshotId, tables, selected, locked, onRemove, onUpdate, onExport }: {
   snapshotId: string; tables: readonly CrossEngineTransferCompareTable[]; selected: SelectedRows; locked: boolean;
-  onRemove(row: CrossEngineSyncRow): void; onExport(): void;
+  onRemove(row: CrossEngineSyncRow): void; onUpdate(row: CrossEngineSyncRow): void; onExport(): void;
 }) {
   const [requestedPage, setRequestedPage] = useState(0);
   const [loaded, setLoaded] = useState<{ selected: SelectedRows; page: number; records?: CrossEngineCompareSelectedRow[]; error?: string }>();
@@ -22,6 +22,7 @@ export function CrossEngineSelectedDiffReview({ snapshotId, tables, selected, lo
   const page = Math.min(requestedPage, pageCount - 1);
   const current = loaded?.selected === selected && loaded.page === page ? loaded : undefined;
   const expanded = openRow && selected.has(crossEngineSyncRowId(openRow)) ? openRow : undefined;
+  const updating = expanded?.side === 'changed' ? selected.get(crossEngineSyncRowId(expanded)) : undefined;
   const currentDetail = expanded && detail?.row === expanded ? detail : undefined;
 
   useEffect(() => {
@@ -59,6 +60,7 @@ export function CrossEngineSelectedDiffReview({ snapshotId, tables, selected, lo
         </tr></thead><tbody>{current.records.map((row, index) => {
           const id = crossEngineSyncRowId(row), ordinal = page * crossEngineComparePageSize + index + 1;
           const table = tables[row.tableIndex], showing = expanded && id === crossEngineSyncRowId(expanded);
+          const updateFields = selected.get(id)?.updateFields;
           return <tr key={id} data-selected={!!showing}>
             <td>{ordinal}</td><th scope="row">{table.source} → {table.target}</th><td>{text.compareSyncAction[row.side]}</td>
             <td>{table.compareKey?.map((key, position) => {
@@ -66,7 +68,8 @@ export function CrossEngineSelectedDiffReview({ snapshotId, tables, selected, lo
               return <Fragment key={key}>{position > 0 && ' / '}<CompareValue value={row.values[column]} shortened={row.shortened.includes(column)}/></Fragment>;
             })}</td>
             <td><button type="button" disabled={locked} aria-label={text.openRecord(ordinal)} aria-expanded={!!showing}
-              onClick={() => { setOpenRow(showing ? undefined : row); setDetail(undefined); }}>{text.fieldValues}</button></td>
+              onClick={() => { setOpenRow(showing ? undefined : row); setDetail(undefined); }}>{text.fieldValues}</button>
+              {updateFields && <small>{text.syncUpdateFields(updateFields.length)}</small>}</td>
             <td><button type="button" disabled={locked} aria-label={text.removeSelectedChange(ordinal)}
               onClick={() => onRemove(row)}>{text.removeSelectedChangeAction}</button></td>
           </tr>;
@@ -80,6 +83,8 @@ export function CrossEngineSelectedDiffReview({ snapshotId, tables, selected, lo
     </>}
     <ErrorBox message={currentDetail?.error ?? ''}/>
     {expanded && !currentDetail && <p role="status">{text.working}</p>}
-    {expanded && currentDetail?.record && <CrossEngineCompareRecordView record={currentDetail.record} table={tables[expanded.tableIndex]}/>}
+    {expanded && currentDetail?.record && <CrossEngineCompareRecordView record={currentDetail.record} table={tables[expanded.tableIndex]} update={updating ? {
+      selected: updating.updateFields, disabled: locked, onChange: updateFields => onUpdate({ ...updating, updateFields }),
+    } : undefined}/>}
   </section>;
 }

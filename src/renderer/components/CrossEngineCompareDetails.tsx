@@ -14,11 +14,28 @@ export function CompareValue({ value, shortened = false }: { value: string | nul
   return <code>{value}{shortened && '…'}</code>;
 }
 
-export function CrossEngineCompareRecordView({ record, table }: { record: CrossEngineCompareRecord; table: CrossEngineTransferCompareTable }) {
+type UpdateFields = { selected?: readonly number[]; disabled: boolean; onChange(next?: number[]): void };
+
+export function CrossEngineCompareRecordView({ record, table, update }: {
+  record: CrossEngineCompareRecord; table: CrossEngineTransferCompareTable; update?: UpdateFields;
+}) {
+  const available = record.change?.fieldIndexes.filter(index => !table.readOnlyFields?.includes(index)) ?? [];
+  const selected = update?.selected ?? available;
+  const choosing = update && available.length > 1;
+  const toggle = (index: number, checked: boolean) => {
+    const next = available.filter(field => field === index ? checked : selected.includes(field));
+    update?.onChange(next.length === available.length ? undefined : next);
+  };
   return <section className="cross-compare-record" aria-label={text.openRecord(record.rowIndex + 1)}>
     <p>{record.change ? text.changedRecord(record.rowIndex + 1, record.change.fieldIndexes.length) : text.recordCopies(record.rowIndex + 1, record.copies)}</p>
+    {choosing && <p>{text.chooseSyncUpdateFields}</p>}
     <dl>{table.fields.map((field, index) => <div key={field.target} data-changed={record.change?.fieldIndexes.includes(index)}>
-      <dt>{field.source} → {field.target}{record.change?.fieldIndexes.includes(index) && <small>{text.changedField}</small>}</dt>
+      <dt>{field.source} → {field.target}{record.change?.fieldIndexes.includes(index) && <small>{text.changedField}</small>}
+        {choosing && available.includes(index) && <label>
+          <input type="checkbox" aria-label={text.syncUpdateField(field.target)} checked={selected.includes(index)}
+            disabled={update.disabled || selected.length === 1 && selected.includes(index)} onChange={event => toggle(index, event.target.checked)}/>
+          {text.syncUpdateField(field.target)}
+        </label>}</dt>
       {record.change ? <dd className="cross-compare-values">
         <div><span>{text.sourceValue}</span><pre aria-label={`${field.source} ${text.sourceValue}`}><CompareValue value={record.values[index]}/></pre></div>
         <div><span>{text.targetValue}</span><pre aria-label={`${field.target} ${text.targetValue}`}><CompareValue value={record.change.targetValues[index]}/></pre></div>
@@ -97,6 +114,7 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
   const search = { keySearch: keySearch || undefined, valueSearch, changedFieldIndex };
   const hasFieldFilter = !!valueSearch || changedFieldIndex !== undefined;
   const hasSearch = !!keySearch || hasFieldFilter;
+  const updating = rowIndex !== undefined && side === 'changed' ? selected.get(crossEngineSyncRowId({ tableIndex, side, rowIndex })) : undefined;
   return <section className="cross-compare-details" aria-label={text.differenceDetails}>
     <div className="schema-compare-pair-actions">
       <Field label={text.differenceSide}>
@@ -222,6 +240,8 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
       </div>
     </>)}
     {rowIndex !== undefined && !record && !error && <p role="status">{text.working}</p>}
-    {record && <CrossEngineCompareRecordView record={record} table={table}/>}
+    {record && <CrossEngineCompareRecordView record={record} table={table} update={updating ? {
+      selected: updating.updateFields, disabled: locked, onChange: updateFields => onSelect({ ...updating, updateFields }, true),
+    } : undefined}/>}
   </section>;
 }

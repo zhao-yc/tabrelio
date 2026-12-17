@@ -35,7 +35,7 @@ type Values = (string | null)[];
 type ReportDifference = { copies: number } & (
   | { side: 'source'; source: Values }
   | { side: 'target'; target: Values }
-  | { side: 'changed'; source: Values; target: Values; changedFields: number[] }
+  | { side: 'changed'; source: Values; target: Values; changedFields: number[]; updateFields?: number[] }
 );
 
 export interface CrossEngineCompareReport {

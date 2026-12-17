@@ -26,7 +26,12 @@ export interface CrossSyncTable extends CrossSyncProof {
 
 export interface CrossSyncUpdate {
   fields: number[];
-  records: { source: TransferValues; targetKey: TransferValues }[];
+  records: { source: TransferValues; targetKey: TransferValues; preserved?: { position: number; values: TransferValues } }[];
+}
+
+/** 写入列使用转换后的来源值，其余列逐项保留目标快照中的原值。 */
+export function crossSyncExpectedUpdate(source: TransferValues, fields: readonly number[], before: TransferValues) {
+  return before.map((value, index) => fields.includes(index) ? source[index] : value);
 }
 
 export function crossSyncUpdateIndexes(table: CrossSyncTable) {
@@ -148,9 +153,12 @@ export async function assertCrossSyncTarget(table: CrossSyncTable, stamp: string
 /** 在同一目标事务中核对筛选后的最终集合。预计范围仅移除旧行、加入所选的完整映射值。 */
 export async function verifyFilteredCrossSyncResult(table: CrossSyncTable, keyHex: string, read: CrossSyncTargetRead,
   postgresSourceProof?: (row: TransferValues) => TransferValues) {
-  const inserted = postgresSourceProof ? table.rows.map(postgresSourceProof) : table.rows;
+  const inserted = postgresSourceProof ? table.rows.map(postgresSourceProof) : [...table.rows];
+  const targetProof = (row: TransferValues) => postgresSourceProof ? row.map(value => value?.toLowerCase() ?? null) : row;
+  for (const { fields, records } of table.updates) for (const { preserved } of records) if (preserved)
+    inserted[preserved.position] = crossSyncExpectedUpdate(inserted[preserved.position], fields, targetProof(preserved.values));
   const before = [...table.before, ...table.deletions];
-  const removed = postgresSourceProof ? before.map(row => row.map(value => value?.toLowerCase() ?? null)) : before;
+  const removed = before.map(targetProof);
   const bytes = (rows: TransferValues[]) => rows.reduce((total, row) =>
     total + row.reduce((length, value) => length + (value?.length ?? 0) + 8, 0), 0);
   await verifyTargetRows(keyHex, read, key => {

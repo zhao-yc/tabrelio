@@ -127,19 +127,29 @@ export async function stageMysqlPostgresKeyed(connection: PostgresConnection, sl
   const matchGate = plan.mode === 'skip-existing' ? `(SELECT matched = ${matched} AND stamp = '${evidence.stamp}' FROM (${scope}) AS current_scope)` : undefined;
   const selected = sync?.updates;
   const keyFields = selected?.length ? plan.keys.map(name => fields.find(field => field.target === name)!) : [];
-  const update = (projection: MysqlPostgresField[], expected: number, keys?: TransferValues[]) => {
+  const update = (projection: MysqlPostgresField[], expected: number, keys?: TransferValues[], preserveRest = false) => {
     const assignments = projection.map(field => `${quote(field.target)} = source.${quote(field.target)}`).join(', ');
-    // 差异同步保留完整映射值的回读校验。每条语句只绑定同一组变化列对应的原始键。
+    // 先保存这批键的目标旧值，避免把未选字段按来源类型转换或在回读时误作需要覆盖。
+    const retained = preserveRest ? fields.filter(field => !projection.includes(field)) : [];
+    const oldColumns = retained.map((field, slot) => `${mysqlPostgresProof([field], 'destination')} AS v${slot}`);
+    const predicate = keys ? postgresSyncKeyPredicate(keyFields, plan.collations) : undefined;
+    const before = retained.length ? `preserved AS MATERIALIZED (SELECT selected.encoded, ${oldColumns.join(', ')}
+        FROM ${plan.range} AS destination JOIN ${selectedKeys} ON ${predicate}), ` : '';
     const verified = keys ? fields : projection;
-    const equal = verified.map(field => `(${mysqlPostgresProof([field], 'destination')} IS NOT DISTINCT FROM ${mysqlPostgresProof([field], 'source')})`).join(' AND ');
-    const bound = keys ? `, ${selectedKeys} WHERE ${match} AND ${postgresSyncKeyPredicate(keyFields, plan.collations)}` : ` WHERE ${match}`;
-    return { sql: `WITH written AS (
+    const equal = verified.map(field => {
+      const position = retained.indexOf(field);
+      const value = position < 0 ? mysqlPostgresProof([field], 'source') : `selected.v${position}`;
+      return `(${mysqlPostgresProof([field], 'destination')} IS NOT DISTINCT FROM ${value})`;
+    }).join(' AND ');
+    const bound = keys ? `, ${before ? 'preserved AS selected' : selectedKeys} WHERE ${match} AND ${predicate}` : ` WHERE ${match}`;
+    return { sql: `WITH ${before}written AS (
         UPDATE ${plan.range} AS destination SET ${assignments} FROM ${stage} AS source${bound}
         RETURNING (${equal}) AS verified
       ) SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE verified) FROM written`, parameters: keys ? [JSON.stringify(keys)] : [], expected };
   };
   const updateStatements = !counts.matchedUpdates ? [] : selected
-    ? selected.map(group => update(group.fields.map(index => fields[index]), group.records.length, group.records.map(record => record.targetKey)))
+    ? selected.map(group => update(group.fields.map(index => fields[index]), group.records.length,
+      group.records.map(record => record.targetKey), group.records.some(record => record.preserved)))
     : [update(fields.filter(field => plan.updates.includes(field.target)), counts.matchedUpdates)];
   // 同一语句的插入和期望投影读取同一目标快照。更新已匹配行时保留匹配键。
   const missing = `FROM ${stage} AS source WHERE NOT EXISTS (SELECT FROM ${plan.range} AS destination WHERE ${match})`;

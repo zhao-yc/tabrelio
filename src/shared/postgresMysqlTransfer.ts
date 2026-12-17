@@ -308,7 +308,10 @@ export const crossEngineCompareRecordSchema = crossEngineCompareDetailSchema.ext
 });
 export const crossEngineSyncLimit = 100;
 export const crossEngineSyncByteLimit = 1024 * 1024;
-const crossEngineSyncRow = crossEngineCompareRecordSchema.omit({ snapshotId: true });
+const crossEngineSyncRow = crossEngineCompareRecordSchema.omit({ snapshotId: true }).extend({
+  updateFields: z.array(z.number().int().min(0).max(limits.columns - 1)).min(1).max(limits.columns)
+    .refine(indexes => new Set(indexes).size === indexes.length, '更新字段不能重复').optional(),
+}).refine(row => row.updateFields === undefined || row.side === 'changed', '仅更新已有记录时可选择写入字段');
 const crossEngineSyncRows = z.array(crossEngineSyncRow).max(crossEngineSyncLimit).refine(rows =>
   new Set(rows.map(row => `${row.tableIndex}/${row.side}/${row.rowIndex}`)).size === rows.length, '不能重复选择同一差异记录');
 const crossEngineSyncSelection = crossEngineCompareReleaseSchema.extend({

@@ -1009,7 +1009,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     updateSelectedChanges(current => {
       const id = crossEngineSyncRowId(row), next = new Map(current);
       if (!checked) next.delete(id);
-      else if (next.size < crossEngineSyncLimit) next.set(id, row);
+      else if (next.has(id) || next.size < crossEngineSyncLimit) next.set(id, row);
       return next;
     });
   }
@@ -1524,6 +1524,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       onClose={() => setComparisonTable(undefined)}/></div>}
     {comparison?.snapshotId && reviewingSelection && <CrossEngineSelectedDiffReview snapshotId={comparison.snapshotId}
       tables={comparison.tables} selected={selectedChanges} locked={locked} onRemove={row => selectChange(row, false)}
+      onUpdate={row => selectChange(row, true)}
       onExport={() => exportComparisonReport({ scope: { mode: 'selected', rows: [...selectedChanges.values()] } })}/>}
     {reportStatus && <p role="status">{reportStatus}</p>}
     {preview && <section className="schema-compare-results" aria-label={syncPreview ? text.compareSyncPreview : generalTransfer ? text.previewTransfer : text.previewTitle}>

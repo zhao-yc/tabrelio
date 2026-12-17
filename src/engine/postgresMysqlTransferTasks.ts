@@ -20,7 +20,7 @@ import { assertTransferReplacementActions, readReplacementTargetRows, transferDe
 import { assertTransferMergeBoundary, deleteTransferMergeRows, planTransferMergeTarget, transferMergeDeleteStatement, transferMergeFacts, transferMergeKey,
   transferMergeReviewBatch, verifyTransferMergeDeleteKeys,
   verifyTransferMergeTarget, writeTransferMergeRows,
-  type MergeColumns } from './mysqlDataTransferMerge';
+  type MergeColumns, type MergeSelectedUpdate } from './mysqlDataTransferMerge';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import type { MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { postgresMysqlMatchCounts, readPostgresMysqlMatches } from './postgresMysqlTransferKeyed';
@@ -186,15 +186,15 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
       plans.push(keyed.columns);
       facts.push(match);
       const counts = postgresMysqlMatchCounts(keyed.columns, matched.state);
-      let selectedUpdates: Map<string, number[]> | undefined;
+      let selectedUpdates: Map<string, MergeSelectedUpdate> | undefined;
       if (selection) {
         assertCrossSyncCounts(selection, counts);
         verifyTransferMergeDeleteKeys(keyed.columns, matched.state, selection.deletions, staging.digestKey);
         selectedUpdates = new Map();
-        for (const { fields, records } of selection.updates) for (const { source } of records) {
+        for (const { fields, records } of selection.updates) for (const { source, preserved } of records) {
           const id = transferMergeKey(staging.digestKey, matched.normalize(source), keyed.columns.keys);
           if (!id || !matched.state.rows.has(id) || selectedUpdates.has(id)) throw Error('所选记录的更新键与目标匹配结果不一致');
-          selectedUpdates.set(id, fields);
+          selectedUpdates.set(id, { fields, before: preserved?.values });
         }
       }
       observed.push({ baseline: undefined, matched, facts: match, counts, selectedUpdates });

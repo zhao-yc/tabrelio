@@ -67,7 +67,7 @@ describe('跨库反向核对请求', () => {
 
 describe('跨库数据核对快照', () => {
   it('只生成普通列写入计划，并拒绝提交只含生成值差异的行号', async () => {
-    const fields = ['id', 'total', 'qty'].map(name => ({ source: name, target: name }));
+    const fields = ['id', 'total', 'qty', 'note'].map(name => ({ source: name, target: name }));
     const pair = { source: '"public"."items"', target: 'items', fields, compareKey: ['id'] };
     const input = crossEngineTransferCompareSchema.parse({ source: { connectionId: 'pg', database: 'left' },
       target: { connectionId: 'my', database: 'right' }, taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd', tables: [pair] });
@@ -75,46 +75,55 @@ describe('跨库数据核对快照', () => {
     const store = new CrossEngineCompareSnapshots();
     const { snapshotId } = await store.capture('窗口', 1, async () => ({
       tables: [{ ...pair, equal: 0, sourceOnly: 0, targetOnly: 0, changed: 2, syncableChanged: 1, canSync: true, readOnlyFields: [1] }],
-      details: [{ source: { rows: [], formats: ['text', 'text', 'text'] }, target: { rows: [], formats: ['text', 'text', 'text'] }, changed: [
-        { source: row('1', '60', '20'), target: row('1', '20', '10'), fieldIndexes: Uint8Array.from([1, 2]) },
-        { source: row('2', '30', '10'), target: row('2', '20', '10'), fieldIndexes: Uint8Array.from([1]) },
+      details: [{ source: { rows: [], formats: ['text', 'text', 'text', 'text'] }, target: { rows: [], formats: ['text', 'text', 'text', 'text'] }, changed: [
+        { source: row('1', '60', '20', 'new'), target: row('1', '20', '10', 'old'), fieldIndexes: Uint8Array.from([1, 2, 3]) },
+        { source: row('2', '30', '10', 'same'), target: row('2', '20', '10', 'same'), fieldIndexes: Uint8Array.from([1]) },
       ], sync: { stamp: '目标', sourceStamp: '来源', target: { records: 2, bytes: 40, digest: '0' },
-        comparison: { fields, writable: [0, 2], target: { records: 2, bytes: 60, digest: '1' } } } }],
+        comparison: { fields, writable: [0, 2, 3], target: { records: 2, bytes: 60, digest: '1' } } } }],
       sync: { input, targetKey: '00'.repeat(32) },
     }));
     const picked = { tableIndex: 0, side: 'changed' as const, rowIndex: 0 };
     const request = crossEngineSyncPreviewSchema.parse({ source: input.source, target: input.target, taskId: input.taskId,
       selection: { snapshotId, rows: [picked] } });
-    expect(store.syncSelection(request, '窗口', 1)).toMatchObject({ input: { tables: [{ fields: [fields[0], fields[2]] }] },
-      selection: { tables: [{ rows: [['31', '3230']], updates: [{ fields: [1], records: [{ source: ['31', '3230'], targetKey: ['31'] }] }],
-        comparison: { fields, writable: [0, 2] } }] } });
+    expect(store.syncSelection(request, '窗口', 1)).toMatchObject({ input: { tables: [{ fields: [fields[0], fields[2], fields[3]] }] },
+      selection: { tables: [{ rows: [['31', '3230', '6E6577']],
+        updates: [{ fields: [1, 2], records: [{ source: ['31', '3230', '6E6577'], targetKey: ['31'] }] }],
+        comparison: { fields, writable: [0, 2, 3] } }] } });
+    const onlyQty = { ...request, selection: { ...request.selection, rows: [{ ...picked, updateFields: [2] }] } };
+    expect(store.syncSelection(onlyQty, '窗口', 1)).toMatchObject({ selection: { tables: [{
+      updates: [{ fields: [1], records: [{ targetKey: ['31'], preserved: { position: 0, values: ['31', '3130', '6F6C64'] } }] }],
+    }] } });
+    const withGenerated = { ...onlyQty, selection: { ...onlyQty.selection, rows: [{ ...picked, updateFields: [1, 2] }] } };
+    expect(() => store.syncSelection(withGenerated, '窗口', 1)).toThrow();
     expect(() => store.syncSelection({ ...request, selection: { ...request.selection, rows: [{ ...picked, rowIndex: 1 }] } }, '窗口', 1))
       .toThrow('只有目标生成列存在差异');
     store.clear();
   });
 
-  it('刷新按完整差异重新定位，原行号被占用、完整旧值变化及类别切换均不会误选', async () => {
-    const fields = [{ source: 'id', target: 'serial' }, { source: 'note', target: 'memo' }];
+  it('刷新按完整差异重新定位并保留选定字段，原行号被占用、旧值变化及类别切换均不会误选', async () => {
+    const fields = [{ source: 'id', target: 'serial' }, { source: 'note', target: 'memo' }, { source: 'mark', target: 'mark' }];
     const request = crossEngineTransferCompareSchema.parse({
       source: { connectionId: 'pg', database: 'source' }, target: { connectionId: 'my', database: 'target' },
       taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd', tables: [{ source: '"public"."orders"', target: 'invoice', fields, compareKey: ['serial'] }],
     });
-    const row = (id: number, note: string) => packCompareRow([hex(String(id)), hex(note)]);
-    const change = (id: number, target: string) => ({ source: row(id, '来源'), target: row(id, target), fieldIndexes: Uint8Array.of(1) });
+    const row = (id: number, note: string, mark = '相同') => packCompareRow([hex(String(id)), hex(note), hex(mark)]);
+    const change = (id: number, target: string) => ({
+      source: row(id, '来源', '新标记'), target: row(id, target, '旧标记'), fieldIndexes: Uint8Array.of(1, 2),
+    });
     const before = (fresh: boolean): CompletedCrossEngineCompare => ({
       sync: { input: { ...request, taskId: fresh ? '1b0603c1-e367-4cc8-ba97-6fe4023c427e' : request.taskId }, targetKey: fresh ? 'fresh' : 'old' },
       tables: [{ ...request.tables[0], equal: 0, sourceOnly: fresh ? 5 : 3, targetOnly: fresh ? 1 : 2, changed: fresh ? 3 : 2, canSync: true }],
       details: [{
         source: { rows: fresh ? [row(9, '同一旧行号'), row(2, large + '后'), row(1, '保留'), row(6, '重复'), row(6, '重复')]
-          : [row(1, '保留'), row(2, large + '前'), row(6, '重复')], formats: ['text', 'text'] },
-        target: { rows: fresh ? [row(8, '保留')] : [row(3, '将切换类别'), row(8, '保留')], formats: ['text', 'text'] },
+          : [row(1, '保留'), row(2, large + '前'), row(6, '重复')], formats: ['text', 'text', 'text'] },
+        target: { rows: fresh ? [row(8, '保留')] : [row(3, '将切换类别'), row(8, '保留')], formats: ['text', 'text', 'text'] },
         changed: fresh ? [change(3, '将切换类别'), change(4, large + '后'), change(5, '保留')] : [change(4, large + '前'), change(5, '保留')],
         sync: { stamp: '目标身份', sourceStamp: '来源身份', target: { records: 4, bytes: 30, digest: fresh ? 'fresh' : 'old' } },
       }],
     });
     const choice = (side: CrossEngineSyncRow['side'], rowIndex: number): CrossEngineSyncRow => ({ tableIndex: 0, side, rowIndex });
     const rows = [choice('target', 1), choice('source', 0), choice('source', 1), choice('source', 2),
-      choice('target', 0), choice('changed', 0), choice('changed', 1)];
+      choice('target', 0), { ...choice('changed', 0), updateFields: [1] }, { ...choice('changed', 1), updateFields: [2] }];
     const store = new CrossEngineCompareSnapshots();
     const { snapshotId } = await store.capture('窗口', 4, async () => before(false));
     const previousSelection = { snapshotId: snapshotId!, rows };
@@ -122,7 +131,7 @@ describe('跨库数据核对快照', () => {
     expect(() => validateCommand('mysql.dataTransfer.crossCompare', { ...request, previousSelection: { ...previousSelection, rows: [rows[0], rows[0]] } })).toThrow();
     expect((await store.capture('另一窗口', 4, async () => before(true), undefined, previousSelection)).restoredSelection).toEqual([]);
     const refreshed = await store.capture('窗口', 4, async () => before(true), undefined, previousSelection);
-    expect(refreshed.restoredSelection).toEqual([choice('target', 0), choice('source', 2), choice('changed', 2)]);
+    expect(refreshed.restoredSelection).toEqual([choice('target', 0), choice('source', 2), { ...choice('changed', 2), updateFields: [2] }]);
     expect(() => store.page({ ...first, snapshotId: snapshotId! }, '窗口', 4)).toThrow('快照已失效');
     const selected = { snapshotId: refreshed.snapshotId!, rows: refreshed.restoredSelection! };
     const changedScope = before(true);

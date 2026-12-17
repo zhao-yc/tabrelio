@@ -110,6 +110,8 @@ export const postgresMysqlTransferZh = {
   comparisonRefreshed: (kept: number, cleared: number) => cleared ? `数据核对已刷新，保留 ${kept} 条勾选，已取消 ${cleared} 条变化或失效的勾选。`
     : kept ? `数据核对已刷新，保留 ${kept} 条勾选。` : '数据核对已刷新。',
   compareSyncSelection: '选择同步记录', compareSyncRow: (row: number) => `选择同步第 ${row} 条差异`,
+  chooseSyncUpdateFields: '勾选本条记录要更新的字段。',
+  syncUpdateField: (field: string) => `更新目标字段 ${field}`,
   compareSyncHint: '可勾选待新增、更新或删除的差异。同步使用本次核对保存的来源值，核对键须对应目标的完整主键或唯一索引。',
   compareSyncUnavailable: {
     'target-key': '本次可查看差异。同步需要与所选字段完全对应的目标主键或普通唯一索引。',
