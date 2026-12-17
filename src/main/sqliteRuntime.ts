@@ -7,6 +7,7 @@ import { withTableReadTrace, type RecordTableRead } from '../shared/tableReadSta
 import { sqliteViewDependenciesSchema } from '../shared/viewDependencies';
 import { importBatchFormats, importBatchLimit } from '../shared/fileImportBatch';
 import { buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
+import type { BatchSyncRetainedSelection } from '../engine/batchSyncRetainedSelection';
 import { compareSqliteTables } from './sqliteDataCompare';
 import { sqliteDataCompareSchema, type SqliteDataCompareInput, type SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { sqliteBatchSyncPreviewSchema } from '../shared/sqliteBatchSync';
@@ -316,12 +317,12 @@ export class SqliteRuntime {
     return this.withCompareSnapshots(input, signal, owner, compare => compare(input, capture));
   }
 
-  private previewBatchSync(raw: unknown, signal: AbortSignal, owner: () => void) {
+  private previewBatchSync(raw: unknown, signal: AbortSignal, owner: () => void, previous?: BatchSyncRetainedSelection) {
     const input = sqliteBatchSyncPreviewSchema.parse(raw);
     const target = this.profile(this.options.resolveProfile(input.targetConnectionId), input.targetConnectionId);
     const scope = { source: { connectionId: input.sourceConnectionId, database: 'main' },
       target: { connectionId: input.targetConnectionId, database: 'main' } } as const;
-    return this.withCompareSnapshots(scope, signal, owner, compare => buildSqliteBatchSync(input, target, compare));
+    return this.withCompareSnapshots(scope, signal, owner, compare => buildSqliteBatchSync(input, target, compare, previous));
   }
   /** 补全只保留有界活动请求；会话分支串行借用原driver，独立分支只读打开并确认原exit。 */
   private completion(source: unknown): Promise<SqliteCompletionOutput> {
@@ -1621,7 +1622,7 @@ export class SqliteRuntime {
         return;
       }
       case 'sqlite.compareData': return this.compareData(input.source, input.signal, input.assertOwner, input.capture);
-      case 'sqlite.compareSync.batchPreview': return this.previewBatchSync(input.source, input.signal, input.assertOwner);
+      case 'sqlite.compareSync.batchPreview': return this.previewBatchSync(input.source, input.signal, input.assertOwner, input.previous);
       case 'sqlite.compareSync.apply':
         if (!input.claim?.synchronization && !input.claim?.batch) throw Error('SQLite 同步缺少准确的比较预览');
         return this.tableEditApply(input.request, input.claim);

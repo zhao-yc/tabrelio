@@ -16,7 +16,7 @@ SQLite、PostgreSQL、MySQL 和 MariaDB 的单表数据比较可组合按差异�
 
 SQLite、PostgreSQL、MySQL 和 MariaDB 的单表数据比较可在重新读取同一表对后恢复有效勾选及所选更新字段。应用根据目标目录及原值在新快照中定位记录，解除已变或消失差异的勾选。同步仍由用户按新快照生成预览并确认。[使用说明](user-guide.md) · [实库用例](../tests/e2e/data-compare-batch-filter-native.spec.ts)
 
-SQLite、PostgreSQL、MySQL 和 MariaDB 的多表数据同步支持按段加载超过单份预览预算的候选差异，也可按目标表、操作和记录键在全部候选中查找。换段和查找均会重新核对两侧，只提交当前预览里明确选中的记录。[多表同步分段预览](development/data-compare-batch-large-preview-20261108.md) · [全范围查找](development/data-compare-batch-preview-filters-20261108.md)
+SQLite、PostgreSQL、MySQL 和 MariaDB 的多表数据同步支持分段加载候选，并可按目标表、操作、记录键、变化字段或原值在全部候选中查找。开启跨段保留后，换段和查找会按目标结构与两侧原值核对勾选，再将符合条件的记录及更新字段纳入当前预览。可将来自不同候选段的记录作为一次事务提交。[多表同步分段预览](development/data-compare-batch-large-preview-20261108.md) · [全范围查找](development/data-compare-batch-preview-filters-20261108.md)
 
 MySQL 和 MariaDB 多表数据同步可在同一个目标事务内按外键顺序新增父记录、改绑子记录及删除旧父记录。跨库入向外键参与检查，可能改写未选记录的级联操作会在写入前拦截。[MySQL／MariaDB 多表事务同步](development/mysql-multi-table-sync-20261108.md)
 

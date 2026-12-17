@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { CellValue } from './contracts';
 import { batchPairLimit, networkDataComparePairSchema, sameCompareScope } from './dataCompareBatch';
-import { batchPreviewFilterSchema, batchSyncActions, batchSyncApplySchema, batchSyncWindowOffsetSchema, type BatchSyncApplyInput, type BatchSyncPreview } from './dataCompareBatchSync';
+import { batchPreviewFilterSchema, batchSyncActions, batchSyncApplySchema, batchSyncPreviousSelectionSchema, batchSyncWindowOffsetSchema, type BatchSyncApplyInput, type BatchSyncPreview } from './dataCompareBatchSync';
 import { postgresRelationName } from './postgresSql';
 import { tableDataCompareRequestSchema } from './postgresDataCompare';
 
@@ -15,6 +15,7 @@ export const postgresBatchSyncPreviewSchema = z.object({
   actions: z.array(z.enum(batchSyncActions)).min(1).max(3),
   windowOffset: batchSyncWindowOffsetSchema,
   candidateFilter: batchPreviewFilterSchema.optional(),
+  previousSelection: batchSyncPreviousSelectionSchema.optional(),
   taskId: z.uuid(),
 }).strict().refine(({ source, target, pairs, actions }) => {
   const relation = (name: string) => JSON.stringify(postgresRelationName(name));

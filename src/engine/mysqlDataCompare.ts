@@ -2,9 +2,10 @@ import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataC
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { selectDataSyncRows } from '../shared/dataCompareSyncSelection';
 import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from './dataCompareSelectionEvidence';
+import { batchSyncRequestStamp, captureBatchSyncSelection, createBatchSyncCandidates } from './batchSyncRetainedSelection';
 import { randomUUID } from 'node:crypto';
 import type { CellValue, TaskEvent } from '../shared/contracts';
-import { batchSyncActionsForPair, batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, selectBatchSyncGroups, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, requireBatchSyncFilterScope, requireBatchSyncSelection, selectBatchSyncGroups, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
 import type { DataSyncSqlReviewInput } from '../shared/dataSyncSqlReview';
 import { dataSyncSqlReviewText } from '../shared/dataSyncSqlReviewText';
 import { displayServerCompareValue } from '../shared/dataCompareValues';
@@ -41,6 +42,7 @@ interface SyncRecord extends Scope {
 }
 interface BatchRecord extends Scope {
   report: BatchSyncPreview<CellValue>; expires: number; sourceId: string; groups: MysqlSyncGroup[];
+  requestStamp: string;
 }
 interface Work {
   input: { source: { connectionId: string }; target: { connectionId: string } }; childId?: string; stop?: Promise<void>; cancelled: boolean; timedOut: boolean; done: Promise<void>;
@@ -50,6 +52,11 @@ interface Host {
   cancel(taskId: string): Promise<void>;
 }
 const scope = ' WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?';
+
+function mysqlBatchSyncSelectionStamp(evidence: MysqlSyncEvidence) {
+  const { serverIdentity, definitionDigest } = evidence.metadata;
+  return dataCompareSelectionStamp('', mysqlSyncFieldLayout(evidence), [serverIdentity, definitionDigest]);
+}
 
 async function query<T = Record<string, unknown>[]>(context: QueryContext, sql: string, params: string[] = []) {
   const end = context.commandStarted();
@@ -261,11 +268,19 @@ export class MysqlDataCompareTasks {
 
   async previewBatch(raw: unknown, scope: Scope): Promise<BatchSyncPreview<CellValue> | null> {
     const input = mysqlBatchSyncPreviewSchema.parse(raw);
+    const requestStamp = batchSyncRequestStamp(input.source, input.target, input.pairs, input.actions);
+    const prior = this.batch, { previousSelection } = input;
+    const previous = previousSelection && prior?.report.previewId === previousSelection.previewId && prior.requestStamp === requestStamp &&
+      prior.owner === scope.owner && prior.connectionRevision === scope.connectionRevision && prior.expires > Date.now()
+      ? captureBatchSyncSelection(previousSelection, prior.report.tables, index => {
+        const group = prior.groups[index];
+        return { stamp: mysqlBatchSyncSelectionStamp(group.evidence), rows: group.rows };
+      }) : undefined;
     const prepared = await this.withCompareTask(input, (work, check) => this.withCompareSnapshots(work, check, async compare => {
       const groups: MysqlSyncGroup[] = [], tables: BatchSyncPreview<CellValue>['tables'] = [];
       const counts = { insert: 0, update: 0, delete: 0 };
       const actions = { 'source-only': 'insert', 'target-only': 'delete', different: 'update' } as const;
-      const candidates = createBatchSyncPreviewWindow(input.windowOffset);
+      const candidates = createBatchSyncCandidates(input.windowOffset, previous);
       const matches = createBatchPreviewMatcher<CellValue>(input.candidateFilter, value => displayServerCompareValue(value, 'mysql'));
       const candidateTables = new Set<string>();
       for (const pair of input.pairs) {
@@ -281,15 +296,15 @@ export class MysqlDataCompareTasks {
         const rows: MysqlSyncGroup['rows'] = [], details: BatchSyncPreview<CellValue>['tables'][number]['rows'] = [];
         const columns = result.columns.map(column => column.name);
         const fieldLayout = evidence && mysqlSyncFieldLayout(evidence);
+        const include = candidates.forTable(table, evidence ? mysqlBatchSyncSelectionStamp(evidence) : '');
         for (const [index, difference] of result.differences.entries()) {
           const action = actions[difference.kind];
           if (!allowed.includes(action)) continue;
           const row = evidence?.rows[index];
           if (!row) throw Error('右侧表不能生成同步证据：' + table);
           candidateTables.add(table);
-          if (!matches(table, action, difference.key, difference.cells,
-            cell => batchSyncTargetColumn(columns, cell.column, pair.mapping))) continue;
-          const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
+          const inSearch = matches(table, action, difference.key, difference.cells, cell => batchSyncTargetColumn(columns, cell.column, pair.mapping));
+          const detail = include(row, inSearch, () => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
           if (!detail) continue;
           tableCounts[action]++; counts[action]++;
           rows.push(row); details.push(detail);
@@ -300,16 +315,17 @@ export class MysqlDataCompareTasks {
         }
       }
       const window = candidates.range();
-      if (!groups.length && !window && !input.candidateFilter) return null;
+      if (!groups.length && !window && !input.candidateFilter && !previousSelection) return null;
       const confirmation = batchSyncConfirmation(tables.map(table => table.confirmation));
       const report = { previewId: randomUUID(), confirmation, counts, tables, ...(window ? { window } : {}),
-        ...(window || input.candidateFilter ? { candidateTables: [...candidateTables] } : {}) };
+        ...(window || input.candidateFilter ? { candidateTables: [...candidateTables] } : {}),
+        ...(previousSelection ? { restoredSelection: candidates.restoredSelection() } : {}) };
       return { groups, report };
     }));
     if (!prepared) return null;
     const { groups, report } = prepared;
     if (!groups.length) return report;
-    this.batch = { ...scope, expires: Date.now() + syncLimits.lifetimeMs, sourceId: input.source.connectionId, groups, report };
+    this.batch = { ...scope, expires: Date.now() + syncLimits.lifetimeMs, sourceId: input.source.connectionId, groups, report, requestStamp };
     setTimeout(() => { if (this.batch?.report.previewId === report.previewId) this.batch = undefined; }, syncLimits.lifetimeMs).unref();
     return report;
   }

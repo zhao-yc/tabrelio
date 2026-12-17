@@ -26,7 +26,8 @@ import { mysqlDataCompareZh, mysqlDataSyncZh } from '../shared/mysqlDataCompare'
 import { postgresDataCompareZh, postgresDataSyncZh, postgresDataSyncLimits,
   type PostgresDataCompareInput, type PostgresDataSyncApplyInput, type PostgresDataSyncPreview, type PostgresDataSyncPreviewInput } from '../shared/postgresDataCompare';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, sqliteSyncFieldLayout, type buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
+import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, sqliteSyncFieldLayout, sqliteSyncSelectionStamp, type buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
+import { batchSyncRequestStamp, captureBatchSyncSelection } from '../engine/batchSyncRetainedSelection';
 import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from '../engine/dataCompareSelectionEvidence';
 import type { SqliteEditClaim } from './sqliteTableEdit';
 import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
@@ -262,7 +263,7 @@ interface SqliteSynchronization extends SqliteSyncScope {
   id: string; evidence: SqliteSyncEvidence; selectionStamp: string; preview?: { id: string; claim: SqliteEditClaim };
 }
 let sqliteSynchronization: SqliteSynchronization | undefined;
-let sqliteBatchSync: (SqliteSyncScope & { id: string; groups: SqliteSyncEvidence[]; tables: SqliteBatchSyncPreview['tables'] }) | undefined;
+let sqliteBatchSync: (SqliteSyncScope & { id: string; requestStamp: string; groups: SqliteSyncEvidence[]; tables: SqliteBatchSyncPreview['tables'] }) | undefined;
 
 let sqliteCopyTask: { id: string; owner: MainInvocation; abort: AbortController } | undefined;
 let binaryCellFileActive = false;
@@ -1860,14 +1861,23 @@ async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvoc
 }
 
 async function previewSqliteBatchSync(input: SqliteBatchSyncPreviewInput, owner: MainInvocation | undefined): Promise<SqliteBatchSyncPreview | null> {
+  const requestStamp = batchSyncRequestStamp(input.sourceConnectionId, input.targetConnectionId, input.pairs, input.actions);
+  const prior = sqliteBatchSync, { previousSelection } = input;
+  const previous = previousSelection && prior?.id === previousSelection.previewId && prior.requestStamp === requestStamp &&
+    prior.revision === store.connectionRevision() && prior.expires > Date.now() && owner &&
+    prior.owner.owner.document === owner.owner.document && columnsMain.sharesDocumentOwner(prior.owner, owner)
+    ? captureBatchSyncSelection(previousSelection, prior.tables, index => {
+      const group = prior.groups[index];
+      return { stamp: sqliteSyncSelectionStamp(group), rows: group.rows };
+    }) : undefined;
   return withSqliteComparison(input.taskId, input.sourceConnectionId, input.targetConnectionId, owner, async ({ signal, assertOwner, revision }) => {
-    const prepared: Awaited<ReturnType<typeof buildSqliteBatchSync>> = await broker.request('sqlite.compareSync.batchPreview', { source: input, signal, assertOwner });
+    const prepared: Awaited<ReturnType<typeof buildSqliteBatchSync>> = await broker.request('sqlite.compareSync.batchPreview', { source: input, signal, assertOwner, previous });
     assertOwner();
     if (!prepared) return null;
     const { groups, ...preview } = prepared;
     const id = randomUUID();
     if (!groups.length) return { previewId: id, ...preview };
-    sqliteBatchSync = { id, groups, tables: preview.tables, owner: owner!, revision,
+    sqliteBatchSync = { id, requestStamp, groups, tables: preview.tables, owner: owner!, revision,
       expires: Date.now() + sqliteDataSyncLimits.lifetimeMs, targetConnectionId: input.targetConnectionId };
     setTimeout(() => { if (sqliteBatchSync?.id === id) sqliteBatchSync = undefined; }, sqliteDataSyncLimits.lifetimeMs).unref();
     return { previewId: id, ...preview };

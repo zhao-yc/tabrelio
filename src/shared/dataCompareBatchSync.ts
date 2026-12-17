@@ -60,7 +60,10 @@ export function requireBatchSyncFilterScope(table: string, scope?: DataCompareFi
 }
 
 interface BatchSyncCell<Value> { sourceColumn: string; targetColumn: string; source?: Value; target?: Value; updateField?: number; sourceWriteDelta?: number; }
-interface BatchSyncRow<Value> { action: BatchSyncAction; key: Value[]; cells: BatchSyncCell<Value>[]; writeBytes: number; retainedWriteBytes?: number; }
+export interface BatchSyncRow<Value> {
+  action: BatchSyncAction; key: Value[]; cells: BatchSyncCell<Value>[]; writeBytes: number; retainedWriteBytes?: number;
+  outsideWindow?: true;
+}
 interface BatchSyncTable<Value> { table: string; confirmation: string; counts: BatchSyncCounts; rows: BatchSyncRow<Value>[]; }
 interface BatchSyncWindow { total: number; start: number; end: number; oversized: number; nextOffset?: number; }
 export interface BatchSyncPreview<Key> {
@@ -70,6 +73,7 @@ export interface BatchSyncPreview<Key> {
   tables: BatchSyncTable<Key>[];
   window?: BatchSyncWindow;
   candidateTables?: string[];
+  restoredSelection?: { selected: number[]; updateFields?: DataSyncFieldSelection };
 }
 
 export function batchSyncPreviewRow<Value>(action: BatchSyncAction, row: { key: Value[]; cells: { column: number; source?: Value; target?: Value }[] },
@@ -92,6 +96,7 @@ export function batchSyncPreviewRow<Value>(action: BatchSyncAction, row: { key: 
 
 const utf8 = new TextEncoder();
 const jsonBytes = (value: unknown) => utf8.encode(JSON.stringify(value)).length;
+export const batchSyncPreviewRowBytes = (row: BatchSyncRow<unknown>) => row.writeBytes + jsonBytes(row);
 
 export function batchSyncRowWriteBytes(row: BatchSyncRow<unknown>, fields?: readonly number[]) {
   if (!fields || row.retainedWriteBytes === undefined) return row.writeBytes;
@@ -100,18 +105,20 @@ export function batchSyncRowWriteBytes(row: BatchSyncRow<unknown>, fields?: read
 }
 
 /** 只冻结当前候选段，仍遍历其余差异核对范围。证据和字段详情共用原负载预算。 */
-export function createBatchSyncPreviewWindow(offset = 0) {
+export function createBatchSyncPreviewWindow(offset = 0, reserved = { rows: 0, bytes: 0 }) {
   let total = 0, kept = 0, bytes = 0, oversized = 0, nextOffset: number | undefined;
+  const maxRows = batchSyncLimits.candidates - reserved.rows, maxBytes = batchSyncLimits.previewBytes - reserved.bytes;
   return {
-    include<Value>(build: () => BatchSyncRow<Value>) {
+    include<Value>(build: () => BatchSyncRow<Value>, alreadyReserved = false) {
       const index = total++;
       if (index < offset || nextOffset !== undefined) return;
-      if (kept === batchSyncLimits.candidates) { nextOffset = index; return; }
+      if (alreadyReserved) return build();
+      if (kept === maxRows) { nextOffset = index; return; }
       const row = build();
-      const size = row.writeBytes + jsonBytes(row);
+      const size = batchSyncPreviewRowBytes(row);
       // 单条就超出整个预算时继续浏览后续差异，并明确报告跳过的数量。
-      if (size > batchSyncLimits.previewBytes) { oversized++; return; }
-      if (bytes + size > batchSyncLimits.previewBytes) { nextOffset = index; return; }
+      if (size > maxBytes) { oversized++; return; }
+      if (bytes + size > maxBytes) { nextOffset = index; return; }
       kept++; bytes += size;
       return row;
     },
@@ -193,6 +200,10 @@ export function selectBatchSyncGroups<Group extends { rows: { before?: unknown[]
 
 export const batchSyncSelectedSchema = z.array(z.number().int().min(0).max(batchSyncLimits.candidates - 1)).min(1).max(batchSyncLimits.selected).refine(
   rows => new Set(rows).size === rows.length, '同步选择不能重复');
+export const batchSyncPreviousSelectionSchema = z.object({
+  previewId: z.uuid(), selected: batchSyncSelectedSchema, updateFields: dataSyncFieldSelection,
+}).strict().refine(validDataSyncFieldSelection, '只能为已勾选的差异指定更新字段');
+export type BatchSyncPreviousSelection = z.infer<typeof batchSyncPreviousSelectionSchema>;
 export const batchSyncApplySchema = z.object({
   previewId: z.uuid(), taskId: z.uuid(), confirmation: z.string().min(1).max(1024), selected: batchSyncSelectedSchema.optional(),
   updateFields: dataSyncFieldSelection,

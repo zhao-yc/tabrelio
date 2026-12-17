@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, createBatchSyncPreviewWindow,
+import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher,
   requireBatchSyncFilterScope, selectBatchSyncGroups, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
 import { displaySqliteCompareValue } from '../shared/dataCompareValues';
 import { selectDataSyncRows, type DataSyncFieldSelection } from '../shared/dataCompareSyncSelection';
+import { createBatchSyncCandidates, type BatchSyncRetainedSelection } from '../engine/batchSyncRetainedSelection';
+import { dataCompareSelectionStamp } from '../engine/dataCompareSelectionEvidence';
 import { sqliteCompareCondition } from '../shared/dataComparePairFilter';
 import type { SqliteDataCompareEndpoint, SqliteDataCompareInput, SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { sqliteDataSyncLimits as limits } from '../shared/sqliteDataCompare';
@@ -25,6 +27,10 @@ export interface SqliteSyncEvidence {
 
 export function sqliteSyncFieldLayout({ columns, originalColumns, keyColumns }: SqliteSyncEvidence) {
   return { columns, originalColumns, writableFields: columns.flatMap((name, index) => keyColumns.includes(name) ? [] : [index]) };
+}
+
+export function sqliteSyncSelectionStamp(evidence: SqliteSyncEvidence) {
+  return dataCompareSelectionStamp('', sqliteSyncFieldLayout(evidence), [evidence.identity, evidence.schemaVersion]);
 }
 
 /** 预览仅使用可信比较快照里的键和完整原值。确认前没有数据库写操作。 */
@@ -75,11 +81,12 @@ export function buildSqliteSyncClaim(evidence: SqliteSyncEvidence, selected: rea
 export async function buildSqliteBatchSync(
   input: SqliteBatchSyncPreviewInput, profile: SqliteConnectionProfile,
   compare: (request: SqliteDataCompareInput, capture: (evidence: SqliteSyncEvidence) => void) => Promise<SqliteDataCompareOutput>,
+  previous?: BatchSyncRetainedSelection,
 ) {
   if (profile.id !== input.targetConnectionId || profile.sqlite.readOnly) throw Error('SQLite 多表同步需要可写的右侧连接');
   const groups: SqliteSyncEvidence[] = [], tables: SqliteBatchSyncPreview['tables'] = [];
   const counts = { insert: 0, update: 0, delete: 0 };
-  const candidates = createBatchSyncPreviewWindow(input.windowOffset);
+  const candidates = createBatchSyncCandidates(input.windowOffset, previous);
   const matches = createBatchPreviewMatcher(input.candidateFilter, displaySqliteCompareValue);
   const candidateTables: string[] = [];
   const byDifference = { insert: 'source-only', update: 'different', delete: 'target-only' } as const;
@@ -106,6 +113,7 @@ export async function buildSqliteBatchSync(
     const rows: SqliteBatchSyncPreview['tables'][number]['rows'] = [];
     const tableCounts = { insert: 0, update: 0, delete: 0 };
     const fieldLayout = sqliteSyncFieldLayout(evidence);
+    const include = candidates.forTable(pair.target, sqliteSyncSelectionStamp(evidence));
     let found = 0;
     for (const [index, row] of evidence.rows.entries()) {
       const action = row.before ? row.after ? 'update' : 'delete' : 'insert';
@@ -113,9 +121,9 @@ export async function buildSqliteBatchSync(
       found++;
       const difference = output.differences[index];
       if (!difference || difference.kind !== byDifference[action]) throw Error('SQLite 多表同步证据与比较结果不一致');
-      if (!matches(pair.target, action, difference.key, difference.cells,
-        cell => batchSyncTargetColumn(output.columns, cell.column, pair.mapping))) continue;
-      const detail = candidates.include(() => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping, fieldLayout));
+      const inSearch = matches(pair.target, action, difference.key, difference.cells,
+        cell => batchSyncTargetColumn(output.columns, cell.column, pair.mapping));
+      const detail = include(row, inSearch, () => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping, fieldLayout));
       if (!detail) continue;
       selected.push(row); rows.push(detail);
       tableCounts[action]++; counts[action]++;
@@ -126,9 +134,10 @@ export async function buildSqliteBatchSync(
     tables.push({ table: pair.target, confirmation: 'main.' + pair.target, counts: tableCounts, rows });
   }
   const window = candidates.range();
-  if (!groups.length && !window && !input.candidateFilter) return;
+  if (!groups.length && !window && !input.candidateFilter && !input.previousSelection) return;
   return { groups, counts, confirmation: batchSyncConfirmation(tables.map(table => table.confirmation)), tables, ...(window ? { window } : {}),
-    ...(window || input.candidateFilter ? { candidateTables } : {}) };
+    ...(window || input.candidateFilter ? { candidateTables } : {}),
+    ...(input.previousSelection ? { restoredSelection: candidates.restoredSelection() } : {}) };
 }
 
 function combineSqliteSyncClaims(groups: SqliteEditClaim[], counts: SqliteEditClaim['counts'], confirmation: string): SqliteEditClaim {

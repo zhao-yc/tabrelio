@@ -4,12 +4,12 @@ import type { DataComparePreviousSelection, DataSyncFieldLayout, RestoredDataCom
 type SyncRow = { before?: readonly unknown[]; after?: readonly unknown[] };
 type Evidence = { stamp: string; rows: Map<string, { fields?: number[] } | null> };
 
-function digest(value: unknown) {
+export function dataCompareEvidenceDigest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value, (_key, item) => Object.is(item, -0) ? { negativeZero: true } : item)).digest('base64url');
 }
 
 export function dataCompareSelectionStamp(scope: string, layout: DataSyncFieldLayout, target: unknown) {
-  return digest([scope, layout, target]);
+  return dataCompareEvidenceDigest([scope, layout, target]);
 }
 
 /** 在比较任务清理旧快照前只保留所选完整行的摘要，含未投影的目标旧值及驱动提供的行版本。 */
@@ -22,7 +22,7 @@ export function captureDataCompareSelection(selection: DataComparePreviousSelect
     const row = rows[index], fields = masks.get(index);
     if (!row || fields?.some(field => !row.before || !row.after || !layout.writableFields.includes(field) ||
       JSON.stringify(row.before[beforePositions[field]]) === JSON.stringify(row.after[field]))) continue;
-    const fingerprint = digest(row);
+    const fingerprint = dataCompareEvidenceDigest(row);
     selected.set(fingerprint, selected.has(fingerprint) ? null : { fields });
   }
   return { stamp, rows: selected };
@@ -35,7 +35,7 @@ export function restoreDataCompareSelection(evidence: Evidence | undefined, stam
   if (!evidence?.rows.size || evidence.stamp !== stamp) return { selected };
   const matches = new Map<string, { index: number; fields?: number[] } | null>();
   for (const [index, row] of rows.entries()) {
-    const fingerprint = digest(row), choice = evidence.rows.get(fingerprint);
+    const fingerprint = dataCompareEvidenceDigest(row), choice = evidence.rows.get(fingerprint);
     if (choice) matches.set(fingerprint, matches.has(fingerprint) ? null : { index, fields: choice.fields });
   }
   for (const match of matches.values()) {

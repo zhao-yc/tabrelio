@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { batchPairLimit, networkDataComparePairSchema, sameCompareScope } from './dataCompareBatch';
-import { batchPreviewFilterSchema, batchSyncActions, batchSyncWindowOffsetSchema } from './dataCompareBatchSync';
+import { batchPreviewFilterSchema, batchSyncActions, batchSyncPreviousSelectionSchema, batchSyncWindowOffsetSchema } from './dataCompareBatchSync';
 import { tableDataCompareRequestSchema } from './postgresDataCompare';
 
 const endpoint = tableDataCompareRequestSchema.shape.source;
@@ -13,6 +13,7 @@ export const mysqlBatchSyncPreviewSchema = z.object({
   actions: z.array(z.enum(batchSyncActions)).min(1).max(3),
   windowOffset: batchSyncWindowOffsetSchema,
   candidateFilter: batchPreviewFilterSchema.optional(),
+  previousSelection: batchSyncPreviousSelectionSchema.optional(),
   taskId: z.uuid(),
 }).strict().refine(({ source, target, pairs, actions }) => {
   const sources = new Set(pairs.map(pair => pair.source)), targets = new Set(pairs.map(pair => pair.target));

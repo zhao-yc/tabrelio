@@ -4,7 +4,8 @@ import { postgresQueryHasUniqueKeys, postgresQueryJoinTarget, postgresQueryRecor
 import { postgresResultOriginsSchema } from '../../shared/postgresResultOrigins';
 import { postgresColumnReferences, readPostgresResultOrigins } from './resultOrigins';
 import { postgresBatchSyncApplySchema, postgresBatchSyncPreviewSchema } from '../../shared/postgresBatchSync';
-import { preparePostgresBatchSync } from './batchSync';
+import { postgresBatchSyncSelectionStamp, preparePostgresBatchSync } from './batchSync';
+import { batchSyncRequestStamp, captureBatchSyncSelection } from '../batchSyncRetainedSelection';
 import { requireBatchSyncSelection, selectBatchSyncGroups } from '../../shared/dataCompareBatchSync';
 import { dataSyncSqlReviewSchema } from '../../shared/dataSyncSqlReview';
 import { dataSyncSqlReviewText } from '../../shared/dataSyncSqlReviewText';
@@ -234,7 +235,7 @@ export class PostgresEngine {
   private readonly tasks = new Map<string, Task>();
   private syncSnapshot?: SyncSnapshot;
   private batchSync?: NonNullable<Awaited<ReturnType<typeof preparePostgresBatchSync>>> & {
-    sourceId: string; target: Omit<PostgresDataCompareEndpoint, 'table'>; owner: string; revision: number; expires: number;
+    sourceId: string; target: Omit<PostgresDataCompareEndpoint, 'table'>; owner: string; revision: number; expires: number; requestStamp: string;
   };
   private readonly transfers = new Map<string, TransferTask>();
   private readonly tableTransferPreviews = new Map<string, TableTransferPreviewRecord>();
@@ -1063,12 +1064,20 @@ export class PostgresEngine {
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== input.source.connectionId ||
         right.id !== input.target.connectionId || typeof owner !== 'string' || !Number.isSafeInteger(connectionRevision))
       throw Error(postgresDataSyncZh.stale);
-    const prepared = await this.withCompareTask(input.taskId, left, right, input, compare => preparePostgresBatchSync(input, compare));
+    const requestStamp = batchSyncRequestStamp(input.source, input.target, input.pairs, input.actions);
+    const prior = this.batchSync, { previousSelection } = input;
+    const previous = previousSelection && prior?.preview.previewId === previousSelection.previewId && prior.requestStamp === requestStamp &&
+      prior.owner === owner && prior.revision === connectionRevision && prior.expires > Date.now()
+      ? captureBatchSyncSelection(previousSelection, prior.preview.tables, index => {
+        const group = prior.groups[index];
+        return { stamp: postgresBatchSyncSelectionStamp(group.evidence), rows: group.rows };
+      }) : undefined;
+    const prepared = await this.withCompareTask(input.taskId, left, right, input, compare => preparePostgresBatchSync(input, compare, previous));
     if (!prepared) return null;
     if (!prepared.groups.length) return prepared.preview;
     const expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
     const id = prepared.preview.previewId;
-    this.batchSync = { ...prepared, owner, revision: connectionRevision, expires, sourceId: left.id, target: input.target };
+    this.batchSync = { ...prepared, owner, revision: connectionRevision, expires, sourceId: left.id, target: input.target, requestStamp };
     setTimeout(() => { if (this.batchSync?.preview.previewId === id) this.batchSync = undefined; }, postgresDataSyncLimits.lifetimeMs).unref();
     return prepared.preview;
   }

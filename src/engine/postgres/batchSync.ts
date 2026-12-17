@@ -4,19 +4,26 @@ import type { PostgresDataCompareInput, PostgresDataCompareOutput } from '../../
 import { postgresSyncFieldLayout, type PostgresSyncEvidence } from './dataCompare';
 import type { CellValue } from '../../shared/contracts';
 import { requireDistinctPostgresSyncTargets, type PostgresSyncGroup } from './tableWorkspace';
-import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope } from '../../shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, requireBatchSyncFilterScope } from '../../shared/dataCompareBatchSync';
 import { displayServerCompareValue } from '../../shared/dataCompareValues';
+import { createBatchSyncCandidates, type BatchSyncRetainedSelection } from '../batchSyncRetainedSelection';
+import { dataCompareSelectionStamp } from '../dataCompareSelectionEvidence';
 
 type Compare = (input: Pick<PostgresDataCompareInput, 'source' | 'target' | 'mapping' | 'filter'>, capture: boolean) =>
   Promise<{ report: PostgresDataCompareOutput; evidence?: PostgresSyncEvidence }>;
 
+export function postgresBatchSyncSelectionStamp(evidence: PostgresSyncEvidence) {
+  return dataCompareSelectionStamp('', postgresSyncFieldLayout(evidence),
+    [evidence.relation.fingerprint, evidence.relation.syncCapabilities, evidence.partition?.stamp]);
+}
+
 /** 保留已选操作的可信快照证据。各表依次读取，累计行数及字节共用批次预算。 */
-export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewInput, compare: Compare) {
+export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewInput, compare: Compare, previous?: BatchSyncRetainedSelection) {
   const groups: PostgresSyncGroup[] = [], tables: PostgresBatchSyncPreview['tables'] = [];
   const allTargets: PostgresSyncGroup[] = [];
   const counts = { insert: 0, update: 0, delete: 0 };
   const actions = { 'source-only': 'insert', 'target-only': 'delete', different: 'update' } as const;
-  const candidates = createBatchSyncPreviewWindow(input.windowOffset);
+  const candidates = createBatchSyncCandidates(input.windowOffset, previous);
   const matches = createBatchPreviewMatcher<CellValue>(input.candidateFilter, value => displayServerCompareValue(value, 'postgres'));
   const candidateTables: string[] = [];
   for (const pair of input.pairs) {
@@ -37,6 +44,7 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
     const columns = report.columns.map(column => column.name);
     const fieldLayout = postgresSyncFieldLayout(evidence);
     const table = evidence.relation.sql;
+    const include = candidates.forTable(table, postgresBatchSyncSelectionStamp(evidence));
     candidateTables.push(table);
     const group: PostgresSyncGroup = { table: pair.target, rows: [], evidence: { ...evidence, rows: [] } };
     allTargets.push(group);
@@ -44,9 +52,8 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
     for (const { action, row: difference, index } of selected) {
       const row = evidence.rows[index];
       if (!row || !evidence.relation.syncCapabilities[action]) throw Error('右侧表缺少准确行版本或所选写权限：' + pair.target);
-      if (!matches(table, action, difference.key, difference.cells,
-        cell => batchSyncTargetColumn(columns, cell.column, pair.mapping))) continue;
-      const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
+      const inSearch = matches(table, action, difference.key, difference.cells, cell => batchSyncTargetColumn(columns, cell.column, pair.mapping));
+      const detail = include(row, inSearch, () => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
       if (!detail) continue;
       tableCounts[action]++; counts[action]++;
       group.rows.push(row); details.push(detail);
@@ -57,10 +64,11 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
       rows: details });
   }
   const window = candidates.range();
-  if (!groups.length && !window && !input.candidateFilter) return null;
+  if (!groups.length && !window && !input.candidateFilter && !input.previousSelection) return null;
   requireDistinctPostgresSyncTargets(allTargets);
   const confirmation = batchSyncConfirmation(tables.map(table => table.confirmation));
   const preview: PostgresBatchSyncPreview = { previewId: randomUUID(), confirmation, counts, tables, ...(window ? { window } : {}),
-    ...(window || input.candidateFilter ? { candidateTables } : {}) };
+    ...(window || input.candidateFilter ? { candidateTables } : {}),
+    ...(input.previousSelection ? { restoredSelection: candidates.restoredSelection() } : {}) };
   return { preview, groups };
 }

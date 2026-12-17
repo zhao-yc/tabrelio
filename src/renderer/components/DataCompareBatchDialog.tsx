@@ -139,6 +139,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [candidateFilter, setCandidateFilter] = useState<BatchPreviewFilter>();
   const [remainingPreview, setRemainingPreview] = useState<PreviewFilters>();
   const [previousOffsets, setPreviousOffsets] = useState<number[]>([]);
+  const [keepCandidateSelection, setKeepCandidateSelection] = useState(false);
+  const [candidateSelectionStatus, setCandidateSelectionStatus] = useState('');
   const [reviewSelection, setReviewSelection] = useState(false);
   const [inspected, setInspected] = useState<number>();
   const [syncPhase, setSyncPhase] = useState<'preview' | 'apply'>();
@@ -360,22 +362,27 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     return { ...rowFilter, valueSearch: { ...condition, ...(valueDraft.field ? { field: valueDraft.field } : {}) } };
   }, [rowFilter, valueDraft]);
   const syncTables = useMemo(() => indexBatchPreview(syncPreview?.tables ?? []), [syncPreview]);
+  const browsableTables = useMemo(() => syncTables.map(table => ({ ...table, rows: table.rows.filter(row => !row.outsideWindow) })), [syncTables]);
   // 核对清单始终取完整勾选范围，沿用原序号，并与普通浏览的筛选独立。
   const matchedTables = useMemo(() => reviewSelection
     ? syncTables.flatMap(table => {
       const rows = table.rows.filter(row => !omitted.has(row.ordinal));
       return rows.length ? [{ ...table, rows }] : [];
     })
-    : filterBatchPreview(syncTables, previewFilter, displayValue), [syncTables, previewFilter, displayValue, reviewSelection, omitted]);
+    : filterBatchPreview(browsableTables, previewFilter, displayValue), [syncTables, browsableTables, previewFilter, displayValue, reviewSelection, omitted]);
   const filterActive = hasBatchPreviewFilter(previewFilter);
   const selected = syncTables.flatMap(item => item.rows.filter(row => !omitted.has(row.ordinal)).map(row => row.ordinal));
   const updateFields = [...fieldMasks].flatMap(([rowIndex, fields]) => omitted.has(rowIndex) ? [] : [{ rowIndex, fields }]);
   const selectionRequest = { selected, ...(updateFields.length ? { updateFields } : {}) };
   const selection = syncPreview && resolveBatchSyncSelection(syncPreview.tables, selected, selectionRequest.updateFields);
   const all = syncPreview && resolveBatchSyncSelection(syncPreview.tables);
+  const outsideRows = syncTables.flatMap(table => table.rows.filter(row => row.outsideWindow));
+  const outsideSelected = outsideRows.filter(row => !omitted.has(row.ordinal)).length;
+  const loadedCandidates = (all?.rowCount ?? 0) - outsideRows.length;
   const allFit = !!all?.rowCount && !batchSyncSelectionIssue(all);
   const window = syncPreview?.window;
   const selectionIssue = selection && batchSyncSelectionIssue(selection);
+  const navigationBlocked = keepCandidateSelection && !!selectionIssue;
   const detail = syncTables.flatMap(item => item.rows).find(row => row.ordinal === inspected);
   const updateChoices = detail?.cells.flatMap(cell => cell.updateField === undefined ? [] : [cell.updateField]) ?? [];
   const detailFields = detail && fieldMasks.get(detail.ordinal);
@@ -386,7 +393,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const unselectedRows = matchedRows.filter(row => omitted.has(row.ordinal));
   const unselectedMatches = unselectedRows.map(row => row.ordinal);
   const hiddenSelected = selected.length - (matching.length - unselectedMatches.length);
-  const matchingFit = syncPreview && (filterActive || updateFields.length)
+  const matchingFit = syncPreview && (filterActive || updateFields.length || outsideRows.length)
     ? !batchSyncSelectionIssue(resolveBatchSyncSelection(syncPreview.tables, [...selected, ...unselectedMatches], selectionRequest.updateFields)) : allFit;
   const budgetAdditions = !matchingFit && selection && !reviewSelection ? fillBatchPreviewBudget(unselectedRows, selection) : [];
   const pages = Math.max(1, Math.ceil(matching.length / batchSyncLimits.page));
@@ -469,16 +476,19 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
 
   async function prepareSync(resume?: PreviewFilters, navigation?: CandidateNavigation) {
     if (!eligiblePairs.length || !syncConfiguration.success || hasOperation() || (syncPreview && !navigation)) return;
+    if (navigation && navigationBlocked) return;
+    const previousSelection = navigation && keepCandidateSelection && syncPreview && selected.length
+      ? { previewId: syncPreview.previewId, ...selectionRequest } : undefined;
     const taskId = uid();
     generation.current++;
     syncWork.current = { taskId, phase: 'preview' }; setSyncPhase('preview');
     // 新读取会撤销原预览，失败或取消时也不能继续提交旧序号。
-    setSyncPreview(undefined); setFieldMasks(new Map()); setFieldSelectionStatus('');
+    setSyncPreview(undefined); setFieldMasks(new Map()); setFieldSelectionStatus(''); setCandidateSelectionStatus('');
     setError(''); setNotice(''); setConfirmation(''); reportSave.clear();
     try {
       const selected = syncConfiguration.data;
       const request = { taskId, actions, ...(navigation ? { windowOffset: navigation.offset } : {}),
-        ...(resume?.search ? { candidateFilter: resume.search } : {}) };
+        ...(resume?.search ? { candidateFilter: resume.search } : {}), ...(previousSelection ? { previousSelection } : {}) };
       const preview = selected.family === 'sqlite'
         ? await invoke('sqlite.compareSync.batchPreview', { ...request, pairs: selected.pairs,
           sourceConnectionId: source.connectionId, targetConnectionId: target.connectionId })
@@ -486,8 +496,12 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       if (!resume || !preview) setRemainingPreview(undefined);
       if (preview) {
         const scope = resolveBatchSyncSelection(preview.tables);
-        // 换段、扩大查找或续批只沿用筛选，旧勾选和确认文字属于原预览。
-        setOmitted(new Set(resume || preview.window || batchSyncSelectionIssue(scope) ? Array.from({ length: scope.rowCount }, (_, index) => index) : []));
+        // 只恢复引擎从新快照中重新确认的勾选和字段序号，确认文字每次清空。
+        const restored = new Set(preview.restoredSelection?.selected);
+        const deselect = resume || preview.window || batchSyncSelectionIssue(scope);
+        setOmitted(new Set(deselect ? Array.from({ length: scope.rowCount }, (_, index) => index).filter(index => !restored.has(index)) : []));
+        setFieldMasks(new Map(preview.restoredSelection?.updateFields?.map(({ rowIndex, fields }) => [rowIndex, fields])));
+        if (previousSelection) setCandidateSelectionStatus(batchSyncText.restoredCandidateSelection(restored.size, previousSelection.selected.length - restored.size));
         setPreviousOffsets(navigation?.previous ?? []);
         setCandidateFilter(resume?.search);
         restorePreviewFilter(resume?.filter ?? emptyPreviewFilter);
@@ -511,7 +525,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       const result = await invoke(family === 'sqlite' ? 'sqlite.compareSync.batchApply' : `${networkDialect}.compareData.batchApply`, request);
       if (result.outcome === 'committed') {
         setNotice(batchSyncText.confirmed + ' · ' + result.message);
-        setRemainingPreview(omitted.size || updateFields.length || (window && window.total > selected.length)
+        setRemainingPreview(omitted.size || updateFields.length || (window && window.total > selected.length - outsideSelected)
           ? { filter: previewFilter, search: candidateFilter } : undefined);
       } else { setRemainingPreview(undefined); setError(result.message); }
     } catch (reason) { setRemainingPreview(undefined); setError(errorMessage(reason)); }
@@ -631,8 +645,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         <p>{label(target)}　{selection.confirmation || batchSyncText.noneSelected}</p>
         <p>{batchSyncActions.map(action => syncText[action] + ' ' + selection.counts[action]).join(' · ')}</p>
         <p>{batchSyncText.selectionCount(selection.rowCount, all?.rowCount ?? 0)}{!!all?.rowCount && !allFit && ' · ' + batchSyncText.largePreview}</p>
+        {outsideSelected > 0 && <p>{batchSyncText.selectedOutsideCandidates(outsideSelected)}</p>}
+        {candidateSelectionStatus && <p role="status">{candidateSelectionStatus}</p>}
         {selectionIssue && <p role="alert">{selectionIssue}</p>}
-        <button type="button" aria-pressed={reviewSelection} disabled={!selected.length}
+        <button type="button" aria-pressed={reviewSelection} disabled={!selected.length && !reviewSelection}
           onClick={() => { setReviewSelection(!reviewSelection); changePreviewPage(0); }}>{batchSyncText.reviewSelection}</button>
         {reviewSelection ? <>
           <p>{batchSyncText.reviewHint}</p>
@@ -648,7 +664,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             })}</tbody>
           </table>
         </> : <>
-          {candidateFilter && <p>{batchSyncText.candidateSearchMatches(window?.total ?? all?.rowCount ?? 0, [
+          {(window || candidateFilter) && <label className="check"><input type="checkbox" checked={keepCandidateSelection}
+            onChange={event => setKeepCandidateSelection(event.target.checked)}/>{batchSyncText.keepCandidateSelection}</label>}
+          {candidateFilter && <p>{batchSyncText.candidateSearchMatches(window?.total ?? loadedCandidates, [
             candidateFilter.table && tableLabel(candidateFilter.table), candidateFilter.action && syncText[candidateFilter.action], candidateFilter.key.trim(),
             candidateFilter.changedField && [text.changedTargetField, candidateFilter.changedField].join(' '),
             candidateValue && [candidateValue.field || resultText.anyField, resultText.valueSides[candidateValue.side],
@@ -660,11 +678,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
               : batchSyncText.emptyCandidateRange(window.total)}</p>
             {window.oversized > 0 && <p>{batchSyncText.oversizedCandidates(window.oversized)}</p>}
             {(window.nextOffset !== undefined || previousOffsets.length > 0) && <div className="inline-field">
-              {previousOffsets.length > 0 && <button type="button" onClick={() => void prepareSync({ filter: previewFilter, search: candidateFilter },
+              {previousOffsets.length > 0 && <button type="button" disabled={navigationBlocked} onClick={() => void prepareSync({ filter: previewFilter, search: candidateFilter },
                 { offset: previousOffsets.at(-1)!, previous: previousOffsets.slice(0, -1) })}>{batchSyncText.previousCandidates}</button>}
-              {window.nextOffset !== undefined && <button type="button" onClick={() => void prepareSync({ filter: previewFilter, search: candidateFilter },
+              {window.nextOffset !== undefined && <button type="button" disabled={navigationBlocked} onClick={() => void prepareSync({ filter: previewFilter, search: candidateFilter },
                 { offset: window.nextOffset!, previous: [...previousOffsets, window.start] })}>{batchSyncText.nextCandidates}</button>}
-              <span>{batchSyncText.reloadCandidates}</span>
             </div>}
           </>}
           <div className="sqlite-data-compare-pair">
@@ -719,9 +736,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             {pages > 1 && <button type="button" disabled={pageOrdinals.every(ordinal => !omitted.has(ordinal))}
               onClick={() => markPreviewRows(pageOrdinals, true)}>{batchSyncText.selectPage}</button>}
             {filterActive && <button type="button" onClick={() => restorePreviewFilter(emptyPreviewFilter)}>{batchSyncText.clearFilter}</button>}
-            {(window || candidateFilter) && <button type="button" disabled={!filterActive}
+            {(window || candidateFilter) && <button type="button" disabled={!filterActive || navigationBlocked}
               onClick={() => void prepareSync({ filter: previewFilter, search: previewFilter }, { offset: 0, previous: [] })}>{batchSyncText.searchAllCandidates}</button>}
-            {candidateFilter && <button type="button" onClick={() => void prepareSync({ filter: emptyPreviewFilter },
+            {candidateFilter && <button type="button" disabled={navigationBlocked} onClick={() => void prepareSync({ filter: emptyPreviewFilter },
               { offset: 0, previous: [] })}>{batchSyncText.resetCandidateSearch}</button>}
           </div>
         </>}
@@ -745,6 +762,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                   <button type="button" aria-label={batchSyncText.details + ' ' + row.key.map(displayValue).join(' / ')}
                     aria-expanded={inspected === row.ordinal} aria-controls={inspected === row.ordinal ? detailId : undefined}
                     onClick={() => setInspected(inspected === row.ordinal ? undefined : row.ordinal)}>{batchSyncText.details}</button>
+                  {reviewSelection && row.outsideWindow && <button type="button"
+                    aria-label={batchSyncText.removeReviewedRow(row.key.map(displayValue).join(' / '))}
+                    onClick={() => { markPreviewRows([row.ordinal], false); changePreviewPage(0); }}>{batchSyncText.unselectRow}</button>}
                   {fieldMasks.has(row.ordinal) && <small>{resultText.updateFieldSummary(
                     row.cells.flatMap(cell => cell.updateField !== undefined && fieldMasks.get(row.ordinal)?.includes(cell.updateField)
                       ? [cell.targetColumn] : []))}</small>}

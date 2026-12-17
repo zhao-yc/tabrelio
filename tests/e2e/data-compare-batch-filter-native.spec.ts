@@ -13,7 +13,7 @@ import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/post
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
-import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
+import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mysqlBatchSyncZh, postgresBatchSyncZh, sqliteBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
@@ -387,7 +387,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(preview).toContainText('插入 1 · 更新 1 · 删除 0');
     const reviewTable = preview.getByLabel(sync.filterTable, { exact: true });
     await reviewTable.selectOption({ label: sqlite ? first : postgres ? relation('alpha') : first });
-    await preview.getByRole('checkbox').uncheck();
+    await preview.getByRole('listitem').getByRole('checkbox').uncheck();
     await expect(overview.getByRole('button', { name: sync.apply, exact: true })).toBeDisabled();
     const subsetScript = await exportSqlReview(overview, 'selected-data-sync.sql', true);
     expect(subsetScript.match(/^-- INSERT (?:OR ABORT )?INTO /gm)).toHaveLength(1);
@@ -395,7 +395,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     expect(subsetScript).not.toContain('左更新');
     expect(subsetScript).not.toMatch(/^-- (UPDATE|DELETE) /m);
     expect(await data(right)).toEqual(targetSnapshot);
-    await preview.getByRole('checkbox').check();
+    await preview.getByRole('listitem').getByRole('checkbox').check();
     await reviewTable.selectOption('');
     await apply();
     await expect(overview.getByRole('status')).toContainText(sync.confirmed);
@@ -499,7 +499,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await fill(left, 'beta', 20000, 22000, () => 73, '分段读取');
     await prepare.click();
     await expect(preview).toContainText(sync.candidateRange(1, 2000, 2001));
-    await preview.getByRole('checkbox').first().check();
+    await preview.getByRole('listitem').getByRole('checkbox').first().check();
     await confirmation.fill(betaTarget);
     await preview.getByLabel(sync.filterKey, { exact: true }).fill('22000');
     await expect(preview).toContainText(sync.hiddenSelected(1));
@@ -515,7 +515,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(preview).toContainText(sync.candidateRange(1, 2000, 2001));
     await preview.getByRole('button', { name: sync.nextCandidates, exact: true }).click();
     await expect(preview).toContainText(sync.candidateRange(2001, 2001, 2001));
-    await preview.getByRole('checkbox').check();
+    await preview.getByRole('listitem').getByRole('checkbox').check();
     await confirmation.fill(betaTarget);
     await overview.getByRole('button', { name: sync.apply, exact: true }).click();
     await expect(overview.getByRole('status').filter({ hasText: sync.confirmed })).toBeVisible();
@@ -531,7 +531,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await left.exec("INSERT INTO beta VALUES(23000,73,'全批查找零'),(23001,73,'全批查找一')");
     await prepare.click();
     await expect(preview).toContainText(sync.candidateRange(1, 2000, 2003));
-    await preview.getByRole('checkbox').first().check();
+    await preview.getByRole('listitem').getByRole('checkbox').first().check();
     await confirmation.fill(betaTarget);
     await preview.getByLabel(sync.filterTable, { exact: true }).selectOption({ label: sqlite ? betaTarget : postgres ? relation('beta') : betaTarget });
     await preview.getByLabel(sync.filterAction, { exact: true }).selectOption('update');
@@ -686,6 +686,43 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await left.exec('UPDATE beta SET region=73 WHERE id=22000');
     await left.exec('DELETE FROM beta WHERE id=19999');
     await single.getByRole('button', { name: text.close, exact: true }).click();
+
+    // 前段和全量查找的记录进入同一份新预览，前段已变原值不能混入。
+    await fill(left, 'beta', 19000, 19025, () => 73, '新段候选');
+    await left.exec("UPDATE beta SET region=74,note='跨段只更新备注' WHERE id=22000");
+    await prepare.click();
+    await preview.getByRole('checkbox', { name: sync.keepCandidateSelection, exact: true }).check();
+    const candidateKey = preview.getByLabel(sync.filterKey, { exact: true });
+    for (const id of ['20000', '20001']) {
+      await candidateKey.fill(id);
+      await preview.getByRole('listitem').getByRole('checkbox').check();
+    }
+    await confirmation.fill(betaTarget);
+    await left.exec("UPDATE beta SET note='跨段前已变化' WHERE id=20001");
+    await candidateKey.fill('22000');
+    await preview.getByRole('button', { name: sync.searchAllCandidates, exact: true }).click();
+    await expect(preview.getByRole('status').filter({ hasText: sync.restoredCandidateSelection(1, 1) })).toBeVisible();
+    await expect(preview).toContainText('全部候选匹配 1 条');
+    await expect(confirmation).toHaveValue('');
+    await preview.getByText(batchUpdateFieldsZh.batchCompareChooseUpdateFields, { exact: true }).click();
+    await preview.getByLabel(batchUpdateFieldsZh.batchCompareAddUpdateField, { exact: true }).selectOption('note');
+    await preview.getByRole('button', { name: batchUpdateFieldsZh.batchCompareApplyUpdateFields(1), exact: true }).click();
+    await preview.getByRole('button', { name: sync.resetCandidateSearch, exact: true }).click();
+    await expect(preview.getByRole('status').filter({ hasText: sync.restoredCandidateSelection(2, 0) })).toBeVisible();
+    await expect(preview).toContainText(sync.selectedOutsideCandidates(1));
+    await preview.getByRole('button', { name: sync.reviewSelection, exact: true }).click();
+    await expect(preview.getByRole('listitem')).toHaveCount(2);
+    await expect(preview.getByRole('listitem').filter({ hasText: '22000' })).toContainText(resultText.updateFieldSummary(['note']));
+    await expect(preview.getByRole('listitem').filter({ hasText: '20001' })).toHaveCount(0);
+    await confirmation.fill(betaTarget);
+    await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    await expect(preview).toBeHidden();
+    expect(await right.read('SELECT id,region,note FROM beta WHERE id IN (20000,20001,22000) ORDER BY id')).toEqual([
+      { id: 20000, region: 73, note: '分段读取' }, { id: 22000, region: 73, note: '跨段只更新备注' },
+    ]);
+    await left.exec('UPDATE beta SET region=73 WHERE id=22000');
+    await left.exec('DELETE FROM beta WHERE id BETWEEN 19000 AND 19025');
+
     if (mysqlFamily) {
       // 网络同步已支持对外键表写入，使用缺失父键触发第二条写入失败。
       await right.exec('CREATE TABLE receipt_parent (region INTEGER PRIMARY KEY) ENGINE=InnoDB');
