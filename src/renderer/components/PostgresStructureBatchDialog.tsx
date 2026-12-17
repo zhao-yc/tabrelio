@@ -28,6 +28,9 @@ import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { capturePostgresStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
 import { postgresViewCompareZh } from '../locales/postgresViewCompare.zh-CN';
+import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
+import { dataCompareBatchZh as dataText } from '../locales/dataCompareBatch.zh-CN';
+import { StructureDataCompareDialog } from './StructureDataCompareDialog';
 import { structureDifferenceSearchZh as searchText } from '../locales/structureDifferenceSearch.zh-CN';
 import { matchesStructureDifferenceName, structureDifferenceQuery } from '../structureDifferenceSearch';
 
@@ -187,6 +190,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [viewPairs, setViewPairs] = useState<PostgresViewPair[]>([]);
   const [stagedViews, setStagedViews] = useState<PostgresViewStaged[]>([]);
   const [notice, setNotice] = useState('');
+  const [dataCheck, setDataCheck] = useState<ReturnType<typeof structureDataComparison>>();
+  const [checkingData, setCheckingData] = useState(false);
   const [error, setError] = useState('');
   const [running, setRunning] = useState<'catalogue' | 'dependencies' | 'compare' | 'preview' | 'apply'>();
   const [stopping, setStopping] = useState(false);
@@ -298,6 +303,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   }
   function invalidate(message: string = text.stale) {
     setStaged([]); setCreateTables([]); setStagedViews([]); setResults(new Map()); clearPreview(); setNotice(message);
+    setDataCheck(undefined);
   }
 
   function replaceComparison(next: Sides, directories: PostgresStructureCatalogue, nextPairs: TablePair[], nextViews: PostgresViewPair[],
@@ -311,6 +317,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   function changeScope(side: keyof Sides, endpoint: Sides['source']) {
     if (active.current) return;
+    setDataCheck(undefined);
     setSides(previous => ({ ...previous, [side]: endpoint }));
     setCatalogue(undefined); setPairs([]); setDraft(emptyPair); setResults(new Map()); setNotice(''); setError('');
     setSchemas(undefined); setSchemaDraft(emptyPair); setDirectorySelection(emptyDirectorySelection);
@@ -418,6 +425,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     clearCreatedChoices(created);
     const name = created[0].target;
     invalidate(message ?? (created.length > 1 ? text.createdBatch(created.length, paired.length) : paired.length ? text.createdAndPaired(name) : text.created(name)));
+    setDataCheck(structureDataComparison('postgresql', source, target, created, created.map(pair => pair.target)));
     onRefresh(target.connectionId);
   }
 
@@ -724,7 +732,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       tablePairs: tablePairs.length ? tablePairs : undefined, createTables: createTables.length ? createTables : undefined,
       views: stagedViews.length ? stagedViews : undefined, viewPairs: referenceViews.length && stagedViews.length ? referenceViews : undefined };
     active.current = work;
-    setRunning(write ? 'apply' : 'preview'); setNotice(''); setError(''); clearPreview();
+    setRunning(write ? 'apply' : 'preview'); setNotice(''); setError(''); clearPreview(); setDataCheck(undefined);
     try {
       if (!write) {
         const result = await invoke('postgres.structureCompare.batch.preview', request);
@@ -739,6 +747,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           setCatalogue(previous => updateTargetCatalogue(previous, newViews.map(view => ({ name: view.target, kind: 'view' }))));
           if (preview?.createTables?.length) rememberCreated(preview.createTables, result.message);
           else { invalidate(result.message); onRefresh(target.connectionId); }
+          const written = [...staged, ...(preview?.createTables ?? [])];
+          setDataCheck(structureDataComparison('postgresql', source, target, written, written.map(pair => pair.target)));
         } else {
           if (result.outcome === 'unknown') creationUncertain();
           setError(result.message);
@@ -750,6 +760,9 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     } finally { active.current = undefined; setRunning(undefined); setStopping(false); }
   }
 
+  const currentDataCheck = currentStructureDataComparison(dataCheck, source, target);
+  if (checkingData && currentDataCheck) return <StructureDataCompareDialog configuration={currentDataCheck} connections={connections}
+    onClose={() => setCheckingData(false)}/>;
   if (creation) return <PostgresTableTransferDialog connections={connections} onDirtyChange={onDirtyChange}
     fromComparison={{ source: { ...source, table: creation.source }, target: scope(target), targetTable: creation.target,
       tablePairs, onStage: pair => stageCreations([pair]) }}
@@ -969,6 +982,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       <ErrorBox message={error}/>
     </div>
     <footer className="modal-footer">
+      {currentDataCheck && <button type="button" disabled={busy || !!preview}
+        onClick={() => { if (!active.current) setCheckingData(true); }}>{dataText.openFromStructure}</button>}
       <button disabled={busy} onClick={close}>{postgresStructureCompareZh.close}</button>
       <button disabled={busy} onClick={() => onSingle(sides)}>{text.single}</button>
       {busy && running !== 'catalogue' && running !== 'dependencies' && <button disabled={stopping} onClick={stop}>{running === 'compare' ? text.stop : postgresStructureCompareZh.cancel}</button>}

@@ -10,6 +10,7 @@ import { postgresIdentifier } from '../../src/shared/postgresSql';
 import { postgresStructureBatchProfilesZh as profileText, postgresStructureBatchZh as compare } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { postgresTableTransferBatchZh as create } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
 import { postgresViewCompareZh as viewText } from '../../src/renderer/locales/postgresViewCompare.zh-CN';
+import { dataCompareBatchZh as dataText } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -618,6 +619,18 @@ test('从多表比较批量补建，既有父表和同批父表按各自配对�
     for (const [source, target] of [[catalogue, pairedCatalogue], [order, orderCopy], [detail, detailCopy]]) {
       await expect(pairRow(source).getByRole('cell', { name: target, exact: true })).toBeVisible();
     }
+    await comparison.getByRole('button', { name: dataText.openFromStructure, exact: true }).click();
+    const data = page.getByRole('dialog', { name: dataText.title, exact: true });
+    const results = data.getByRole('table', { name: dataText.result, exact: true });
+    await expect(results.getByRole('row')).toHaveCount(3);
+    await expect(results.getByRole('cell', { name: catalogue, exact: true })).toHaveCount(0);
+    const orderResult = results.getByRole('row').filter({ has: page.getByRole('cell', { name: order, exact: true }) });
+    await expect(orderResult.getByRole('cell', { name: orderCopy, exact: true })).toBeVisible();
+    await data.getByRole('button', { name: dataText.run, exact: true }).click();
+    await expect(orderResult).toContainText(dataText.equal + ' 1');
+    await expect(orderResult).toContainText(dataText.leftOnly + ' 1');
+    await data.getByRole('button', { name: dataText.returnToStructure, exact: true }).click();
+    await expect(comparison.getByRole('status').filter({ hasText: compare.createdBatch(2, 2) })).toBeVisible();
     await comparison.getByRole('button', { name: compare.run, exact: true }).click();
     await expect(comparison.getByRole('status')).toHaveText(compare.finished);
     await expect(pairRow(detail)).toContainText(compare.same);
@@ -894,6 +907,15 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{
       id: 2, amount: 7, empty_count: '0', extra: 42, mapped_code: 21, original_literal: 'public."联动缺表"', stage: '已新建',
     }]);
+    await comparison.getByRole('button', { name: dataText.openFromStructure, exact: true }).click();
+    const data = page.getByRole('dialog', { name: dataText.title, exact: true });
+    const results = data.getByRole('table', { name: dataText.result, exact: true });
+    await expect(results.getByRole('row')).toHaveCount(3);
+    const newTable = results.getByRole('row').filter({ has: page.getByRole('cell', { name: missing, exact: true }) });
+    await expect(newTable.getByRole('cell', { name: alias, exact: true })).toBeVisible();
+    await expect(results.getByRole('cell', { name: parentTarget, exact: true })).toHaveCount(0);
+    await data.getByRole('button', { name: dataText.returnToStructure, exact: true }).click();
+    await expect(comparison.getByRole('status')).toContainText('已同步并核对 10 项结构差异');
     expect((await right.query(`SELECT * FROM ${downstream}`)).rows).toEqual([{ id: 2 }]);
     expect((await right.query(`SELECT * FROM ${missing}`)).rows).toEqual([{ id: 999 }]);
     expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([{ id: 999, amount: 555 }]);

@@ -6,6 +6,7 @@ import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { schemaCompareZh as single } from '../../src/renderer/locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as text } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { structureDifferenceSearchZh as searchText } from '../../src/renderer/locales/structureDifferenceSearch.zh-CN';
+import { dataCompareBatchZh as dataText } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -113,6 +114,7 @@ test('批量预检共享依赖，依次同步表结构和触发器，并回读�
     await target.query('ALTER TABLE batch_audit ADD COLUMN drift INT');
     await apply.click();
     await expect(receipt).toContainText('依赖表');
+    await expect(batch.getByRole('button', { name: dataText.openFromStructure, exact: true })).toHaveCount(0);
     expect(await targetTriggers()).toEqual([]);
     expect(await targetComment()).toEqual([{ comment: '' }]);
     expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
@@ -128,6 +130,17 @@ test('批量预检共享依赖，依次同步表结构和触发器，并回读�
       (await receipt.allTextContents()).join('')).toContain(text.batchDone);
     expect(await targetComment()).toEqual([{ comment: '该注释来自混合批次' }]);
     expect(await targetTriggers()).toEqual([{ name: 'batch_stamp_a' }, { name: 'batch_stamp_b' }]);
+    await source.query('INSERT INTO batch_notes VALUES (17)');
+    await batch.getByRole('button', { name: dataText.openFromStructure, exact: true }).click();
+    const data = page.getByRole('dialog', { name: dataText.title, exact: true });
+    const results = data.getByRole('table', { name: dataText.result, exact: true });
+    await expect(results.getByRole('row')).toHaveCount(4);
+    await expect(results.getByRole('cell', { name: 'batch_audit', exact: true })).toHaveCount(0);
+    await data.getByRole('button', { name: dataText.run, exact: true }).click();
+    await expect(results.getByRole('row').filter({ has: page.getByRole('cell', { name: 'batch_notes', exact: true }) }))
+      .toContainText(dataText.leftOnly + ' 1');
+    await data.getByRole('button', { name: dataText.returnToStructure, exact: true }).click();
+    await expect(receipt).toContainText(text.batchDone);
     await target.query('INSERT INTO batch_first VALUES (50)');
     await target.query('INSERT INTO batch_second VALUES (60)');
     expect((await target.query('SELECT id FROM batch_audit ORDER BY id'))[0]).toEqual([{ id: 50 }, { id: 61 }]);

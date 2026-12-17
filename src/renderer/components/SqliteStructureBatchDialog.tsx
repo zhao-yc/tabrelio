@@ -28,6 +28,9 @@ import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability
 import { assertSqliteTableRebuildTargetAvailable } from '../sqliteTableRebuildAvailability';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { compareSqliteTriggers, sameSqliteTriggerCatalogue, type SqliteTriggerDifference } from '../sqliteTriggerCompare';
+import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
+import { dataCompareBatchZh as dataText } from '../locales/dataCompareBatch.zh-CN';
+import { StructureDataCompareDialog } from './StructureDataCompareDialog';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { useWorkspace } from '../store';
@@ -493,6 +496,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [findingDependencies, setFindingDependencies] = useState(false);
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
+  const [dataCheck, setDataCheck] = useState<ReturnType<typeof structureDataComparison>>();
+  const [checkingData, setCheckingData] = useState(false);
+  const dataSource = { connectionId: source, database: 'main' } as const;
+  const dataTarget = { connectionId: target, database: 'main' } as const;
   const running = useRef<Job | undefined>(undefined), live = useRef(true);
   const ownedPreview = useRef<Preview | undefined>(undefined);
   const targetVersion = versions[target] ?? 0, scope = connectionScope(source, target, versions);
@@ -993,7 +1000,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       kind === 'preview-triggers' && !canPreviewTriggers ||
       kind === 'apply' && (!reviewed || reviewed !== ownedPreview.current || !acknowledged || confirmation !== reviewed.data.confirmation)) return;
     const job: Job = { scope, cancelled: false };
-    running.current = job; setBusy(true); setFindingDependencies(kind === 'dependencies'); setError(''); if (kind !== 'swap') setReceipt('');
+    running.current = job; setBusy(true); setFindingDependencies(kind === 'dependencies'); setError(''); setDataCheck(undefined);
+    if (kind !== 'swap') setReceipt('');
     const current = () => live.current && !job.cancelled && currentState.current.scope === job.scope;
     const nextTask = () => { if (!current()) throw Error(text.changed); return job.taskId = uid(); };
     const publish = async (candidate: Preview) => {
@@ -1178,6 +1186,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             ...chosen.flatMap(row => row.target || row.createName ? [{ kind: 'table' as const, source: row.source, target: row.target || row.createName }] : []),
             ...views.map(view => ({ kind: 'view' as const, source: view.source, target: view.name })),
           ].slice(0, sqliteStructureSyncObjectLimit);
+          const creations = reviewed.kind === 'create' ? reviewed.pairs : 'createdPairs' in reviewed ? reviewed.createdPairs ?? [] : [];
+          const dataPairs = [...rows.flatMap(row => row.target ? [{ source: row.source, target: row.target }] : []),
+            ...creations.map(pair => ({ source: pair.source, target: pair.name }))];
+          const rememberDataCheck = (verifiedTables: readonly string[]) =>
+            setDataCheck(structureDataComparison('sqlite', dataSource, dataTarget, dataPairs, verifiedTables));
           if (reviewed.kind === 'rebuild') {
             sentRebuild = reviewed.data;
             const result = await applySqliteStructureSync('sqlite.tableRebuild.apply', { ...input,
@@ -1188,6 +1201,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
               clearComparison();
               const verified = result.fact.commitAcknowledged && result.definitionVerified === true;
+              if (verified) rememberDataCheck([...(result.fact.tables ?? [result.target.table]), ...(result.fact.createdTables ?? [])]);
               if (result.fact.triggers) onCombinedTriggersApplied(result.target, result.fact.triggers, targetVersion, verified);
               onStructureApplied(result.target, targetVersion, verified, 'rebuild');
               if (verified && reviewed.createdPairs) await refreshCreated(reviewed.createdPairs, result.fact.createdViews);
@@ -1202,6 +1216,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             setReceipt(result.message); setUnknown(result.outcome === 'unknown');
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
               clearComparison(); onObjectApplied(result, targetVersion);
+              if (result.fact.commitAcknowledged && result.definitionVerified === true)
+                rememberDataCheck((result.fact.triggers ?? reviewed.data.triggers)?.map(trigger => trigger.table) ?? []);
             }
             return;
           }
@@ -1215,6 +1231,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
               clearComparison();
               const verified = result.fact.commitAcknowledged && result.definitionVerified === true;
+              if (verified) rememberDataCheck([...(result.fact.tables ?? [result.target.table]),
+                ...('createdTables' in result.fact && Array.isArray(result.fact.createdTables) ? result.fact.createdTables : [])]);
               if (reviewed.kind === 'columns' && reviewed.data.triggers)
                 onCombinedTriggersApplied(result.target, reviewed.data.triggers, targetVersion, verified);
               if (reviewed.kind === 'columns' && reviewed.data.renamed) onStructureApplied(result.target, targetVersion, verified, 'columns', true);
@@ -1228,6 +1246,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           if (!live.current) return;
           setReceipt(result.message); setUnknown(result.outcome === 'unknown');
           if (result.outcome === 'committed' && result.fact.commitAcknowledged) {
+            if (result.definitionVerified) rememberDataCheck(reviewed.pairs.map(pair => pair.name));
             onCreated(result, targetVersion);
             await refreshCreated(reviewed.pairs, reviewed.data.views);
           }
@@ -1272,6 +1291,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
   const close = () => { if (!running.current) onClose(); };
   if (!visible) return null;
+  const currentDataCheck = receipt ? currentStructureDataComparison(dataCheck, dataSource, dataTarget) : undefined;
+  if (checkingData && currentDataCheck) return <StructureDataCompareDialog configuration={currentDataCheck} connections={connections}
+    onClose={() => setCheckingData(false)}/>;
   const combined = reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.indexes : undefined;
   const combinedTriggers = reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.triggers : undefined;
   const removedColumns = reviewed?.kind === 'rebuild' ? reviewed.data.removedColumns :
@@ -1569,6 +1591,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       <ErrorBox message={unknown ? common.unknown : error}/>
     </div>
     <footer className="modal-footer">
+      {currentDataCheck && <button type="button" disabled={locked || !!preview}
+        onClick={() => { if (!running.current) setCheckingData(true); }}>{dataText.openFromStructure}</button>}
       <button disabled={locked} onClick={onBack}>{common.compareTables}</button>
       <button disabled={busy} onClick={close}>{common.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{common.stop}</button>}

@@ -99,19 +99,25 @@ function BatchPairFilterEditor({ family, initial, disabled, apply }: {
   </>;
 }
 
-export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair }: {
+export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair, returnLabel = text.return }: {
   family: DataCompareProfileFamily;
-  initial: ComparePairEndpoints;
+  initial: ComparePairEndpoints | DataCompareBatchConfiguration;
   connections: readonly { id: string; name: string }[];
+  returnLabel?: string;
   onClose(): void;
   renderPair(pair: ComparePairEndpoints, back: () => void): ReactNode;
 }) {
-  const { connectionId: leftId, database: leftDb, table: initialSource } = initial.source;
-  const { connectionId: rightId, database: rightDb, table: initialTarget } = initial.target;
+  const { connectionId: leftId, database: leftDb } = initial.source;
+  const { connectionId: rightId, database: rightDb } = initial.target;
+  const seedPairs = 'pairs' in initial ? initial.pairs : undefined;
+  const seedExcluded = 'pairs' in initial ? initial.excludedSyncSources : undefined;
+  const initialSource = 'table' in initial.source ? initial.source.table : '';
+  const initialTarget = 'table' in initial.target ? initial.target.table : '';
   const [{ source, target }, setScopes] = useState<Scopes>({
     source: { connectionId: leftId, database: leftDb }, target: { connectionId: rightId, database: rightDb },
   });
-  const { mapping: initialMapping, filter: initialFilter } = initial;
+  const initialMapping = 'mapping' in initial ? initial.mapping : undefined;
+  const initialFilter = 'filter' in initial ? initial.filter : undefined;
   const sameScope = sameCompareScope(source, target);
   const hasScope = !!(source.connectionId && source.database && target.connectionId && target.database);
   const [catalogues, setCatalogues] = useState<Catalogue>();
@@ -175,6 +181,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     void readCatalogues(family, leftScope, rightScope).then(result => {
       if (!current || requestVersion !== generation.current) return;
       setCatalogues(result);
+      if (seedPairs) {
+        const missing = seedPairs.filter(pair => !result[0].includes(pair.source) || !result[1].includes(pair.target));
+        setPairs(seedPairs.filter(pair => !missing.includes(pair)));
+        setExcludedSyncSources(new Set(seedExcluded));
+        if (missing.length) setCatalogueError(missing.map(pair => text.missing(pair.source, pair.target)).join(' '));
+        return;
+      }
       if (result[0].includes(initialSource) && result[1].includes(initialTarget) &&
         (!sameCompareScope(leftScope, rightScope) || initialSource !== initialTarget)) {
         setExcludedSyncSources(new Set());
@@ -184,7 +197,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       }
     }).catch(reason => { if (current && requestVersion === generation.current) setCatalogueError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [family, leftId, leftDb, rightId, rightDb, initialSource, initialTarget, initialMapping, initialFilter]);
+  }, [family, leftId, leftDb, rightId, rightDb, initialSource, initialTarget, initialMapping, initialFilter, seedPairs, seedExcluded]);
 
   const configuration = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs,
     ...(excludedSyncSources.size ? { excludedSyncSources: pairs.filter(pair => excludedSyncSources.has(pair.source)).map(pair => pair.source) } : {}) });
@@ -543,7 +556,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     () => { forget(review); setReview(undefined); });
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
-      <p>{text.intro} {text.scope}</p>
+      <p>{seedPairs ? text.fromStructure : text.intro} {text.scope}</p>
       <DataCompareProfiles area="batch" family={family} options={configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyProfile}/>
       {hasScope ? <div className="sqlite-data-compare-pair"><strong>{text.source}　{label(source)}</strong><strong>{text.target}　{label(target)}</strong></div> :
@@ -827,7 +840,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       </>}
       <span className="grow"/>
       <button disabled={locked || !catalogues} onClick={swap}>{profileText.swap}</button>
-      <button disabled={busy} onClick={close}>{text.return}</button>
+      <button disabled={busy} onClick={close}>{returnLabel}</button>
     </footer>
   </Modal>;
 }

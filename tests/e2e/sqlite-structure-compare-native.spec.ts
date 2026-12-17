@@ -15,6 +15,7 @@ import { structureScriptExportZh } from '../../src/shared/structureScriptExport'
 import { sqliteTableRebuildMessages as rebuild } from '../../src/shared/sqliteTableRebuild';
 import { sqliteColumnsMessages as columnMessages } from '../../src/shared/sqliteColumns';
 import { structureSyncReceiptZh as receiptText } from '../../src/shared/structureSyncReceipt';
+import { dataCompareBatchZh as dataText } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
@@ -164,6 +165,7 @@ test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回�
     await confirm();
     await expect(overview.getByText(/已确认.*回滚/)).toBeVisible();
     expect(readFileSync(targetPath)).toEqual(before);
+    await expect(overview.getByRole('button', { name: dataText.openFromStructure, exact: true })).toHaveCount(0);
     const rolledBack = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.sqliteTableRebuild?.phase === 'rolled-back'));
     expect(rolledBack).toMatchObject({ sqliteTableRebuild: { tables: ['alpha', 'beta'], verifiedRows: '1', rollbackAcknowledged: true },
@@ -182,6 +184,16 @@ test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回�
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(db.prepare("SELECT name FROM pragma_index_info('alpha_note')").get()).toEqual({ name: 'note' });
     });
+    await overview.getByRole('button', { name: dataText.openFromStructure, exact: true }).click();
+    const data = page.getByRole('dialog', { name: dataText.title, exact: true });
+    const results = data.getByRole('table', { name: dataText.result, exact: true });
+    await expect(results.getByRole('row')).toHaveCount(3);
+    await expect(results.getByRole('cell', { name: 'single', exact: true })).toHaveCount(0);
+    await data.getByRole('button', { name: dataText.run, exact: true }).click();
+    await expect(results.getByRole('row').filter({ has: page.getByRole('cell', { name: 'beta', exact: true }) }))
+      .toContainText(dataText.rightOnly + ' 1');
+    await data.getByRole('button', { name: dataText.returnToStructure, exact: true }).click();
+    await expect(overview.getByText(rebuild.committed, { exact: true })).toBeVisible();
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await overview.getByRole('button', { name: text.close, exact: true }).click();
@@ -2224,6 +2236,18 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
         { table: 'order_summary', stage: 'verified', kind: 'view', create: true },
       ],
     });
+
+    await dialog.getByRole('button', { name: dataText.openFromStructure, exact: true }).click();
+    const data = page.getByRole('dialog', { name: dataText.title, exact: true });
+    const pairs = data.getByRole('table', { name: dataText.result, exact: true });
+    await expect(pairs.getByRole('row')).toHaveCount(5);
+    await expect(pairs.getByRole('row').filter({ has: page.getByRole('cell', { name: 'orders', exact: true }) }))
+      .toContainText('orders_target');
+    await expect(pairs.getByRole('cell', { name: 'order_summary', exact: true })).toHaveCount(0);
+    await data.getByRole('button', { name: dataText.run, exact: true }).click();
+    await expect(pairs.getByRole('row').filter({ has: page.getByRole('cell', { name: 'order_notes', exact: true }) }))
+      .toContainText(dataText.leftOnly + ' 1');
+    await data.getByRole('button', { name: dataText.returnToStructure, exact: true }).click();
 
     await table('totals').check();
     await chooseColumn('totals', 'amount');

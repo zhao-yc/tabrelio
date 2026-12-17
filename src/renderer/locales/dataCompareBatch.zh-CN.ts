@@ -1,6 +1,9 @@
 export const dataCompareBatchZh = {
   changedTargetField: '发生变化的目标字段',
   valueTargetField: '查找的目标字段',
+  openFromStructure: '打开已核验表的数据比较',
+  returnToStructure: '返回结构同步结果',
+  fromStructure: '已带入本次结构同步核验的表对。默认比较整表，可逐表设置字段映射和筛选。',
   open: '多表比较',
   title: '多表数据比较',
   intro: '按表对及其筛选汇总差异。打开任一表对后，可重新比较并审阅逐行原值。',

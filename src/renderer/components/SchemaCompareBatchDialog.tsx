@@ -26,6 +26,9 @@ import { captureMysqlStructureReport, captureStructureCompareBatch, structureRep
 import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
 import { structureDifferenceSearchZh as searchText } from '../locales/structureDifferenceSearch.zh-CN';
 import { matchesStructureDifferenceName, structureDifferenceQuery } from '../structureDifferenceSearch';
+import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
+import { dataCompareBatchZh as dataText } from '../locales/dataCompareBatch.zh-CN';
+import { StructureDataCompareDialog } from './StructureDataCompareDialog';
 
 type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
 type Review = { report: SchemaCompareResult; selection: SchemaCompareSelection };
@@ -137,6 +140,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [confirmation, setConfirmation] = useState('');
   const [acknowledge, setAcknowledge] = useState(false);
   const [receipt, setReceipt] = useState<SchemaCompareBatchApplyResult>();
+  const [dataCheck, setDataCheck] = useState<ReturnType<typeof structureDataComparison>>();
+  const [checkingData, setCheckingData] = useState(false);
   const alive = useRef(true);
   const active = useRef<Work | null>(null);
   const directoryOwner = useRef<object | null>(null);
@@ -214,6 +219,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     if (active.current || directoryOwner.current || writeOwner.current) return;
     resetCatalogue();
     setSides(previous => ({ ...previous, [side]: value }));
+    setDataCheck(undefined);
   }
 
   async function load() {
@@ -292,6 +298,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       if (directoryOwner.current !== owner) return false;
       resetCatalogue();
       setSides({ source: { ...next.source, table: '' }, target: { ...next.target, table: '' } });
+      setDataCheck(undefined);
       setCatalogue([left, right]); setPairs(nextPairs); setSavedColumns(mappings); setViewPairs(next.viewPairs ?? []); setCreations(next.creations ?? []);
       setIncludeTriggers(next.includeTriggers === true);
       return true;
@@ -320,6 +327,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       if (reversed.size && !await checkSavedColumns(owner, target, source, reversed)) return;
       resetCatalogue();
       setSides({ source: target, target: source });
+      setDataCheck(undefined);
       setCatalogue([catalogue[1], catalogue[0]]);
       setPairs(nextPairs); setSavedColumns(reversed);
       setViewPairs(viewPairs.map(pair => ({ source: pair.target, target: pair.source })));
@@ -523,11 +531,16 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   /** 补建回执完整确认后才把原配对转为已有对象，目录刷新仍独立验证实际对象种类。 */
   function invalidateAfterCreation(result?: MysqlDataTransferResult) {
     if (!alive.current || !creation) return;
+    setDataCheck(undefined);
     setCatalogue(undefined); updateResults(() => new Map()); setDraft(emptyPair);
     discardStages(); setNotice(text.reloadAfterCreate);
     if (creation.synchronizeViews || result?.status !== 'completed' || result.tables.length !== creations.length) return;
     const verified = creations.every(item => result.tables.some(row => row.structure === 'created' &&
       row.name === item.target && (row.sourceName ?? row.name) === item.source && (row.kind ?? 'table') === item.kind));
+    if (verified) {
+      const createdTables = creations.filter(item => item.kind === 'table');
+      setDataCheck(structureDataComparison('mysql', source, target, createdTables, createdTables.map(item => item.target)));
+    }
     if (!verified || pairs.length + creations.filter(item => item.kind === 'table').length > batchPairLimit ||
       viewPairs.length + creations.filter(item => item.kind === 'view').length > mysqlDataTransferLimits.tables) return;
     setPairs([...pairs, ...creations.filter(item => item.kind === 'table').map(({ source, target }) => ({ source, target }))]);
@@ -762,14 +775,16 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     if (!parsed.success) return;
     if (plans.some(plan => Date.parse(plan.expiresAt) <= Date.now())) { setError(text.batchExpired); return; }
     writeOwner.current = {};
-    updateStages([]); setApplying(true); setError(''); setNotice(''); setReceipt(undefined);
+    updateStages([]); setApplying(true); setError(''); setNotice(''); setReceipt(undefined); setDataCheck(undefined);
     const affected = new Set(plans.map(plan => plan.target.table));
     try {
       const result = await apply(parsed.data);
       if (alive.current) {
-        const verified = new Set(result.tables.filter(item => item.status === 'verified').map(item => item.target.table));
+        const verified = new Set(result.tables.filter(item => item.status === 'verified' && sameCompareScope(item.target, target) &&
+          affected.has(item.target.table)).map(item => item.target.table));
         forgetVerifiedRenames(new Map(plans.flatMap(plan => plan.columnPairs && verified.has(plan.target.table)
           ? [[plan.target.table, plan.columnPairs]] : [])));
+        setDataCheck(structureDataComparison('mysql', source, target, pairs, [...verified]));
         setReceipt(result);
       }
     } catch (reason) {
@@ -801,6 +816,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     }
   }
 
+  const currentDataCheck = currentStructureDataComparison(dataCheck, source, target);
+  if (checkingData && currentDataCheck) return <StructureDataCompareDialog configuration={currentDataCheck} connections={connections}
+    onClose={() => setCheckingData(false)}/>;
   if (creation) return renderCreate(creation, () => setCreation(undefined), invalidateAfterCreation);
 
   if (inspection) return renderPair({ ...endpoints(inspection), columnPairs: savedColumns.get(inspection) }, () => setInspection(undefined), renamed => {
@@ -945,6 +963,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       </section>}
     </div>
     <footer className="modal-footer">
+      {currentDataCheck && <button type="button" disabled={busy || !!batchPreview}
+        onClick={() => { if (!active.current && !directoryOwner.current && !writeOwner.current) setCheckingData(true); }}>{dataText.openFromStructure}</button>}
       <button className="primary" disabled={busy || !catalogue || !pairs.length || staged.length >= schemaCompareLimits.snapshots} onClick={() => void run()}>{text.run}</button>
       <button disabled={(!running && !preparing && !findingDependencies) || stopping} onClick={stop}>
         {findingDependencies ? text.stopDependencies : preparing ? text.stopReview : text.stop}
