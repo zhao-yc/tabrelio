@@ -179,10 +179,14 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   </details>;
 }
 
-export function CrossEngineStructureResults({ result, direction, targetDatabase, locked, reverseScope, onReverse, onOriginal, originalLabel = text.originalCompare,
-  onClose, onSave, onSaveReport, onApply, onBatchApply }: {
+export function CrossEngineStructureResults({ result, direction, targetDatabase, locked: busy, reverseScope, chosen, refreshRequired,
+  onRefresh, onChoose, onReverse, onOriginal, originalLabel = text.originalCompare, onClose, onSave, onSaveReport, onApply, onBatchApply }: {
   result: CrossEngineStructureComparison; direction: string; targetDatabase: string; locked: boolean; onClose(): void;
   reverseScope: { indexes: number[]; together: boolean };
+  chosen: ReadonlyMap<string, string[]>;
+  refreshRequired: boolean;
+  onRefresh(): void;
+  onChoose(selection: ReadonlyMap<string, string[]>): void;
   onReverse(index?: number): void;
   onOriginal?(): void;
   originalLabel?: string;
@@ -191,9 +195,9 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   onApply(index: number, selected: string[], confirmation: CrossEngineStructureConfirmation): void;
   onBatchApply(selections: CrossEngineStructureTableSelection[], confirmation: CrossEngineStructureConfirmation): void;
 }) {
+  const locked = busy || refreshRequired;
   const [open, setOpen] = useState(0);
   const [differencesOnly, setDifferencesOnly] = useState(true);
-  const [chosen, setChosen] = useState<ReadonlyMap<string, string[]>>(new Map());
   const [batchReview, setBatchReview] = useState(false);
   const [batchConfirmation, setBatchConfirmation] = useState('');
   const [batchConfirmedDrops, setBatchConfirmedDrops] = useState<DropConfirmations>({});
@@ -222,7 +226,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     setBulkFeedback({ message: selecting ? text.bulkSelected(change.changed, change.dependencies) :
       text.bulkCleared(change.changed, change.dependencies) });
     if (change.changed) {
-      setChosen(change.selection);
+      onChoose(change.selection);
       setBulkRevision(value => value + 1);
       clearReview();
     }
@@ -259,9 +263,11 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
   return <section className="cross-compare-details" aria-label={text.title}>
     <div className="schema-compare-pair-actions">
       <strong>{text.title}</strong>
+      <button type="button" disabled={busy} onClick={onRefresh}>{text.refreshComparison}</button>
       <button type="button" disabled={locked || !result.reportId} onClick={() => onSaveReport()}>{reportText.save}</button>
-      <button type="button" disabled={locked} onClick={onClose}>{text.close}</button>
+      <button type="button" disabled={busy} onClick={onClose}>{text.close}</button>
     </div>
+    {refreshRequired && !busy && <p role="status">{text.refreshRequired}</p>}
     <p>{direction}</p>
     <p>{text.scope}</p>
     <div className="schema-compare-pair-actions">
@@ -274,7 +280,7 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
       </select></label>}
       <button type="button" disabled={locked || !reverseScope.indexes.length}
         onClick={() => onReverse(reverseIndex ? Number(reverseIndex) : undefined)}>{text.reverseCompare}</button>
-      {onOriginal && <button type="button" disabled={locked} onClick={onOriginal}>{originalLabel}</button>}
+      {onOriginal && <button type="button" disabled={busy} onClick={onOriginal}>{originalLabel}</button>}
     </div>
     {reverseScope.indexes.length < result.tables.length &&
       <p>{text.reverseSkippedCreations(result.tables.length - reverseScope.indexes.length)}</p>}
@@ -365,7 +371,10 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
     </>}
     {plan && <SyncColumns key={plan.stamp + ':' + bulkRevision} plan={plan} locked={locked} selected={selected} visible={visible}
       onSelect={ids => {
-        setChosen(current => new Map(current).set(plan.stamp, ids));
+        const next = new Map(chosen);
+        if (ids.length) next.set(plan.stamp, ids);
+        else next.delete(plan.stamp);
+        onChoose(next);
         setBulkFeedback(undefined);
         clearReview();
       }} onSave={() => onSave([{ tableIndex, stamp: plan.stamp, selected }])}

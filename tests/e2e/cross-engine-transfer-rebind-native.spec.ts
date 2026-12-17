@@ -4008,6 +4008,80 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`刷新跨库结构比较 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 按最新计划恢复勾选`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { page, name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), suffix = reverse ? 'reverse' : 'forward';
+    const names = [`refresh_ddl_a_${suffix}`, `refresh_ddl_b_${suffix}`];
+    const temporary = `refresh_ddl_tmp_${suffix}`;
+    const pgName = (table: string) => `"public"."${table}"`;
+    const targetName = reverse ? pgName : (table: string) => table;
+    const targets = names.map(targetName);
+    let networkTarget: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect();
+      const mysql = networkTarget = await network(mysqlDb);
+      for (const table of names) {
+        await postgres.query(`CREATE TABLE ${pgName(table)} (id int PRIMARY KEY, quantity int NOT NULL DEFAULT ${reverse ? 8 : 2})`);
+        await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, quantity int NOT NULL DEFAULT ${reverse ? 2 : 8}) ENGINE=InnoDB`);
+      }
+      const dialog = await open(reverse, 'structure');
+      for (const [index, table] of names.entries()) {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgName(table));
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targets[index]);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      }
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const refresh = result.getByRole('button', { name: structureText.refreshComparison, exact: true });
+      const reviewBatch = result.getByRole('button', { name: structureText.previewBatchSql, exact: true });
+      const batchConfirm = result.getByRole('textbox', { name: structureText.confirmBatchDatabase, exact: true });
+      await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+      await result.getByRole('button', { name: structureText.selectMatchedChanges, exact: true }).click();
+      await expect(result.getByText(structureText.bulkSelected(2, 0), { exact: true })).toBeVisible();
+      await reviewBatch.click();
+      await batchConfirm.fill(reverse ? name : mysqlDb);
+      await expect(result.getByRole('button', { name: structureText.applyBatch, exact: true })).toBeEnabled();
+      await refresh.click();
+      await expect(dialog.getByText(structureText.recompared(2, 0), { exact: true })).toBeVisible();
+      await expect(batchConfirm).toHaveCount(0);
+      await reviewBatch.click();
+      await expect(batchConfirm).toHaveValue('');
+
+      const writeTarget = (sql: string) => reverse ? postgres.query(sql) : mysql.query(sql);
+      await writeTarget(`ALTER TABLE ${targets[1]} RENAME TO ${temporary}`);
+      await refresh.click();
+      await expect(result.getByText(structureText.refreshRequired, { exact: true })).toBeVisible();
+      await expect(reviewBatch).toBeDisabled();
+      await expect(result.getByRole('button', { name: structureReportText.save, exact: true })).toBeDisabled();
+
+      await writeTarget(`ALTER TABLE ${targetName(temporary)} RENAME TO ${names[1]}`);
+      await writeTarget(`ALTER TABLE ${targets[1]} ALTER COLUMN quantity SET DEFAULT 9`);
+      await refresh.click();
+      await expect(dialog.getByText(structureText.recompared(1, 1), { exact: true })).toBeVisible();
+      await expect(reviewBatch).toHaveCount(0);
+      await result.getByRole('button', { name: `${structureText.selectTable} ${targets[1]}`, exact: true }).click();
+      const defaultChoice = result.getByRole('checkbox', { name: new RegExp(`^quantity .*${structureText.setDefault}`) });
+      await result.getByText(structureText.syncDefaults, { exact: true }).click();
+      await expect(defaultChoice).not.toBeChecked();
+      await result.getByRole('button', { name: `${structureText.selectTable} ${targets[0]}`, exact: true }).click();
+      await result.getByText(structureText.syncDefaults, { exact: true }).click();
+      await expect(defaultChoice).toBeChecked();
+      await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+      await result.getByRole('textbox', { name: structureText.confirmTarget, exact: true })
+        .fill(reverse ? `${name}.public.${names[0]}` : `${mysqlDb}.${names[0]}`);
+      await result.getByRole('button', { name: structureText.applySync, exact: true }).click();
+      await expect(dialog.getByText(structureText.defaultsChanged(1), { exact: true })).toBeVisible();
+      for (const [index, table] of targets.entries()) {
+        await writeTarget(`INSERT INTO ${table}(id) VALUES (1)`);
+        const rows = reverse ? (await postgres.query(`SELECT quantity FROM ${table}`)).rows : (await mysql.query(`SELECT quantity FROM ${table}`))[0];
+        expect(rows).toEqual([{ quantity: index ? 9 : 2 }]);
+      }
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), networkTarget?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库批量结构同步 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 复核整批并保留原生终态`, async ({}, info) => {
     test.setTimeout(140000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);

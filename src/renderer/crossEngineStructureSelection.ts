@@ -37,6 +37,28 @@ type BulkChoice =
   | { selection: ReadonlyMap<string, string[]>; changed: number; dependencies: number }
   | { error: 'limit' | 'plan' | 'parent'; table: string };
 
+/** 计划签名覆盖两端目录、实际操作及引用表。刷新后逐轮移除依赖已失效的勾选。 */
+export function retainCrossEngineStructureSelection(tables: readonly CrossEngineStructureTableComparison[],
+  previous: ReadonlyMap<string, string[]>) {
+  const rows = tables.flatMap(({ target, plan }) => {
+    const selected = plan && previous.get(plan.stamp);
+    return plan && selected ? [{ target, plan, fields: plan.fields.filter(field => selected.includes(field.id)) }] : [];
+  });
+  let changed: boolean;
+  do {
+    changed = false;
+    const creating = new Set(rows.filter(({ fields }) => fields.some(field => field.kind === 'create')).map(({ target }) => target));
+    for (const row of rows) {
+      const { fields, plan } = row;
+      const ids = new Set(fields.map(field => field.id));
+      const valid = fields.filter(field => crossEngineStructureDependencies(field).every(id => ids.has(id)) &&
+        !crossEngineMissingParents(plan, [field.id], creating).length);
+      if (valid.length < fields.length) { row.fields = valid; changed = true; }
+    }
+  } while (changed);
+  return new Map(rows.filter(({ fields }) => fields.length).map(({ plan, fields }) => [plan.stamp, fields.map(field => field.id)]));
+}
+
 /** 按当前签名扩展所选操作。取消批选时保留范围外的勾选及它们仍依赖的操作。 */
 export function chooseCrossEngineStructureDifferences(
   tables: readonly CrossEngineStructureTableComparison[],

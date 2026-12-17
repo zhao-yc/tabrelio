@@ -17,6 +17,10 @@ export const crossEngineStructureZh = {
   reverseExistingPairs: '全部已有表配对',
   originalCompare: '按传输清单重新比较',
   recompare: '按当前配对重新比较',
+  refreshComparison: '刷新结构比较',
+  refreshRequired: '请刷新结构比较成功后再预览、另存或同步。',
+  recompared: (kept: number, cleared: number) => cleared ? `结构比较已刷新，保留 ${kept} 项勾选，已取消 ${cleared} 项变化或失效的勾选。`
+    : kept ? `结构比较已刷新，保留 ${kept} 项勾选。` : '结构比较已刷新。',
   reverseSkippedCreations: (count: number) => `${count} 张待补建表需建成后才能反向比较。`,
   reverseCompareSingle: '同一来源存在多个配对，请选择一对表换向。',
   scope: '字段类型按跨库建表规则转换。核对已配对表的字段、备注、键和 CHECK 约束。',

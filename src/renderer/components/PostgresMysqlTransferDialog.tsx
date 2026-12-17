@@ -28,6 +28,7 @@ import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, cro
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import { structureScriptExportZh as scriptText } from '../../shared/structureScriptExport';
 import { structureSyncReceiptZh as receiptText } from '../../shared/structureSyncReceipt';
+import { retainCrossEngineStructureSelection } from '../crossEngineStructureSelection';
 import { readCrossEngineParents } from '../crossEngineTransferDependencies';
 import { suggestCrossEngineMixedPairs, suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
 import { errorMessage, invoke, uid } from '../lib';
@@ -89,6 +90,8 @@ function verifiedCreatedTables(result?: PostgresMysqlTransferResult) {
 type Route = { source: Endpoint; target: Endpoint };
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
 type TransferRoute = { source: ReturnType<typeof scope>; target: ReturnType<typeof scope>; direction?: 'mysql-to-postgres' };
+type StructureRun = { request: CrossEngineStructureCompareInput; result: CrossEngineStructureComparison; derived: boolean;
+  selected: ReadonlyMap<string, string[]>; refreshRequired?: true };
 const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.append, create: text.create, 'create-structure': text.createStructure, reference: text.reference,
   merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing, replace: text.replace };
 const existingWriteModes = ['append', 'merge', 'update-existing', 'skip-existing', 'replace'] as const;
@@ -233,9 +236,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const [fillResult, setFillResult] = useState<CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side' | 'tableIndex'> & { keySearch?: string }>();
   const [batchSelectionFeedback, setBatchSelectionFeedback] = useState<CrossEngineBatchSelectionFeedback>();
   const [comparisonRun, setComparisonRun] = useState<{ request: CrossEngineTransferCompareInput; result: CrossEngineTransferCompareResult }>();
-  const [structureRun, setStructureRun] = useState<{
-    request: CrossEngineStructureCompareInput; result: CrossEngineStructureComparison; derived: boolean;
-  }>();
+  const [structureRun, setStructureRun] = useState<StructureRun>();
   const [structureStatus, setStructureStatus] = useState('');
   const [structureBatch, setStructureBatch] = useState<{ result: CrossEngineStructureBatchResult; targets: string[] }>();
   const [reverseScope, setReverseScope] = useState('');
@@ -666,6 +667,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
 
   function compareStructure() {
     if (active.current || routeDraft) return;
+    if (structureRun && !structureRun.derived) { refreshStructureComparison(); return; }
     const route: TransferRoute = { source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}) };
     const taskId = uid();
     const request = crossEngineStructureCompareSchema.safeParse({ ...route, taskId, tables: pairs.map(structurePair) });
@@ -681,22 +683,36 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       pair.target === (swapped ? table.source : table.target));
   }
 
-  function runStructureComparison(request: CrossEngineStructureCompareInput, derived = false) {
-    if (!derived) setStructureRun(undefined);
+  function refreshStructureComparison() {
+    if (active.current || routeDraft || !structureRun) return;
+    runStructureComparison({ ...structureRun.request, taskId: uid() }, structureRun.derived, structureRun);
+  }
+
+  function runStructureComparison(request: CrossEngineStructureCompareInput, derived = false, previous?: StructureRun) {
+    // 刷新失败时保留旧差异供查看和重试，旧签名与确认不能用于导出或写入。
+    if (previous) setStructureRun({ ...previous, refreshRequired: true });
+    else if (!derived) setStructureRun(undefined);
     setStructureStatus('');
     startTransferTask(async () => {
       const result = await invoke('mysql.dataTransfer.crossCompareStructure', request);
       // 显式指定的引用父表只参与外键配对及查看，已建结构沿用原来的比较用途。
       if (!alive.current) return;
-      setStructureRun({ request, derived, result: { ...result, tables: result.tables.map((table, index) => {
+      const tables = result.tables.map((table, index) => {
         const pair = originalStructurePair(request, index);
         return pair?.destination === 'reference' && !pair.referenceWhenUsed ? { ...table, plan: undefined } : table;
-      }) } });
+      });
+      const selected = previous ? retainCrossEngineStructureSelection(tables, previous.selected) : new Map<string, string[]>();
+      setStructureRun({ request, derived, result: { ...result, tables }, selected });
+      if (previous) {
+        const count = (choices: StructureRun['selected']) => [...choices.values()].reduce((total, ids) => total + ids.length, 0);
+        const kept = count(selected);
+        setStructureStatus(structureText.recompared(kept, count(previous.selected) - kept));
+      }
     }, request.taskId);
   }
 
   function reverseStructureComparison(index?: number) {
-    if (active.current || routeDraft || !structureRun) return;
+    if (active.current || routeDraft || !structureRun || structureRun.refreshRequired) return;
     try {
       const request = reverseCrossEngineStructureRequest(structureRun.request, uid(), index);
       if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
@@ -745,7 +761,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
 
   function applyStructure(index: number, selected: string[], confirmation: CrossEngineStructureConfirmation) {
-    if (active.current || routeDraft || !structureRun) return;
+    if (active.current || routeDraft || !structureRun || structureRun.refreshRequired) return;
     const { request, result } = structureRun;
     const table = request.tables[index], plan = result.tables[index]?.plan;
     const pair = originalStructurePair(request, index);
@@ -796,7 +812,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
 
   function exportStructureSql(selections: CrossEngineStructureTableSelection[]) {
-    if (active.current || routeDraft || !structureRun) return;
+    if (active.current || routeDraft || !structureRun || structureRun.refreshRequired) return;
     const compare = { ...structureRun.request, taskId: uid() };
     const reviewOnly = selections.some(selection => crossEngineStructureReviewOnly(selection.selected));
     setStructureStatus('');
@@ -808,7 +824,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
 
   function exportStructureReport(tableIndex?: number) {
     const snapshotId = structureRun?.result.reportId;
-    if (active.current || routeDraft || !snapshotId) return;
+    if (active.current || routeDraft || structureRun?.refreshRequired || !snapshotId) return;
     setStructureStatus('');
     void run(async () => {
       const saved = await invoke('structureCompare.crossEngineReport.save', { snapshotId, tableIndex });
@@ -817,7 +833,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
 
   function applyStructureBatch(selections: CrossEngineStructureTableSelection[], confirmation: CrossEngineStructureConfirmation) {
-    if (active.current || routeDraft || !structureRun) return;
+    if (active.current || routeDraft || !structureRun || structureRun.refreshRequired) return;
     const { request, result } = structureRun;
     const taskId = uid();
     const apply = crossEngineStructureBatchApplySchema.safeParse({ ...request, taskId, ...confirmation,
@@ -1307,6 +1323,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       </details>)}
     </fieldset>}
     {structureRun && <CrossEngineStructureResults key={structureRun.request.taskId} result={structureRun.result} locked={locked}
+      chosen={structureRun.selected} refreshRequired={!!structureRun.refreshRequired} onRefresh={refreshStructureComparison}
+      onChoose={selected => setStructureRun(current => current?.request === structureRun.request && !current.refreshRequired ? { ...current, selected } : current)}
       targetDatabase={structureRun.request.target.database}
       direction={text.comparisonDirection(describeEndpoint(structureRun.request.source), describeEndpoint(structureRun.request.target))}
       reverseScope={crossEngineStructureReverseScope(structureRun.request)} onReverse={reverseStructureComparison}

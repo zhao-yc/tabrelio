@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { planCrossEngineMysqlColumnOrder } from '../../src/engine/crossEngineMysqlColumnOrder';
 import { verifySchemaColumnOrder } from '../../src/engine/schemaCompareColumnRenames';
-import { chooseCrossEngineStructureDifferences, matchesCrossEngineDifference } from '../../src/renderer/crossEngineStructureSelection';
+import { chooseCrossEngineStructureDifferences, matchesCrossEngineDifference, retainCrossEngineStructureSelection } from '../../src/renderer/crossEngineStructureSelection';
 import {
   crossEngineStructureChangeLimit, crossEngineStructureReviewOnly, crossEngineStructureStatements,
   type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
@@ -33,6 +33,18 @@ const tables = [
   pair('root', [create('root', 'parent')], [reference('parent')]),
   pair('other', [comment]),
 ];
+
+it('同方向刷新只保留相同计划，逐级取消依赖已变化父表的操作', () => {
+  const [child, parent, root, other] = tables;
+  const previous = new Map([[child.target, [add.id, check.id, foreign.id, comment.id]],
+    [parent.target, ['create:0']], [root.target, ['create:0']], [other.target, [comment.id]]]);
+  expect(retainCrossEngineStructureSelection(tables, previous)).toEqual(previous);
+  const changedRoot = { ...root, plan: { ...root.plan!, stamp: 'root-new' } };
+  const changedOther = { ...other, plan: { ...other.plan!, stamp: 'other-new' } };
+  expect(retainCrossEngineStructureSelection([changedOther, changedRoot, parent, child], previous)).toEqual(
+    new Map([[child.target, [add.id, check.id, comment.id]]]));
+  expect(previous.get(child.target)).toContain(foreign.id);
+});
 
 it('常规字段批选排除删除，显式删除类别产生受限 SQL 和审阅稿', () => {
   const drop = { kind: 'drop-column', id: 'drop-column:2', name: 'old ref', target: 'old ref', clause: 'DROP COLUMN "old ref" RESTRICT' } as const;
