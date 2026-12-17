@@ -31,6 +31,7 @@ import { batchSyncRequestStamp, captureBatchSyncSelection } from '../engine/batc
 import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from '../engine/dataCompareSelectionEvidence';
 import type { SqliteEditClaim } from './sqliteTableEdit';
 import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
+import type { SqliteNetworkCompareInput } from '../shared/sqliteNetworkCompare';
 import { sameConnectionFamily } from '../shared/connectionDialect';
 import { postgresTableExportExtension, type PostgresImportKey, type PostgresSqliteImportPreviewInput, type PostgresTableImportCheckInput, type PostgresTableImportChooseInput } from '../shared/postgresTable';
 import { createSqlitePostgresSpool, type SqlitePostgresPreview } from './sqlitePostgresImport';
@@ -111,7 +112,7 @@ import { ApplicationMenu, isApplicationMenuDocument } from './applicationMenu';
 import { copyInsertSql } from './copyInsertSql';
 import { join, basename, extname } from 'node:path';
 import { mkdirSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { TableApplyReceipts } from './tableApplyReceipts';
 import { TableFilteredExportOwners, type TableFilteredExportMainLease } from './tableFilteredExportOwners';
@@ -387,15 +388,15 @@ const sqliteEdits = new SqliteTableEditOwners({
   stop: async taskId => { const preparing = preparingTasks.get(taskId); if (preparing) { preparing.cancelled = true; return; } await broker.request('query.cancel', { taskId }); },
 });
 const sqliteWrites = new SqliteWriteRecords({ task: id => tasks.get(id), replace: value => { tasks.set(value.id, value); }, save: value => store.saveTask(value), notify: value => taskEvent({ taskId: value.id, status: value.status, progress: value.progress, message: value.message }) });
-const readDatabaseSqliteSnapshot: SqliteDatabaseRead = (source, taskId, key, destination, mode) => {
+const readDatabaseSqliteSnapshot: SqliteDatabaseRead = (source, taskId, key, destination, mode, compareColumns) => {
   connectionConfig.assertAvailable(source.connectionId);
   const profile = store.resolveConnection(source.connectionId);
   if ('family' in source) {
     if (profile.dialect !== 'mysql' && profile.dialect !== 'mariadb') throw Error('请先保存 MySQL／MariaDB 来源连接');
-    return broker.request('mysql.table.sqliteTransferSnapshot', { profile, source, taskId, destination, key, mode });
+    return broker.request('mysql.table.sqliteTransferSnapshot', { profile, source, taskId, destination, key, mode, compareColumns });
   }
   if (profile.dialect !== 'postgresql') throw Error('请先保存 PostgreSQL 来源连接');
-  return broker.request('postgres.table.sqliteTransferSnapshot', { connectionId: profile.id, database: source.database, profile, source, taskId, destination, mode });
+  return broker.request('postgres.table.sqliteTransferSnapshot', { connectionId: profile.id, database: source.database, profile, source, taskId, destination, mode, compareColumns });
 };
 const sqliteTableCreates = new SqliteTableCreateMain({
   assert: owner => columnsMain.assertCapturedOwner(owner), same: (left, right) => columnsMain.sharesDocumentOwner(left, right),
@@ -1857,6 +1858,26 @@ async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvoc
     setTimeout(() => { if (sqliteSynchronization?.id === snapshotId) sqliteSynchronization = undefined; }, sqliteDataSyncLimits.lifetimeMs).unref();
     return { ...output, syncSnapshotId: snapshotId, syncUpdateFields: layout.writableFields,
       ...(previousSelection ? { restoredSelection: restoreDataCompareSelection(previous, selectionStamp, evidence.rows) } : {}) };
+  });
+}
+
+/** 网络库原值只在当前比较任务内从 utility 回到 Main，关闭、取消或连接变更时撤销结果。 */
+async function compareSqliteNetworkData(input: SqliteNetworkCompareInput, owner: MainInvocation | undefined) {
+  return withSqliteComparison(input.taskId, input.sqlite.connectionId, input.network.connectionId, owner, async ({ signal, assertOwner }) => {
+    if (!broker.isSqliteConnection(input.sqlite.connectionId)) throw Error('请选择已保存的 SQLite 连接');
+    const fields = input.mapping.map(pair => input.sqliteSide === 'source' ? pair.target : pair.source);
+    const taskId = randomUUID();
+    const cancel = () => { void broker.request('query.cancel', { taskId }).catch(() => undefined); };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      assertOwner();
+      const snapshot = await readDatabaseSqliteSnapshot(input.network, taskId, randomBytes(32).toString('hex'), undefined, 'data', fields);
+      assertOwner();
+      if (!snapshot.comparisonValues || snapshot.records !== snapshot.comparisonValues.length || fields.length !== snapshot.sourceColumns.length ||
+          fields.some((field, index) => field !== snapshot.sourceColumns[index])) throw Error('网络库比较快照与所选字段不符');
+      const output = await broker.request('sqlite.compareNetworkData', { source: input, values: snapshot.comparisonValues, signal, assertOwner });
+      assertOwner(); return output;
+    } finally { signal.removeEventListener('abort', cancel); }
   });
 }
 
@@ -4071,6 +4092,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'sqlite.compareSync.preview': return previewSqliteSync(input, columns);
     case 'sqlite.compareSync.apply': return applySqliteSync(input, columns);
     case 'sqlite.compareData': return compareSqliteData(input, columns);
+    case 'sqlite.compareNetworkData': return compareSqliteNetworkData(input, columns);
     case 'sqlite.compareData.cancel':
       columnsMain.assertCapturedOwner(columns);
       if (sqliteComparison && sqliteComparison.id === input.taskId && columnsMain.sharesDocumentOwner(sqliteComparison.owner, columns!))
@@ -5158,7 +5180,7 @@ else {
             payload.command === 'postgres.table.presets.open') && (input as { includeReadStatements?: true }).includeReadStatements)
           tableReadRevision = store.connectionRevision();
         if ((payload.command === 'connections.save' || payload.command === 'connections.test') && (input as ConnectionProfile).dialect === 'sqlite' || payload.command === 'files.choose' && (input as { purpose?: string }).purpose === 'sqlite-database' || payload.command === 'files.createSqlite') columns = columnsMain.capture(event);
-        if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
+        if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareNetworkData' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
         if (payload.command === 'sqlite.databaseCopy' || payload.command === 'query.cancel' && tasks.get((input as { taskId: string }).taskId)?.kind.startsWith('sqlite.databaseCopy.')) columns = columnsMain.capture(event);
         if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') ||
             payload.command === 'sqlite.structureCompare.exportSql' || payload.command === 'sqlite.structureCompare.apply' ||

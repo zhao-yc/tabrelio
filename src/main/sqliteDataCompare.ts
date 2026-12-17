@@ -4,10 +4,12 @@ import type { SqliteDriverSession } from '../engine/sqlite/session';
 import type { SqliteColumn, SqliteValue } from '../engine/sqlite/protocol';
 import { sqliteDataCompareLimits as limits, type SqliteDataCompareInput, type SqliteDataCompareOutput, type SqliteDataCompareRow, type SqliteDataCompareEndpoint } from '../shared/sqliteDataCompare';
 import { sqliteTableBrowseLimits } from '../shared/sqliteTableBrowse';
+import type { SqliteNetworkCompareInput } from '../shared/sqliteNetworkCompare';
 import { sqliteQueryRecordKey } from './sqliteQueryRecord';
 import { buildSqliteTableSelect, readSqliteTableCatalogue, readSqliteTableRows, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 
 type KeyScope = ReadonlyMap<string, SqliteValue[]>;
+type IndexedRows = Map<string, { key: SqliteValue[]; values: SqliteValue[] }>;
 const rowLimitError = 'SQLite 比较每侧最多 10,000 行，请缩小筛选范围';
 
 function integer(value: SqliteValue): number {
@@ -34,8 +36,8 @@ function sameValue(left: SqliteValue, right: SqliteValue): boolean {
 }
 
 async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoint, catalogue: Awaited<ReturnType<typeof describe>>,
-  columns: string[], keyColumns: string[], input: SqliteDataCompareInput, control: SqliteTableBrowseControl, scope?: KeyScope) {
-  const indexed = new Map<string, { key: SqliteValue[]; values: SqliteValue[] }>();
+  columns: string[], keyColumns: string[], input: Pick<SqliteDataCompareInput, 'taskId' | 'filters' | 'mode'>, control: SqliteTableBrowseControl, scope?: KeyScope) {
+  const indexed: IndexedRows = new Map();
   if (scope?.size === 0) return indexed;
   const query = buildSqliteTableSelect({ ...target, taskId: input.taskId, filters: scope ? [] : input.filters, mode: input.mode, sort: [], offset: 0, limit: 1 },
     catalogue.columns, columns, true, sqliteExactTextProjection);
@@ -85,6 +87,53 @@ async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoi
   return indexed;
 }
 
+function compareTypedRows(a: IndexedRows, b: IndexedRows, onDifference?: (row: SqliteDataCompareRow, before?: SqliteValue[], after?: SqliteValue[]) => void) {
+  const differences: SqliteDataCompareRow[] = [], counts = { 'source-only': 0, 'target-only': 0, different: 0 };
+  let equal = 0, bytes = 0;
+  function add(row: SqliteDataCompareRow, before?: SqliteValue[], after?: SqliteValue[]) {
+    bytes += Buffer.byteLength(JSON.stringify(row));
+    if (bytes > limits.bytes) throw Error('SQLite 比较差异超过 8 MiB，请缩小筛选范围');
+    differences.push(row); counts[row.kind]++;
+    onDifference?.(row, before, after);
+  }
+  for (const id of [...new Set([...a.keys(), ...b.keys()])].sort()) {
+    const before = a.get(id), after = b.get(id);
+    if (!before && after) add({ kind: 'target-only', key: after.key, cells: after.values.map((target, column) => ({ column, target })) }, undefined, after.values);
+    else if (before && !after) add({ kind: 'source-only', key: before.key, cells: before.values.map((source, column) => ({ column, source })) }, before.values);
+    else if (before && after) {
+      const cells = before.values.flatMap((source, column) => sameValue(source, after.values[column]) ? [] : [{ column, source, target: after.values[column] }]);
+      if (cells.length) add({ kind: 'different', key: before.key, cells }, before.values, after.values);
+      else equal++;
+    }
+  }
+  return { sourceRows: a.size, targetRows: b.size, equal, counts, differences };
+}
+
+/** 两侧列按用户确认的映射顺序排列。网络值沿用迁移时的 SQLite 类型投影，键必须在两侧唯一。 */
+export async function compareSqliteNetworkRows(driver: SqliteDriverSession, input: SqliteNetworkCompareInput, values: SqliteValue[][],
+  check: () => void): Promise<SqliteDataCompareOutput> {
+  const { sqlite, sqliteSide, mapping } = input;
+  const control = { check, beginCleanup() {}, cleanupFailed() {} };
+  const table = await describe(driver, sqlite.table, control, true);
+  const columns = mappedColumns(table.columns, mapping, sqliteSide).map(column => column.name);
+  const keys = mappedKeyNames(mapping, sqliteSide);
+  const local = await data(driver, sqlite, table, columns, keys, { taskId: input.taskId, filters: [], mode: 'and' }, control);
+  const network: IndexedRows = new Map();
+  const keyIndexes = keys.map(key => columns.indexOf(key));
+  if (values.length > limits.rows) throw Error(rowLimitError);
+  for (const row of values) {
+    check();
+    if (row.length !== columns.length) throw Error('网络库比较结果的字段数与映射不同');
+    const key = keyIndexes.map(index => row[index]);
+    if (key.some(value => value === null || value === undefined)) throw Error('网络库匹配键包含 NULL，请重新选择匹配键');
+    const id = JSON.stringify(key);
+    if (network.has(id)) throw Error('网络库匹配键有重复值，请重新选择匹配键');
+    network.set(id, { key, values: row });
+  }
+  return { snapshot: 'separate-engines', columns: mapping.map(pair => pair.source), keyColumns: mappedKeyNames(mapping, 'source'),
+    ...(sqliteSide === 'source' ? compareTypedRows(local, network) : compareTypedRows(network, local)) };
+}
+
 /** 在调用者持有的只读快照中读取表对。筛选回查与候选差异使用同一份目录及数据。 */
 export async function compareSqliteTables(left: SqliteDriverSession, right: SqliteDriverSession, input: SqliteDataCompareInput, check: () => void, capture?: (evidence: SqliteSyncEvidence) => void): Promise<SqliteDataCompareOutput> {
   const control = { check, beginCleanup() {}, cleanupFailed() {} };
@@ -121,7 +170,6 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
     if ([...b.keys()].some(key => !complete.has(key))) throw Error('SQLite 无法完整核对本次传输的目标范围');
     b = complete;
   }
-  const differences: SqliteDataCompareRow[] = [];
   const syncRows: SqliteSyncEvidence['rows'] = [];
   const identity = right.identity;
   const writable = target.columns.filter(column => !column.generated).map(column => column.name);
@@ -145,24 +193,7 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
   }
   const sync = writableTarget && (!filtered || !!matched);
 
-  const counts = { 'source-only': 0, 'target-only': 0, different: 0 };
-  let equal = 0, bytes = 0;
-  const add = (row: SqliteDataCompareRow) => {
-    bytes += Buffer.byteLength(JSON.stringify(row));
-    if (bytes > limits.bytes) throw Error('SQLite 比较差异超过 8 MiB，请缩小筛选范围');
-    differences.push(row); counts[row.kind]++;
-  };
-  for (const id of [...new Set([...a.keys(), ...b.keys()])].sort()) {
-    const count = differences.length;
-    const before = a.get(id), after = b.get(id);
-    if (!before && after) add({ kind: 'target-only', key: after.key, cells: after.values.map((target, column) => ({ column, target })) });
-    else if (before && !after) add({ kind: 'source-only', key: before.key, cells: before.values.map((source, column) => ({ column, source })) });
-    else if (before && after) {
-      const cells = before.values.flatMap((source, column) => sameValue(source, after.values[column]) ? [] : [{ column, source, target: after.values[column] }]);
-      if (cells.length) add({ kind: 'different', key: before.key, cells }); else equal++;
-    }
-    if (sync && differences.length > count) syncRows.push({ key: differences[count].key, before: after?.values, after: before?.values });
-  }
+  const compared = compareTypedRows(a, b, sync ? (row, before, after) => syncRows.push({ key: row.key, before: after, after: before }) : undefined);
   if (sync && syncRows.length) {
     // 映射可只显示部分字段。用于锁内冲突检查的右侧旧值仍包含全部普通列。
     const originalColumns = [...targetColumns, ...writable.filter(name => !targetColumns.includes(name))];
@@ -180,6 +211,6 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
         columns: targetColumns, originalColumns, keyColumns: targetKeys, rows: syncRows });
     }
   }
-  return { snapshot: oneFile ? 'one-file' : 'two-files', columns, keyColumns: sourceKeys, sourceRows: a.size, targetRows: b.size, equal, counts,
-    ...(filtered ? { filterScope: matched ? 'either-side' : 'independent' } : {}), differences: input.summaryOnly ? [] : differences };
+  return { ...compared, snapshot: oneFile ? 'one-file' : 'two-files', columns, keyColumns: sourceKeys,
+    ...(filtered ? { filterScope: matched ? 'either-side' : 'independent' } : {}), differences: input.summaryOnly ? [] : compared.differences };
 }

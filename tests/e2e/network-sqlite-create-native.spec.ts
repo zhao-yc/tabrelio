@@ -1,4 +1,8 @@
 import { test as base, expect } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { compareSqliteNetworkReceipt } from './sqlite-network-receipt-review-fixture';
+import { setDataCompareReportPath } from './data-compare-report-file-fixture';
+import { dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { createConnection } from 'mysql2/promise';
@@ -176,6 +180,18 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await expect(dialog.getByText(/整批事务已确认回滚/)).toBeVisible({ timeout: 25000 });
     expect(names()).not.toContain('duplicate_copy');
     await close(true);
+    const comparison = await compareSqliteNetworkReceipt(page, 'complete_copy', [
+      ['id', 'id'], ['memo', '备注'], ['amount', 'amount'], ['payload', 'payload'], ['measure', 'measure'],
+    ], 'id');
+    const report = await setDataCompareReportPath(application, info, '网络库迁入SQLite核对.json', reportText.defaultName);
+    await comparison.getByRole('button', { name: reportText.save, exact: true }).click();
+    await expect(comparison.getByRole('status').filter({ hasText: reportText.saved(2) })).toBeVisible();
+    const audit = dataCompareReportSchema.parse(JSON.parse(readFileSync(report, 'utf8')));
+    expect(audit).toMatchObject({ engine: 'sqlite-network', source: { database }, target: { database: 'main', table: 'complete_copy' },
+      totals: { sourceRows: 134, targetRows: 133, equal: 132, differences: { 'source-only': 1, 'target-only': 0, different: 1 } },
+      differences: expect.arrayContaining([{ kind: 'different', key: [{ type: 'integer', value: '9007199254740993' }],
+        cells: [{ column: 1, source: '预览后变化', target: '来源 1' }] }]),
+    });
   } finally {
     await postgres?.end();
     await mysql?.end();

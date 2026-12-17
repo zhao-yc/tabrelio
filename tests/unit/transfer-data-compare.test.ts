@@ -4,6 +4,7 @@ import { postgresTransferReviewScope, postgresTransferredTableComparison, transf
 import { postgresDataCompareSchema } from '../../src/shared/postgresDataCompare';
 import { dataTransferReceiptSchema } from '../../src/shared/dataTransferReceipt';
 import { bindTransferReceiptReview, transferReceiptReview } from '../../src/renderer/transferReceiptReview';
+import { collectSqliteComparisonValues } from '../../src/engine/sqliteTransferSnapshot';
 
 describe('从数据传输结果复核整表', () => {
   const source = { connectionId: 'left', database: '来源库' };
@@ -106,4 +107,33 @@ describe('从任务中心回执重新核对传输表', () => {
       direction: 'mysql-to-postgres', tables: [{ source: 'archive', target: '"Ops"."orders"' }],
     });
   });
+
+  it('重新绑定 SQLite 与网络库时保留方向、库名和原始异名对象', () => {
+    const sqlite = { id: 'file', name: 'SQLite', dialect: 'sqlite' as const, group: '', color: '', sqlite: { readOnly: true, busyTimeoutMs: 1000 } };
+    const postgres = { ...mysql, id: 'pg', dialect: 'postgresql' as const };
+    const cross = dataTransferReceiptSchema.parse({ kind: 'cross-engine', outcome: 'completed',
+      source: { ...receipt.source, dialect: 'postgresql' }, target: { connection: '本地', database: 'main', dialect: 'sqlite' },
+      tables: [{ name: '本地归档', sourceName: '"Ops"."orders"', structure: 'created', rows: 0 }],
+    });
+    expect(bindTransferReceiptReview(transferReceiptReview(cross)!, postgres, sqlite)).toEqual({
+      sqliteSide: 'target', sqlite: { connectionId: 'file', database: 'main', table: '本地归档' },
+      network: { connectionId: 'pg', database: 'before', table: '"Ops"."orders"' },
+    });
+    const toMysql = { ...cross, kind: 'sqlite-mysql-create' as const, source: cross.target, target: receipt.target,
+      tables: [{ ...cross.tables[0], name: 'orders', sourceName: '本地归档', rows: 2 }] };
+    expect(bindTransferReceiptReview(transferReceiptReview(toMysql)!, sqlite, mariadb)).toEqual({
+      sqliteSide: 'source', sqlite: { connectionId: 'file', database: 'main', table: '本地归档' },
+      network: { connectionId: 'right', database: 'after', table: 'orders', family: 'mysql' },
+    });
+    expect(transferReceiptReview({ ...cross, tables: [{ ...cross.tables[0], sourceName: undefined }] })).toBeUndefined();
+  });
+});
+
+it('网络快照的选定字段按 SQLite 存储类型投影，精确值不经隐式数值转换', () => {
+  const rows = collectSqliteComparisonValues(['id', 'money', 'data', 'reading', 'active'], ['integer', 'text', 'blob-hex', 'real', 'boolean']);
+  rows.append({ id: '9007199254740993', money: '1234567890123456.123456789012', data: '00ff', reading: '-0', active: 'true' });
+  expect(rows.values).toEqual([[{ type: 'integer', value: '9007199254740993' }, '1234567890123456.123456789012',
+    { type: 'binary', base64: 'AP8=' }, { type: 'real', value: '-0' }, { type: 'integer', value: '1' }]]);
+  expect(() => rows.append({ id: '9223372036854775808' })).toThrow('无法精确表示');
+  expect(rows.values).toHaveLength(1);
 });

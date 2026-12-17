@@ -8,9 +8,10 @@ import { readDataCompareFields } from '../dataCompareFields';
 import { dataCompareMappingZh as text } from '../locales/dataCompareMapping.zh-CN';
 import { ErrorBox, Field } from './ui';
 
-export function DataCompareMapping({ family, source, target, disabled, mapping, change, inline = false, transferMode }: {
+export function DataCompareMapping({ family, targetFamily = family, source, target, disabled, mapping, change, inline = false, transferMode, suggestSameName = false }: {
   family: DataCompareProfileFamily; source: Endpoint; target: Endpoint; disabled: boolean;
-  mapping: Mapping; change(next: Mapping): void; inline?: boolean; transferMode?: PostgresTableTransferMode;
+  targetFamily?: DataCompareProfileFamily; mapping: Mapping; change(next: Mapping): void; inline?: boolean;
+  transferMode?: PostgresTableTransferMode; suggestSameName?: boolean;
 }) {
   const showKey = !transferMode || postgresTableTransferUsesKey(transferMode);
   const [opened, setOpened] = useState(inline);
@@ -25,11 +26,14 @@ export function DataCompareMapping({ family, source, target, disabled, mapping, 
     let current = true;
     void Promise.all([
       readDataCompareFields(family, { connectionId: leftId, database: leftDb, table: leftTable }),
-      readDataCompareFields(family, { connectionId: rightId, database: rightDb, table: rightTable }),
+      readDataCompareFields(targetFamily, { connectionId: rightId, database: rightDb, table: rightTable }),
     ]).then(result => { if (current) setColumns(result); })
       .catch(reason => { if (current) setError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [opened, family, leftId, leftDb, leftTable, rightId, rightDb, rightTable]);
+  }, [opened, family, targetFamily, leftId, leftDb, leftTable, rightId, rightDb, rightTable]);
+
+  const matches = suggestSameName && columns ? columns[0].filter(name => columns[1].includes(name) &&
+    !mapping.some(item => item.source === name || item.target === name)) : [];
 
   const content = <>
     <p className="muted small">{transferMode ? transferText.mappingHint : text.hint}{showKey && ' '}
@@ -47,6 +51,10 @@ export function DataCompareMapping({ family, source, target, disabled, mapping, 
           mapping.some(item => item.source === left || item.target === right)} onClick={() => {
           change([...mapping, { source: left, target: right, key: false }]); setLeft(''); setRight('');
         }}>{text.add}</button>
+        {suggestSameName && <button type="button" disabled={!matches.length || mapping.length + matches.length > dataCompareMappingLimit}
+          onClick={() => { change([...mapping, ...matches.map(name => ({ source: name, target: name, key: false }))]); setLeft(''); setRight(''); }}>
+          {text.matchSameName}
+        </button>}
       </div>}
       {!!mapping.length && <>
         <table><thead><tr><th>{text.source}</th><th>{text.target}</th>{showKey && <th>{text.key}</th>}<th>{text.remove}</th></tr></thead>

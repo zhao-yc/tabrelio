@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import type { DataRow } from '../shared/contracts';
-import { sqliteTableImportLimits, type SqliteTableImportSourceKind } from '../shared/sqliteTableImport';
+import { convertSqliteImportValue, sqliteTableImportLimits, type SqliteTableImportSourceKind } from '../shared/sqliteTableImport';
 import { postgresSqliteTransferLimits as limits } from '../shared/postgresSqliteTransfer';
+import { sqliteDataCompareLimits } from '../shared/sqliteDataCompare';
+import type { SqliteValue } from './sqlite/protocol';
 
 export interface SqliteTransferDestination { path: string; device: string; inode: string; }
 export type SqliteTransferReadMode = 'structure' | 'data';
@@ -11,11 +13,39 @@ export const emptySqliteTransferRows = { records: 0, sample: [], sampleOmitted: 
   source: { bytes: 2, sha256: createHash('sha256').update('[]').digest('hex') } };
 export interface SqliteTransferSnapshot {
   sourceColumns: string[]; kinds: SqliteTableImportSourceKind[]; schema: string; source: { bytes: number; sha256: string };
-  records: number; sample: DataRow[]; sampleOmitted: boolean; rowDigest?: string;
+  records: number; sample: DataRow[]; sampleOmitted: boolean; rowDigest?: string; comparisonValues?: SqliteValue[][];
+}
+
+/** 跨引擎核对使用迁移本就采用的 SQLite 类型投影，仅在引擎内保留选定列的有界原值。 */
+export function collectSqliteComparisonValues(columns: readonly string[], kinds: readonly SqliteTableImportSourceKind[]) {
+  const values: SqliteValue[][] = [];
+  let bytes = 0;
+  return { values, append(row: DataRow) {
+    if (values.length >= sqliteDataCompareLimits.rows) throw Error('数据核对每侧最多读取 10,000 行');
+    const converted = columns.map((column, index) => {
+      const value = convertSqliteImportValue(row[column], kinds[index]);
+      if (value === undefined) throw Error(`网络库字段「${column}」的值无法精确表示为 SQLite 类型`);
+      return value;
+    });
+    bytes += Buffer.byteLength(JSON.stringify(converted)) + 1;
+    if (bytes > sqliteDataCompareLimits.bytes) throw Error('数据核对每侧最多读取 8 MiB');
+    values.push(converted);
+  } };
+}
+
+export function sqliteTransferProjection<T extends { name: string }>(columns: T[], projection?: string[]): T[] {
+  if (!projection) return columns;
+  const catalogue = new Map(columns.map(column => [column.name, column]));
+  return projection.map(name => {
+    const column = catalogue.get(name);
+    if (!column) throw Error(`网络库字段「${name}」已不存在，请重新设置字段配对`);
+    return column;
+  });
 }
 
 /** 只在核对 Main 授权的空文件身份后写入。预检查可仅计算样本和摘要，文件逐块落入私有目录。 */
-export async function openSqliteTransferSnapshot(check: () => void, destination?: SqliteTransferDestination) {
+export async function openSqliteTransferSnapshot(check: () => void, destination?: SqliteTransferDestination,
+  comparison?: ReturnType<typeof collectSqliteComparisonValues>) {
   let file: FileHandle | undefined;
   const hash = createHash('sha256'), sample: DataRow[] = [];
   let records = 0, bytes = 0, sampleBytes = 0, sampleTruncated = false;
@@ -55,6 +85,7 @@ export async function openSqliteTransferSnapshot(check: () => void, destination?
   return {
     async append(row: DataRow) {
       check();
+      comparison?.append(row);
       const json = JSON.stringify(row), size = Buffer.byteLength(json);
       if (sample.length < sqliteTableImportLimits.sampleRows && sampleBytes + size < sqliteTableImportLimits.sampleBytes / 2) {
         sampleTruncated ||= Object.values(row).some(value => typeof value === 'string' && value.length > 120);
@@ -70,7 +101,8 @@ export async function openSqliteTransferSnapshot(check: () => void, destination?
       await flush();
       await push(Buffer.from(']'));
       await close();
-      return { records, sample, sampleOmitted: sampleTruncated || records > sample.length, source: { bytes, sha256: hash.digest('hex') } };
+      return { records, sample, sampleOmitted: sampleTruncated || records > sample.length, source: { bytes, sha256: hash.digest('hex') },
+        ...(comparison ? { comparisonValues: comparison.values } : {}) };
     },
     close,
   };

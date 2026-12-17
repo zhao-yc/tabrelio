@@ -7,6 +7,7 @@ import { sqlitePostgresCreateZh as text } from '../../src/renderer/locales/sqlit
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { formatText, zh } from '../../src/renderer/locales/zh-CN';
 import { clickSidebarAction } from './sidebar-menu';
+import { compareSqliteNetworkReceipt } from './sqlite-network-receipt-review-fixture';
 
 type Runtime = typeof import('./desktop-fixture');
 const enabled = !process.argv.includes('--list') && process.env.DBARK_SQLITE_MYSQL_CREATE_NATIVE === '1';
@@ -190,5 +191,7 @@ test('SQLite 新建 InnoDB 表，核对筛选、完整主键、精确值及发�
       tables: [{ structure: 'created', rows: 133 }],
     });
     expect(JSON.stringify(receipts)).not.toContain('9007199254740993');
+    const history = await compareSqliteNetworkReceipt(page, 'selected_rows', [['id', 'source_id'], ['payload', 'payload'], ['reading', 'reading']], 'id');
+    await expect(history.getByRole('status').filter({ hasText: '匹配键' })).toContainText('相同 133 · 仅左侧 1 · 仅右侧 0 · 字段值不同 0');
   } finally { await observer.end(); }
 });

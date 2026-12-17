@@ -1,9 +1,11 @@
 import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import type { MysqlSqliteSource } from '../shared/mysqlSqliteTransfer';
+import { sqliteDataCompareLimits } from '../shared/sqliteDataCompare';
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferRowTable } from './mysqlDataTransfer';
 import { identifier, qualified } from './sql';
-import { emptySqliteTransferRows, openSqliteTransferSnapshot, type SqliteTransferDestination, type SqliteTransferReadMode,
+import { collectSqliteComparisonValues, emptySqliteTransferRows, openSqliteTransferSnapshot, sqliteTransferProjection,
+  type SqliteTransferDestination, type SqliteTransferReadMode,
   type SqliteTransferSnapshot } from './sqliteTransferSnapshot';
 import { structureTaskQuery } from './structureDefinition';
 
@@ -30,13 +32,14 @@ function sqliteValue(value: string | null, kind: SqliteTransferSnapshot['kinds']
 
 /** 原生行摘要与扫描顺序无关，重新捕获后仍单独核对实际交给 SQLite 的文件字节。 */
 export async function readMysqlSqliteSnapshot(context: TransferContext, request: MysqlSqliteSource, digestKey: Buffer,
-  destination?: SqliteTransferDestination, mode?: SqliteTransferReadMode): Promise<SqliteTransferSnapshot> {
+  destination?: SqliteTransferDestination, mode?: SqliteTransferReadMode, compareColumns?: string[]): Promise<SqliteTransferSnapshot> {
   const { table: name, database, connectionId, filter } = request, endpoint = { database, connectionId };
   await beginMysqlTransferSource(context);
   await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(database, name) + ' LIMIT 0');
   const table = await readTransferTable(context, endpoint, name, { lockedForeignKeys: true });
   if (!table.serverIdentity) throw Error('无法核对 MySQL／MariaDB 来源实例');
-  const definition = { sourceColumns: table.columns.map(column => column.name), kinds: table.columns.map(sqliteKind),
+  const columns = sqliteTransferProjection(table.columns, compareColumns);
+  const definition = { sourceColumns: columns.map(column => column.name), kinds: columns.map(sqliteKind),
     schema: JSON.stringify([table.serverIdentity, table.definitionKey, table.mode, table.version]) };
   if (mode === 'structure') {
     await structureTaskQuery(context, 'ROLLBACK');
@@ -44,15 +47,17 @@ export async function readMysqlSqliteSnapshot(context: TransferContext, request:
     return { ...emptySqliteTransferRows, ...definition };
   }
   const where = filter && transferRowsWhere(table, filter);
-  const source: TransferRowTable = { ...table, columns: table.columns.map(column =>
+  const source: TransferRowTable = { ...table, columns: columns.map(column =>
     column.typeName === 'ENUM' || column.typeName === 'SET'
       ? { ...column, expression: 'HEX(CAST(' + identifier(column.name) + ' AS CHAR CHARACTER SET utf8mb4))' }
       : column) };
   assertTransferJsonVersion(table.version, [source]);
   const { sourceColumns, kinds } = definition;
-  const writer = await openSqliteTransferSnapshot(context.checkCancelled, destination);
+  const chosen = compareColumns ? collectSqliteComparisonValues(sourceColumns, kinds) : undefined;
+  const budget = compareColumns ? sqliteDataCompareLimits : limits;
+  const writer = await openSqliteTransferSnapshot(context.checkCancelled, destination, chosen);
   try {
-    const rows = await readTransferRows(context, endpoint, source, { rows: limits.rows, bytes: limits.bytes }, digestKey, {
+    const rows = await readTransferRows(context, endpoint, source, { rows: budget.rows, bytes: budget.bytes }, digestKey, {
       where,
       async accept(values) {
         await writer.append(Object.fromEntries(sourceColumns.map((name, index) => [name, sqliteValue(values[index], kinds[index])])));

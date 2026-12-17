@@ -9,6 +9,8 @@ export const dataCompareBatchZh = {
   returnToTransfer: '返回数据传输结果',
   fromTransfer: '已带入本次传输的表对及可用字段映射。默认比较整表，包含传输筛选范围之外的记录。',
   fromTransferReceipt: '按历史回执中的表对只读核对当前整表。可重新设置比较字段和匹配键。',
+  sqliteNetworkTitle: '比较 SQLite 与网络数据库表数据',
+  sqliteNetworkScope: '两侧分别读取快照。网络库的值按迁移到 SQLite 的类型表示，与 SQLite 实际存储的值比较。',
   returnToReceiptBinding: '返回连接选择',
   readReceiptPairs: '重试读取回执表对',
   unreadableReceiptPair: (source: string, target: string) => `无法读取回执表对（${source} → ${target}）。`,

@@ -1,4 +1,5 @@
 export const dataCompareMappingZh = {
+  matchSameName: '配对同名字段',
   title: '自定义匹配键与字段',
   hint: '添加需要比较的字段对，并至少标记一对作为匹配键。留空时沿用两侧同名主键和全部字段。',
   keyRequirement: '匹配键在两侧读取范围内均须非空且唯一。',

@@ -6,7 +6,7 @@ import { createSqlitePostgresSpool } from './sqlitePostgresImport';
 
 export interface SqliteDatabaseBinding { endpoint: SqliteDatabaseSource; key: string; stamp?: string; mode?: SqliteTransferReadMode; }
 export type SqliteDatabaseRead = (source: SqliteDatabaseSource, taskId: string, key: string, destination?: SqliteTransferDestination,
-  mode?: SqliteTransferReadMode) => Promise<SqliteTransferSnapshot>;
+  mode?: SqliteTransferReadMode, compareColumns?: string[]) => Promise<SqliteTransferSnapshot>;
 export type SqliteDatabaseSpool = Awaited<ReturnType<typeof createSqlitePostgresSpool>>;
 
 export function bindSqliteDatabase(endpoint: SqliteDatabaseSource, mode?: SqliteTransferReadMode): SqliteDatabaseBinding {

@@ -4,6 +4,7 @@ import { useWorkspace } from '../store';
 import { bindTransferReceiptReview, transferReceiptConnectionMatches, type TransferReceiptReview } from '../transferReceiptReview';
 import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 import { PostgresMysqlTransferDialog } from './PostgresMysqlTransferDialog';
+import { SqliteDataCompareDialog } from './SqliteDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
 export function TransferReceiptReviewDialog({ review, onClose }: { review: TransferReceiptReview; onClose(): void }) {
@@ -16,6 +17,11 @@ export function TransferReceiptReviewDialog({ review, onClose }: { review: Trans
   if (configuration) {
     const back = () => setConfiguration(undefined);
     if ('family' in configuration) return <PairedDataCompareDialog configuration={configuration} connections={connections} readOnly onClose={back}/>;
+    if ('sqliteSide' in configuration) {
+      const { sqlite, network, sqliteSide } = configuration;
+      const initialPair = sqliteSide === 'source' ? { source: sqlite, target: network } : { source: network, target: sqlite };
+      return <SqliteDataCompareDialog connections={connections} initialPair={initialPair} networkReview={configuration} onClose={back}/>;
+    }
     return <PostgresMysqlTransferDialog receiptReview={configuration} onClose={back}
       postgres={connections.filter(item => item.dialect === 'postgresql')} mysql={connections.filter(item => item.dialect === 'mysql' || item.dialect === 'mariadb')}/>;
   }

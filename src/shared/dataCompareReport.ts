@@ -25,7 +25,7 @@ const endpoint = z.object({ connection: text, database: name, table: name }).str
 const comparisonFilter = z.union([networkCompareFilterSchema, sqliteCompareFilterSchema]).optional();
 const transferScope = transferReviewScopeSchema.optional();
 const reportVersion = z.union([z.literal(1), z.literal(transferDataCompareReportVersion)]);
-const reportEngine = z.enum(['sqlite', 'postgresql', 'mysql-family']);
+const reportEngine = z.enum(['sqlite', 'postgresql', 'mysql-family', 'sqlite-network']);
 const kind = z.enum(['source-only', 'target-only', 'different']);
 const count = z.number().int().nonnegative().max(20_000);
 const value = z.union([
@@ -53,7 +53,7 @@ export const dataCompareReportSchema = z.object({
     differences: z.object({ 'source-only': count, 'target-only': count, different: count }).strict() }).strict(),
   differences: z.array(z.object({ kind, key: z.array(value).min(1).max(4096), cells: z.array(cell).min(1).max(4096) }).strict()).max(20_000),
 }).strict().refine(report => report.transferScope
-  ? report.version === transferDataCompareReportVersion && !report.comparisonFilter && !report.filterScope &&
+  ? report.version === transferDataCompareReportVersion && report.engine !== 'sqlite-network' && !report.comparisonFilter && !report.filterScope &&
     (report.engine === 'sqlite') === (report.transferScope.family === 'sqlite')
   : report.version === 1, '报告版本、数据库类型与传输范围不一致')
   .refine(({ scope, columns }) => scope.mode === 'selected' ||

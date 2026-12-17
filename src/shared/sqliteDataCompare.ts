@@ -34,7 +34,7 @@ export interface SqliteDataCompareRow {
   cells: { column: number; source?: SqliteValue; target?: SqliteValue }[];
 }
 export interface SqliteDataCompareOutput {
-  snapshot: 'one-file' | 'two-files';
+  snapshot: 'one-file' | 'two-files' | 'separate-engines';
   syncSnapshotId?: string;
   syncUpdateFields?: number[];
   restoredSelection?: RestoredDataCompareSelection;

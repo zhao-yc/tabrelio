@@ -8,7 +8,8 @@ import { sqliteViewDependenciesSchema } from '../shared/viewDependencies';
 import { importBatchFormats, importBatchLimit } from '../shared/fileImportBatch';
 import { buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
 import type { BatchSyncRetainedSelection } from '../engine/batchSyncRetainedSelection';
-import { compareSqliteTables } from './sqliteDataCompare';
+import { compareSqliteNetworkRows, compareSqliteTables } from './sqliteDataCompare';
+import { sqliteNetworkCompareSchema } from '../shared/sqliteNetworkCompare';
 import { sqliteDataCompareSchema, type SqliteDataCompareInput, type SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { sqliteBatchSyncPreviewSchema } from '../shared/sqliteBatchSync';
 import { parseSqliteTableDraft, type SqliteTableDraftDocument, type SqliteDraftRestored } from '../shared/sqliteTableDraft';
@@ -283,27 +284,28 @@ export class SqliteRuntime {
     };
     return this.track(connection, () => this.short(connection, profile, driver => action(driver, check), true));
   }
+  private async watchCompareRead<T>(driver: SqliteDriverSession, signal: AbortSignal, action: () => Promise<T>) {
+    const cancel = () => { void driver.cancel().catch(() => {}); };
+    signal.addEventListener('abort', cancel, { once: true });
+    try { signal.throwIfAborted(); return await action(); }
+    finally { signal.removeEventListener('abort', cancel); }
+  }
+
   /** 同一任务每侧只开启一次读事务，结束或取消时仍由原连接生命周期关闭驱动。 */
   private withCompareSnapshots<T>(scope: { source: { connectionId: string; database: 'main' }; target: { connectionId: string; database: 'main' } },
     signal: AbortSignal, owner: () => void, run: (compare: (input: SqliteDataCompareInput, capture?: (evidence: SqliteSyncEvidence) => void) =>
       Promise<SqliteDataCompareOutput>) => Promise<T>): Promise<T> {
-    const watch = async <T>(driver: SqliteDriverSession, action: () => Promise<T>) => {
-      const cancel = () => { void driver.cancel().catch(() => {}); };
-      signal.addEventListener('abort', cancel, { once: true });
-      try { signal.throwIfAborted(); return await action(); }
-      finally { signal.removeEventListener('abort', cancel); }
-    };
     const compare = async (left: SqliteDriverSession, right: SqliteDriverSession, check: () => void) => {
       check();
       await left.execute('BEGIN'); check();
       if (left !== right) { await right.execute('BEGIN'); check(); }
       return run((input, capture) => compareSqliteTables(left, right, input, check, capture));
     };
-    return this.metadata(scope.source, (left, checkLeft) => watch(left, async () => {
+    return this.metadata(scope.source, (left, checkLeft) => this.watchCompareRead(left, signal, async () => {
       const check = () => { signal.throwIfAborted(); owner(); checkLeft(); };
       check();
       if (scope.source.connectionId === scope.target.connectionId) return compare(left, left, check);
-      return this.metadata(scope.target, (right, checkRight) => watch(right, () => {
+      return this.metadata(scope.target, (right, checkRight) => this.watchCompareRead(right, signal, () => {
         const a = left.identity, b = right.identity;
         if (!a || !b) throw Error('无法确认 SQLite 两侧的文件身份');
         if (a.device === b.device && a.inode === b.inode) throw Error('两条连接指向同一个 SQLite 文件，请用同一条连接选择两张表');
@@ -315,6 +317,15 @@ export class SqliteRuntime {
   private compareData(raw: unknown, signal: AbortSignal, owner: () => void, capture?: (evidence: SqliteSyncEvidence) => void) {
     const input = sqliteDataCompareSchema.parse(raw);
     return this.withCompareSnapshots(input, signal, owner, compare => compare(input, capture));
+  }
+
+  private compareNetworkData(raw: unknown, values: SqliteValue[][], signal: AbortSignal, owner: () => void) {
+    const input = sqliteNetworkCompareSchema.parse(raw);
+    return this.metadata(input.sqlite, (driver, checkLocal) => this.watchCompareRead(driver, signal, async () => {
+      const check = () => { signal.throwIfAborted(); owner(); checkLocal(); };
+      check(); await driver.execute('BEGIN'); check();
+      return compareSqliteNetworkRows(driver, input, values, check);
+    }));
   }
 
   private previewBatchSync(raw: unknown, signal: AbortSignal, owner: () => void, previous?: BatchSyncRetainedSelection) {
@@ -1622,6 +1633,7 @@ export class SqliteRuntime {
         return;
       }
       case 'sqlite.compareData': return this.compareData(input.source, input.signal, input.assertOwner, input.capture);
+      case 'sqlite.compareNetworkData': return this.compareNetworkData(input.source, input.values, input.signal, input.assertOwner);
       case 'sqlite.compareSync.batchPreview': return this.previewBatchSync(input.source, input.signal, input.assertOwner, input.previous);
       case 'sqlite.compareSync.apply':
         if (!input.claim?.synchronization && !input.claim?.batch) throw Error('SQLite 同步缺少准确的比较预览');

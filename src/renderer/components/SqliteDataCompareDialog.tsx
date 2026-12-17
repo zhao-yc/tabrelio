@@ -2,6 +2,7 @@ import type { SqliteTransferCompareScope } from '../../shared/transferCompareSco
 import { useEffect, useRef, useState } from 'react';
 import { displaySqliteCompareValue as display, sqliteCompareKeyLabel } from '../../shared/dataCompareValues';
 import { sqliteDataCompareLimits as limits, sqliteDataCompareZh as text, sqliteDataSyncLimits, sqliteDataSyncZh as syncText, type SqliteDataSyncPreview, type SqliteDataCompareOutput } from '../../shared/sqliteDataCompare';
+import type { SqliteNetworkCompareScope } from '../../shared/sqliteNetworkCompare';
 import { reverseCompareFilter, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { dataCompareConfigurationSchema, type DataCompareConfiguration } from '../../shared/dataCompareProfiles';
 import { dataCompareProfilesZh as profileText } from '../locales/dataCompareProfiles.zh-CN';
@@ -62,15 +63,16 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
   </fieldset>;
 }
 
-export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderTransfer, transferScope, readOnly = false }: {
+export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderTransfer, transferScope, readOnly = false, networkReview }: {
   connections: readonly Connection[]; onClose(): void;
   initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
   renderTransfer?: RenderComparedTransfer;
   transferScope?: SqliteTransferCompareScope;
   readOnly?: boolean;
+  networkReview?: SqliteNetworkCompareScope;
 }) {
-  const fixedReview = readOnly || !!transferScope;
+  const fixedReview = readOnly || !!transferScope || !!networkReview;
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState<Selection>(initialPair?.source ?? initial), [target, setTarget] = useState<Selection>(initialPair?.target ?? initial);
   const [batch, setBatch] = useState(false);
@@ -107,9 +109,15 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   };
   const available = (side: Selection) => !!side.table && connections.some(profile => profile.id === side.connectionId);
   const distinct = available(source) && available(target) && (source.connectionId !== target.connectionId || source.table !== target.table);
-  const ready = distinct && (!filter.targetColumn || !!filter.column) && (!mapping.length || mapping.some(item => item.key));
+  const ready = distinct && (!filter.targetColumn || !!filter.column) &&
+    (mapping.some(item => item.key) || !networkReview && !mapping.length);
   const hasFilter = !!(filter.column || filter.targetColumn);
   const family = 'sqlite';
+  const networkFamily = networkReview && ('family' in networkReview.network ? 'mysql' : 'postgresql');
+  const describe = (endpoint: Selection, side: 'source' | 'target') => ({
+    connection: connections.find(item => item.id === endpoint.connectionId)?.name ?? '',
+    database: networkReview && networkReview.sqliteSide !== side ? networkReview.network.database : 'main', table: endpoint.table,
+  });
   const configuration = dataCompareConfigurationSchema.safeParse({
     family, source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
     ...(mapping.length ? { mapping } : {}),
@@ -140,7 +148,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     const previousSelection = output?.syncSnapshotId && marked.size ? { snapshotId: output.syncSnapshotId, ...view.selectionForSync() } : undefined;
     running.current = taskId; setBusy(true); clear(!!output);
     try {
-      const next = await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
+      const next = networkReview ? await invoke('sqlite.compareNetworkData', { ...networkReview, taskId, mapping }) :
+        await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
         ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}),
         ...(fixedReview ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
       view.finishRefresh(output, next);
@@ -153,9 +162,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
 
   function saveReport() {
     if (!output || !canConfigure()) return;
-    const describe = (side: Selection) => ({ connection: connections.find(item => item.id === side.connectionId)?.name ?? '', database: 'main', table: side.table });
     return reportSave.save(captureDataCompareReport(output, mapping, view.visible, {
-      engine: 'sqlite', source: describe(source), target: describe(target),
+      engine: networkReview ? 'sqlite-network' : 'sqlite', source: describe(source, 'source'), target: describe(target, 'target'),
       ...(transferScope ? { transferScope: { family: 'sqlite', range: transferScope } } : output.filterScope ? { comparisonFilter: filter } : {}),
       scope: view.review ? { mode: 'selected' } : { mode: 'filtered', ...view.filter },
     }));
@@ -192,15 +200,22 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   if (batch) return <DataCompareBatchDialog family={family} initial={{ source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
     ...(mapping.length ? { mapping } : {}), filter: sqliteCompareFilterSchema.safeParse(filter).success ? filter : undefined }} connections={connections} onClose={() => setBatch(false)}
     renderStructure={renderStructure} renderTransfer={renderTransfer} renderPair={(pair, back) => <SqliteDataCompareDialog connections={connections} onClose={back} initialPair={pair} renderTransfer={renderTransfer}/>}/>;
-  return <Modal title={text.title} wide onClose={close}>
+  return <Modal title={networkReview ? batchText.sqliteNetworkTitle : text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
-      <p>{readOnly ? batchText.fromTransferReceipt : text.intro}</p>
-      <div className="sqlite-data-compare-pair">
+      <p>{networkReview ? `${batchText.fromTransferReceipt} ${batchText.sqliteNetworkScope}` : readOnly ? batchText.fromTransferReceipt : text.intro}</p>
+      {networkReview ? <div className="sqlite-data-compare-pair">
+        <strong>{text.source} · {Object.values(describe(source, 'source')).join(' / ')}</strong>
+        <strong>{text.target} · {Object.values(describe(target, 'target')).join(' / ')}</strong>
+      </div> : <div className="sqlite-data-compare-pair">
         <SqliteCompareEndpoint label={text.source} connections={connections} disabled={locked || fixedReview} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
         <SqliteCompareEndpoint label={text.target} connections={connections} disabled={locked || fixedReview} selection={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
-      </div>
-      {transferScope ? <p>{batchText.fromTransferScope}</p> : !readOnly && <SqliteCompareFilterFields value={filter} disabled={locked} change={next => { setFilter(next); clear(); }}/>}
-      {distinct && <DataCompareMapping key={JSON.stringify([source.connectionId, source.table, target.connectionId, target.table])} family={family} source={{ ...source, database: 'main' }} target={{ ...target, database: 'main' }}
+      </div>}
+      {transferScope ? <p>{batchText.fromTransferScope}</p> : !fixedReview && <SqliteCompareFilterFields value={filter} disabled={locked} change={next => { setFilter(next); clear(); }}/>}
+      {distinct && <DataCompareMapping key={JSON.stringify([source.connectionId, source.table, target.connectionId, target.table])}
+        family={networkReview?.sqliteSide === 'target' ? networkFamily ?? family : family}
+        targetFamily={networkReview?.sqliteSide === 'source' ? networkFamily : family}
+        source={{ ...source, database: describe(source, 'source').database }} target={{ ...target, database: describe(target, 'target').database }}
+        inline={!!networkReview} suggestSameName={!!networkReview}
         disabled={locked} mapping={mapping} change={next => { setMapping(next); clear(); }}/>}
       {!fixedReview && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyConfiguration}/>}
@@ -213,7 +228,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
       <DataSyncReceiptSummary receipt={receipt}/>
       {output && <>
         {view.refreshStatus && <p role="status">{view.refreshStatus}</p>}
-        <p>{output.snapshot === 'one-file' ? text.singleSnapshot : text.splitSnapshot}</p>
+        {output.snapshot !== 'separate-engines' && <p>{output.snapshot === 'one-file' ? text.singleSnapshot : text.splitSnapshot}</p>}
         {output.filterScope && <p>{output.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}
         <p role="status">{keyTitle}　{output.keyColumns.join('，')}　{[[text.sourceRows, output.sourceRows], [text.targetRows, output.targetRows], [text.equal, output.equal], ...kinds.map(item => [text[item], output.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>
         {output.syncSnapshotId ? <p>{mapping.length ? mappingText.sync : syncText.scope}　{syncText.count(marked.size)}</p> :
@@ -283,6 +298,6 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         clear(); setBatch(true);
       }}>{batchText.open}</button>}
       {!fixedReview && <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button>}
-      <button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{text.close}</button></footer>
+      <button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{networkReview ? batchText.returnToReceiptBinding : text.close}</button></footer>
   </Modal>;
 }
