@@ -21,6 +21,7 @@ import { dataCompareResultZh as resultText } from '../locales/dataCompareResult.
 import { emptySqliteCompareFilter, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
+import { comparedSingleTransfer, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
 import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
@@ -61,16 +62,18 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
   </fieldset>;
 }
 
-export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, transferScope }: {
+export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderTransfer, transferScope }: {
   connections: readonly Connection[]; onClose(): void;
   initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
+  renderTransfer?: RenderComparedTransfer;
   transferScope?: SqliteTransferCompareScope;
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState<Selection>(initialPair?.source ?? initial), [target, setTarget] = useState<Selection>(initialPair?.target ?? initial);
   const [batch, setBatch] = useState(false);
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
+  const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
@@ -181,9 +184,12 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   if (structure && renderStructure) return renderStructure(structure, () => {
     clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
   });
+  if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => {
+    clear(); setTransferDraft(undefined); setSyncStatus(batchText.returnedFromTransfer);
+  });
   if (batch) return <DataCompareBatchDialog family={family} initial={{ source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
     ...(mapping.length ? { mapping } : {}), filter: sqliteCompareFilterSchema.safeParse(filter).success ? filter : undefined }} connections={connections} onClose={() => setBatch(false)}
-    renderStructure={renderStructure} renderPair={(pair, back) => <SqliteDataCompareDialog connections={connections} onClose={back} initialPair={pair}/>}/>;
+    renderStructure={renderStructure} renderTransfer={renderTransfer} renderPair={(pair, back) => <SqliteDataCompareDialog connections={connections} onClose={back} initialPair={pair} renderTransfer={renderTransfer}/>}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
       <p>{text.intro}</p>
@@ -245,6 +251,12 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
       </>}
     </div>
     <footer className="modal-footer"><button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
+      {renderTransfer && !preview && <button type="button" disabled={!ready || locked} onClick={() => {
+        if (!canConfigure()) return;
+        try { setTransferDraft(comparedSingleTransfer(family, { source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
+          mapping: mapping.length ? mapping : undefined, filter: hasFilter ? filter : undefined })); }
+        catch (reason) { setError(errorMessage(reason)); }
+      }}>{batchText.openTransferDraft}</button>}
       {renderStructure && !preview && <button type="button" disabled={!distinct || locked} onClick={() => {
         if (canConfigure()) setStructure(comparisonTableBatch(family, { ...source, database: 'main' }, { ...target, database: 'main' },
           [{ source: source.table, target: target.table }]));

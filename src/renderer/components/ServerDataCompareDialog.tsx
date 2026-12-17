@@ -27,6 +27,7 @@ import { networkCompareFilterSchema, reverseCompareFilter, type DataComparePairF
 import { emptyNetworkCompareFilter, NetworkCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
+import { comparedSingleTransfer, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
 import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
@@ -95,10 +96,11 @@ function keyLabel(row: PostgresDataCompareRow, dialect: Dialect) {
   return label.length <= 200 ? label : label.slice(0, 200) + '…';
 }
 
-export function ServerDataCompareDialog({ connections, onClose, initialPair, dialect, renderStructure, transferScope }: {
+export function ServerDataCompareDialog({ connections, onClose, initialPair, dialect, renderStructure, renderTransfer, transferScope }: {
   connections: readonly Connection[]; onClose(): void; dialect: Dialect;
   initialPair?: { source: Endpoint; target: Endpoint; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
+  renderTransfer?: RenderComparedTransfer;
   transferScope?: NetworkTransferCompareScope;
 }) {
   const text = compareLabels[dialect], postgres = dialect === 'postgres';
@@ -106,6 +108,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const [source, setSource] = useState<Endpoint>(initialPair?.source ?? initial), [target, setTarget] = useState<Endpoint>(initialPair?.target ?? initial);
   const [batch, setBatch] = useState(false);
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
+  const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'text' in initialPair.filter ? initialPair.filter : emptyNetworkCompareFilter);
   const [report, setReport] = useState<PostgresDataCompareOutput>(), [error, setError] = useState('');
@@ -229,9 +232,12 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   if (structure && renderStructure) return renderStructure(structure, () => {
     clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
   });
+  if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => {
+    clear(); setTransferDraft(undefined); setSyncStatus(batchText.returnedFromTransfer);
+  });
   if (batch) return <DataCompareBatchDialog family={family} initial={{ source, target, ...(mapping.length ? { mapping } : {}),
     filter: networkCompareFilterSchema.safeParse(filter).success ? filter : undefined }} connections={connections} onClose={() => setBatch(false)}
-    renderStructure={renderStructure} renderPair={(pair, back) => <ServerDataCompareDialog dialect={dialect} connections={connections} onClose={back} initialPair={pair}/>}/>;
+    renderStructure={renderStructure} renderTransfer={renderTransfer} renderPair={(pair, back) => <ServerDataCompareDialog dialect={dialect} connections={connections} onClose={back} initialPair={pair} renderTransfer={renderTransfer}/>}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
       <p>{text.intro}</p>
@@ -303,6 +309,12 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
       </>}
     </div>
     <footer className="modal-footer"><button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
+      {renderTransfer && !preview && <button type="button" disabled={!ready || locked} onClick={() => {
+        if (!canConfigure()) return;
+        try { setTransferDraft(comparedSingleTransfer(family, { source, target, mapping: mapping.length ? mapping : undefined,
+          filter: filter.text || filter.column || filter.targetColumn ? filter : undefined })); }
+        catch (reason) { setError(errorMessage(reason)); }
+      }}>{batchText.openTransferDraft}</button>}
       {renderStructure && !preview && <button type="button" disabled={!distinct || locked}
         onClick={() => { if (canConfigure()) setStructure(comparisonTableBatch(family, source, target, [{ source: source.table, target: target.table }])); }}>
         {batchText.compareTableStructure}</button>}

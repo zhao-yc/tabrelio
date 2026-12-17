@@ -12,12 +12,17 @@ import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { sqliteColumnsMessages } from '../../src/shared/sqliteColumns';
+import { postgresTableTransferZh as postgresTransfer } from '../../src/shared/postgresTableTransfer';
+import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mysqlBatchSyncZh, postgresBatchSyncZh, sqliteBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
+import { sqliteTableTransferZh as sqliteTransfer } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
+import { postgresTableTransferBatchZh as postgresBatchTransfer } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
+import { mysqlDataTransferZh as mysqlTransfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
 import { sqliteStructureBatchZh as sqliteStructure } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { postgresStructureBatchZh as postgresStructure } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { schemaCompareBatchZh as mysqlStructure } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
@@ -33,7 +38,7 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 type FixtureConnection = { exec(sql: string): Promise<void>; read(sql: string): Promise<unknown>; close(): Promise<void> };
 
 test('多表同步使用各表筛选，既核对同键行也拒绝不完整范围', async ({}, info) => {
-  test.setTimeout(90000);
+  test.setTimeout(135000);
   const sqlite = dialect === 'sqlite', postgres = dialect === 'postgresql';
   const mysqlFamily = !sqlite && !postgres;
   const targetDialect = process.env.DBARK_BATCH_FILTER_TARGET_DIALECT ?? dialect;
@@ -88,6 +93,12 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await right.exec('CREATE TABLE handoff_right (id INTEGER PRIMARY KEY)' + tableEngine);
     await left.exec("INSERT INTO handoff_left VALUES (7, '来源')");
     await right.exec('INSERT INTO handoff_right VALUES (7)');
+    await left.exec('CREATE TABLE draft_source (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
+    await right.exec('CREATE TABLE draft_target (id INTEGER PRIMARY KEY, label VARCHAR(32))' + tableEngine);
+    await left.exec('CREATE TABLE draft_aux (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
+    await right.exec('CREATE TABLE draft_aux_target (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
+    await left.exec("INSERT INTO draft_source VALUES (81,'选中'),(82,'范围外')");
+    await left.exec("INSERT INTO draft_aux VALUES (91,'第二对')");
     await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
     await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
     await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
@@ -194,8 +205,48 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     for (const [index, side] of [text.source, text.target].entries()) {
       await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
       if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
-      await single.getByLabel(side + text.table, { exact: true }).selectOption(relation('alpha'));
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(relation(index === 0 ? 'draft_source' : 'draft_target'));
     }
+    // 单表打开预览后返回，批量再带入同一过滤表对和第二组异名表，由原入口明确确认传输。
+    await single.getByLabel(text.filterColumn, { exact: true }).fill('note');
+    await single.getByLabel(text.filterTargetColumn, { exact: true }).fill('label');
+    await single.getByLabel(text.filterValue, { exact: true }).fill('选中');
+    await single.getByText(mapping.title, { exact: true }).click();
+    for (const [sourceField, targetField] of [['id', 'id'], ['note', 'label']]) {
+      await single.getByLabel(mapping.source, { exact: true }).selectOption(sourceField);
+      await single.getByLabel(mapping.target, { exact: true }).selectOption(targetField);
+      await single.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await single.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    await single.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
+    const singleTransfer = page.getByRole('dialog', { name: sqlite ? sqliteTransfer.title : postgres ? postgresTransfer.title : mysqlDataTransferTitle, exact: true });
+    await expect(singleTransfer.getByText(batch.transferDraftFromComparison, { exact: true })).toBeVisible();
+    await singleTransfer.getByRole('button', { name: sqlite ? sqliteTransfer.preview : postgres ? postgresTransfer.preview : mysqlTransfer.preview, exact: true }).click();
+    await expect(singleTransfer.getByLabel(sqlite ? sqliteTransfer.confirmTable : postgres ? postgresTransfer.confirm : mysqlTransfer.targetHint, { exact: true })).toBeVisible();
+    expect(await right.read('SELECT id FROM draft_target')).toEqual([]);
+    await singleTransfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
+    await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('label');
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const draftBatch = page.getByRole('dialog', { name: batch.title, exact: true });
+    await draftBatch.getByLabel(batch.source, { exact: true }).selectOption(relation('draft_aux'));
+    await draftBatch.getByLabel(batch.target, { exact: true }).selectOption(relation('draft_aux_target'));
+    await draftBatch.getByRole('button', { name: batch.add, exact: true }).click();
+    await draftBatch.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
+    const batchTransfer = page.getByRole('dialog', { name: sqlite ? sqliteTransfer.title : postgres ? postgresBatchTransfer.title : mysqlDataTransferTitle, exact: true });
+    await batchTransfer.getByRole('button', { name: sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview, exact: true }).click();
+    const applyDraft = batchTransfer.getByRole('button', { name: sqlite ? sqliteTransfer.apply : postgres ? postgresBatchTransfer.applyBatchWrite : mysqlTransfer.apply, exact: true });
+    await batchTransfer.getByLabel(sqlite ? sqliteTransfer.confirm : postgres ? postgresBatchTransfer.confirm : mysqlTransfer.targetHint, { exact: true }).fill(sqlite ? 'main' : targetDb);
+    if (mysqlFamily) await batchTransfer.getByRole('checkbox', { name: mysqlTransfer.appendAcknowledge, exact: true }).check();
+    await applyDraft.click();
+    await expect(batchTransfer.getByRole('button', { name: batch.openTransferScope, exact: true })).toBeEnabled();
+    expect(await right.read('SELECT id,label FROM draft_target ORDER BY id')).toEqual([{ id: 81, label: '选中' }]);
+    expect(await right.read('SELECT id,note FROM draft_aux_target')).toEqual([{ id: 91, note: '第二对' }]);
+    await batchTransfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
+    await expect(draftBatch.getByText(batch.returnedFromTransfer, { exact: true })).toBeVisible();
+    await draftBatch.getByRole('button', { name: batch.return, exact: true }).click();
+    await single.getByLabel(text.source + text.table, { exact: true }).selectOption(relation('alpha'));
+    await single.getByLabel(text.target + text.table, { exact: true }).selectOption(relation('alpha'));
+    await single.getByLabel(text.filterValue, { exact: true }).fill('');
     await single.getByLabel(text.filterColumn, { exact: true }).fill('region');
     await single.getByLabel(text.filterTargetColumn, { exact: true }).fill('district');
     if (sqlite) {

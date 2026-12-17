@@ -1,0 +1,65 @@
+import type { ReactNode } from 'react';
+import { dataCompareBatchConfigurationSchema, type ComparePair, type ComparePairEndpoints, type DataCompareBatchConfiguration } from '../shared/dataCompareBatch';
+import { sqliteCompareCondition } from '../shared/dataComparePairFilter';
+import { mysqlDataTransferConfigurationSchema, type MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
+import { postgresTableTransferBatchConfigurationSchema, postgresTableTransferConfigurationSchema,
+  type PostgresTableTransferBatchConfiguration, type PostgresTableTransferConfiguration } from '../shared/postgresTableTransfer';
+import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
+import { sqliteTableTransferConfigurationSchema, type SqliteTableTransferConfiguration } from '../shared/sqliteTableCreate';
+
+export type ComparedTransferDraft =
+  | { family: 'sqlite'; configuration: SqliteTableTransferConfiguration }
+  | { family: 'mysql'; configuration: MysqlDataTransferConfiguration }
+  | { family: 'postgresql'; configuration: PostgresTableTransferConfiguration }
+  | { family: 'postgresql-batch'; configuration: PostgresTableTransferBatchConfiguration };
+export type RenderComparedTransfer = (draft: ComparedTransferDraft, back: () => void) => ReactNode;
+
+function postgresName(value: string) {
+  const relation = postgresRelationName(value);
+  return postgresIdentifier(relation.schema) + '.' + postgresIdentifier(relation.name);
+}
+
+function networkSourceFilter(filter?: ComparePair['filter']) {
+  return filter && 'text' in filter ? { mode: 'all' as const, rules: [{ column: filter.column, operator: 'CONTAINS' as const, value: filter.text }] } : undefined;
+}
+
+/** 只带入来源筛选和配对，目标核对条件不能充当传输写入或删除范围。传输预览会重新读取目标。 */
+export function comparedTransferDraft(input: DataCompareBatchConfiguration): ComparedTransferDraft {
+  const { family, source, target, pairs } = input;
+  if (family === 'sqlite') {
+    return { family, configuration: sqliteTableTransferConfigurationSchema.parse({ targetConnectionId: target.connectionId,
+      copy: { sourceConnectionId: source.connectionId, mode: 'append', tables: pairs.map(pair => ({
+        source: pair.source, name: pair.target, columns: pair.mapping?.map(({ source, target: name }) => ({ source, name })),
+        sourceFilter: pair.filter && sqliteCompareCondition({ column: pair.filter.column, value: pair.filter.value }),
+      })) },
+    }) };
+  }
+  if (family === 'mysql') {
+    const mappings = pairs.flatMap(pair => pair.mapping ? [{ table: pair.source, fields: pair.mapping.map(({ source, target }) => ({ source, target })) }] : []);
+    const tableNames = pairs.filter(pair => pair.source !== pair.target).map(({ source, target }) => ({ source, target }));
+    const sourceFilters = pairs.flatMap(pair => {
+      const filter = networkSourceFilter(pair.filter);
+      return filter ? [{ table: pair.source, filterMode: filter.mode, filters: filter.rules }] : [];
+    });
+    return { family, configuration: mysqlDataTransferConfigurationSchema.parse({ source, target, content: 'append', tables: pairs.map(pair => pair.source),
+      mappings: mappings.length ? mappings : undefined, tableNames: tableNames.length ? tableNames : undefined,
+      sourceFilters: sourceFilters.length ? sourceFilters : undefined,
+    }) };
+  }
+  const tables = pairs.map(pair => ({ source: postgresName(pair.source), target: postgresName(pair.target),
+    mapping: pair.mapping?.map(field => ({ ...field, key: false })), sourceFilter: networkSourceFilter(pair.filter),
+  }));
+  if (tables.length === 1) {
+    const [table] = tables;
+    return { family, configuration: postgresTableTransferConfigurationSchema.parse({ source: { ...source, table: table.source },
+      target: { ...target, table: table.target }, mode: 'append', mapping: table.mapping, sourceFilter: table.sourceFilter }) };
+  }
+  return { family: 'postgresql-batch', configuration: postgresTableTransferBatchConfigurationSchema.parse({ source, target, mode: 'append', tables }) };
+}
+
+export function comparedSingleTransfer(family: DataCompareBatchConfiguration['family'], { source, target, mapping, filter }: ComparePairEndpoints) {
+  return comparedTransferDraft(dataCompareBatchConfigurationSchema.parse({ family,
+    source: { connectionId: source.connectionId, database: source.database }, target: { connectionId: target.connectionId, database: target.database },
+    pairs: [{ source: source.table, target: target.table, mapping, filter }],
+  }));
+}

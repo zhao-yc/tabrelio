@@ -8,6 +8,7 @@ import { sameSqliteTableTransferMatchKey, sqliteTableTransferModes, sqliteTableC
 import { errorMessage, invoke, uid } from '../lib';
 import { collectSqliteTransferDependencies } from '../sqliteTransferDependencies';
 import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../locales/sqliteTableTransfer.zh-CN';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
 import { transferFieldPairs, transferredTableComparison, type TransferReview } from '../transferDataCompare';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { assertSqliteTableMaintenanceTargetAvailable } from '../sqliteTableMaintenanceAvailability';
@@ -41,6 +42,13 @@ function transferFilter(connectionId: string, table: string, draft: SqliteTransf
   return { mode, filters };
 }
 
+function transferPairDraft(pair: SqliteTableTransferConfiguration['copy']['tables'][number]): Pair {
+  const { source, name, mode, columns, matchKey, foreignKeyRemaps, sourceFilter, targetFilter } = pair;
+  return { source, name, mode, columns, matchKey, foreignKeyRemaps,
+    filter: sourceFilter && { mode: sourceFilter.mode, filters: sqliteFilterDrafts(sourceFilter.filters, uid) },
+    targetFilter: targetFilter && { mode: targetFilter.mode, filters: sqliteFilterDrafts(targetFilter.filters, uid) } };
+}
+
 const release = (previewId: string) => invoke('sqlite.tableCreate.release', { previewId }).catch(() => {});
 const listProfiles = () => invoke('sqliteDataTransferProfiles.list', {});
 
@@ -57,14 +65,16 @@ async function readCatalogue(id: string, version: number): Promise<Catalogue> {
     views: objects.filter(item => item.kind === 'view').map(item => item.name) };
 }
 
-export function SqliteTableTransferDialog({ connections, versions, onCommitted, onClose }: {
+export function SqliteTableTransferDialog({ connections, versions, onCommitted, onClose, initialDraft }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
   onCommitted(result: SqliteTableCreateOutcome, version: number, writtenTables?: readonly string[]): void; onClose(): void;
+  initialDraft?: SqliteTableTransferConfiguration;
 }) {
-  const [source, setSource] = useState(''), [target, setTarget] = useState('');
+  const [source, setSource] = useState(initialDraft?.copy.sourceConnectionId ?? ''), [target, setTarget] = useState(initialDraft?.targetConnectionId ?? '');
   const [objects, setObjects] = useState<Catalogue>();
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState(''), [selected, setSelected] = useState<string[]>([]);
-  const [tables, setTables] = useState<Pair[]>([]), [mode, setMode] = useState<SqliteTableTransferMode>('data');
+  const [tables, setTables] = useState<Pair[]>(() => initialDraft?.copy.tables.map(transferPairDraft) ?? []);
+  const [mode, setMode] = useState<SqliteTableTransferMode>(initialDraft?.copy.mode ?? 'data');
   const [views, setViews] = useState<ViewPair[]>([]), [selectedViews, setSelectedViews] = useState<string[]>([]);
   const [parentTables, setParentTables] = useState<SqliteTableCopyParentPair[]>([]);
   const [includeTriggers, setIncludeTriggers] = useState(false);
@@ -208,11 +218,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         if (!foundSource.names.includes(pair.source)) throw Error(profileText.sourceMissing(pair.source));
         if (writesExistingSqliteTables(pair.mode ?? saved.copy.mode) && !foundTarget.names.includes(pair.name))
           throw Error(profileText.targetMissing(pair.name));
-        const { targetFilter } = pair;
-        return { source: pair.source, name: pair.name, mode: pair.mode, columns: pair.columns,
-          matchKey: pair.matchKey, foreignKeyRemaps: pair.foreignKeyRemaps,
-          filter: pair.sourceFilter && { mode: pair.sourceFilter.mode, filters: sqliteFilterDrafts(pair.sourceFilter.filters, uid) },
-          targetFilter: targetFilter && { mode: targetFilter.mode, filters: sqliteFilterDrafts(targetFilter.filters, uid) } };
+        return transferPairDraft(pair);
       });
       await Promise.all(restored.flatMap(({ name, matchKey, targetFilter }) => matchKey || targetFilter ?
         [invoke('metadata.tableElements', { connectionId: right, database: 'main', table: name, ...(matchKey ? { sqliteTransferKeys: true } : {}) }).then(metadata => {
@@ -367,6 +373,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content">
+      {initialDraft && <p>{compareText.transferDraftFromComparison}</p>}
       <TransferNamedProfiles kind="sqlite" options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
         list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <fieldset disabled={disabled}>
@@ -512,7 +519,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       {receipt && dataCheck && <TransferReviewActions disabled={disabled} open={mode => {
         if (!active.current && !readingProfile.current) setCheckingData(mode);
       }}/>}
-      <button disabled={busy || loadingProfile} onClick={close}>{text.close}</button>
+      <button disabled={busy || loadingProfile} onClick={close}>{initialDraft ? compareText.backToDataComparison : text.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
       <button disabled={disabled || loading || !validEndpoints || !planReady || !targetFiltersReady} onClick={() => void run(false)}>{text.preview}</button>
       <button className="primary" disabled={disabled || !currentPreview || confirmation !== currentPreview.plan.confirmation}

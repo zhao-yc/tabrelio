@@ -10,6 +10,8 @@ SQLite、PostgreSQL、MySQL 和 MariaDB 的同类数据库传输结果可以打�
 
 同类数据库传输范围可导出单表及批次 JSON 核对报告，保留两侧实际筛选、键和字段映射、差异原值及批次内失败的表对。[使用说明](user-guide.md)
 
+MySQL、MariaDB、PostgreSQL 和跨文件 SQLite 的数据比较可把当前表对、异名字段映射及来源筛选带入已有表传输草稿。传输前仍按最新目录生成预览并确认。[使用说明](user-guide.md)
+
 表数据页的「删除服务器全部筛选行」支持 macOS 原生 MySQL 8.4.13。在 `lower_case_table_names=2` 下会识别指向同一父表的 ASCII 大小写别名，限制性外键冲突会整批回滚，预览后新增的跨库级联引用会在实际删行前被拦截。[筛选删除及实库验收](development/table-filtered-delete-20261026.md)
 
 SQLite、PostgreSQL、MySQL 和 MariaDB 的多表结构比较可按当前配对顺序统一导出 JSON。报告保留可审阅差异、失败与未比较状态。PostgreSQL 可随表对导出已比较的视图。[多对象结构差异报告](development/schema-compare-connected-preview.md#导出多对象结构差异报告)

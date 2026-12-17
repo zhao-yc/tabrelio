@@ -11,6 +11,7 @@ import { postgresIdentifier, postgresRelationName } from '../../shared/postgresS
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresDataTransferProfilesZh as profileText } from '../locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as batchText } from '../locales/postgresTableTransferBatch.zh-CN';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
 import { postgresTransferReviewScope, postgresTransferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
@@ -40,7 +41,7 @@ function mutateProfiles(input: NamedProfileChange<PostgresTableTransferConfigura
 }
 
 /** 预览跟随两端选择。执行过程中保留原任务并等待目标的提交回执。 */
-export function PostgresTableTransferDialog({ connections, onDirtyChange, onCreated, onClose, fromComparison, onUncertain }: {
+export function PostgresTableTransferDialog({ connections, onDirtyChange, onCreated, onClose, fromComparison, onUncertain, initialDraft }: {
   connections: readonly { id: string; name: string }[];
   onDirtyChange(busy: boolean): void;
   onCreated(connectionId: string, table: string): void;
@@ -48,16 +49,17 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   fromComparison?: { source: PostgresTableTransferEndpoint; target: Omit<PostgresTableTransferEndpoint, 'table'>;
     targetTable?: string; tablePairs: PostgresStructureTablePair[]; onStage?(pair: PostgresStructureCreationPair): string | undefined };
   onUncertain?(): void;
+  initialDraft?: PostgresTableTransferConfiguration;
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
   const initialRelation = fromComparison && postgresRelationName(fromComparison.targetTable ?? fromComparison.source.table);
-  const [source, setSource] = useState<PostgresTableTransferEndpoint>(fromComparison?.source ?? initial);
-  const [target, setTarget] = useState<PostgresTableTransferEndpoint>(fromComparison ? { ...fromComparison.target, table: '' } : initial);
-  const [mode, setMode] = useState<PostgresTableTransferMode>(fromComparison ? 'create-structure' : 'append');
-  const [mapping, setMapping] = useState<FieldMapping>([]);
+  const [source, setSource] = useState<PostgresTableTransferEndpoint>(fromComparison?.source ?? initialDraft?.source ?? initial);
+  const [target, setTarget] = useState<PostgresTableTransferEndpoint>(fromComparison ? { ...fromComparison.target, table: '' } : initialDraft?.target ?? initial);
+  const [mode, setMode] = useState<PostgresTableTransferMode>(fromComparison ? 'create-structure' : initialDraft?.mode ?? 'append');
+  const [mapping, setMapping] = useState<FieldMapping>(initialDraft?.mapping ?? []);
   const [parentPairs, setParentPairs] = useState<PostgresStructureTablePair[]>([]);
-  const [rules, setRules] = useState<FilterRule[]>([]);
-  const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [rules, setRules] = useState<FilterRule[]>(initialDraft?.sourceFilter?.rules ?? []);
+  const [filterMode, setFilterMode] = useState<FilterMode>(initialDraft?.sourceFilter?.mode ?? 'all');
   const [targetScope, setTargetScope] = useState<PostgresReplacementScope>('');
   const [targetRules, setTargetRules] = useState<FilterRule[]>([]);
   const [targetFilterMode, setTargetFilterMode] = useState<FilterMode>('all');
@@ -193,6 +195,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
+      {initialDraft && <p>{compareText.transferDraftFromComparison}</p>}
       {!fromComparison && <button type="button" disabled={disabled} onClick={() => edit(() => setBatch(true))}>{batchText.open}</button>}
       {!fromComparison && <TransferNamedProfiles kind="postgres" options={configuration.success && targetReady ? configuration.data : undefined} disabled={disabled}
         limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>}
@@ -273,7 +276,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     </div>
     <footer className="modal-footer">
       {dataCheck && <TransferReviewActions disabled={busy} open={mode => { if (!active.current) setCheckingData(mode); }}/>}
-      <button disabled={busy} onClick={close}>{fromComparison ? text.backToComparison : text.close}</button>
+      <button disabled={busy} onClick={close}>{fromComparison ? text.backToComparison : initialDraft ? compareText.backToDataComparison : text.close}</button>
       {fromComparison?.onStage && <button disabled={disabled || !targetReady || !configuration.success} onClick={() => {
         if (!active.current && configuration.success) setError(fromComparison.onStage?.({ source: source.table, target: requestTarget.table,
           ...(mode === 'create-data' ? { withData: true, sourceFilter: configuration.data.sourceFilter } : {}),

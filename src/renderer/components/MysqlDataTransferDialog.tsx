@@ -12,6 +12,7 @@ import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { errorMessage, invoke, uid } from '../lib';
 import { collectMysqlTransferDependencies } from '../mysqlDataTransferDependencies';
 import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
 import { transferredTableComparison, transferFieldPairs, type TransferReview, type TransferReviewScope } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
@@ -67,22 +68,25 @@ function DependencyMappingFields({ labels, references, drafts, targetDatabase, d
 }
 
 /** 用当前窗口的一次性预览确认目标；切换来源或选择立即废弃旧预览。 */
-export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initialStructure, title = mysqlDataTransferTitle, closeLabel = text.close }: {
+export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initialStructure, initialDraft, title = mysqlDataTransferTitle,
+  closeLabel = initialDraft ? compareText.backToDataComparison : text.close }: {
   connections: readonly { id: string; name: string; database?: string }[];
   onClose(): void; onRefresh(connectionId: string, result?: MysqlDataTransferResult): void;
   initialStructure?: MysqlDataTransferStructureSelection; title?: string; closeLabel?: string;
+  initialDraft?: MysqlDataTransferConfiguration;
 }) {
-  const [source, setSource] = useState<MysqlDataTransferEndpoint>(initialStructure?.source ?? blank), [target, setTarget] = useState<MysqlDataTransferEndpoint>(initialStructure?.target ?? blank);
-  const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>(initialStructure?.tables ?? []), [tableSearch, setTableSearch] = useState('');
+  const [source, setSource] = useState<MysqlDataTransferEndpoint>(initialStructure?.source ?? initialDraft?.source ?? blank);
+  const [target, setTarget] = useState<MysqlDataTransferEndpoint>(initialStructure?.target ?? initialDraft?.target ?? blank);
+  const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>(initialStructure?.tables ?? initialDraft?.tables ?? []), [tableSearch, setTableSearch] = useState('');
   const [viewCatalogue, setViewCatalogue] = useState<string[] | null>(null), [views, setViews] = useState<string[]>(initialStructure?.views ?? []);
-  const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>(initialStructure ? 'schema' : 'all');
+  const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>(initialStructure ? 'schema' : initialDraft?.content ?? 'all');
   const [tableContents, setTableContents] = useState<MysqlDataTransferTableContent[]>([]);
   const [includeTriggers, setIncludeTriggers] = useState(initialStructure?.includeTriggers === true);
   const [externalTriggers, setExternalTriggers] = useState<MysqlDataTransferTableReference[]>(initialStructure?.triggerReferences ?? []);
   const [triggerMappings, setTriggerMappings] = useState<MysqlDataTransferTriggerMapping[]>(initialStructure?.triggerMappings ?? []);
   const [externalViews, setExternalViews] = useState<MysqlDataTransferTableReference[]>([]);
   const [viewMappings, setViewMappings] = useState<MysqlDataTransferViewMapping[]>([]);
-  const [sourceFilters, setSourceFilters] = useState<MysqlDataTransferRowFilter[]>([]);
+  const [sourceFilters, setSourceFilters] = useState<MysqlDataTransferRowFilter[]>(initialDraft?.sourceFilters ?? []);
   const [targetFilters, setTargetFilters] = useState<MysqlDataTransferRowFilter[]>([]);
   const [filterTables, setFilterTables] = useState({ source: '', target: '' });
   const [filterEditors, setFilterEditors] = useState<Partial<Record<FilterSide, { table: string; columns: string[] }>>>({});
@@ -105,8 +109,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const triggerOption = !synchronizeViews && creations.length > 0;
   const filterOption = !synchronizeViews && dataTables.length > 0;
   const objects = [...tables, ...views];
-  const [mappings, setMappings] = useState<MysqlDataTransferFieldMapping[]>([]);
-  const [tableNames, setTableNames] = useState<MysqlDataTransferTableName[]>([]);
+  const [mappings, setMappings] = useState<MysqlDataTransferFieldMapping[]>(initialDraft?.mappings ?? []);
+  const [tableNames, setTableNames] = useState<MysqlDataTransferTableName[]>(initialDraft?.tableNames ?? []);
   const [parentMappings, setParentMappings] = useState<MysqlDataTransferParentMapping[]>([]);
   const [collationMappings, setCollationMappings] = useState<MysqlDataTransferCollationMapping[]>([]);
   const [collationChoices, setCollationChoices] = useState<MysqlDataTransferCollationChoices[]>([]);
@@ -142,6 +146,28 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     catch (reason) { if (alive.current) setError(errorMessage(reason)); return false; }
     finally { active.current = null; if (alive.current) setBusy(false); }
   }
+  useEffect(() => {
+    if (!initialDraft) return;
+    let current = true;
+    queueMicrotask(() => {
+      if (!current) return;
+      const taskId = uid();
+      // 两侧目录查验后展示原配对。异名目标失效时保留草稿，便于修正。
+      void run(async () => {
+        const names = await invoke('mysql.backup.tables', { ...initialDraft.source, taskId });
+        if (!current || active.current?.cancelled) return false;
+        const targets = await invoke('mysql.backup.tables', { ...initialDraft.target, taskId });
+        if (!current || active.current?.cancelled) return false;
+        setCatalogue(names); setTargetCatalogue(targets);
+        const missing = initialDraft.tables.filter(name => !names.includes(name));
+        if (missing.length) throw Error(profileText.missingTables(missing));
+        const missingTargets = initialDraft.tables.map(name => initialDraft.tableNames?.find(pair => pair.source === name)?.target ?? name)
+          .filter(name => !targets.includes(name));
+        if (missingTargets.length) throw Error(text.invalid + ' ' + missingTargets.join('、'));
+      }, taskId);
+    });
+    return () => { current = false; };
+  }, [initialDraft]);
   function load() {
     const parsed = mysqlDataTransferEndpointSchema.safeParse(source);
     if (!parsed.success) { setError(text.invalid); return; }
@@ -575,6 +601,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
+    {initialDraft && <p>{compareText.transferDraftFromComparison}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
       {existingTableMode && <p>{text.existingVersionLimits}</p>}

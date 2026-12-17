@@ -23,6 +23,7 @@ import { DataCompareUpdateFields, DataCompareValueFilter, dataCompareValueCondit
 import { BatchUpdateFieldPicker } from './BatchUpdateFieldPicker';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
+import { comparedTransferDraft, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
 import type { TransferReviewScope } from '../transferDataCompare';
 import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
 import { useWorkspace } from '../store';
@@ -102,7 +103,7 @@ function BatchPairFilterEditor({ family, initial, disabled, apply }: {
   </>;
 }
 
-export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair, renderStructure, returnLabel = text.return, initialNotice, transferScopes }: {
+export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair, renderStructure, renderTransfer, returnLabel = text.return, initialNotice, transferScopes }: {
   family: DataCompareProfileFamily;
   initial: ComparePairEndpoints | DataCompareBatchDraft;
   connections: readonly { id: string; name: string }[];
@@ -112,6 +113,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   onClose(): void;
   renderPair(pair: ComparePairEndpoints, back: () => void): ReactNode;
   renderStructure?: RenderComparedStructure;
+  renderTransfer?: RenderComparedTransfer;
 }) {
   const { connectionId: leftId, database: leftDb } = initial.source;
   const { connectionId: rightId, database: rightDb } = initial.target;
@@ -133,6 +135,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [editing, setEditing] = useState<PairEditor>();
   const [review, setReview] = useState<ComparePair>();
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
+  const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
   const [results, setResults] = useState<Map<ComparePair, Result>>(() => new Map());
   const [receiptTaskId, setReceiptTaskId] = useState<string>();
   const receipt = useWorkspace(state => state.tasks.find(task => task.id === receiptTaskId)?.dataSyncReceipt);
@@ -287,12 +290,18 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (renderStructure && !syncPreview && !hasOperation()) setStructure(comparisonTableBatch(family, source, target, tablePairs));
   }
 
-  /** 结构编辑可能改变字段和目录。返回时保留原表对及比较条件，撤销旧比较结果与写入预览。 */
-  async function backFromStructure() {
+  function openTransfer() {
+    if (!renderTransfer || !configuration.success || syncPreview || hasOperation()) return;
+    try { setTransferDraft(comparedTransferDraft(configuration.data)); }
+    catch (reason) { setError(errorMessage(reason)); }
+  }
+
+  /** 返回比较时保留设置并确认两侧表仍存在，旧差异不能用于新预览。 */
+  async function backToComparison(message: string) {
     generation.current++;
     applying.current = true; setLoadingProfile(true);
-    setStructure(undefined); setResults(new Map()); setRemainingPreview(undefined); reportSave.clear();
-    setError(''); setNotice(text.returnedFromStructure); setCatalogues(undefined); setCatalogueError(''); setDraft({ source: '', target: '' });
+    setStructure(undefined); setTransferDraft(undefined); setResults(new Map()); setRemainingPreview(undefined); reportSave.clear();
+    setError(''); setNotice(message); setCatalogues(undefined); setCatalogueError(''); setDraft({ source: '', target: '' });
     try {
       const names = await readCatalogues(family, source, target);
       if (!mounted.current) return;
@@ -588,7 +597,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (work?.phase === 'preview') void invoke(family === 'sqlite' ? 'sqlite.compareData.cancel' : `${networkDialect}.compareData.cancel`, { taskId: work.taskId }).catch(reason => setError(errorMessage(reason)));
   }
 
-  if (structure && renderStructure) return renderStructure(structure, () => void backFromStructure());
+  if (structure && renderStructure) return renderStructure(structure, () => void backToComparison(text.returnedFromStructure));
+  if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => void backToComparison(text.returnedFromTransfer));
   if (review) return renderPair(endpoints({ source, target }, review),
     () => { forget(review); setReview(undefined); });
   return <Modal title={text.title} wide onClose={close}>
@@ -866,6 +876,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       </button>}
       {renderStructure && !syncPreview && <button type="button" disabled={locked || !configuration.success}
         onClick={() => openStructure(pairs)}>{text.comparePairedStructures}</button>}
+      {renderTransfer && !syncPreview && <button type="button" disabled={locked || !configuration.success} onClick={openTransfer}>{text.openTransferDraft}</button>}
       {running && <button onClick={stop}>{text.cancel}</button>}
       {syncPhase === 'preview' && <button onClick={stopSyncPreview}>{text.cancel}</button>}
       {syncPreview ? <>
