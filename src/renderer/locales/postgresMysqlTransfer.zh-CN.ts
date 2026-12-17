@@ -82,6 +82,12 @@ export const postgresMysqlTransferZh = {
   continueComparisonResultTransfer: '按核对结果继续到数据传输',
   compareStructureFromData: '按核对范围比较表结构',
   compareStructureForTable: '比较此表结构',
+  compareDataAfterStructure: '按原数据范围重新核对',
+  compareDataAfterStructureOmitted: (count: number) => `${count} 对表需先检查结构或重新配置后再核对数据`,
+  compareDataAfterStructureOmittedReason: {
+    unverified: '结构变更结果待核对',
+    'removed-field': '原映射或筛选引用了已删除的字段',
+  },
   comparisonTransferNoWritableFields: (target: string) => `目标表「${target}」的配对中没有可写字段。`,
   comparisonTransferDraft: (count: number, omitted: number, clearedKeys: number) => `已将 ${count} 对表带入追加草稿。` +
     (omitted ? `已略过 ${omitted} 项目标生成列映射。` : '') +

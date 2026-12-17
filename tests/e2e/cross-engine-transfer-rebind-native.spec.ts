@@ -12,7 +12,7 @@ import { crossEngineStructureReportFormat, crossEngineStructureReportZh as struc
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { dataSyncReceiptZh as syncReceiptText } from '../../src/shared/dataSyncReceipt';
 import { dataSyncSqlReviewZh as sqlReviewText } from '../../src/shared/dataSyncSqlReview';
-import { crossEngineDataCompareMenu, crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu,
+import { crossEngineDataCompareMenu, crossEngineStructureMenu, crossEngineSyncLimit, mysqlPostgresTransferTitle, postgresMysqlTransferMenu,
   postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
 import { structureScriptExportZh as scriptText } from '../../src/shared/structureScriptExport';
@@ -939,14 +939,20 @@ test('反向单表结构改名刷新共用 PostgreSQL 来源的多个配对', as
   try {
     await postgres.connect(); mysql = await network(mysqlDb);
     await postgres.query(`CREATE TABLE ${source} (id INTEGER PRIMARY KEY, old_qty INTEGER NOT NULL)`);
-    await postgres.query(`INSERT INTO ${source} VALUES (1,7)`);
-    for (const table of tables) await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, quantity INT NOT NULL) ENGINE=InnoDB`);
+    await postgres.query(`INSERT INTO ${source} VALUES (1,7),(2,9)`);
+    for (const table of tables) {
+      await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, quantity INT NOT NULL) ENGINE=InnoDB`);
+      await mysql.query(`INSERT INTO ${table} VALUES (1,7),(2,8)`);
+    }
     const dialog = await open();
     for (const table of tables) {
       await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(source);
       await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(table);
       await dialog.getByRole('button', { name: text.add, exact: true }).click();
       await dialog.getByLabel(`${table} old_qty ${text.targetField}`, { exact: true }).selectOption('quantity');
+      const pair = dialog.getByLabel(`${table} old_qty ${text.targetField}`, { exact: true }).locator('xpath=ancestor::details[1]');
+      await pair.getByText(text.compareKey, { exact: true }).click();
+      await pair.getByRole('checkbox', { name: 'old_qty → quantity', exact: true }).check();
     }
     const headings = dialog.getByText(text.filter, { exact: true });
     for (let index = 0; index < tables.length; index++) {
@@ -957,12 +963,21 @@ test('反向单表结构改名刷新共用 PostgreSQL 来源的多个配对', as
       await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
       await form.getByLabel(zh.table.text011).fill('7');
       await form.locator('button[type="submit"]').click();
+      const target = dialog.getByText(text.compareTargetFilter, { exact: true }).nth(index);
+      await target.click();
+      const targetForm = target.locator('..').locator('form.filter-rule-form');
+      await targetForm.getByLabel(zh.table.text009).selectOption('quantity');
+      await targetForm.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+      await targetForm.getByLabel(zh.table.text011).fill('7');
+      await targetForm.locator('button[type="submit"]').click();
     }
-    await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+    await dialog.getByRole('button', { name: text.compareTarget, exact: true }).click();
+    const data = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+    await data.getByRole('button', { name: text.compareStructureFromData, exact: true }).click();
     const result = dialog.getByRole('region', { name: structureText.title, exact: true });
     await result.getByLabel(structureText.reverseCompareScope).selectOption('0');
     await result.getByRole('button', { name: structureText.reverseCompare, exact: true }).click();
-    await expect(result.getByRole('button', { name: structureText.originalCompare, exact: true })).toBeVisible();
+    await expect(result.getByText(`${tables[0]} → ${source}`, { exact: true })).toBeVisible();
     await result.locator('summary').filter({ hasText: structureText.renameColumns }).click();
     await result.getByRole('checkbox', { name: structureText.renameColumn('old_qty', 'quantity'), exact: true }).check();
     await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
@@ -988,7 +1003,86 @@ test('反向单表结构改名刷新共用 PostgreSQL 来源的多个配对', as
     const renamed = result.getByRole('table', { name: structureText.columnDifferences }).getByRole('row').filter({ hasText: 'quantity' });
     await expect(renamed.getByRole('cell').nth(2).getByText('quantity', { exact: true })).toBeVisible();
     await expect(renamed.getByRole('cell').last()).toHaveText(structureText.same);
-    expect((await postgres.query(`SELECT quantity FROM ${source}`)).rows).toEqual([{ quantity: 7 }]);
+    const compareData = dialog.getByRole('button', { name: text.compareDataAfterStructure, exact: true });
+    await compareData.click();
+    const afterData: CrossEngineCompareReport = JSON.parse(await saveCrossEngineReportFile(dialog,
+      data.getByRole('button', { name: reportText.save, exact: true }), info, '反向改名后数据核对', reportText, 2));
+    expect(afterData.tables.map(table => table.target)).toEqual(tables);
+    for (const table of afterData.tables) {
+      expect(table).toMatchObject({ source, equal: 1, sourceOnly: 0, targetOnly: 0,
+        keyColumns: [{ source: 'quantity', target: 'quantity' }],
+        filter: { rules: [{ column: 'quantity', value: '7' }] },
+        targetFilter: { rules: [{ column: 'quantity', value: '7' }] } });
+    }
+    await expect(dialog.getByRole('status').filter({ hasText: structureText.renamedColumns(1) })).toBeVisible();
+    expect((await postgres.query(`SELECT quantity FROM ${source} ORDER BY id`)).rows).toEqual([{ quantity: 7 }, { quantity: 9 }]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+  await confirmOwnedDesktopExit(info);
+});
+
+test('跨库批量结构同步后从回执沿用数据配对和双侧筛选', async ({}, info) => {
+  test.setTimeout(120000);
+  const { name, mysqlDb, pg, network, open } = fixture(info);
+  const postgres = pg(name), tables = ['structure_data_first', 'structure_data_second'];
+  const pgTable = (table: string) => `"public"."${table}"`;
+  let mysql: Awaited<ReturnType<typeof network>> | undefined;
+  try {
+    await postgres.connect(); mysql = await network(mysqlDb);
+    for (const table of tables) {
+      await postgres.query(`CREATE TABLE ${pgTable(table)} (id INT PRIMARY KEY, pg_code INT);
+        COMMENT ON TABLE ${pgTable(table)} IS '回执核对';
+        INSERT INTO ${pgTable(table)} VALUES (1,7),(2,11)`);
+      await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, net_code INT) ENGINE=InnoDB`);
+      await mysql.query(`INSERT INTO ${table} VALUES (1,8),(3,12)`);
+    }
+    const dialog = await open(false, 'data');
+    for (const table of tables) {
+      await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(pgTable(table));
+      await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(table);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${table} pg_code ${text.targetField}`, { exact: true }).selectOption('net_code');
+      const pair = dialog.getByLabel(`${table} pg_code ${text.targetField}`, { exact: true }).locator('xpath=ancestor::details[1]');
+      await pair.getByText(text.compareKey, { exact: true }).click();
+      await pair.getByRole('checkbox', { name: 'id → id', exact: true }).check();
+    }
+    for (const label of [text.filter, text.compareTargetFilter]) {
+      const heading = dialog.getByText(label, { exact: true }).first();
+      await heading.click();
+      const form = heading.locator('..').locator('form.filter-rule-form');
+      await form.getByLabel(zh.table.text009).selectOption('id');
+      await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+      await form.getByLabel(zh.table.text011).fill('1');
+      await form.locator('button[type="submit"]').click();
+    }
+    const data = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+    await dialog.getByRole('button', { name: text.compareData, exact: true }).click();
+    await data.getByRole('button', { name: text.openDifferences, exact: true }).first().click();
+    const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+    await details.getByRole('checkbox', { name: text.compareSyncRow(1), exact: true }).check();
+    await data.getByRole('button', { name: text.compareStructureFromData, exact: true }).click();
+    const structure = dialog.getByRole('region', { name: structureText.title, exact: true });
+    await structure.getByLabel(structureText.differenceCategory, { exact: true }).selectOption('comments');
+    await structure.getByRole('button', { name: structureText.selectMatchedChanges, exact: true }).click();
+    await structure.getByRole('button', { name: structureText.previewBatchSql, exact: true }).click();
+    await structure.getByLabel(structureText.confirmBatchDatabase, { exact: true }).fill(mysqlDb);
+    await structure.getByRole('button', { name: structureText.applyBatch, exact: true }).click();
+    const receipt = dialog.getByRole('region', { name: structureText.batchReceipt, exact: true });
+    await expect(receipt.getByRole('status')).toContainText(structureText.batchVerified(2));
+    await dialog.getByRole('button', { name: text.compareDataAfterStructure, exact: true }).click();
+    const report: CrossEngineCompareReport = JSON.parse(await saveCrossEngineReportFile(dialog,
+      data.getByRole('button', { name: reportText.save, exact: true }), info, '批量结构同步后核对', reportText, 2));
+    expect(report.tables).toEqual([
+      expect.objectContaining({ source: pgTable(tables[0]), target: tables[0], sourceOnly: 0, targetOnly: 0, changed: 1,
+        filter: expect.objectContaining({ rules: [{ column: 'id', operator: '=', value: '1' }] }),
+        targetFilter: expect.objectContaining({ rules: [{ column: 'id', operator: '=', value: '1' }] }) }),
+      expect.objectContaining({ source: pgTable(tables[1]), target: tables[1], sourceOnly: 1, targetOnly: 1, changed: 1 }),
+    ]);
+    await expect(data.getByText(text.compareSyncSelected(0, crossEngineSyncLimit), { exact: true })).toBeVisible();
+    await expect(receipt.getByRole('status')).toContainText(structureText.batchVerified(2));
+    const [comments] = await mysql.query(`SELECT TABLE_COMMENT AS comment FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA=? AND TABLE_NAME IN (?,?) ORDER BY TABLE_NAME`, [mysqlDb, ...tables]);
+    expect(comments).toEqual([{ comment: '回执核对' }, { comment: '回执核对' }]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
   await confirmOwnedDesktopExit(info);

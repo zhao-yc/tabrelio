@@ -2,7 +2,9 @@ import {
   crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureDependencies, crossEngineStructureStatements,
   type CrossEngineStructureBatchRow, type CrossEngineStructureComparison, type CrossEngineStructureOperation, type CrossEngineStructureTableComparison,
 } from '../shared/crossEngineStructureCompare';
-import type { CrossEngineStructureCompareInput, CrossEngineStructureTableSelection } from '../shared/postgresMysqlTransfer';
+import { sameCompareScope } from '../shared/dataCompareBatch';
+import type { PostgresAdvancedTableFilter } from '../shared/postgresTable';
+import type { CrossEngineStructureCompareInput, CrossEngineStructureTableSelection, CrossEngineTransferCompareInput } from '../shared/postgresMysqlTransfer';
 
 export type CrossEngineDifferenceCategory = 'all' | 'create' | 'columns' | 'rename-column' | 'reorder-columns' | 'drop-column' | 'drop-index' | 'drop-constraint' |
   'keys' | 'foreign' | 'check' | 'comments';
@@ -38,10 +40,14 @@ type BulkChoice =
   | { selection: ReadonlyMap<string, string[]>; changed: number; dependencies: number }
   | { error: 'limit' | 'plan' | 'parent'; table: string };
 
+function appliedColumnRenames(changes: readonly CrossEngineStructureOperation[]) {
+  return new Map(changes.flatMap(change => change.kind === 'rename-column' ? [[change.from, change.target] as const] : []));
+}
+
 /** 按已回读的改名和补列更新字段映射。换向时，原传输清单的来源才是本次同步的目标。 */
 export function appliedCrossEngineStructureFields(fields: readonly { source: string; target: string }[],
   changes: readonly CrossEngineStructureOperation[], swapped = false) {
-  const renames = new Map(changes.flatMap(change => change.kind === 'rename-column' ? [[change.from, change.target] as const] : []));
+  const renames = appliedColumnRenames(changes);
   const sourceName = (name: string) => swapped ? renames.get(name) ?? name : name;
   const targetName = (name: string) => swapped ? name : renames.get(name) ?? name;
   const mapped = new Map(fields.map(field => [sourceName(field.source), targetName(field.target)]));
@@ -71,6 +77,69 @@ export function crossEngineStructureComparisonAfterSync(request: CrossEngineStru
     return [{ ...existing, fields: fields.length ? fields : undefined, ...(row.changes.created ? {} : { create }) }];
   });
   return { request: { ...request, tables }, omitted: request.tables.length - tables.length };
+}
+
+export type CrossEngineStructureDataFollowUp = {
+  request: CrossEngineTransferCompareInput;
+  omitted: { source: string; target: string; reason: 'unverified' | 'removed-field' }[];
+};
+
+/** 沿用原数据范围。已核验的改名以实际写入的库表为准，也更新共用该表的其它配对。 */
+export function crossEngineDataComparisonAfterStructureSync(previous: CrossEngineStructureDataFollowUp,
+  structure: CrossEngineStructureCompareInput, comparison: CrossEngineStructureComparison,
+  selections: readonly CrossEngineStructureTableSelection[], rows: readonly CrossEngineStructureBatchRow[]): CrossEngineStructureDataFollowUp {
+  const { request } = previous;
+  const sourceSide = ('direction' in request) !== ('direction' in structure);
+  if (!sameCompareScope(structure.target, sourceSide ? request.source : request.target)) return previous;
+  const byIndex = new Map(selections.map(selection => [selection.tableIndex, selection]));
+  const affected = new Map<string, { renames: Map<string, string>; drops: Set<string> } | 'unverified'>();
+  for (const row of rows) {
+    const target = structure.tables[row.tableIndex]?.target;
+    if (target === undefined) continue;
+    if (row.stage === 'submitted' || row.stage === 'unverified') {
+      affected.set(target, 'unverified');
+      continue;
+    }
+    if (row.stage !== 'verified') continue;
+    const plan = comparison.tables[row.tableIndex]?.plan, selection = byIndex.get(row.tableIndex);
+    if (!plan || selection?.stamp !== plan.stamp) {
+      affected.set(target, 'unverified');
+      continue;
+    }
+    const changes = plan.fields.filter(field => selection.selected.includes(field.id));
+    const renames = appliedColumnRenames(changes);
+    const drops = new Set(changes.filter(change => change.kind === 'drop-column').map(change => change.target));
+    if (renames.size !== (row.changes.renamedColumns ?? 0) || drops.size !== (row.changes.droppedColumns ?? 0)) {
+      affected.set(target, 'unverified');
+    } else if (renames.size || drops.size) affected.set(target, { renames, drops });
+  }
+
+  const omitted = [...previous.omitted];
+  const tables = request.tables.flatMap(pair => {
+    const change = affected.get(sourceSide ? pair.source : pair.target);
+    if (!change) return [pair];
+    if (change === 'unverified') {
+      omitted.push({ source: pair.source, target: pair.target, reason: change });
+      return [];
+    }
+    const filter = sourceSide ? pair.filter : pair.targetFilter;
+    // 删除参与映射、匹配键或筛选的字段后，原条件已无法完整复用，不能静默扩大核对范围。
+    if (pair.fields.some(field => change.drops.has(sourceSide ? field.source : field.target)) ||
+        filter?.rules.some(rule => change.drops.has(rule.column))) {
+      omitted.push({ source: pair.source, target: pair.target, reason: 'removed-field' });
+      return [];
+    }
+    const rename = (name: string) => change.renames.get(name) ?? name;
+    const renameFilter = (value?: PostgresAdvancedTableFilter) => value &&
+      { ...value, rules: value.rules.map(rule => ({ ...rule, column: rename(rule.column) })) };
+    return sourceSide ? [{
+      ...pair, fields: pair.fields.map(field => ({ ...field, source: rename(field.source) })), filter: renameFilter(pair.filter),
+    }] : [{
+      ...pair, fields: pair.fields.map(field => ({ ...field, target: rename(field.target) })),
+      targetFilter: renameFilter(pair.targetFilter), compareKey: pair.compareKey?.map(rename),
+    }];
+  });
+  return { request: { ...request, tables }, omitted };
 }
 
 /** 计划签名覆盖两端目录、实际操作及引用表。刷新后逐轮移除依赖已失效的勾选。 */

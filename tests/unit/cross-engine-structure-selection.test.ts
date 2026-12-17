@@ -1,14 +1,14 @@
 import { expect, it } from 'vitest';
 import { planCrossEngineMysqlColumnOrder } from '../../src/engine/crossEngineMysqlColumnOrder';
 import { verifySchemaColumnOrder } from '../../src/engine/schemaCompareColumnRenames';
-import { appliedCrossEngineStructureFields, chooseCrossEngineStructureDifferences, crossEngineStructureComparisonAfterSync,
+import { appliedCrossEngineStructureFields, chooseCrossEngineStructureDifferences, crossEngineDataComparisonAfterStructureSync, crossEngineStructureComparisonAfterSync,
   matchesCrossEngineDifference, retainCrossEngineStructureSelection } from '../../src/renderer/crossEngineStructureSelection';
 import {
   crossEngineStructureChangeLimit, crossEngineStructureReviewOnly, crossEngineStructureStatements,
   type CrossEngineStructureApplyResult, type CrossEngineStructureOperation, type CrossEngineStructureReferencePair,
   type CrossEngineStructureTableComparison,
 } from '../../src/shared/crossEngineStructureCompare';
-import { crossEngineStructureCompareSchema } from '../../src/shared/postgresMysqlTransfer';
+import { crossEngineStructureCompareSchema, crossEngineTransferCompareSchema } from '../../src/shared/postgresMysqlTransfer';
 import { comparisonSnapshot } from './schema-compare-fixtures';
 
 function pair(target: string, fields: CrossEngineStructureOperation[],
@@ -35,6 +35,8 @@ const tables = [
   pair('root', [create('root', 'parent')], [reference('parent')]),
   pair('other', [comment]),
 ];
+const unchanged: CrossEngineStructureApplyResult = { added: 0, changedDefaults: 0, changedNullability: 0, widened: 0,
+  changedColumnComments: 0, changedTableComment: false, addedKeys: 0, addedIndexes: 0, replacedIndexes: 0, addedForeignKeys: 0 };
 
 it('从回执按原方向和顺序重比，核验后的改名、补列及建表生效，未知结果不沿用旧状态', () => {
   const rename: CrossEngineStructureOperation = { kind: 'rename-column', id: 'rename-column:2', name: 'ref_code',
@@ -49,13 +51,11 @@ it('从回执按原方向和顺序重比，核验后的改名、补列及建表�
       { source: 'tail', target: '"public"."tail"' },
     ],
   });
-  const changes: CrossEngineStructureApplyResult = { added: 0, changedDefaults: 0, changedNullability: 0, widened: 0,
-    changedColumnComments: 0, changedTableComment: false, addedKeys: 0, addedIndexes: 0, replacedIndexes: 0, addedForeignKeys: 0 };
   const comparison = { tables: [pair('child', [rename, add, comment]), pair('parent', [createParent])] };
   const selections = [{ tableIndex: 0, stamp: 'child', selected: [rename.id, add.id] }, { tableIndex: 1, stamp: 'parent', selected: [createParent.id] }];
   const followUp = crossEngineStructureComparisonAfterSync(request, comparison, selections, [
-    { tableIndex: 0, stage: 'verified', changes: { ...changes, renamedColumns: 1, added: 1 }, warnings: 0 },
-    { tableIndex: 1, stage: 'verified', changes: { ...changes, created: true }, warnings: 0 },
+    { tableIndex: 0, stage: 'verified', changes: { ...unchanged, renamedColumns: 1, added: 1 }, warnings: 0 },
+    { tableIndex: 1, stage: 'verified', changes: { ...unchanged, created: true }, warnings: 0 },
     { tableIndex: 2, stage: 'unverified', warnings: null },
     { tableIndex: 3, stage: 'not-sent', warnings: null },
   ]);
@@ -70,6 +70,68 @@ it('从回执按原方向和顺序重比，核验后的改名、补列及建表�
   expect(inForm.fields).toEqual([{ source: 'ref_code', target: 'ref_code' }, { source: 'ref', target: 'ref' }]);
   expect(inForm.sourceName('legacy_code')).toBe('ref_code');
   expect(inForm.targetName('legacy_code')).toBe('legacy_code');
+});
+
+it('反向结构同步改名后更新共用来源的所有数据配对，跳过失去筛选字段和结果待核对的表', () => {
+  const scope = { source: { connectionId: 'pg', database: 'left' }, target: { connectionId: 'mysql', database: 'right' },
+    taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd' };
+  const shared = '"public"."shared"', pending = '"public"."pending"', removed = '"public"."removed"';
+  const data = crossEngineTransferCompareSchema.parse({ ...scope, tables: [
+    ...[shared, shared, pending, removed].map((source, index) => ({
+      source, target: 'net_' + index, fields: [{ source: 'legacy_code', target: 'item_code' }], compareKey: ['item_code'],
+      filter: { mode: 'all', rules: [{ column: 'legacy_code', operator: '=', value: '7' }] },
+      targetFilter: { mode: 'all', rules: [{ column: 'item_code', operator: '>=', value: '1' }] },
+    })),
+    { source: '"public"."untouched"', target: 'untouched', fields: [{ source: 'id', target: 'id' }] },
+  ] });
+  const structure = crossEngineStructureCompareSchema.parse({ ...scope, direction: 'mysql-to-postgres',
+    source: scope.target, target: scope.source, tables: [
+      { source: 'net_0', target: shared }, { source: 'net_2', target: pending }, { source: 'net_3', target: removed },
+    ] });
+  const rename = { kind: 'rename-column', id: 'rename-column:1', name: 'item_code', target: 'item_code', from: 'legacy_code', renameSql: '' } as const;
+  const drop = { kind: 'drop-column', id: 'drop-column:1', name: 'legacy_code', target: 'legacy_code', clause: '' } as const;
+  const comparison = { tables: [pair(shared, [rename, add]), pair(pending, [rename]), pair(removed, [drop])] };
+  const selections = [{ tableIndex: 0, stamp: shared, selected: [rename.id, add.id] },
+    { tableIndex: 1, stamp: pending, selected: [rename.id] }, { tableIndex: 2, stamp: removed, selected: [drop.id] }];
+  const next = crossEngineDataComparisonAfterStructureSync({ request: data, omitted: [] }, structure, comparison, selections, [
+    { tableIndex: 0, stage: 'verified', changes: { ...unchanged, renamedColumns: 1, added: 1 }, warnings: 0 },
+    { tableIndex: 1, stage: 'unverified', warnings: null },
+    { tableIndex: 2, stage: 'verified', changes: { ...unchanged, droppedColumns: 1 }, warnings: 0 },
+  ]);
+  expect(crossEngineTransferCompareSchema.parse(next.request)).toEqual({ ...data, tables: [
+    ...data.tables.slice(0, 2).map(table => ({ ...table, fields: [{ source: 'item_code', target: 'item_code' }],
+      filter: { mode: 'all', rules: [{ column: 'item_code', operator: '=', value: '7' }] } })),
+    data.tables[4],
+  ] });
+  expect(next.omitted).toEqual([
+    { source: pending, target: 'net_2', reason: 'unverified' }, { source: removed, target: 'net_3', reason: 'removed-field' },
+  ]);
+  expect(crossEngineDataComparisonAfterStructureSync(next, structure, comparison, [], [])).toEqual(next);
+});
+
+it('同向结构改名保留目标复合键顺序与筛选分组，并维持未发送表的配置', () => {
+  const scope = { source: { connectionId: 'pg', database: 'left' }, target: { connectionId: 'mysql', database: 'right' },
+    taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd' };
+  const targetFilter = { mode: 'all', rules: [{ column: 'code_old', operator: '>=', value: '7' }, { column: 'tenant', operator: '=', value: '2' }],
+    group: { mode: 'all', children: [0, { mode: 'any', children: [1] }] } };
+  const data = crossEngineTransferCompareSchema.parse({ ...scope, tables: ['a', 'b'].map(target => ({
+    source: '"public"."items"', target, fields: [{ source: 'code', target: 'code_old' }, { source: 'tenant', target: 'tenant' }],
+    compareKey: ['tenant', 'code_old'], targetFilter,
+  })) });
+  const structure = crossEngineStructureCompareSchema.parse({ ...scope, tables: [
+    { source: '"public"."items"', target: 'a' }, { source: '"public"."items"', target: 'b' },
+  ] });
+  const rename = { kind: 'rename-column', id: 'rename-column:1', name: 'code', target: 'code', from: 'code_old', renameSql: '' } as const;
+  const next = crossEngineDataComparisonAfterStructureSync({ request: data, omitted: [] }, structure,
+    { tables: [pair('a', [rename]), pair('b', [rename])] }, [{ tableIndex: 0, stamp: 'a', selected: [rename.id] }], [
+      { tableIndex: 0, stage: 'verified', changes: { ...unchanged, renamedColumns: 1 }, warnings: 0 },
+      { tableIndex: 1, stage: 'not-sent', warnings: null },
+    ]);
+  expect(crossEngineTransferCompareSchema.parse(next.request).tables).toEqual([{
+    ...data.tables[0], fields: [{ source: 'code', target: 'code' }, { source: 'tenant', target: 'tenant' }],
+    compareKey: ['tenant', 'code'], targetFilter: { ...targetFilter, rules: [{ ...targetFilter.rules[0], column: 'code' }, targetFilter.rules[1]] },
+  }, data.tables[1]]);
+  expect(next.omitted).toEqual([]);
 });
 
 it('同方向刷新只保留相同计划，逐级取消依赖已变化父表的操作', () => {
