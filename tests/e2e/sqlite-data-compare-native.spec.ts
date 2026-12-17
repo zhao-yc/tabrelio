@@ -2,7 +2,7 @@ import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/data
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareBatchProfilesZh as batchProfiles, dataCompareProfilesZh as profiles } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
@@ -11,6 +11,7 @@ import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { sqliteBatchSyncZh as batchSync } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { sqliteDataCompareZh as text, sqliteDataSyncZh as sync } from '../../src/shared/sqliteDataCompare';
+import { dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 
 test.skip(process.env.DBARK_SQLITE_DATA_COMPARE_NATIVE !== '1', '须显式启用 SQLite 数据比较专项');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -330,14 +331,44 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
       try { return db.prepare('SELECT CAST(identifier AS TEXT) AS id, hex(payload) AS value, local_note, scope FROM mapped_target WHERE identifier=9223372036854775807').get(); }
       finally { db.close(); }
     };
-    const prepareMapped = async () => {
+    const prepareMapped = async (filtered = false) => {
       await run.click();
       await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
       await expect(modal.getByRole('status')).toContainText('字段值不同 1');
-      await modal.getByRole('checkbox', { name: sync.select + ' INTEGER 9223372036854775807', exact: true }).check();
-      await modal.getByRole('button', { name: text.detail, exact: true }).click();
-      await modal.getByRole('checkbox', { name: resultText.updateField('scope'), exact: true }).uncheck();
-      await expect(modal.getByRole('checkbox', { name: resultText.updateField('payload'), exact: true })).toBeDisabled();
+      if (filtered) {
+        await modal.getByLabel(resultText.changedField, { exact: true }).selectOption({ label: 'raw → payload' });
+        await modal.getByText(resultText.valueFilter, { exact: true }).click();
+        await modal.getByLabel(resultText.valueField, { exact: true }).selectOption({ label: 'raw → payload' });
+        await modal.getByLabel(resultText.valueSide, { exact: true }).selectOption('target');
+        await modal.getByLabel(resultText.valueQuery, { exact: true }).fill('ap+b');
+        await expect(modal.getByText(resultText.matches(0), { exact: true })).toBeVisible();
+        await modal.getByLabel(resultText.valueQuery, { exact: true }).fill('AP+B');
+        await expect(modal.getByText(resultText.matches(1), { exact: true })).toBeVisible();
+        const reportFile = info.outputPath('SQLite筛选差异.json');
+        await application.evaluate(({ dialog, BrowserWindow }, input) => {
+          const original = dialog.showSaveDialog;
+          dialog.showSaveDialog = (async (...args: unknown[]) => {
+            const options = args.at(-1) as Electron.SaveDialogOptions;
+            if (!(args[0] instanceof BrowserWindow) || options.title !== input.title || options.defaultPath !== input.defaultPath)
+              throw Error('非本例 SQLite 差异报告保存对话框');
+            dialog.showSaveDialog = original;
+            return { canceled: false, filePath: input.filePath };
+          }) as typeof original;
+        }, { filePath: reportFile, title: reportText.save, defaultPath: reportText.defaultName });
+        await modal.getByRole('button', { name: reportText.save, exact: true }).click();
+        await expect(modal.getByText(reportText.saved(1), { exact: true })).toBeVisible();
+        const report = dataCompareReportSchema.parse(JSON.parse(await readFile(reportFile, 'utf8')));
+        expect(report.scope).toEqual({ mode: 'filtered', kind: 'different', key: '', changedColumn: 1,
+          valueSearch: { mode: 'contains', side: 'target', column: 1, query: 'AP+B' } });
+        expect(report.columns[1]).toMatchObject({ source: 'raw', target: 'payload' });
+        expect(report.differences).toHaveLength(1);
+        await modal.getByRole('button', { name: resultText.selectOnlyChangedField('payload'), exact: true }).click();
+      } else {
+        await modal.getByRole('checkbox', { name: sync.select + ' INTEGER 9223372036854775807', exact: true }).check();
+        await modal.getByRole('button', { name: text.detail, exact: true }).click();
+        await modal.getByRole('checkbox', { name: resultText.updateField('scope'), exact: true }).uncheck();
+        await expect(modal.getByRole('checkbox', { name: resultText.updateField('payload'), exact: true })).toBeDisabled();
+      }
       await modal.getByRole('button', { name: sync.preview, exact: true }).click();
       await expect(review.getByRole('listitem')).toContainText(resultText.updateFieldSummary(['payload']));
       await modal.getByLabel(sync.confirm, { exact: true }).fill('main.mapped_target');
@@ -347,7 +378,7 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await apply.click();
     await expect(modal.getByRole('alert')).toContainText('原记录已被其他操作修改');
     expect(readMapped()).toEqual({ id: '9223372036854775807', value: '00FF81', local_note: '预览后编辑', scope: '未命中' });
-    await prepareMapped();
+    await prepareMapped(true);
     await page.screenshot({ path: info.outputPath('SQLite自定义字段单表同步.png') });
     await apply.click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认提交' })).toBeVisible();

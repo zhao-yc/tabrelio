@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { captureDataCompareReport, collectDataCompareBatchReport } from '../../src/renderer/dataCompareReport';
+import { planSingleCompareFieldSelection } from '../../src/renderer/components/DataCompareResultControls';
+import { createDataCompareDifferenceMatcher, type DataCompareDifferenceFilter, type DataCompareResultRow } from '../../src/shared/dataCompareDifferenceFilter';
+import { displaySqliteCompareValue } from '../../src/shared/dataCompareValues';
+import type { SqliteValue } from '../../src/engine/sqlite/protocol';
 import type { DataCompareMapping } from '../../src/shared/dataCompareMapping';
 import { dataCompareBatchReportFormat, dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh, encodeDataCompareReport,
   type DataCompareBatchReport } from '../../src/shared/dataCompareReport';
@@ -53,6 +57,18 @@ describe('表数据比较报告', () => {
     expect(() => validateCommand('dataCompare.report.save', { report: { ...report, differences: [invalid] } })).toThrow();
   });
 
+  it('导出筛选字段和左右值范围，多表完整报告拒绝以局部筛选冒充全量', () => {
+    const scope = { mode: 'filtered', kind: 'different', key: '上海', changedColumn: 2,
+      valueSearch: { mode: 'contains', side: 'target', column: 2, query: 'AAH/' } } as const;
+    const report = captureDataCompareReport(output, mapping, [output.differences[1]], { ...context, scope });
+    expect(dataCompareReportSchema.parse(JSON.parse(encodeDataCompareReport(report))).scope).toEqual(scope);
+    expect(dataCompareReportSchema.safeParse({ ...report, scope: { ...scope, valueSearch: { ...scope.valueSearch, column: 3 } } }).success).toBe(false);
+    expect(dataCompareBatchReportSchema.safeParse({
+      format: dataCompareBatchReportFormat, version: 1,
+      comparisons: [{ status: 'compared', report: { ...report, differences: output.differences } }],
+    }).success).toBe(false);
+  });
+
   it('多表报告逐对计量并保留失败范围，超额时不截断数据或加入不完整的表对', () => {
     const report = captureDataCompareReport(output, mapping, output.differences, { ...context, scope: { mode: 'filtered', key: '', kind: 'all' } });
     const compared = { status: 'compared' as const, report };
@@ -67,5 +83,37 @@ describe('表数据比较报告', () => {
     expect(collected.document).toEqual(document);
     const partial = { ...compared, report: { ...report, differences: [report.differences[0]] } };
     expect(dataCompareBatchReportSchema.safeParse({ ...document, comparisons: [partial] }).success).toBe(false);
+  });
+});
+
+describe('单表差异字段筛选', () => {
+  const rows: DataCompareResultRow<SqliteValue>[] = [
+    ...output.differences,
+    { kind: 'different', key: ['广州'], cells: [{ column: 1, source: 'NULL', target: '' }, { column: 2, source: '首行\nNeEdLe', target: null }] },
+    { kind: 'target-only', key: ['深圳'], cells: [{ column: 1, target: '' }] },
+  ];
+  const query = (valueSearch: DataCompareDifferenceFilter['valueSearch'], filter: Partial<DataCompareDifferenceFilter> = {}) =>
+    rows.filter(createDataCompareDifferenceMatcher<SqliteValue>({ kind: 'all', key: '', ...filter, valueSearch }, displaySqliteCompareValue));
+
+  it('组合变更字段、键和指定侧的精确原值，区分缺行、NULL、空串及字节大小写', () => {
+    expect(query({ mode: 'contains', side: 'source', query: 'null' })).toEqual([rows[2]]);
+    expect(query({ mode: 'null', side: 'source' })).toEqual([rows[0]]);
+    expect(query({ mode: 'null', side: 'target' })).toEqual([rows[2]]);
+    expect(query({ mode: 'empty', side: 'target', column: 1 })).toEqual([rows[2], rows[3]]);
+    expect(query({ mode: 'contains', side: 'target', query: 'aah/' })).toEqual([]);
+    expect(query({ mode: 'contains', side: 'target', query: 'AAH/' }, { kind: 'different', changedColumn: 2, key: '上海' })).toEqual([rows[1]]);
+    expect(query({ mode: 'contains', side: 'source', column: 2, query: '\nneedle' }, { kind: 'different', changedColumn: 1 })).toEqual([rows[2]]);
+    expect(query({ mode: 'contains', side: 'source', query: '-9223372036854775808' })).toEqual([]);
+  });
+
+  it('跨页补选限定更新范围，保留筛选隐藏的已选记录并计入条数上限', () => {
+    const hidden = { id: 0 }, matches = Array.from({ length: 101 }, (_, id) => ({ id: id + 1 }));
+    const planned = planSingleCompareFieldSelection(matches, new Set([hidden, matches[75]]),
+      new Map([[hidden, [4]], [matches[75], [1]]]), 2, 100);
+    expect(planned.selected.size).toBe(100);
+    expect(planned.masks.get(hidden)).toEqual([4]);
+    expect(planned.masks.get(matches[75])).toEqual([2]);
+    expect(planned.selected.has(matches[100])).toBe(false);
+    expect(planned).toMatchObject({ added: 98, adjusted: 1, remaining: 2 });
   });
 });

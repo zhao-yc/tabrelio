@@ -202,7 +202,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
           </div>
           <Field label={syncText.confirm}><input aria-label={syncText.confirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
         </fieldset>}
-        <DataCompareResultControls view={view} labels={text} locked={locked} canSync={!!output.syncSnapshotId}/>
+        <DataCompareResultControls view={view} labels={text} locked={locked} canSync={!!output.syncSnapshotId}
+          columns={output.columns.map((source, index) => ({ source, target: targetField(index) }))}/>
         {pageRows.length ? <>
           <table><thead><tr>{output.syncSnapshotId && <th>{syncText.select}</th>}<th>{text.kind}</th><th>{keyTitle}</th><th>{text.detail}</th></tr></thead>
             <tbody>{pageRows.map((row, index) => <tr key={index}>

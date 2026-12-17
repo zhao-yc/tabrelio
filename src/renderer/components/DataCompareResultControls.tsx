@@ -1,14 +1,17 @@
 import { useMemo, useState } from 'react';
-import { createDataCompareKeyMatcher, dataCompareKeySearchLimit } from '../../shared/dataCompareValues';
+import { createDataCompareDifferenceMatcher, dataCompareDifferenceKinds, dataCompareValueSearchLimit, hasDataCompareDifferenceFilter,
+  type DataCompareDifferenceFilter, type DataCompareResultRow, type DataCompareValueSearch } from '../../shared/dataCompareDifferenceFilter';
+import { dataCompareKeySearchLimit } from '../../shared/dataCompareValues';
 import type { DataSyncFieldSelection } from '../../shared/dataCompareSyncSelection';
 import { dataCompareResultZh as text } from '../locales/dataCompareResult.zh-CN';
 import { Field } from './ui';
 
-export const dataCompareDifferenceKinds = ['source-only', 'target-only', 'different'] as const;
+export { dataCompareDifferenceKinds };
 type DifferenceKind = typeof dataCompareDifferenceKinds[number];
-type Difference = { kind: DifferenceKind; key: readonly unknown[]; cells: readonly { column: number }[] };
-type DifferenceFilter = { kind: DifferenceKind | 'all'; key: string };
+type DifferenceFilter = Omit<DataCompareDifferenceFilter, 'valueSearch'>;
+type ValueDraft = Pick<DataCompareValueSearch, 'mode' | 'side' | 'column'> & { query: string };
 const emptyFilter: DifferenceFilter = { kind: 'all', key: '' };
+const emptyValueFilter: ValueDraft = { mode: 'contains', side: 'either', query: '' };
 
 export function toggleDataCompareUpdateField(choices: number[], current: number[] | undefined, field: number, checked: boolean) {
   const selected = current ?? choices;
@@ -16,22 +19,41 @@ export function toggleDataCompareUpdateField(choices: number[], current: number[
   return !fields.length ? current : fields.length === choices.length ? undefined : fields;
 }
 
-export function useDataCompareResultView<Value, Row extends Difference & { key: readonly Value[] }>(
-  rows: readonly Row[] | undefined, display: (value: Value) => string, pageSize: number, selectionLimit: number,
+/** 按原比较顺序补选。隐藏的已选记录仍计入条数上限，且保留其更新字段。 */
+export function planSingleCompareFieldSelection<Row>(matches: readonly Row[], marked: ReadonlySet<Row>,
+  updateFields: ReadonlyMap<Row, number[]>, field: number, limit: number) {
+  const selected = new Set(marked), masks = new Map(updateFields);
+  let adjusted = 0, remaining = 0;
+  for (const row of matches) {
+    if (!selected.has(row) && selected.size >= limit) { remaining++; continue; }
+    const previous = masks.get(row);
+    if (marked.has(row) && !(previous?.length === 1 && previous[0] === field)) adjusted++;
+    selected.add(row); masks.set(row, [field]);
+  }
+  return { selected, masks, added: selected.size - marked.size, adjusted, remaining };
+}
+
+export function useDataCompareResultView<Row extends DataCompareResultRow>(
+  rows: readonly Row[] | undefined, display: (value: Row['key'][number]) => string, pageSize: number, selectionLimit: number,
   writableFields?: readonly number[],
 ) {
-  const [filter, setFilter] = useState(emptyFilter);
+  const [rowFilter, setFilter] = useState(emptyFilter);
+  const [valueDraft, setValueDraft] = useState(emptyValueFilter);
+  const [fieldSelectionStatus, setFieldSelectionStatus] = useState('');
   const [marked, setMarked] = useState<ReadonlySet<Row>>(() => new Set());
   const [updateFields, setUpdateFields] = useState<ReadonlyMap<Row, number[]>>(() => new Map());
   const [review, setReview] = useState(false);
   const [pageIndex, setPageIndex] = useState(0);
   const [detail, setDetail] = useState<Row>();
-  const filterActive = filter.kind !== 'all' || !!filter.key.trim();
-  const matches = useMemo(() => {
-    if (!filterActive) return rows ?? [];
-    const matchesKey = createDataCompareKeyMatcher(filter.key, display);
-    return rows?.filter(row => (filter.kind === 'all' || row.kind === filter.kind) && matchesKey(row.key)) ?? [];
-  }, [rows, filter, filterActive, display]);
+  const filter: DataCompareDifferenceFilter = useMemo(() => {
+    const { mode, side, column, query } = valueDraft;
+    if (mode === 'contains' && !query) return rowFilter;
+    const scope = { side, ...(column !== undefined ? { column } : {}) };
+    return { ...rowFilter, valueSearch: mode === 'contains' ? { ...scope, mode, query } : { ...scope, mode } };
+  }, [rowFilter, valueDraft]);
+  const filterActive = hasDataCompareDifferenceFilter(filter);
+  const matches = useMemo(() => filterActive ? rows?.filter(createDataCompareDifferenceMatcher<Row['key'][number]>(filter, display)) ?? [] : rows ?? [],
+    [rows, filter, filterActive, display]);
   const visible = useMemo(() => review ? rows?.filter(row => marked.has(row)) ?? [] : matches, [rows, marked, review, matches]);
   const pages = Math.max(1, Math.ceil(visible.length / pageSize));
   const page = Math.min(pageIndex, pages - 1);
@@ -42,10 +64,13 @@ export function useDataCompareResultView<Value, Row extends Difference & { key: 
   const hidden = marked.size - visibleMarked;
 
   function goToPage(index: number) { setPageIndex(index); setDetail(undefined); }
-  function changeFilter(next: DifferenceFilter) { setFilter(next); goToPage(0); }
+  function changeFilter(next: DifferenceFilter) { setFilter(next); setFieldSelectionStatus(''); goToPage(0); }
+  function changeValueFilter(next: ValueDraft) { setValueDraft(next); setFieldSelectionStatus(''); goToPage(0); }
+  function clearFilter() { changeFilter(emptyFilter); setValueDraft(emptyValueFilter); }
   function changeReview(next: boolean) { setReview(next); goToPage(0); }
   /** 勾选保存原结果行引用。不同页或筛选仍指向同一份快照中的原始序号。 */
   function mark(items: readonly Row[], value: boolean) {
+    setFieldSelectionStatus('');
     if (!value && review && detail && items.includes(detail)) setDetail(undefined);
     if (!value) setUpdateFields(previous => {
       const next = new Map(previous);
@@ -58,8 +83,16 @@ export function useDataCompareResultView<Value, Row extends Difference & { key: 
       return next.size > selectionLimit ? previous : next;
     });
   }
-  function clearSelection() { setMarked(new Set()); setUpdateFields(new Map()); if (review) changeReview(false); }
-  function reset() { clearSelection(); changeFilter(emptyFilter); }
+  function clearSelection() { setMarked(new Set()); setUpdateFields(new Map()); setFieldSelectionStatus(''); if (review) changeReview(false); }
+  function reset() { clearSelection(); clearFilter(); }
+  const matchingUpdateField = rowFilter.changedColumn !== undefined && writableFields?.includes(rowFilter.changedColumn)
+    ? rowFilter.changedColumn : undefined;
+  function selectMatchingField() {
+    if (matchingUpdateField === undefined || review) return;
+    const planned = planSingleCompareFieldSelection(matches, marked, updateFields, matchingUpdateField, selectionLimit);
+    setMarked(planned.selected); setUpdateFields(planned.masks);
+    setFieldSelectionStatus(text.matchingFieldSelected(planned.added, planned.adjusted, planned.remaining));
+  }
   const choices = detail?.kind === 'different' && marked.has(detail) && writableFields
     ? detail.cells.flatMap(({ column }) => writableFields.includes(column) ? [column] : []) : [];
   const fieldChoice = detail && choices.length > 1 ? {
@@ -71,6 +104,7 @@ export function useDataCompareResultView<Value, Row extends Difference & { key: 
         else next.delete(detail);
         return next;
       });
+      setFieldSelectionStatus('');
     },
   } : undefined;
 
@@ -88,6 +122,7 @@ export function useDataCompareResultView<Value, Row extends Difference & { key: 
   return {
     filter, filterActive, review, marked, matches, hidden, page, pages, visible, pageRows, unmarked, pageUnmarked,
     detail, setDetail, goToPage, changeFilter, changeReview, mark, clearSelection, reset, selectionLimit, fieldChoice, updateFields, selectionForSync,
+    rowFilter, valueDraft, changeValueFilter, clearFilter, matchingUpdateField, selectMatchingField, fieldSelectionStatus,
   };
 }
 
@@ -110,22 +145,30 @@ export function DataCompareUpdateFields({ choice, name, locked }: {
   </fieldset>;
 }
 
-export function DataCompareResultControls<Value, Row extends Difference & { key: readonly Value[] }>({
-  view, labels, locked, canSync,
+export function DataCompareResultControls<Row extends DataCompareResultRow>({
+  view, labels, columns, locked, canSync,
 }: {
-  view: ReturnType<typeof useDataCompareResultView<Value, Row>>;
+  view: ReturnType<typeof useDataCompareResultView<Row>>;
   labels: Record<DifferenceKind | 'kind' | 'all', string>;
+  columns: readonly { source: string; target: string }[];
   locked: boolean;
   canSync: boolean;
 }) {
-  const { filter, filterActive, review, marked, changeFilter, hidden, matches, selectionLimit, unmarked, pageUnmarked } = view;
+  const { rowFilter: filter, valueDraft, changeValueFilter, filterActive, review, marked, changeFilter, hidden, matches, selectionLimit,
+    unmarked, pageUnmarked, matchingUpdateField, fieldSelectionStatus } = view;
   const remaining = selectionLimit - marked.size;
+  const fieldOptions = columns.map(({ source, target }, index) => <option key={index} value={index}>
+    {source === target ? target : `${source} → ${target}`}
+  </option>);
   return <>
     {review ? <p>{text.reviewCount(marked.size)}</p> : <>
       <div className="sqlite-data-compare-pair">
         <Field label={labels.kind}>
           <select aria-label={labels.kind} disabled={locked} value={filter.kind}
-            onChange={event => changeFilter({ ...filter, kind: event.target.value as DifferenceFilter['kind'] })}>
+            onChange={event => {
+              const kind = event.target.value as DifferenceFilter['kind'];
+              changeFilter({ ...filter, kind, changedColumn: kind === 'different' ? filter.changedColumn : undefined });
+            }}>
             <option value="all">{labels.all}</option>
             {dataCompareDifferenceKinds.map(kind => <option value={kind} key={kind}>{labels[kind]}</option>)}
           </select>
@@ -134,17 +177,55 @@ export function DataCompareResultControls<Value, Row extends Difference & { key:
           <input type="search" aria-label={text.key} maxLength={dataCompareKeySearchLimit} disabled={locked} value={filter.key}
             onChange={event => changeFilter({ ...filter, key: event.target.value })}/>
         </Field>
+        <Field label={text.changedField}>
+          <select aria-label={text.changedField} disabled={locked || filter.kind === 'source-only' || filter.kind === 'target-only'}
+            value={filter.changedColumn ?? ''} onChange={event => {
+              const value = event.target.value;
+              changeFilter(value === '' ? { ...filter, changedColumn: undefined } : { ...filter, kind: 'different', changedColumn: Number(value) });
+            }}>
+            <option value="">{text.anyField}</option>{fieldOptions}
+          </select>
+        </Field>
       </div>
+      <details>
+        <summary>{text.valueFilter}</summary>
+        <div className="sqlite-data-compare-pair">
+          <Field label={text.valueField}>
+            <select aria-label={text.valueField} disabled={locked} value={valueDraft.column ?? ''}
+              onChange={event => changeValueFilter({ ...valueDraft, column: event.target.value === '' ? undefined : Number(event.target.value) })}>
+              <option value="">{text.anyField}</option>{fieldOptions}
+            </select>
+          </Field>
+          <Field label={text.valueSide}>
+            <select aria-label={text.valueSide} disabled={locked} value={valueDraft.side}
+              onChange={event => changeValueFilter({ ...valueDraft, side: event.target.value as ValueDraft['side'] })}>
+              {(['either', 'source', 'target'] as const).map(side => <option key={side} value={side}>{text.valueSides[side]}</option>)}
+            </select>
+          </Field>
+          <Field label={text.valueMode}>
+            <select aria-label={text.valueMode} disabled={locked} value={valueDraft.mode}
+              onChange={event => changeValueFilter({ ...valueDraft, mode: event.target.value as ValueDraft['mode'] })}>
+              {(['contains', 'null', 'empty'] as const).map(mode => <option key={mode} value={mode}>{text.valueModes[mode]}</option>)}
+            </select>
+          </Field>
+          {valueDraft.mode === 'contains' && <Field label={text.valueQuery}>
+            <input type="search" aria-label={text.valueQuery} maxLength={dataCompareValueSearchLimit} disabled={locked} value={valueDraft.query}
+              onChange={event => changeValueFilter({ ...valueDraft, query: event.target.value })}/>
+          </Field>}
+        </div>
+      </details>
       {filterActive && <p>{text.matches(matches.length)}{hidden > 0 && ' · ' + text.hidden(hidden)}</p>}
     </>}
     {(canSync || filterActive) && <div className="sqlite-data-sync-preview-choice">
-      {!review && filterActive && <button type="button" disabled={locked} onClick={() => changeFilter(emptyFilter)}>{text.clearFilter}</button>}
+      {!review && filterActive && <button type="button" disabled={locked} onClick={view.clearFilter}>{text.clearFilter}</button>}
       {canSync && <>
         {!review && <>
           {view.pages > 1 && <button type="button" disabled={locked || !pageUnmarked.length || pageUnmarked.length > remaining}
             onClick={() => view.mark(pageUnmarked, true)}>{text.selectPage}</button>}
           <button type="button" disabled={locked || !unmarked.length || unmarked.length > remaining}
             onClick={() => view.mark(unmarked, true)}>{text.selectMatches}</button>
+          {matchingUpdateField !== undefined && <button type="button" disabled={locked || !matches.length}
+            onClick={view.selectMatchingField}>{text.selectOnlyChangedField(columns[matchingUpdateField].target)}</button>}
           {unmarked.length > remaining && <span>{text.selectionLimit(selectionLimit)}</span>}
         </>}
         <button type="button" disabled={locked || !review && !marked.size} onClick={() => view.changeReview(!review)}>
@@ -153,5 +234,6 @@ export function DataCompareResultControls<Value, Row extends Difference & { key:
         <button type="button" disabled={locked || !marked.size} onClick={view.clearSelection}>{text.clearSelection}</button>
       </>}
     </div>}
+    {fieldSelectionStatus && <p role="status">{fieldSelectionStatus}</p>}
   </>;
 }

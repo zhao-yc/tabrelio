@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { batchPairLimit } from './dataCompareBatch';
 import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
-import { dataCompareKeySearchLimit } from './dataCompareValues';
+import { dataCompareDifferenceFilterSchema } from './dataCompareDifferenceFilter';
 
 export const dataCompareReportFormat = 'tabrelio.data-comparison';
 export const dataCompareBatchReportFormat = 'tabrelio.data-comparison-batch';
@@ -38,14 +38,17 @@ export const dataCompareReportSchema = z.object({
   filterScope: z.enum(['either-side', 'independent']).optional(),
   scope: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('selected') }).strict(),
-    z.object({ mode: z.literal('filtered'), kind: z.union([kind, z.literal('all')]), key: z.string().max(dataCompareKeySearchLimit) }).strict(),
+    dataCompareDifferenceFilterSchema.safeExtend({ mode: z.literal('filtered') }),
   ]),
   columns: z.array(z.object({ source: name, target: name, type: text.optional() }).strict()).min(1).max(4096),
   keyColumns: z.array(z.object({ source: name, target: name }).strict()).min(1).max(4096),
   totals: z.object({ sourceRows: count, targetRows: count, equal: count,
     differences: z.object({ 'source-only': count, 'target-only': count, different: count }).strict() }).strict(),
   differences: z.array(z.object({ kind, key: z.array(value).min(1).max(4096), cells: z.array(cell).min(1).max(4096) }).strict()).max(20_000),
-}).strict().refine(report => report.differences.every(row => row.key.length === report.keyColumns.length && row.cells.every(cell =>
+}).strict().refine(({ scope, columns }) => scope.mode === 'selected' ||
+  (scope.changedColumn === undefined || scope.changedColumn < columns.length) &&
+  (scope.valueSearch?.column === undefined || scope.valueSearch.column < columns.length), '差异报告的筛选字段与列映射不一致')
+  .refine(report => report.differences.every(row => row.key.length === report.keyColumns.length && row.cells.every(cell =>
   cell.column < report.columns.length && (cell.source !== undefined) === (row.kind !== 'target-only') &&
     (cell.target !== undefined) === (row.kind !== 'source-only'))), '差异报告的键或字段与比较结果不一致');
 
@@ -54,6 +57,7 @@ export type DataCompareReport = z.infer<typeof dataCompareReportSchema>;
 const batchComparison = z.discriminatedUnion('status', [
   z.object({ status: z.literal('compared'), report: dataCompareReportSchema.refine(report =>
     report.scope.mode === 'filtered' && report.scope.kind === 'all' && !report.scope.key &&
+    report.scope.changedColumn === undefined && !report.scope.valueSearch &&
     report.differences.length === Object.values(report.totals.differences).reduce((total, count) => total + count, 0),
   '多表差异报告须包含该表对的全部比较结果') }).strict(),
   z.object({ status: z.literal('failed'), source: endpoint, target: endpoint, comparisonFilter }).strict(),

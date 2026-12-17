@@ -252,7 +252,8 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
           </div>
           <Field label={sync.confirm}><input aria-label={sync.confirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
         </fieldset>}
-        <DataCompareResultControls view={view} labels={text} locked={locked} canSync={!!report.syncSnapshotId}/>
+        <DataCompareResultControls view={view} labels={text} locked={locked} canSync={!!report.syncSnapshotId}
+          columns={report.columns.map(({ name: source }, index) => ({ source, target: targetField(index) }))}/>
         {pageRows.length ? <>
           <table><thead><tr>{report.syncSnapshotId && <th>{sync.select}</th>}<th>{text.kind}</th><th>{keyTitle}</th><th>{text.details}</th></tr></thead>
             <tbody>{pageRows.map((row, index) => <tr key={index}>

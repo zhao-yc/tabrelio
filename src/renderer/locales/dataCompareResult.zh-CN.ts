@@ -1,5 +1,17 @@
 export const dataCompareResultZh = {
   key: '查找记录键',
+  changedField: '发生变化的字段',
+  anyField: '任意差异字段',
+  valueFilter: '按差异字段值查找',
+  valueField: '查找的字段',
+  valueSide: '原值所在侧',
+  valueSides: { either: '左右任一侧', source: '仅左侧原值', target: '仅右侧原值' },
+  valueMode: '原值匹配方式',
+  valueModes: { contains: '包含文本', null: 'SQL NULL', empty: '空字符串' },
+  valueQuery: '查找差异原值',
+  selectOnlyChangedField: (field: string) => `勾选匹配记录并仅更新「${field}」`,
+  matchingFieldSelected: (added: number, adjusted: number, remaining: number) =>
+    `已补选 ${added} 条，调整 ${adjusted} 条已选记录，还有 ${remaining} 条匹配记录未选。`,
   matches: (count: number) => `匹配 ${count} 条差异`,
   hidden: (count: number) => `${count} 条已选差异不在筛选结果中`,
   clearFilter: '清除差异筛选',

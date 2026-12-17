@@ -107,14 +107,27 @@ for (const reverse of [false, true]) {
         await modal.getByLabel(label + endpoint.database, { exact: true }).selectOption(database);
         await modal.getByLabel(label + endpoint.table, { exact: true }).selectOption(table(side));
       }
-      const makePreview = async () => {
+      const makePreview = async (filtered = false) => {
         await modal.getByRole('button', { name: endpoint.run, exact: true }).click();
-        await modal.getByRole('checkbox', { name: new RegExp('^' + sameSync.select + ' ') }).check();
-        await modal.getByRole('button', { name: endpoint.details, exact: true }).click();
-        await expect(modal.getByRole('checkbox', { name: reviewText.updateField('total'), exact: true })).toHaveCount(0);
-        for (const field of reverse ? ['factor', 'memo', 'stamp'] : ['factor', 'memo'])
-          await modal.getByRole('checkbox', { name: reviewText.updateField(field), exact: true }).uncheck();
-        await expect(modal.getByRole('checkbox', { name: reviewText.updateField('qty'), exact: true })).toBeDisabled();
+        if (filtered) {
+          await modal.getByLabel(reviewText.changedField, { exact: true }).selectOption({ label: 'qty' });
+          await modal.getByText(reviewText.valueFilter, { exact: true }).click();
+          await modal.getByLabel(reviewText.valueField, { exact: true }).selectOption({ label: 'memo' });
+          await modal.getByLabel(reviewText.valueSide, { exact: true }).selectOption('source');
+          await modal.getByLabel(reviewText.valueQuery, { exact: true }).fill('预览后改动');
+          await expect(modal.getByText(reviewText.matches(0), { exact: true })).toBeVisible();
+          await modal.getByLabel(reviewText.valueSide, { exact: true }).selectOption('target');
+          await expect(modal.getByText(reviewText.matches(1), { exact: true })).toBeVisible();
+          await modal.getByRole('button', { name: reviewText.selectOnlyChangedField('qty'), exact: true }).click();
+          await expect(modal.getByText(reviewText.matchingFieldSelected(1, 0, 0), { exact: true })).toBeVisible();
+        } else {
+          await modal.getByRole('checkbox', { name: new RegExp('^' + sameSync.select + ' ') }).check();
+          await modal.getByRole('button', { name: endpoint.details, exact: true }).click();
+          await expect(modal.getByRole('checkbox', { name: reviewText.updateField('total'), exact: true })).toHaveCount(0);
+          for (const field of reverse ? ['factor', 'memo', 'stamp'] : ['factor', 'memo'])
+            await modal.getByRole('checkbox', { name: reviewText.updateField(field), exact: true }).uncheck();
+          await expect(modal.getByRole('checkbox', { name: reviewText.updateField('qty'), exact: true })).toBeDisabled();
+        }
         await modal.getByRole('button', { name: sameSync.preview, exact: true }).click();
         await expect(modal.getByText(reviewText.updateFieldSummary(['qty']), { exact: true })).toBeVisible();
         await modal.getByLabel(sameSync.confirm, { exact: true }).fill(reverse ? `\`${database}\`.\`same_fields_right\`` : database + '.' + table('right'));
@@ -126,7 +139,7 @@ for (const reverse of [false, true]) {
       await expect(modal.getByRole('alert')).toContainText(reverse ? '右侧原值已变化' : '原记录已被修改、删除或替换');
       expect(await read()).toMatchObject([{ qty: 10, factor: 2, total: 20, memo: '预览后改动' }]);
       const before = await read() as { stamp?: string }[];
-      await makePreview();
+      await makePreview(true);
       const sqlFile = info.outputPath('同类字段同步.sql');
       await stubCrossEngineSqlSave(info, sqlFile, false, true);
       await modal.getByRole('button', { name: sqlReviewText.exportSql, exact: true }).click();
