@@ -46,14 +46,14 @@ function appliedColumnRenames(changes: readonly CrossEngineStructureOperation[])
 
 /** 按已回读的改名和补列更新字段映射。换向时，原传输清单的来源才是本次同步的目标。 */
 export function appliedCrossEngineStructureFields(fields: readonly { source: string; target: string }[],
-  changes: readonly CrossEngineStructureOperation[], swapped = false) {
+  changes: readonly CrossEngineStructureOperation[], swapped = false, includeGenerated = false) {
   const renames = appliedColumnRenames(changes);
   const sourceName = (name: string) => swapped ? renames.get(name) ?? name : name;
   const targetName = (name: string) => swapped ? name : renames.get(name) ?? name;
   const mapped = new Map(fields.map(field => [sourceName(field.source), targetName(field.target)]));
   const assigned = new Set(mapped.values());
   for (const change of changes) {
-    if (change.kind !== 'add') continue;
+    if (change.kind !== 'add' || change.generation && !includeGenerated) continue;
     const [from, to] = swapped ? [change.target, change.name] : [change.name, change.target];
     if (!mapped.get(from) && !assigned.has(to)) { mapped.set(from, to); assigned.add(to); }
   }
@@ -72,7 +72,7 @@ export function crossEngineStructureComparisonAfterSync(request: CrossEngineStru
     const plan = comparison.tables[index]?.plan, ids = selected.get(index);
     if (!plan || !ids) return [];
     const changes = plan.fields.filter(field => ids.includes(field.id));
-    const { fields } = appliedCrossEngineStructureFields(pair.fields ?? [], changes);
+    const { fields } = appliedCrossEngineStructureFields(pair.fields ?? [], changes, false, true);
     const { create, ...existing } = pair;
     return [{ ...existing, fields: fields.length ? fields : undefined, ...(row.changes.created ? {} : { create }) }];
   });

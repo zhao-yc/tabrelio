@@ -795,7 +795,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     const affected = swapped && renames.length ? pairs.filter(other => other.source === pair.source) : [pair];
     const refreshed = new Map<Pair, Pair>();
     for (const current of affected) {
-      const { fields, sourceName, targetName } = appliedCrossEngineStructureFields(current.fields, current === pair ? changes : renames, swapped);
+      const { fields, sourceName, targetName } = appliedCrossEngineStructureFields(current.fields, current === pair ? changes : renames, swapped, structureOnly);
       const key = current.keys.find(key => key.name === current.selectedKey);
       const compareFilter = current.compareTargetFilter;
       const convertingCreation = current === pair && created;

@@ -4,6 +4,7 @@ import { assertCrossEngineCapacityValues, crossEngineCapacityIncrease, crossEngi
 import { planCrossEngineChecks, projectCrossEngineCheck } from '../../src/engine/crossEngineStructureChecks';
 import { canSyncMysqlColumnComment, canSyncMysqlTableComment } from '../../src/engine/crossEngineStructureComments';
 import { canRebindPostgresEnum, postgresCrossEngineKeyNames, postgresEnumRebuildKeys } from '../../src/engine/crossEngineStructureKeys';
+import { crossEngineGeneratedNumber, projectCrossEngineGenerated, readCrossEngineGenerated } from '../../src/engine/crossEngineStructureGenerated';
 import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../src/engine/crossEngineStructureForeignKeys';
 import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
@@ -116,6 +117,18 @@ describe('跨库结构比较', () => {
     ]));
     expect([...keys.indexes.keys()]).toEqual(['visible_rows']);
     expect(keys.indexes.get('visible_rows')?.columns).toEqual(new Set(['id', 'state', 'deleted "at"']));
+  });
+
+  it('跨库存储生成列重绑异名数值字段并保留 PostgreSQL 定点数运算', () => {
+    const resolve = (name: string) => name === 'qty' ? { name: 'units', type: crossEngineGeneratedNumber('INT')! } :
+      name === 'unit price' ? { name: 'price', type: crossEngineGeneratedNumber('DECIMAL(12,2)')! } : undefined;
+    const input = readCrossEngineGenerated('((qty)::numeric * "unit price" + \'0.05\'::numeric)', true)!;
+    expect(projectCrossEngineGenerated(input, false, resolve)).toMatchObject({
+      expression: '((`units` * `price`) + 0.05)', references: ['units', 'price'],
+    });
+    expect(projectCrossEngineGenerated(readCrossEngineGenerated('qty + 1', false)!, true, resolve)).toBeUndefined();
+    expect(readCrossEngineGenerated('qty::numeric(10,2) + 1', true)).toBeUndefined();
+    expect(readCrossEngineGenerated('pg_catalog.abs(qty)', true)).toBeUndefined();
   });
 
   it('原生 UUID 按同一类型和规范默认值比较，并兼容 MariaDB 上已有的字符映射', () => {

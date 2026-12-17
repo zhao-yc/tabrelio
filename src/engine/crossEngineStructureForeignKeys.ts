@@ -171,7 +171,7 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       const existing = side.columns.find(column => column.name === name);
       const change = sameTable ? newColumns.get(name) : undefined;
       if (existing) return { ...existing, change };
-      return change?.kind === 'add' && change.type ? { name, type: change.type, nullable: false, charset: change.charset,
+      return change?.kind === 'add' && change.type && !change.generation ? { name, type: change.type, nullable: false, charset: change.charset,
         collation: undefined, change } : undefined;
     };
     const columnsCompatible = local.every((name, position) => {

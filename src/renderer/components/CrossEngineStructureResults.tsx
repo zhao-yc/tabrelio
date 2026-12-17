@@ -112,7 +112,8 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
   const conflict = crossEngineStructureChangeConflict(plan, selected);
   return <details>
     <summary>{heading}</summary>
-    {hasAddition && <p>{text.additionScope}</p>}
+    {plan.fields.some(field => field.kind === 'add' && !field.generation) && <p>{text.additionScope}</p>}
+    {plan.fields.some(field => field.kind === 'add' && field.generation) && <p>{text.storedGenerationScope}</p>}
     {hasRename && plan.mysql && <p>{text.mysqlRenameScope}</p>}
     {reorder && <p>{text.reorderColumnScope}{reorder.algorithm === 'INPLACE' && ' ' + text.mysqlReorderRebuild}</p>}
     {hasDrop && plan.mysql && <p>{text.mysqlDropColumnScope}</p>}
@@ -160,6 +161,7 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
             <span>{field.kind === 'enum-members' && field.replacementDefault.value?.kind === 'text' ? text.enumSetDefault(field.replacementDefault.value.value) :
               field.replacementDefault.value ? text.resizeSetSourceDefault : text.resizeDropDefault}</span>}
           {field.kind === 'column-comment' && <span>· {field.value ? text.setColumnComment : text.clearColumnComment}</span>}
+          {field.kind === 'add' && field.generation && <span>· {text.addStoredGenerated}</span>}
           {field.kind === 'table-comment' && <span>{field.value ? text.setTableComment : text.clearTableComment}</span>}
           {field.kind === 'key' && <span>· {field.key === 'index' ? field.replace ? text.replaceIndex : text.addIndex :
             field.key === 'primary' ? field.replace ? text.replacePrimary : text.addPrimary :
@@ -178,7 +180,10 @@ function SyncColumns({ plan, locked, selected, visible, onSelect, onSave, onAppl
         onClick={() => setReview(true)}>{hasCreation ? text.previewCreation : sync ? text.previewSync : text.previewAddition}</button>
       {review && <>
         <EnumRebuildNotice plan={plan} selected={selected}/>
-        {plan.fields.some(field => field.copyTable && selected.includes(field.id)) && <p>{text.jsonDefaultCopyScope}</p>}
+        {plan.fields.some(field => field.copyTable && (field.kind !== 'add' || !field.generation) && selected.includes(field.id)) &&
+          <p>{text.jsonDefaultCopyScope}</p>}
+        {plan.mysql && plan.fields.some(field => field.kind === 'add' && field.generation && selected.includes(field.id)) &&
+          <p>{text.mysqlStoredGenerationScope}</p>}
         {plan.fields.some(field => field.kind === 'foreign' && field.rewireFrom && selected.includes(field.id)) && <p>{text.rewireForeignScope}</p>}
         {plan.fields.some(field => isCrossEngineMysqlForeignReplacement(field) && selected.includes(field.id)) && <p>{text.mysqlForeignSwapScope}</p>}
         <pre>{crossEngineStructureStatements(plan, selected).join(';\n\n') + ';'}</pre>
@@ -346,8 +351,10 @@ export function CrossEngineStructureResults({ result, direction, targetDatabase,
       }}>{text.previewBatchSql}</button>
       {batchReview && <section aria-label={text.batchSqlTitle}>
         {rebuildingForOrder && <p>{text.mysqlReorderRebuild}</p>}
-        {reviewed.some(({ plan, selection }) => plan.fields.some(field => field.copyTable &&
+        {reviewed.some(({ plan, selection }) => plan.fields.some(field => field.copyTable && (field.kind !== 'add' || !field.generation) &&
           selection.selected.includes(field.id))) && <p>{text.jsonDefaultCopyScope}</p>}
+        {reviewed.some(({ plan, selection }) => plan.fields.some(field => field.kind === 'add' && field.generation &&
+          selection.selected.includes(field.id))) && <p>{reviewed[0].plan.mysql ? text.mysqlStoredGenerationScope : text.storedGenerationScope}</p>}
         <p>{text.batchSqlScope(reviewed.length, reviewed[0].plan.mysql)}</p>
         {!!creating.size && <p>{reviewed[0].plan.mysql ? text.mysqlCreationBatchOrder : text.creationBatchOrder}</p>}
         {reviewed.map(({ plan, selection }) => {

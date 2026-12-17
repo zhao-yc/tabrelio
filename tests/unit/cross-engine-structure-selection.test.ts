@@ -134,6 +134,15 @@ it('同向结构改名保留目标复合键顺序与筛选分组，并维持未�
   expect(next.omitted).toEqual([]);
 });
 
+it('已同步生成列可继续比较，写入草稿只带入普通输入字段', () => {
+  const calculated: CrossEngineStructureOperation = { kind: 'add', id: 'add:3', name: 'subtotal', target: 'total', clause: '',
+    generation: { expression: 'price * qty', key: 'formula', references: ['price', 'qty'] }, requires: [add.id] };
+  expect(appliedCrossEngineStructureFields([], [add, calculated]).fields).toEqual([{ source: add.name, target: add.target }]);
+  expect(appliedCrossEngineStructureFields([], [add, calculated], false, true).fields).toEqual([
+    { source: add.name, target: add.target }, { source: 'subtotal', target: 'total' },
+  ]);
+});
+
 it('同方向刷新只保留相同计划，逐级取消依赖已变化父表的操作', () => {
   const [child, parent, root, other] = tables;
   const previous = new Map([[child.target, [add.id, check.id, foreign.id, comment.id]],

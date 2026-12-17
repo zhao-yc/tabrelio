@@ -886,6 +886,8 @@ PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` �
 
 PostgreSQL 可对带普通 B-tree 索引、主键或唯一约束的枚举列执行同步。部分 B-tree 索引的筛选条件可组合字段的 `IS NULL` 和 `IS NOT NULL`，例如只索引 `deleted_at IS NULL` 的记录。枚举列仅出现在筛选条件中时，也会列出受影响的索引。应用在同一事务内重建并核对原索引、筛选条件及约束定义。涉及外键、表达式索引、枚举成员比较或其它复杂依赖的列需手工核对。MySQL／MariaDB 支持 `utf8mb4_bin` 的普通列，复制表前会拦截历史错误序号 0，并在执行后回读成员顺序。相关 SQL 可另存为审阅稿。[PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html) · [PostgreSQL 部分索引](https://www.postgresql.org/docs/18/indexes-partial.html) · [MySQL 枚举列 DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html#online-ddl-column-operations) · [MariaDB ENUM](https://mariadb.com/docs/server/reference/data-types/string-data-types/enum)
 
+在「同步缺失字段」或「同步字段差异」中，可双向补建可空的数值存储生成列，例如 `qty * unit_price + charge`。表达式只接受普通有符号整数和定点数字段，并核对定点数加、减、乘的中间精度及目标小数位。异名输入沿用字段配对，能补建的缺失输入会一同勾选。目标数据库计算现有记录的生成值，应用随后回读存储方式及公式。虚拟生成列、已有生成列替换及需要舍入的公式需手工核对。[PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [MySQL 生成列](https://dev.mysql.com/doc/refman/8.4/en/create-table-generated-columns.html)
+
 补列保留原生成员顺序，PostgreSQL 会先建立或复用目标 schema 内的枚举类型，MySQL／MariaDB 使用 `utf8mb4_bin`。MySQL／MariaDB 目录无法完整显示标签，或目标默认值需要按列的排序规则预检时，连接需要有创建临时表的权限。
 
 跨库新建表和同步已有字段时，受支持的当前时间默认值会按字段精度转换。本地时间沿用目标会话的时区。PostgreSQL 带时区时间戳转换到 InnoDB 的 `DATETIME` 后，默认值和已复制记录都使用 UTC。MySQL／MariaDB 的语句时间默认值在 PostgreSQL 使用 `statement_timestamp()`；PostgreSQL 的事务时间默认值迁往 InnoDB 后按目标语句开始时间计算。同步已有字段的默认值只影响后续写入。[PostgreSQL 日期和时间函数](https://www.postgresql.org/docs/18/functions-datetime.html) · [MySQL 日期和时间函数](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html)

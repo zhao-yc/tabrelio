@@ -1770,6 +1770,84 @@ for (const reverse of [false, true]) {
   });
 }
 
+for (const reverse of [false, true]) {
+  test(`跨库新增存储生成列 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 重绑引用并重算目标存量`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'generated_network_pg' : 'generated_pg_network';
+    const pgTable = `"public"."${table}"`;
+    const source = `id INT PRIMARY KEY, qty INT, price DECIMAL(8,2), charge DECIMAL(6,2) DEFAULT 1.25,
+      subtotal DECIMAL(14,2) GENERATED ALWAYS AS (qty * price + charge) STORED,
+      rounded DECIMAL(14,0) GENERATED ALWAYS AS (qty * price + charge) STORED,
+      quotient DECIMAL(14,2) GENERATED ALWAYS AS (price / 2) STORED`;
+    const target = 'id INT PRIMARY KEY, units INT, price DECIMAL(8,2)';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${pgTable} (${reverse ? target : source})`);
+      await mysql.query(`CREATE TABLE ${table} (${reverse ? source : target}) ENGINE=InnoDB`);
+      const targetName = reverse ? pgTable : table;
+      const targetQuery = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const values = async () => {
+        const read = await targetQuery(`SELECT id,subtotal FROM ${targetName} ORDER BY id`);
+        return 'rows' in read ? read.rows : read[0];
+      };
+      await targetQuery(`INSERT INTO ${targetName} VALUES (1,3,12.50),(2,NULL,25.00)`);
+      const dialog = await open(reverse);
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetName);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await dialog.getByLabel(`${targetName} qty ${text.targetField}`, { exact: true }).selectOption('units');
+      const result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const compare = dialog.getByRole('button', { name: structureText.compare, exact: true });
+      const preview = async () => {
+        await compare.click();
+        await expect(compare).toBeEnabled();
+        const heading = result.getByText(structureText.addMissing, { exact: true }).or(result.getByText(structureText.syncFields, { exact: true })).first();
+        if (await heading.locator('..').getAttribute('open') === null) await heading.click();
+        await result.getByRole('checkbox', { name: /^subtotal.*新增存储生成列/ }).check();
+        await expect(result.getByRole('checkbox', { name: 'charge', exact: true })).toBeChecked();
+        await expect(result.getByRole('checkbox', { name: /^rounded/ })).toHaveCount(0);
+        await expect(result.getByRole('checkbox', { name: /^quotient/ })).toHaveCount(0);
+        await result.getByRole('button', { name: structureText.previewAddition, exact: true }).or(
+          result.getByRole('button', { name: structureText.previewSync, exact: true })).click();
+        await expect(result.locator('pre')).toContainText(/GENERATED ALWAYS AS .*units.*price.*charge.*STORED/);
+        if (!reverse) await expect(result.locator('pre')).toContainText('ALGORITHM=COPY');
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const apply = result.getByRole('button', { name: structureText.applyAddition, exact: true }).or(
+        result.getByRole('button', { name: structureText.applySync, exact: true }));
+      const alert = dialog.getByRole('alert');
+      await preview();
+      await targetQuery(`ALTER TABLE ${targetName} ADD COLUMN late INT`);
+      await apply.click();
+      await expect(alert).toContainText('两端表结构已变化');
+      await targetQuery(`ALTER TABLE ${targetName} DROP COLUMN late`);
+      if (reverse) {
+        await postgres.query(`UPDATE ${targetName} SET price='NaN' WHERE id=1`);
+        await preview();
+        await apply.click();
+        await expect(alert).toContainText('生成列引用的目标字段含 NaN');
+        await postgres.query(`UPDATE ${targetName} SET price=12.50 WHERE id=1`);
+      }
+      await preview();
+      await apply.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.added(2) });
+      await expect(status.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(status).toBeVisible();
+      expect(await values()).toEqual([{ id: 1, subtotal: '38.75' }, { id: 2, subtotal: null }]);
+      await targetQuery(`UPDATE ${targetName} SET units=4 WHERE id=1`);
+      expect(await values()).toEqual([{ id: 1, subtotal: '51.25' }, { id: 2, subtotal: null }]);
+      await compare.click();
+      await expect(compare).toBeEnabled();
+      await expect(result.getByRole('row', { name: /subtotal/ })).toHaveCount(0);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
 test('跨库 ENUM 匹配键按目标成员序号同步，按标签核对和复查删除', async ({}, info) => {
   test.setTimeout(120000);
   const { name, mysqlDb, pg, network, open } = fixture(info);

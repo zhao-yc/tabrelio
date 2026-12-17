@@ -117,7 +117,8 @@ type StructureTypeOperation = ({ kind: 'widen' } | { kind: 'narrow' } | { kind: 
   replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string; retain?: true }; comment?: never };
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
-  | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[] }
+  | { kind: 'add'; clause: string; comment?: string; type?: string; charset?: string; enumSql?: string[];
+    generation?: { expression: string; key: string; references: string[] }; requires?: string[] }
   | { kind: 'rename-column'; from: string; renameSql: string; clause?: never; comment?: never }
   | { kind: 'reorder-columns'; order: string[]; moved: string[]; clauses: string[]; algorithm: 'INPLACE' | 'INSTANT'; clause?: never; comment?: never }
   | { kind: 'drop-column'; clause: string; comment?: never }
@@ -221,7 +222,8 @@ export const crossEngineStructureCombinationKey = (fields: readonly CrossEngineS
   fields.map(field => field.id).sort().join('+');
 
 export const crossEngineStructureDependencies = (field: CrossEngineStructureOperation): readonly string[] =>
-  field.kind === 'key' || field.kind === 'foreign' || field.kind === 'check' ? field.requires : field.kind === 'default' ? field.requires ?? [] : [];
+  field.kind === 'key' || field.kind === 'foreign' || field.kind === 'check' ? field.requires :
+    field.kind === 'default' || field.kind === 'add' ? field.requires ?? [] : [];
 
 export type CrossEngineMysqlForeignReplacement = Extract<CrossEngineStructureOperation, { kind: 'foreign' }> &
   { mysqlReplacement: { temporaryName: string; finalClause: string } };
@@ -245,8 +247,11 @@ export function crossEngineMissingParents(plan: CrossEngineStructurePlan, ids: r
 
 /** InnoDB 的新增外键需要保留支持键，并避免同条重建表语句同时删建外键。 */
 export function crossEngineStructureChangeConflict(plan: CrossEngineStructurePlan, ids: readonly string[]) {
-  if (!plan.mysql) return;
   const changes = plan.fields.filter(field => ids.includes(field.id));
+  const computed = changes.flatMap(field => field.kind === 'add' ? field.generation?.references ?? [] : []);
+  if (changes.some(field => (isCrossEngineStructureTypeChange(field) || field.kind === 'drop-column') && computed.includes(field.target)))
+    return '生成列及其引用字段的类型变更或删除须分次确认';
+  if (!plan.mysql) return;
   if (changes.some(field => field.kind === 'rename-column') && changes.some(field => field.kind !== 'rename-column'))
     return '同一张 InnoDB 表的字段改名需与其它结构变更分次确认';
   if (changes.some(field => field.kind === 'drop-column') && changes.some(field => field.kind !== 'drop-column'))
