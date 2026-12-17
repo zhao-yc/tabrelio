@@ -3,7 +3,8 @@ import { dataCompareMappingLimit, dataCompareMappingSchema } from './dataCompare
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferEndpointSchema } from './mysqlDataTransfer';
 import { isPostgresTableFiltered, postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
-import { sqliteDataCompareSchema } from './sqliteDataCompare';
+import { sqliteDataCompareLimits, sqliteDataCompareSchema } from './sqliteDataCompare';
+import { sqliteResultCellMatches } from './sqliteResultStorage';
 import { sqliteTablePageSchema } from './sqliteTableBrowse';
 
 export const sqliteNetworkCompareTitle = '比较 SQLite 与网络数据库表数据';
@@ -23,10 +24,23 @@ export const sqliteNetworkCompareScopeSchema = z.object({
 }).strict();
 
 const sqliteNetworkServerFilterSchema = postgresAdvancedTableFilterSchema.refine(isPostgresTableFiltered, '请启用至少一条网络库筛选条件');
+const keyValue = z.union([
+  z.string().max(sqliteDataCompareLimits.bytes).refine(value => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value)),
+  z.object({ type: z.literal('integer'), value: z.string().max(20) }).strict().refine(value => sqliteResultCellMatches('i', value.value)),
+  z.object({ type: z.literal('real'), value: z.string().max(128) }).strict().refine(value => sqliteResultCellMatches('r', value.value)),
+  z.object({ type: z.literal('binary'), base64: z.string().max(sqliteDataCompareLimits.bytes) }).strict().refine(value => sqliteResultCellMatches('b', value)),
+]);
+export type SqliteNetworkCompareKey = z.infer<typeof keyValue>[];
+const lookup = z.object({
+  columns: sqliteNetworkCompareColumnsSchema,
+  keys: z.array(z.array(keyValue).min(1).max(dataCompareMappingLimit)).max(sqliteDataCompareLimits.rows),
+}).strict().refine(value => value.keys.every(row => row.length === value.columns.length) &&
+  new TextEncoder().encode(JSON.stringify(value.keys)).length <= sqliteDataCompareLimits.bytes, '网络库回查键与匹配列不符或超过字节预算');
 export const sqliteNetworkCompareProjectionSchema = z.object({
   columns: sqliteNetworkCompareColumnsSchema,
   filter: sqliteNetworkServerFilterSchema.optional(),
-}).strict();
+  lookup: lookup.optional(),
+}).strict().refine(value => !value.lookup || value.lookup.columns.every(column => value.columns.includes(column)), '网络库回查键须属于所选字段');
 export type SqliteNetworkCompareProjection = z.infer<typeof sqliteNetworkCompareProjectionSchema>;
 
 const sqliteFilter = z.object({
@@ -50,8 +64,7 @@ export const sqliteNetworkCompareSchema = sqliteNetworkCompareScopeSchema.extend
   filters: sqliteNetworkCompareFiltersSchema.optional(),
   sync: z.literal(true).optional(),
   previousSelection: sqliteDataCompareSchema.shape.previousSelection,
-}).refine(input => input.sync ? input.sqliteSide === 'target' && !input.filters : !input.previousSelection,
-  '跨库同步需要以 SQLite 为右侧目标并读取两侧整表');
+}).refine(input => input.sync ? input.sqliteSide === 'target' : !input.previousSelection, '跨库同步需要以 SQLite 为右侧目标');
 export type SqliteNetworkCompareScope = z.infer<typeof sqliteNetworkCompareScopeSchema>;
 export type SqliteNetworkCompareInput = z.infer<typeof sqliteNetworkCompareSchema>;
 

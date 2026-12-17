@@ -15,24 +15,29 @@ export const emptySqliteTransferRows = { records: 0, sample: [], sampleOmitted: 
 export interface SqliteTransferSnapshot {
   sourceColumns: string[]; kinds: SqliteTableImportSourceKind[]; schema: string; source: { bytes: number; sha256: string };
   records: number; sample: DataRow[]; sampleOmitted: boolean; rowDigest?: string; comparisonValues?: SqliteValue[][];
+  comparisonKeyScopeVerified?: true;
   structure?: SqliteNetworkStructureColumn[];
 }
 
 /** 跨引擎核对使用迁移本就采用的 SQLite 类型投影，仅在引擎内保留选定列的有界原值。 */
+export function sqliteComparisonValues(row: DataRow, columns: readonly string[], kinds: readonly SqliteTableImportSourceKind[]) {
+  return columns.map((column, index) => {
+    const value = convertSqliteImportValue(row[column], kinds[index]);
+    if (value === undefined) throw Error(`网络库字段「${column}」的值无法精确表示为 SQLite 类型`);
+    return value;
+  });
+}
+
 export function collectSqliteComparisonValues(columns: readonly string[], kinds: readonly SqliteTableImportSourceKind[]) {
   const values: SqliteValue[][] = [];
   let bytes = 0;
-  return { values, append(row: DataRow) {
+  function appendValues(converted: SqliteValue[]) {
     if (values.length >= sqliteDataCompareLimits.rows) throw Error('数据核对每侧最多读取 10,000 行');
-    const converted = columns.map((column, index) => {
-      const value = convertSqliteImportValue(row[column], kinds[index]);
-      if (value === undefined) throw Error(`网络库字段「${column}」的值无法精确表示为 SQLite 类型`);
-      return value;
-    });
     bytes += Buffer.byteLength(JSON.stringify(converted)) + 1;
     if (bytes > sqliteDataCompareLimits.bytes) throw Error('数据核对每侧最多读取 8 MiB');
     values.push(converted);
-  } };
+  }
+  return { values, appendValues, append: (row: DataRow) => appendValues(sqliteComparisonValues(row, columns, kinds)) };
 }
 
 export function sqliteTransferProjection<T extends { name: string }>(columns: T[], projection?: string[]): T[] {

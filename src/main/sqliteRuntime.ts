@@ -9,7 +9,7 @@ import { importBatchFormats, importBatchLimit } from '../shared/fileImportBatch'
 import { buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
 import type { BatchSyncRetainedSelection } from '../engine/batchSyncRetainedSelection';
 import { compareSqliteNetworkRows, compareSqliteTables } from './sqliteDataCompare';
-import { sqliteNetworkCompareSchema } from '../shared/sqliteNetworkCompare';
+import { sqliteNetworkCompareSchema, type SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
 import { sqliteDataCompareSchema, type SqliteDataCompareInput, type SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { sqliteBatchSyncPreviewSchema } from '../shared/sqliteBatchSync';
 import { parseSqliteTableDraft, type SqliteTableDraftDocument, type SqliteDraftRestored } from '../shared/sqliteTableDraft';
@@ -319,12 +319,13 @@ export class SqliteRuntime {
     return this.withCompareSnapshots(input, signal, owner, compare => compare(input, capture));
   }
 
-  private compareNetworkData(raw: unknown, values: SqliteValue[][], signal: AbortSignal, owner: () => void, capture?: (value: SqliteSyncEvidence) => void) {
+  private compareNetworkData(raw: unknown, readNetwork: (keys?: SqliteNetworkCompareKey[]) => Promise<SqliteValue[][]>,
+    signal: AbortSignal, owner: () => void, capture?: (value: SqliteSyncEvidence) => void) {
     const input = sqliteNetworkCompareSchema.parse(raw);
     return this.metadata(input.sqlite, (driver, checkLocal) => this.watchCompareRead(driver, signal, async () => {
       const check = () => { signal.throwIfAborted(); owner(); checkLocal(); };
       check(); await driver.execute('BEGIN'); check();
-      return compareSqliteNetworkRows(driver, input, values, check, capture);
+      return compareSqliteNetworkRows(driver, input, readNetwork, check, capture);
     }));
   }
 
@@ -1633,7 +1634,7 @@ export class SqliteRuntime {
         return;
       }
       case 'sqlite.compareData': return this.compareData(input.source, input.signal, input.assertOwner, input.capture);
-      case 'sqlite.compareNetworkData': return this.compareNetworkData(input.source, input.values, input.signal, input.assertOwner, input.capture);
+      case 'sqlite.compareNetworkData': return this.compareNetworkData(input.source, input.readNetwork, input.signal, input.assertOwner, input.capture);
       case 'sqlite.compareSync.batchPreview': return this.previewBatchSync(input.source, input.signal, input.assertOwner, input.previous);
       case 'sqlite.compareSync.apply':
         if (!input.claim?.synchronization && !input.claim?.batch) throw Error('SQLite 同步缺少准确的比较预览');

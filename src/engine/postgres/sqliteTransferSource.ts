@@ -6,6 +6,7 @@ import type { DataRow } from '../../shared/contracts';
 import { sqliteDataCompareLimits } from '../../shared/sqliteDataCompare';
 import type { SqliteNetworkCompareProjection } from '../../shared/sqliteNetworkCompare';
 import { sqliteNetworkStorageType } from '../../shared/sqliteNetworkStructure';
+import { readSqliteNetworkKeyScope, sqliteNetworkKeyPart } from '../sqliteNetworkCompareKeys';
 import type { PostgresConnection } from './connection';
 import { readRelation } from './tableWorkspace';
 import { collectSqliteComparisonValues, emptySqliteTransferRows, openSqliteTransferSnapshot, sqliteTransferProjection,
@@ -75,45 +76,62 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
       if (!namesSet.has(name)) throw Error('PostgreSQL 来源筛选列已不存在');
       return quote(name);
     }, postgresDdlLiteral);
-    const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
+    const range = where ? ' WHERE ' + where : undefined;
     const width = fields.map(field => `COALESCE(pg_catalog.octet_length(${field.sql}), 0)::bigint + 2`).join(' + ');
-    const readBudget = comparison ? sqliteDataCompareLimits : limits;
-    const sized = await connection.query(`SELECT count(*), COALESCE(sum(width), 0), COALESCE(max(width), 0)
-      FROM (SELECT ${width} AS width ${from} LIMIT ${readBudget.rows + 1}) AS input`, undefined, budget());
-    const expected = Number(sized.rows[0]?.c0), wireBytes = Number(sized.rows[0]?.c1), largest = Number(sized.rows[0]?.c2);
-    if (sized.truncated || sized.rows.length !== 1 || ![expected, wireBytes, largest].every(value => Number.isSafeInteger(value) && value >= 0))
-      throw Error('PostgreSQL 来源行数及大小的读取回执不完整');
-    if (!expected && mode !== 'data') throw Error('PostgreSQL 来源没有命中所选条件的记录');
-    if (comparison && (expected > readBudget.rows || wireBytes > readBudget.bytes * 2))
-      throw Error('数据核对每侧最多读取 10,000 行及 8 MiB');
-    if (expected > limits.rows || largest > limits.wireRowBytes || wireBytes > limits.bytes * 2)
-      throw Error('PostgreSQL 来源超过 10 万行或本次传输的单行或字节预算');
+    const base = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql;
+    const read = async (conditions: string | undefined, readBudget: { rows: number; bytes: number },
+      accept: (row: DataRow) => void | Promise<void>) => {
+      const from = base + (conditions ?? '');
+      const sized = await connection.query(`SELECT count(*), COALESCE(sum(width), 0), COALESCE(max(width), 0)
+        FROM (SELECT ${width} AS width ${from} LIMIT ${readBudget.rows + 1}) AS input`, undefined, budget());
+      const expected = Number(sized.rows[0]?.c0), wireBytes = Number(sized.rows[0]?.c1), largest = Number(sized.rows[0]?.c2);
+      if (sized.truncated || sized.rows.length !== 1 || ![expected, wireBytes, largest].every(value => Number.isSafeInteger(value) && value >= 0))
+        throw Error('PostgreSQL 来源行数及大小的读取回执不完整');
+      if (!expected && mode !== 'data') throw Error('PostgreSQL 来源没有命中所选条件的记录');
+      if (comparison && (expected > readBudget.rows || wireBytes > readBudget.bytes * 2))
+        throw Error('数据核对每侧最多读取 10,000 行及 8 MiB');
+      if (expected > limits.rows || largest > limits.wireRowBytes || wireBytes > limits.bytes * 2)
+        throw Error('PostgreSQL 来源超过 10 万行或本次传输的单行或字节预算');
+      let records = 0, pending = '';
+      const select = 'SELECT ' + fields.map(field => field.sql).join(', ') + from + ' ORDER BY tableoid, ctid';
+      const copied = await connection.copyOut(`COPY (${select}) TO STDOUT WITH (FORMAT text, ENCODING 'UTF8', NULL '-')`, async chunk => {
+        check();
+        const data = pending + chunk.toString('latin1');
+        let position = 0;
+        for (let end = data.indexOf('\n'); end !== -1; end = data.indexOf('\n', position)) {
+          if (end - position > limits.wireRowBytes || records >= expected) throw Error('PostgreSQL 来源超出已核对的行界限');
+          const cells = data.slice(position, end).split('\t');
+          position = end + 1;
+          if (cells.length !== fields.length) throw Error('PostgreSQL 来源字段数已变化');
+          const row: DataRow = Object.fromEntries(names.map((name, index) => {
+            const cell = cells[index];
+            if (cell === '-') return [name, null];
+            if (cell.length % 2 || !/^[0-9a-f]*$/.test(cell)) throw Error('PostgreSQL 来源返回未经核对的字段编码');
+            return [name, fields[index].convert(cell)];
+          }));
+          await accept(row);
+          records++;
+        }
+        pending = data.slice(position);
+        if (pending.length > limits.wireRowBytes) throw Error('PostgreSQL COPY 单行超过预算');
+      });
+      if (pending || copied !== expected || records !== expected) throw Error('PostgreSQL 来源读取回执不完整');
+      return { rows: records, bytes: Math.ceil(wireBytes / 2) };
+    };
+    if (comparison?.lookup) {
+      const parts = comparison.lookup.columns.map(name => {
+        const index = names.indexOf(name), field = fields[index];
+        const expression = field.kind === 'integer' || field.kind === 'boolean' ? quote(name) : field.sql + ' COLLATE pg_catalog."C"';
+        return sqliteNetworkKeyPart(field.kind, expression, 'postgresql');
+      });
+      const values = await readSqliteNetworkKeyScope(comparison.lookup, definition, parts, range, read, check);
+      await connection.query('ROLLBACK', undefined, budget());
+      check();
+      return { ...emptySqliteTransferRows, ...definition, records: values.length, comparisonValues: values, comparisonKeyScopeVerified: true };
+    }
     const snapshot = writer = await openSqliteTransferSnapshot(check, destination,
       comparison ? collectSqliteComparisonValues(names, definition.kinds) : undefined);
-    let records = 0, pending = '';
-    const select = 'SELECT ' + fields.map(field => field.sql).join(', ') + from + ' ORDER BY tableoid, ctid';
-    const copied = await connection.copyOut(`COPY (${select}) TO STDOUT WITH (FORMAT text, ENCODING 'UTF8', NULL '-')`, async chunk => {
-      check();
-      const data = pending + chunk.toString('latin1');
-      let position = 0;
-      for (let end = data.indexOf('\n'); end !== -1; end = data.indexOf('\n', position)) {
-        if (end - position > limits.wireRowBytes || records >= expected) throw Error('PostgreSQL 来源超出已核对的行界限');
-        const cells = data.slice(position, end).split('\t');
-        position = end + 1;
-        if (cells.length !== fields.length) throw Error('PostgreSQL 来源字段数已变化');
-        const row: DataRow = Object.fromEntries(names.map((name, index) => {
-          const cell = cells[index];
-          if (cell === '-') return [name, null];
-          if (cell.length % 2 || !/^[0-9a-f]*$/.test(cell)) throw Error('PostgreSQL 来源返回未经核对的字段编码');
-          return [name, fields[index].convert(cell)];
-        }));
-        await snapshot.append(row);
-        records++;
-      }
-      pending = data.slice(position);
-      if (pending.length > limits.wireRowBytes) throw Error('PostgreSQL COPY 单行超过预算');
-    });
-    if (pending || copied !== expected || records !== expected) throw Error('PostgreSQL 来源读取回执不完整');
+    await read(range, comparison ? sqliteDataCompareLimits : limits, snapshot.append);
     const result = await snapshot.finish();
     check();
     await connection.query('ROLLBACK', undefined, budget());

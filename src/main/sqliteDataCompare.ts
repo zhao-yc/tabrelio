@@ -4,12 +4,12 @@ import type { SqliteDriverSession } from '../engine/sqlite/session';
 import type { SqliteColumn, SqliteValue } from '../engine/sqlite/protocol';
 import { sqliteDataCompareLimits as limits, type SqliteDataCompareInput, type SqliteDataCompareOutput, type SqliteDataCompareRow, type SqliteDataCompareEndpoint } from '../shared/sqliteDataCompare';
 import { sqliteTableBrowseLimits } from '../shared/sqliteTableBrowse';
-import type { SqliteNetworkCompareInput } from '../shared/sqliteNetworkCompare';
+import type { SqliteNetworkCompareInput, SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
 import { sqliteQueryRecordKey } from './sqliteQueryRecord';
 import { buildSqliteTableSelect, readSqliteTableCatalogue, readSqliteTableRows, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 
 type KeyScope = ReadonlyMap<string, SqliteValue[]>;
-type IndexedRows = Map<string, { key: SqliteValue[]; values: SqliteValue[] }>;
+type IndexedRows = Map<string, { key: SqliteNetworkCompareKey; values: SqliteValue[] }>;
 const rowLimitError = 'SQLite 比较每侧最多 10,000 行，请缩小筛选范围';
 
 function integer(value: SqliteValue): number {
@@ -62,7 +62,7 @@ async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoi
       const key = indexes.map(index => values[index]);
       const id = JSON.stringify(key);
       if (keys && !keys.has(id)) continue;
-      if (key.some(value => value === null || value === undefined)) throw Error('匹配范围含 NULL 主键，无法逐行匹配');
+      if (!key.every(value => value !== null && value !== undefined)) throw Error('匹配范围含 NULL 主键，无法逐行匹配');
       if (indexed.has(id)) throw Error('匹配范围含重复主键，无法逐行匹配');
       indexed.set(id, { key, values });
     }
@@ -138,15 +138,20 @@ async function compareForSqliteTarget(left: IndexedRows, right: IndexedRows, tar
 }
 
 /** 两侧列按用户确认的映射顺序排列。网络值沿用迁移时的 SQLite 类型投影，键必须在两侧唯一。 */
-export async function compareSqliteNetworkRows(driver: SqliteDriverSession, input: SqliteNetworkCompareInput, values: SqliteValue[][],
+export async function compareSqliteNetworkRows(driver: SqliteDriverSession, input: SqliteNetworkCompareInput,
+  readNetwork: (keys?: SqliteNetworkCompareKey[]) => Promise<SqliteValue[][]>,
   check: () => void, capture?: (value: SqliteSyncEvidence) => void): Promise<SqliteDataCompareOutput> {
   const { sqlite, sqliteSide, mapping } = input;
   const control = { check, beginCleanup() {}, cleanupFailed() {} };
+  const matched = !!input.sync && !!input.filters;
+  const initialNetwork = matched ? undefined : await readNetwork();
   const table = await describe(driver, sqlite.table, control, true);
   const columns = mappedColumns(table.columns, mapping, sqliteSide).map(column => column.name);
   const keys = mappedKeyNames(mapping, sqliteSide);
   const localInput = { taskId: input.taskId, filters: [], mode: 'and' as const, ...input.filters?.sqlite };
-  const local = await data(driver, sqlite, table, columns, keys, localInput, control);
+  // 有筛选时只在已设置条件的一侧取得候选；另一侧随后按这些匹配键回查。
+  let local: IndexedRows = matched && !input.filters?.sqlite ? new Map() : await data(driver, sqlite, table, columns, keys, localInput, control);
+  const values = initialNetwork ?? await readNetwork([...local.values()].map(row => row.key));
   const network: IndexedRows = new Map();
   const keyIndexes = keys.map(key => columns.indexOf(key));
   if (values.length > limits.rows) throw Error(rowLimitError);
@@ -154,15 +159,25 @@ export async function compareSqliteNetworkRows(driver: SqliteDriverSession, inpu
     check();
     if (row.length !== columns.length) throw Error('网络库比较结果的字段数与映射不同');
     const key = keyIndexes.map(index => row[index]);
-    if (key.some(value => value === null || value === undefined)) throw Error('网络库匹配键包含 NULL，请重新选择匹配键');
+    if (!key.every(value => value !== null && value !== undefined)) throw Error('网络库匹配键包含 NULL，请重新选择匹配键');
     const id = JSON.stringify(key);
     if (network.has(id)) throw Error('网络库匹配键有重复值，请重新选择匹配键');
     network.set(id, { key, values: row });
   }
+  let scope: KeyScope | undefined;
+  if (matched) {
+    const union = new Map<string, SqliteValue[]>();
+    for (const side of [network, local]) for (const [id, row] of side) union.set(id, row.key);
+    if (union.size > limits.rows) throw Error(rowLimitError);
+    const originals = await data(driver, sqlite, table, columns, keys, localInput, control, union);
+    if ([...local.keys()].some(id => !originals.has(id))) throw Error('SQLite 筛选范围内的已知记录未能按原键回读');
+    local = originals;
+    scope = union;
+  }
   const compared = sqliteSide === 'source' ? compareTypedRows(local, network) : await compareForSqliteTarget(network, local,
-    { driver, endpoint: sqlite, catalogue: table, columns, keys, input: localInput }, control, input.sync && !input.filters ? capture : undefined);
+    { driver, endpoint: sqlite, catalogue: table, columns, keys, input: localInput, scope }, control, input.sync ? capture : undefined);
   return { snapshot: 'separate-engines', columns: mapping.map(pair => pair.source), keyColumns: mappedKeyNames(mapping, 'source'),
-    ...(input.filters ? { filterScope: 'independent' } : {}), ...compared };
+    ...(input.filters ? { filterScope: matched ? 'either-side' : 'independent' } : {}), ...compared };
 }
 
 /** 在调用者持有的只读快照中读取表对。筛选回查与候选差异使用同一份目录及数据。 */

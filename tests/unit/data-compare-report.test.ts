@@ -81,7 +81,9 @@ describe('表数据比较报告', () => {
     });
     expect(JSON.parse(encodeDataCompareReport(parsed)).sqliteNetworkFilters).toEqual(filters);
     expect(dataCompareReportSchema.safeParse({ ...parsed, engine: 'sqlite' }).success).toBe(false);
-    expect(dataCompareReportSchema.safeParse({ ...parsed, filterScope: 'either-side' }).success).toBe(false);
+    const matched = { ...parsed, filterScope: 'either-side' };
+    expect(dataCompareReportSchema.parse(matched).filterScope).toBe('either-side');
+    expect(dataCompareReportSchema.safeParse({ ...matched, sqliteNetworkFilters: { ...filters, sqliteSide: 'source' } }).success).toBe(false);
     expect(dataCompareReportSchema.safeParse({ ...parsed, sqliteNetworkFilters: undefined }).success).toBe(false);
   });
 

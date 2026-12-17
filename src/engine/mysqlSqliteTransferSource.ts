@@ -1,4 +1,5 @@
 import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
+import type { DataRow } from '../shared/contracts';
 import type { MysqlSqliteSource } from '../shared/mysqlSqliteTransfer';
 import { sqliteDataCompareLimits } from '../shared/sqliteDataCompare';
 import type { SqliteNetworkCompareProjection } from '../shared/sqliteNetworkCompare';
@@ -10,6 +11,7 @@ import { collectSqliteComparisonValues, emptySqliteTransferRows, openSqliteTrans
   type SqliteTransferDestination, type SqliteTransferReadMode,
   type SqliteTransferSnapshot } from './sqliteTransferSnapshot';
 import { structureTaskQuery } from './structureDefinition';
+import { readSqliteNetworkKeyScope, sqliteNetworkKeyPart } from './sqliteNetworkCompareKeys';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const integers = new Set(['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'INTEGER', 'BIGINT', 'YEAR']);
@@ -63,16 +65,32 @@ export async function readMysqlSqliteSnapshot(context: TransferContext, request:
       : column) };
   assertTransferJsonVersion(table.version, [source]);
   const { sourceColumns, kinds } = definition;
+  const read = (conditions: string | undefined, budget: { rows: number; bytes: number },
+    accept: (row: DataRow) => void | Promise<void>) => readTransferRows(context, endpoint, source, budget, digestKey, {
+    where: conditions,
+    async accept(values) {
+      await accept(Object.fromEntries(sourceColumns.map((name, index) => [name, sqliteValue(values[index], kinds[index])])));
+    },
+  });
+  if (comparison?.lookup) {
+    const parts = comparison.lookup.columns.map(name => {
+      const index = sourceColumns.indexOf(name), column = source.columns[index], kind = kinds[index], field = identifier(name);
+      const expression = kind === 'integer' ? ['BIT', 'YEAR'].includes(column.typeName) ? 'CAST(' + field + ' AS SIGNED)' : field
+        : kind === 'real' ? field : 'CAST(' + column.expression + ' AS BINARY)';
+      return sqliteNetworkKeyPart(kind, expression, 'mysql');
+    });
+    const values = await readSqliteNetworkKeyScope(comparison.lookup, definition, parts, where,
+      async (conditions, budget, accept) => { const rows = await read(conditions, budget, accept); return { rows: rows.records, bytes: rows.bytes }; },
+      context.checkCancelled);
+    await structureTaskQuery(context, 'ROLLBACK');
+    context.checkCancelled();
+    return { ...emptySqliteTransferRows, ...definition, records: values.length, comparisonValues: values, comparisonKeyScopeVerified: true };
+  }
   const chosen = comparison ? collectSqliteComparisonValues(sourceColumns, kinds) : undefined;
   const budget = comparison ? sqliteDataCompareLimits : limits;
   const writer = await openSqliteTransferSnapshot(context.checkCancelled, destination, chosen);
   try {
-    const rows = await readTransferRows(context, endpoint, source, { rows: budget.rows, bytes: budget.bytes }, digestKey, {
-      where,
-      async accept(values) {
-        await writer.append(Object.fromEntries(sourceColumns.map((name, index) => [name, sqliteValue(values[index], kinds[index])])));
-      },
-    });
+    const rows = await read(where, budget, writer.append);
     if (!rows.records && mode !== 'data') throw Error('MySQL／MariaDB 来源没有命中所选范围的记录');
     const snapshot = await writer.finish();
     await structureTaskQuery(context, 'ROLLBACK');

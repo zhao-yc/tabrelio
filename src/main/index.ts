@@ -32,7 +32,8 @@ import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataComp
 import type { SqliteEditClaim } from './sqliteTableEdit';
 import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput,
   type SqliteDataCompareOutput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
-import type { SqliteNetworkCompareInput } from '../shared/sqliteNetworkCompare';
+import type { SqliteNetworkCompareInput, SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
+import { mappedKeyNames } from '../shared/dataCompareMapping';
 import { sqliteNetworkStructureCatalogueSchema, type SqliteNetworkStructureInspectInput } from '../shared/sqliteNetworkStructure';
 import { sameConnectionFamily } from '../shared/connectionDialect';
 import { postgresTableExportExtension, type PostgresImportKey, type PostgresSqliteImportPreviewInput, type PostgresTableImportCheckInput, type PostgresTableImportChooseInput } from '../shared/postgresTable';
@@ -1888,16 +1889,22 @@ async function compareSqliteNetworkData(input: SqliteNetworkCompareInput, owner:
     const cancel = () => { void broker.request('query.cancel', { taskId }).catch(() => undefined); };
     signal.addEventListener('abort', cancel, { once: true });
     try {
-      assertOwner();
-      const snapshot = await readDatabaseSqliteSnapshot(input.network, taskId, randomBytes(32).toString('hex'), undefined, 'data',
-        { columns: fields, filter: input.filters?.network });
-      assertOwner();
-      if (!snapshot.comparisonValues || snapshot.records !== snapshot.comparisonValues.length || fields.length !== snapshot.sourceColumns.length ||
-          fields.some((field, index) => field !== snapshot.sourceColumns[index])) throw Error('网络库比较快照与所选字段不符');
-      const output = await broker.request('sqlite.compareNetworkData', { source: input, values: snapshot.comparisonValues, signal, assertOwner, capture });
+      let sourceSchema: string | undefined;
+      const readNetwork = async (keys?: SqliteNetworkCompareKey[]) => {
+        assertOwner();
+        const snapshot = await readDatabaseSqliteSnapshot(input.network, taskId, randomBytes(32).toString('hex'), undefined, 'data',
+          { columns: fields, filter: input.filters?.network, ...(keys && { lookup: { columns: mappedKeyNames(input.mapping, 'source'), keys } }) });
+        assertOwner();
+        if (!snapshot.comparisonValues || snapshot.records !== snapshot.comparisonValues.length || fields.length !== snapshot.sourceColumns.length ||
+            fields.some((field, index) => field !== snapshot.sourceColumns[index]) || keys && !snapshot.comparisonKeyScopeVerified)
+          throw Error('网络库比较快照与所选字段或匹配键范围不符');
+        sourceSchema = snapshot.schema;
+        return snapshot.comparisonValues;
+      };
+      const output = await broker.request('sqlite.compareNetworkData', { source: input, readNetwork, signal, assertOwner, capture });
       assertOwner();
       return registerSqliteSyncSnapshot(output, evidence, { owner: owner!, revision, networkSourceId: input.network.connectionId,
-        configuration: JSON.stringify([input.network, input.sqlite, input.mapping, snapshot.schema]) }, input.previousSelection, previous);
+        configuration: JSON.stringify([input.network, input.sqlite, input.mapping, input.filters, sourceSchema]) }, input.previousSelection, previous);
     } finally { signal.removeEventListener('abort', cancel); }
   });
 }

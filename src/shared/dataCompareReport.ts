@@ -59,7 +59,9 @@ export const dataCompareReportSchema = z.object({
     (report.engine === 'sqlite') === (report.transferScope.family === 'sqlite')
   : report.version === 1, '报告版本、数据库类型与传输范围不一致')
   .refine(report => report.engine === 'sqlite-network'
-    ? !report.comparisonFilter && report.filterScope === (report.sqliteNetworkFilters ? 'independent' : undefined)
+    ? !report.comparisonFilter && (report.sqliteNetworkFilters
+      ? report.filterScope === 'independent' || report.filterScope === 'either-side' && report.sqliteNetworkFilters.sqliteSide === 'target'
+      : !report.filterScope)
     : !report.sqliteNetworkFilters, 'SQLite 跨引擎报告的筛选须与实际读取范围一致')
   .refine(({ scope, columns }) => scope.mode === 'selected' ||
   (scope.changedColumn === undefined || scope.changedColumn < columns.length) &&

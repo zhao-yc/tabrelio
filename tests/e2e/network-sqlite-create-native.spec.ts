@@ -446,14 +446,15 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await expect(previewSync).toHaveCount(0);
 
     // 整表比较可只同步所选差异。并发改动未映射字段也会拦截同批的写入。
-    await query('CREATE TABLE sync_source(ref BIGINT PRIMARY KEY, label VARCHAR(64) NOT NULL, amount INT NOT NULL)' + (pg ? '' : ' ENGINE=InnoDB'));
-    await query("INSERT INTO sync_source VALUES (9007199254740993, '更新后', 55), (9007199254740995, '新增行', 66), (9007199254740996, '未选新增', 77)");
+    await query("CREATE TABLE sync_source(ref BIGINT PRIMARY KEY, label VARCHAR(64) NOT NULL, amount INT NOT NULL, tag VARCHAR(40) NOT NULL DEFAULT '键''甲')" +
+      (pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'));
+    await query("INSERT INTO sync_source(ref,label,amount) VALUES (9007199254740993, '更新后', 55), (9007199254740995, '新增行', 66), (9007199254740996, '未选新增', 77)");
     function writeLocal(sql: string) {
       const local = new DatabaseSync(file);
       try { local.exec(sql); } finally { local.close(); }
     }
-    writeLocal(`CREATE TABLE sync_target(id INTEGER PRIMARY KEY, "备注" TEXT, amount INTEGER, local_note TEXT DEFAULT '本地默认');
-      INSERT INTO sync_target VALUES (-1, '待删除', 1, '原备注'), (9007199254740993, '更新前', 11, '原备注'),
+    writeLocal(`CREATE TABLE sync_target(id INTEGER PRIMARY KEY, "备注" TEXT, amount INTEGER, local_note TEXT DEFAULT '本地默认', tag TEXT DEFAULT '键''甲');
+      INSERT INTO sync_target(id,"备注",amount,local_note) VALUES (-1, '待删除', 1, '原备注'), (9007199254740993, '更新前', 11, '原备注'),
       (9007199254740994, '未选删除', 22, '保留记录');`);
     await direct.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
     await direct.getByLabel(compareText.source + compareText.table, { exact: true }).selectOption(pg ? '"public"."sync_source"' : 'sync_source');
@@ -465,7 +466,7 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       await direct.getByRole('button', { name: mapping.add, exact: true }).click();
     }
     await direct.getByRole('checkbox', { name: mapping.key + ' ref', exact: true }).check();
-    const readSyncTarget = () => read('SELECT CAST(id AS TEXT) AS id, "备注" AS label, amount, local_note FROM sync_target ORDER BY id');
+    const readSyncTarget = () => read('SELECT CAST(id AS TEXT) AS id, "备注" AS label, amount, local_note FROM sync_target WHERE id NOT BETWEEN 20000 AND 30000 ORDER BY id');
     const applySync = direct.getByRole('button', { name: sqliteDataSyncZh.apply, exact: true });
     const rowChoice = (id: string) => direct.getByRole('checkbox', { name: sqliteDataSyncZh.select + ' INTEGER ' + id, exact: true });
     async function prepareSync(checkRestoration = false) {
@@ -502,6 +503,57 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       { id: '9007199254740994', label: '未选删除', amount: 22, local_note: '保留记录' },
       { id: '9007199254740995', label: '新增行', amount: 66, local_note: '本地默认' },
     ]);
+
+    // 单侧启用筛选只读同键。两侧启用时，范围外的同键行不能被当成新增或删除。
+    writeLocal(`WITH RECURSIVE sequence(n) AS (VALUES(20000) UNION ALL SELECT n+1 FROM sequence WHERE n<30000)
+      INSERT INTO sync_target(id,amount) SELECT n,40 FROM sequence;`);
+    await direct.getByLabel(mapping.source, { exact: true }).selectOption('tag');
+    await direct.getByLabel(mapping.target, { exact: true }).selectOption('tag');
+    await direct.getByRole('button', { name: mapping.add, exact: true }).click();
+    await direct.getByRole('checkbox', { name: mapping.key + ' tag', exact: true }).check();
+    await remoteSummary.click();
+    await serverScope.getByLabel(zh.table.text009).selectOption('amount');
+    await serverScope.getByLabel(zh.table.filterOperatorLabel).selectOption('>=');
+    await serverScope.getByLabel(zh.table.text011).fill('66');
+    await serverScope.getByRole('button', { name: zh.table.text013, exact: true }).click();
+    await direct.getByRole('checkbox', { name: batch.matchNetworkFilteredKeys, exact: true }).check();
+    await run.click();
+    const scopedStatus = direct.getByRole('status').filter({ hasText: mapping.keyLabel });
+    await expect(scopedStatus).toContainText('左侧行数 2 · 右侧行数 1 · 相同 1 · 仅左侧 1 · 仅右侧 0 · 字段值不同 0');
+    await expect(direct.getByText(compareText.matchedScope, { exact: true })).toBeVisible();
+
+    await direct.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
+    await sqliteScope.getByRole('button', { name: sqliteFilters.addFilter, exact: true }).click();
+    await sqliteScope.getByLabel(sqliteFilters.filterColumn(1), { exact: true }).selectOption('amount');
+    await sqliteScope.getByLabel(sqliteFilters.filterOperator(1), { exact: true }).selectOption('lte');
+    await sqliteScope.getByLabel(sqliteFilters.filterKind(1), { exact: true }).selectOption('integer');
+    await sqliteScope.getByLabel(sqliteFilters.filterValue(1), { exact: true }).fill('22');
+    await run.click();
+    await expect(scopedStatus).toContainText('左侧行数 3 · 右侧行数 3 · 相同 1 · 仅左侧 1 · 仅右侧 1 · 字段值不同 1');
+    const scopedReport = await setDataCompareReportPath(application, info, '匹配键筛选报告.json', reportText.defaultName);
+    await direct.getByRole('button', { name: reportText.save, exact: true }).click();
+    await expect(direct.getByText(reportText.saved(3), { exact: true })).toBeVisible();
+    expect(dataCompareReportSchema.parse(JSON.parse(readFileSync(scopedReport, 'utf8')))).toMatchObject({
+      filterScope: 'either-side', sqliteNetworkFilters: { sqliteSide: 'target' },
+      totals: { differences: { 'target-only': 1, different: 1, 'source-only': 1 } },
+    });
+    for (const id of ['9007199254740993', '9007199254740994', '9007199254740996']) await rowChoice(id + ` / TEXT ${JSON.stringify("键'甲")}`).check();
+    await previewSync.click();
+    await direct.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill('main.sync_target');
+    await applySync.click();
+    await expect(direct.getByRole('status').filter({ hasText: 'SQLite修改事务已确认提交' })).toBeVisible();
+    expect(readSyncTarget()).toEqual([
+      { id: '9007199254740993', label: '更新后', amount: 55, local_note: '预览后修改' },
+      { id: '9007199254740995', label: '新增行', amount: 66, local_note: '本地默认' },
+      { id: '9007199254740996', label: '未选新增', amount: 77, local_note: '本地默认' },
+    ]);
+    expect(read('SELECT count(*) AS count FROM sync_target WHERE id BETWEEN 20000 AND 30000 AND amount=40')).toEqual([{ count: 10001 }]);
+
+    await query(pg ? 'ALTER TABLE sync_source DROP CONSTRAINT sync_source_pkey' : 'ALTER TABLE sync_source DROP PRIMARY KEY');
+    await query("INSERT INTO sync_source(ref,label,amount) VALUES (9007199254740995, '筛选外重键', 0)");
+    await run.click();
+    await expect(direct.getByRole('alert')).toContainText('网络库匹配键有重复值');
+    await expect(previewSync).toHaveCount(0);
   } finally {
     await postgres?.end();
     await mysql?.end();

@@ -95,6 +95,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     filters: sqliteFilterDrafts(initialNetworkFilters?.sqlite?.filters ?? [], uid), mode: initialNetworkFilters?.sqlite?.mode ?? 'and',
   }));
   const [serverRange, setServerRange] = useState<PostgresAdvancedTableFilter>(initialNetworkFilters?.network ?? { rules: [], mode: 'all' });
+  const [matchFilteredKeys, setMatchFilteredKeys] = useState(false);
   const [readNetworkFilters, setReadNetworkFilters] = useState<SqliteNetworkCompareInput['filters']>();
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [output, setOutput] = useState<SqliteDataCompareOutput>();
@@ -195,7 +196,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     try {
       const networkFilters = networkConditions();
       const next = networkReview ? await invoke('sqlite.compareNetworkData', { ...networkReview, taskId, mapping, filters: networkFilters,
-        ...(allowNetworkSync && !networkFilters ? { sync: true, previousSelection } : {}) }) :
+        ...(allowNetworkSync && (!networkFilters || matchFilteredKeys) ? { sync: true, previousSelection } : {}) }) :
         await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
         ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}),
         ...(fixedReview ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
@@ -267,6 +268,11 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
       {networkReview && <SqliteNetworkCompareFilters scope={networkReview} sqlite={sqliteRange} network={serverRange} disabled={locked}
         changeSqlite={update => { if (canConfigure()) { setSqliteRange(update); clear(); } }}
         changeNetwork={next => { if (!canConfigure()) return false; setServerRange(next); clear(); return true; }}/>}
+      {allowNetworkSync && (serverConditions || sqliteRange.filters.some(rule => rule.enabled !== false)) && <label>
+        <input type="checkbox" checked={matchFilteredKeys} disabled={locked} onChange={event => {
+          if (canConfigure()) { setMatchFilteredKeys(event.target.checked); clear(); }
+        }}/>{batchText.matchNetworkFilteredKeys}
+      </label>}
       {distinct && <DataCompareMapping key={JSON.stringify([source.connectionId, source.table, target.connectionId, target.table])}
         family={networkReview?.sqliteSide === 'target' ? networkFamily ?? family : family}
         targetFamily={networkReview?.sqliteSide === 'source' ? networkFamily : family}
@@ -287,11 +293,12 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
       {output && <>
         {view.refreshStatus && <p role="status">{view.refreshStatus}</p>}
         {output.snapshot !== 'separate-engines' && <p>{output.snapshot === 'one-file' ? text.singleSnapshot : text.splitSnapshot}</p>}
-        {output.filterScope && <p>{networkReview ? batchText.networkCompareIndependent
-          : output.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}
+        {output.filterScope && <p>{output.filterScope === 'either-side' ? text.matchedScope
+          : networkReview ? batchText.networkCompareIndependent : text.independentScope}</p>}
         <p role="status">{keyTitle}　{output.keyColumns.join('，')}　{[[text.sourceRows, output.sourceRows], [text.targetRows, output.targetRows], [text.equal, output.equal], ...kinds.map(item => [text[item], output.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>
         {output.syncSnapshotId ? <p>{networkReview && batchText.networkSyncSnapshot} {mapping.length ? mappingText.sync : syncText.scope}　{syncText.count(marked.size)}</p> :
-          allowSync && output.differences.length > 0 && <p>{mapping.length ? mappingText.sqliteSyncUnavailable : syncText.unavailable}</p>}
+          allowSync && output.differences.length > 0 && (!networkReview || !readNetworkFilters || matchFilteredKeys) &&
+            <p>{networkReview ? syncText.unavailable : mapping.length ? mappingText.sqliteSyncUnavailable : syncText.unavailable}</p>}
         {preview && <fieldset disabled={syncBusy}>
           <legend>{syncText.preview}</legend>
           <p>{connections.find(item => item.id === target.connectionId)?.name}　{preview.confirmation}</p>
