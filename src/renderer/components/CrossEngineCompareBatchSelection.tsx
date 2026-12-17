@@ -16,6 +16,7 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
 }) {
   const [tableSearch, setTableSearch] = useState('');
   const [keySearch, setKeySearch] = useState('');
+  const [valueSearch, setValueSearch] = useState('');
   const [category, setCategory] = useState<CrossEngineBatchCategory>('writes');
   const needle = tableSearch.trim().toLowerCase(), sides = crossEngineBatchSides(category);
   const tableIndexes = tables.flatMap((table, index) => {
@@ -24,7 +25,10 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
       [table.source, table.target].some(name => name.toLowerCase().includes(needle)) ? [index] : [];
   });
   const canClear = [...selected.values()].some(row => tableIndexes.includes(row.tableIndex) && sides.includes(row.side));
-  const adjust = (mode: BatchSelection['mode']) => onAdjust({ mode, category, tableIndexes, keySearch: keySearch.trim() || undefined });
+  const adjust = (mode: BatchSelection['mode']) => {
+    const query = valueSearch.trim();
+    onAdjust({ mode, category, tableIndexes, keySearch: keySearch.trim() || undefined, valueSearch: query ? { query } : undefined });
+  };
 
   return <fieldset disabled={locked}>
     <legend>{text.batchCompareSelection}</legend>
@@ -40,6 +44,8 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
       </select></Field>
       <Field label={text.batchCompareKeys}><input type="search" aria-label={text.batchCompareKeys} value={keySearch} maxLength={dataCompareKeySearchLimit}
         onChange={event => { setKeySearch(event.currentTarget.value); onScopeChange(); }}/></Field>
+      <Field label={text.batchCompareValues}><input type="search" aria-label={text.batchCompareValues} value={valueSearch} maxLength={dataCompareKeySearchLimit}
+        onChange={event => { setValueSearch(event.currentTarget.value); onScopeChange(); }}/></Field>
       <button type="button" disabled={!tableIndexes.length || selected.size >= crossEngineSyncLimit} onClick={() => adjust('add')}>
         {category === 'target' ? text.batchCompareSelectDeletes : text.batchCompareSelect}
       </button>

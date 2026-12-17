@@ -285,9 +285,15 @@ const crossEngineCompareDetailSchema = crossEngineCompareReleaseSchema.extend({
 });
 export const crossEngineComparePageSize = 20;
 const keySearch = z.string().max(dataCompareKeySearchLimit).optional();
+const differenceValueSearch = z.object({
+  query: z.string().max(dataCompareKeySearchLimit).trim().min(1),
+  fieldIndex: z.number().int().min(0).max(limits.columns - 1).optional(),
+  endpoint: z.enum(['source', 'target']).optional(),
+}).strict();
+const valueSearch = differenceValueSearch.optional();
 export const crossEngineComparePageSchema = crossEngineCompareDetailSchema.extend({
   page: z.number().int().min(0).max(Math.ceil(limits.rows / crossEngineComparePageSize) - 1),
-  keySearch,
+  keySearch, valueSearch,
 });
 export const crossEngineCompareRecordSchema = crossEngineCompareDetailSchema.extend({
   rowIndex: z.number().int().min(0).max(limits.rows - 1),
@@ -306,7 +312,7 @@ export const crossEngineTransferCompareCommandSchema = z.union([
 ]);
 export type CrossEngineTransferCompareCommand = z.infer<typeof crossEngineTransferCompareCommandSchema>;
 export type CrossEngineComparePreviousSelection = z.infer<typeof crossEngineSyncSelection>;
-export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows, keySearch });
+export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows, keySearch, valueSearch });
 const crossEngineBatchCategories = ['writes', 'source', 'changed', 'target'] as const;
 export type CrossEngineBatchCategory = typeof crossEngineBatchCategories[number];
 export function crossEngineBatchSides(category: CrossEngineBatchCategory): readonly CrossEngineSyncRow['side'][] {
@@ -316,6 +322,7 @@ export const crossEngineCompareBatchSelectionSchema = crossEngineCompareReleaseS
   tableIndexes: z.array(crossEngineCompareDetailSchema.shape.tableIndex).min(1).max(limits.tables)
     .refine(indexes => new Set(indexes).size === indexes.length, '表配对不能重复'),
   category: z.enum(crossEngineBatchCategories), mode: z.enum(['add', 'remove']), selected: crossEngineSyncRows, keySearch,
+  valueSearch: differenceValueSearch.omit({ fieldIndex: true }).optional(),
 });
 export const crossEngineCompareSelectionPageSchema = crossEngineSyncSelection.extend({
   page: z.number().int().nonnegative().max(Math.ceil(crossEngineSyncLimit / crossEngineComparePageSize) - 1),
@@ -340,6 +347,8 @@ export interface CrossEngineCompareBatchSelectionResult extends CrossEngineCompa
   matched: number;
 }
 export type CrossEngineComparePageInput = z.infer<typeof crossEngineComparePageSchema>;
+export type CrossEngineCompareSearch = Pick<CrossEngineComparePageInput, 'keySearch' | 'valueSearch'>;
+export type CrossEngineCompareValueSearch = z.infer<typeof differenceValueSearch>;
 export type CrossEngineCompareRecordInput = z.infer<typeof crossEngineCompareRecordSchema>;
 interface CrossEngineCompareRow {
   rowIndex: number;

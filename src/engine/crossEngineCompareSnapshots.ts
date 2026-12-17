@@ -5,7 +5,7 @@ import { dataCompareReportBytes } from '../shared/dataCompareReport';
 import { createDataCompareKeyMatcher } from '../shared/dataCompareValues';
 import { crossEngineBatchSides, crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLimit,
   type CrossEngineCompareBatchSelectionInput, type CrossEngineCompareBatchSelectionResult, type CrossEngineCompareFillInput,
-  type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
+  type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput, type CrossEngineCompareSearch,
   type CrossEngineCompareRecord, type CrossEngineCompareRecordInput, type CrossEngineCompareSelectedRow, type CrossEngineCompareSelectionPageInput,
   type CrossEngineComparePreviousSelection, type CrossEngineTransferCompareResult,
   type CrossEngineSyncPreviewInput, type CrossEngineSyncRow, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareTable } from '../shared/postgresMysqlTransfer';
@@ -79,6 +79,36 @@ function decodeValue(value: Buffer, format: CompareValueFormat): string {
   return value.toString('utf8');
 }
 
+/** 直接跳过未选字段，只解码可参与匹配的完整值，SQL NULL 不作为文本参与搜索。 */
+function matchesFieldValue({ bytes }: PackedCompareRow, formats: CompareValueFormat[], query: string, fieldIndex?: number) {
+  let offset = 0;
+  for (let field = 0, end = fieldIndex === undefined ? formats.length : fieldIndex + 1; field < end; field++) {
+    const length = bytes.readInt32LE(offset);
+    if (length >= 0 && (fieldIndex === undefined || fieldIndex === field) &&
+        decodeValue(bytes.subarray(offset + 4, offset + 4 + length), formats[field]).toLowerCase().includes(query)) return true;
+    offset += 4 + Math.max(0, length);
+  }
+  return false;
+}
+
+function matchingKey(summary: CrossEngineTransferCompareTable, formats: CompareValueFormat[], query: string) {
+  if (!summary.compareKey?.length) throw Error('按键搜索须先设置核对匹配键');
+  const fields = summary.compareKey.map((name, position) => ({ field: summary.fields.findIndex(column => column.target === name), position }))
+    .sort((left, right) => left.field - right.field);
+  if (fields.some(({ field }) => field < 0 || field >= formats.length)) throw Error('核对匹配键已变化，请重新核对');
+  const matches = createDataCompareKeyMatcher(query, (value: string) => value);
+  const values = new Array<string>(fields.length);
+  return ({ bytes }: PackedCompareRow) => {
+    let offset = 0, column = 0;
+    for (const { field, position } of fields) {
+      for (; column < field; column++) offset += 4 + Math.max(0, bytes.readInt32LE(offset));
+      const length = bytes.readInt32LE(offset);
+      values[position] = length < 0 ? 'NULL' : decodeValue(bytes.subarray(offset + 4, offset + 4 + length), formats[field]);
+    }
+    return matches(values);
+  };
+}
+
 function displayRow(row: PackedCompareRow, formats: CompareValueFormat[], rowIndex: number, preview: boolean) {
   const shortened: number[] = [];
   const values = packedCells(row, formats.length).map((cell, field) => {
@@ -99,14 +129,14 @@ function previewDifference(row: PackedCompareRow | PackedChangedRow, table: Comp
 }
 
 type CompareReportRoute = { source: CrossEngineCompareReportConnection; target: CrossEngineCompareReportConnection };
-type SelectionScope = Pick<CrossEngineCompareFillInput, 'tableIndex' | 'side' | 'keySearch'>;
+type SelectionScope = Pick<CrossEngineCompareFillInput, 'tableIndex' | 'side'> & CrossEngineCompareSearch;
 const scopeId = ({ tableIndex, side }: SelectionScope) => `${tableIndex}/${side}`;
 interface Snapshot extends CompletedCrossEngineCompare {
   owner: string;
   revision: number;
   reportRoute?: CompareReportRoute;
   timer: NodeJS.Timeout;
-  keyMatches?: { tableIndex: number; side: CrossEngineSyncRow['side']; query: string; indexes: number[] };
+  filterMatches?: { tableIndex: number; side: CrossEngineSyncRow['side']; key: string; indexes: number[] };
 }
 
 function differenceRows(table: CompareTableSnapshot, side: CrossEngineSyncRow['side']) {
@@ -206,8 +236,8 @@ export class CrossEngineCompareSnapshots {
   }
 
   page(input: CrossEngineComparePageInput, owner: string, revision: number): CrossEngineComparePage {
-    const { snapshot, table, rows, formats } = this.selection(input, owner, revision);
-    const indexes = this.matchingIndexes(snapshot, input, rows, formats);
+    const { snapshot, table, rows } = this.selection(input, owner, revision);
+    const indexes = this.matchingIndexes(snapshot, input, rows, table);
     const groups = indexes?.length ?? rows.length;
     const start = input.page * crossEngineComparePageSize;
     if (start >= groups && input.page !== 0) throw Error('差异记录页超出范围');
@@ -255,9 +285,9 @@ export class CrossEngineCompareSnapshots {
     let reportScope: CrossEngineCompareReport['scope'];
     if (scope?.mode === 'filtered') {
       if (tableIndex === undefined) throw Error('请选择要导出的差异表');
-      const { side, keySearch } = scope, table = details[tableIndex];
+      const { side } = scope, table = details[tableIndex];
       const rows = differenceRows(table, side);
-      const matches = this.matchingIndexes(captured, { tableIndex, side, keySearch }, rows, table[side === 'target' ? 'target' : 'source'].formats);
+      const matches = this.matchingIndexes(captured, { tableIndex, ...scope }, rows, table);
       filtered = { side, rows, matches };
       reportScope = { ...scope, groups: matches?.length ?? rows.length };
     } else if (scope?.mode === 'selected') {
@@ -334,7 +364,7 @@ export class CrossEngineCompareSnapshots {
     const snapshot = this.get(input.snapshotId, owner, revision);
     const sides = crossEngineBatchSides(input.category);
     const scopes = [...input.tableIndexes].sort((left, right) => left - right).flatMap(tableIndex =>
-      sides.map(side => ({ tableIndex, side, keySearch: input.keySearch })));
+      sides.map(side => ({ tableIndex, side, keySearch: input.keySearch, valueSearch: input.valueSearch })));
     return this.adjustSelection(snapshot, scopes, input.selected, input.mode);
   }
 
@@ -356,8 +386,7 @@ export class CrossEngineCompareSnapshots {
     for (const scope of scopes) {
       const { tableIndex, side } = scope;
       const { proof, table, rows } = syncScope(snapshot, scope);
-      const formats = (side === 'target' ? table.target : table.source).formats;
-      const indexes = this.matchingIndexes(snapshot, scope, rows, formats);
+      const indexes = this.matchingIndexes(snapshot, scope, rows, table);
       const groups = indexes?.length ?? rows.length;
       const marked = markedByScope.get(scopeId(scope));
       const selectedMatches = marked ? indexes ? indexes.filter(index => marked.has(index)) : [...marked] : [];
@@ -438,32 +467,29 @@ export class CrossEngineCompareSnapshots {
     return { snapshot, table, rows: differenceRows(table, input.side), formats: side.formats };
   }
 
-  /** 只解码完整键值，匹配结果保留原序号。每份快照只缓存最近一次搜索，供翻页和补选复用。 */
-  private matchingIndexes(snapshot: Snapshot, { tableIndex, side, keySearch }: Pick<CrossEngineComparePageInput, 'tableIndex' | 'side' | 'keySearch'>,
-    rows: readonly (PackedCompareRow | PackedChangedRow)[], formats: CompareValueFormat[]) {
-    const query = keySearch?.trim().toLowerCase();
-    if (!query) return;
-    const cached = snapshot.keyMatches;
-    if (cached?.tableIndex === tableIndex && cached.side === side && cached.query === query) return cached.indexes;
-    const summary = snapshot.tables[tableIndex];
-    if (!summary.compareKey?.length) throw Error('按键搜索须先设置核对匹配键');
-    const fields = summary.compareKey.map((name, position) => ({ field: summary.fields.findIndex(column => column.target === name), position }))
-      .sort((left, right) => left.field - right.field);
-    if (fields.some(({ field }) => field < 0 || field >= formats.length)) throw Error('核对匹配键已变化，请重新核对');
-    const matches = createDataCompareKeyMatcher(query, (value: string) => value);
-    const values = new Array<string>(fields.length);
+  /** 交叠应用两种搜索并保留原差异序号。每份快照只缓存最近一次筛选，供翻页、补选和报告复用。 */
+  private matchingIndexes(snapshot: Snapshot, { tableIndex, side, keySearch, valueSearch }: SelectionScope,
+    rows: readonly (PackedCompareRow | PackedChangedRow)[], table: CompareTableSnapshot) {
+    const keyQuery = keySearch?.trim().toLowerCase(), valueQuery = valueSearch?.query.trim().toLowerCase();
+    if (!keyQuery && !valueQuery) return;
+    const { fieldIndex, endpoint } = valueSearch ?? {};
+    const key = JSON.stringify([keyQuery, valueQuery, fieldIndex, endpoint]);
+    const cached = snapshot.filterMatches;
+    if (cached?.tableIndex === tableIndex && cached.side === side && cached.key === key) return cached.indexes;
+    const summary = snapshot.tables[tableIndex], formats = table[side === 'target' ? 'target' : 'source'].formats;
+    if (fieldIndex !== undefined && !summary.fields[fieldIndex]) throw Error('搜索字段已变化，请重新核对');
+    const matchesKey = keyQuery ? matchingKey(summary, formats, keyQuery) : undefined;
+    const searchSource = side !== 'target' && endpoint !== 'target';
+    const searchTarget = side !== 'source' && endpoint !== 'source';
     const indexes: number[] = [];
     for (const [rowIndex, row] of rows.entries()) {
-      const { bytes } = 'fieldIndexes' in row ? row.source : row;
-      let offset = 0, column = 0;
-      for (const { field, position } of fields) {
-        for (; column < field; column++) offset += 4 + Math.max(0, bytes.readInt32LE(offset));
-        const length = bytes.readInt32LE(offset);
-        values[position] = length < 0 ? 'NULL' : decodeValue(bytes.subarray(offset + 4, offset + 4 + length), formats[field]);
-      }
-      if (matches(values)) indexes.push(rowIndex);
+      const source = 'fieldIndexes' in row ? row.source : row;
+      if (matchesKey && !matchesKey(source)) continue;
+      if (valueQuery && !(searchSource && matchesFieldValue(source, table.source.formats, valueQuery, fieldIndex) ||
+          searchTarget && matchesFieldValue('fieldIndexes' in row ? row.target : row, table.target.formats, valueQuery, fieldIndex))) continue;
+      indexes.push(rowIndex);
     }
-    snapshot.keyMatches = { tableIndex, side, query, indexes };
+    snapshot.filterMatches = { tableIndex, side, key, indexes };
     return indexes;
   }
 

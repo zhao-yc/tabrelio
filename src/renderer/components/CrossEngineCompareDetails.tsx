@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { crossEngineCompareReportZh as reportText } from '../../shared/crossEngineCompareReport';
 import { dataCompareKeySearchLimit } from '../../shared/dataCompareValues';
 import { crossEngineComparePageSize, crossEngineSyncLimit, crossEngineSyncRowId, type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
-  type CrossEngineCompareRecord, type CrossEngineSyncRow, type CrossEngineTransferCompareTable } from '../../shared/postgresMysqlTransfer';
+  type CrossEngineCompareRecord, type CrossEngineCompareSearch, type CrossEngineCompareValueSearch, type CrossEngineSyncRow,
+  type CrossEngineTransferCompareTable } from '../../shared/postgresMysqlTransfer';
 import { errorMessage, invoke } from '../lib';
 import { postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
 import { ErrorBox, Field } from './ui';
@@ -26,18 +27,24 @@ export function CrossEngineCompareRecordView({ record, table }: { record: CrossE
   </section>;
 }
 
+function sameValueSearch(left?: CrossEngineCompareValueSearch, right?: CrossEngineCompareValueSearch) {
+  return left?.query === right?.query && left?.fieldIndex === right?.fieldIndex && left?.endpoint === right?.endpoint;
+}
+
 export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, selected, fillResult, onSelect, onFill, onClear,
   onExport, onExportFiltered, onCompareStructure, onClose }: {
   snapshotId: string; tableIndex: number; table: CrossEngineTransferCompareTable; locked: boolean; onExport(): void; onClose(): void;
   onCompareStructure(): void;
-  onExportFiltered(side: CrossEngineSyncRow['side'], keySearch?: string): void;
-  fillResult?: CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side'> & { keySearch?: string };
-  onFill(side: CrossEngineSyncRow['side'], keySearch?: string): void; onClear(side: CrossEngineSyncRow['side']): void;
+  onExportFiltered(side: CrossEngineSyncRow['side'], search: CrossEngineCompareSearch): void;
+  fillResult?: CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side'> & CrossEngineCompareSearch;
+  onFill(side: CrossEngineSyncRow['side'], search: CrossEngineCompareSearch): void; onClear(side: CrossEngineSyncRow['side']): void;
   selected: ReadonlyMap<string, CrossEngineSyncRow>; onSelect(row: CrossEngineSyncRow, value: boolean): void;
 }) {
   const [side, setSide] = useState<CrossEngineComparePageInput['side']>(table.changed ? 'changed' : table.sourceOnly ? 'source' : 'target');
   const [keyDraft, setKeyDraft] = useState('');
   const [keySearch, setKeySearch] = useState('');
+  const [valueDraft, setValueDraft] = useState<CrossEngineCompareValueSearch>({ query: '' });
+  const [valueSearch, setValueSearch] = useState<CrossEngineCompareValueSearch>();
   const [pageNumber, setPageNumber] = useState(0);
   const [page, setPage] = useState<CrossEngineComparePage>();
   const [rowIndex, setRowIndex] = useState<number>();
@@ -45,10 +52,10 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
   const [error, setError] = useState('');
   useEffect(() => {
     let current = true;
-    void invoke('mysql.dataTransfer.crossComparePage', { snapshotId, tableIndex, side, page: pageNumber, keySearch: keySearch || undefined })
+    void invoke('mysql.dataTransfer.crossComparePage', { snapshotId, tableIndex, side, page: pageNumber, keySearch: keySearch || undefined, valueSearch })
       .then(value => { if (current) setPage(value); }, reason => { if (current) setError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [snapshotId, tableIndex, side, pageNumber, keySearch]);
+  }, [snapshotId, tableIndex, side, pageNumber, keySearch, valueSearch]);
   useEffect(() => {
     if (rowIndex === undefined) return;
     let current = true;
@@ -65,13 +72,25 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
     setKeySearch(query);
     choosePage(0);
   }
+  function applyValueSearch(next?: CrossEngineCompareValueSearch) {
+    if (sameValueSearch(next, valueSearch)) return;
+    setValueSearch(next);
+    choosePage(0);
+  }
 
   const pageCount = Math.max(1, Math.ceil((page?.groups ?? 0) / crossEngineComparePageSize));
   const deleting = side === 'target';
   const selectable = table.canSync;
   const selectedHere = [...selected.values()].filter(row => row.tableIndex === tableIndex && row.side === side).length;
-  const feedback = fillResult?.side === side && (fillResult.keySearch ?? '') === keySearch ? fillResult : undefined;
-  const pendingSearch = keyDraft.trim() !== keySearch;
+  const feedback = fillResult?.side === side && (fillResult.keySearch ?? '') === keySearch && sameValueSearch(fillResult.valueSearch, valueSearch)
+    ? fillResult : undefined;
+  const pendingKey = keyDraft.trim() !== keySearch;
+  const query = valueDraft.query.trim();
+  const nextValueSearch = query ? { ...valueDraft, query } : undefined;
+  const pendingValue = !sameValueSearch(nextValueSearch, valueSearch);
+  const pendingSearch = pendingKey || pendingValue;
+  const search = { keySearch: keySearch || undefined, valueSearch };
+  const hasSearch = !!(keySearch || valueSearch);
   return <section className="cross-compare-details" aria-label={text.differenceDetails}>
     <div className="schema-compare-pair-actions">
       <Field label={text.differenceSide}>
@@ -86,8 +105,8 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
         </select>
       </Field>
       <button type="button" disabled={locked} onClick={onExport}>{reportText.saveTable}</button>
-      <button type="button" disabled={locked || pendingSearch || !page} onClick={() => onExportFiltered(side, keySearch || undefined)}>
-        {keySearch ? reportText.saveMatches : reportText.saveCategory}</button>
+      <button type="button" disabled={locked || pendingSearch || !page} onClick={() => onExportFiltered(side, search)}>
+        {hasSearch ? reportText.saveMatches : reportText.saveCategory}</button>
       <button type="button" disabled={locked} onClick={onCompareStructure}>{text.compareStructureForTable}</button>
       <button type="button" disabled={locked} onClick={onClose}>{text.closeDifferences}</button>
     </div>
@@ -99,25 +118,63 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
         <input type="search" aria-label={text.compareKeySearch} disabled={locked} maxLength={dataCompareKeySearchLimit}
           value={keyDraft} onChange={event => setKeyDraft(event.target.value)}/>
       </Field>
-      <button type="submit" disabled={locked || !pendingSearch}>{text.findCompareKey}</button>
+      <button type="submit" disabled={locked || !pendingKey}>{text.findCompareKey}</button>
       <button type="button" disabled={locked || !keySearch && !keyDraft} onClick={() => {
         setKeyDraft(''); applyKeySearch('');
       }}>{text.clearCompareKeySearch}</button>
     </form>}
-    {keySearch && page && <p role="status">{text.compareKeyMatches(keySearch, page.groups)}</p>}
+    <details>
+      <summary>{text.compareValueFilter}</summary>
+      <form className="schema-compare-pair-actions" onSubmit={event => {
+        event.preventDefault();
+        if (!locked) applyValueSearch(nextValueSearch);
+      }}>
+        <Field label={text.compareValueField}>
+          <select aria-label={text.compareValueField} disabled={locked} value={valueDraft.fieldIndex ?? ''} onChange={event => {
+            const fieldIndex = event.currentTarget.value;
+            setValueDraft(current => ({ ...current, fieldIndex: fieldIndex ? Number(fieldIndex) : undefined }));
+          }}>
+            <option value="">{text.compareAnyField}</option>
+            {table.fields.map((field, index) => <option key={field.target} value={index}>{field.source} → {field.target}</option>)}
+          </select>
+        </Field>
+        <Field label={text.compareValueEndpoint}>
+          <select aria-label={text.compareValueEndpoint} disabled={locked} value={valueDraft.endpoint ?? ''} onChange={event => {
+            const endpoint = event.currentTarget.value as '' | 'source' | 'target';
+            setValueDraft(current => ({ ...current, endpoint: endpoint || undefined }));
+          }}>
+            <option value="">{text.compareBothEndpoints}</option>
+            <option value="source">{text.sourceValue}</option>
+            <option value="target">{text.targetValue}</option>
+          </select>
+        </Field>
+        <Field label={text.compareValueSearch}>
+          <input type="search" aria-label={text.compareValueSearch} disabled={locked} maxLength={dataCompareKeySearchLimit} value={valueDraft.query}
+            onChange={event => {
+              const query = event.currentTarget.value;
+              setValueDraft(current => ({ ...current, query }));
+            }}/>
+        </Field>
+        <button type="submit" disabled={locked || !pendingValue}>{text.findCompareValue}</button>
+        <button type="button" disabled={locked || !valueSearch && !valueDraft.query} onClick={() => {
+          setValueDraft({ query: '' }); applyValueSearch();
+        }}>{text.clearCompareValueSearch}</button>
+      </form>
+    </details>
+    {hasSearch && page && <p role="status">{valueSearch ? text.compareValueMatches(page.groups) : text.compareKeyMatches(keySearch, page.groups)}</p>}
     {selectable && <div className="schema-compare-pair-actions">
-      <button type="button" disabled={locked || pendingSearch || !page || page.groups <= (keySearch ? 0 : selectedHere) ||
+      <button type="button" disabled={locked || pendingSearch || !page || page.groups <= (hasSearch ? 0 : selectedHere) ||
         selected.size >= crossEngineSyncLimit || feedback?.remaining === 0}
-        onClick={() => onFill(side, keySearch || undefined)}>{keySearch ? (deleting ? text.fillCompareMatchedDeletes : text.fillCompareMatches) :
+        onClick={() => onFill(side, search)}>{hasSearch ? (deleting ? text.fillCompareMatchedDeletes : text.fillCompareMatches) :
           deleting ? text.fillCompareDeletes : text.fillCompareSelection}</button>
       <button type="button" disabled={locked || !selectedHere} onClick={() => onClear(side)}>
-        {keySearch ? text.clearCompareCategory : text.clearCompareSelection}</button>
+        {hasSearch ? text.clearCompareCategory : text.clearCompareSelection}</button>
     </div>}
-    {feedback && <p role="status">{feedback.added.length ? (keySearch ? text.compareMatchSelectionFilled : text.compareSelectionFilled)(feedback.added.length, feedback.remaining) :
-      keySearch && !feedback.remaining ? text.allCompareMatchesSelected : text.compareSelectionFull}</p>}
+    {feedback && <p role="status">{feedback.added.length ? (hasSearch ? text.compareMatchSelectionFilled : text.compareSelectionFilled)(feedback.added.length, feedback.remaining) :
+      hasSearch && !feedback.remaining ? text.allCompareMatchesSelected : text.compareSelectionFull}</p>}
     <ErrorBox message={error}/>
     {!page && !error && <p role="status">{text.working}</p>}
-    {page && (!page.records.length ? <p>{keySearch ? text.noCompareKeyMatches : text.noDifferencesOnSide}</p> : <>
+    {page && (!page.records.length ? <p>{valueSearch ? text.noCompareValueMatches : keySearch ? text.noCompareKeyMatches : text.noDifferencesOnSide}</p> : <>
       <div className="schema-compare-results cross-compare-grid">
         <table aria-label={text.differenceRows}><thead><tr><th>{text.rowNumber}</th><th>{text.occurrences}</th>
           {selectable && <th>{deleting ? text.compareSyncDeleteSelection : text.compareSyncSelection}</th>}

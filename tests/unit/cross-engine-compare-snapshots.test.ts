@@ -136,6 +136,32 @@ describe('跨库数据核对快照', () => {
     store.clear();
   });
 
+  it('无匹配键时可搜索跨页的完整字段值，SQL NULL 不与文本 NULL 混淆', async () => {
+    const store = new CrossEngineCompareSnapshots();
+    const fields = [{ source: 'code', target: 'code' }, { source: 'note', target: 'memo' }];
+    const rows = [
+      packCompareRow([hex('首条'), null]),
+      packCompareRow([hex('次条'), hex('NULL')]),
+      ...Array.from({ length: 21 }, () => packCompareRow([hex('😀完整字段'), hex(large)])),
+    ];
+    const { snapshotId } = await store.capture('窗口一', 4, async () => ({
+      tables: [{ source: '来源', target: '目标', fields, equal: 0, sourceOnly: rows.length, targetOnly: 0 }],
+      details: [{ source: { rows, formats: ['text', 'text'] }, target: { rows: [], formats: ['text', 'text'] } }],
+    }));
+    const request = { ...first, snapshotId: snapshotId!, valueSearch: { query: '😀完整字段', fieldIndex: 1 } };
+    const page = store.page(request, '窗口一', 4);
+    expect(page.groups).toBe(21);
+    expect(page.records).toHaveLength(20);
+    expect(page.records[0]).toMatchObject({ rowIndex: 2, shortened: [1] });
+    expect(store.page({ ...request, page: 1 }, '窗口一', 4).records.map(row => row.rowIndex)).toEqual([22]);
+    expect(store.page({ ...request, valueSearch: { query: 'null', fieldIndex: 1 } }, '窗口一', 4).records.map(row => row.rowIndex)).toEqual([1]);
+    expect(store.page({ ...request, valueSearch: { ...request.valueSearch, endpoint: 'target' } }, '窗口一', 4)).toEqual({ groups: 0, records: [] });
+    expect(() => store.page({ ...request, valueSearch: { ...request.valueSearch, fieldIndex: 2 } }, '窗口一', 4)).toThrow('搜索字段已变化');
+    expect(validateCommand('mysql.dataTransfer.crossComparePage', request)).toEqual(request);
+    expect(() => validateCommand('mysql.dataTransfer.crossComparePage', { ...request, valueSearch: { query: ' ' } })).toThrow();
+    store.clear();
+  });
+
   it('从原快照导出跨表完整差异，按 UTF-8 拒绝超限文件并保护快照身份', async () => {
     const fields = [{ source: 'id', target: 'serial' }, { source: 'note', target: 'memo' }, { source: 'data', target: 'payload' }];
     const pairs = [
@@ -184,6 +210,14 @@ describe('跨库数据核对快照', () => {
     expect(() => store.report(request, '窗口一', 4, Buffer.byteLength(onlyMatches.json))).toThrow(crossEngineCompareReportZh.budget);
     const noMatches = store.report({ ...filtered, scope: { ...filtered.scope, keySearch: '未找到' } }, '窗口一', 4);
     expect(JSON.parse(noMatches.json)).toMatchObject({ scope: { groups: 0 }, tables: [{ differences: [] }] });
+    const valueFilter = { ...request, tableIndex: 0, scope: { mode: 'filtered', side: 'changed', keySearch: '2',
+      valueSearch: { query: '0x00FF', fieldIndex: 2, endpoint: 'target' } } } as const;
+    expect(validateCommand('dataCompare.crossEngineReport.save', valueFilter)).toEqual(valueFilter);
+    expect(JSON.parse(store.report(valueFilter, '窗口一', 4).json)).toMatchObject({
+      scope: { ...valueFilter.scope, groups: 1 }, tables: [{ differences: [report.tables[0].differences[2]] }],
+    });
+    expect(JSON.parse(store.report({ ...valueFilter, scope: { ...valueFilter.scope, keySearch: '9' } }, '窗口一', 4).json))
+      .toMatchObject({ scope: { groups: 0 }, tables: [{ differences: [] }] });
     const selected = { ...request, scope: { mode: 'selected' as const, rows: [
       { tableIndex: 0, side: 'changed' as const, rowIndex: 0 }, { tableIndex: 0, side: 'target' as const, rowIndex: 0 },
     ] } };
@@ -389,6 +423,10 @@ describe('跨库数据核对快照', () => {
     const small = { tableIndex: 0, side: 'changed' as const, rowIndex: 1 };
     const large = { ...small, rowIndex: 0 };
     expect(store.fillSelection(changed, '窗口一', 4)).toEqual({ added: [small], remaining: 1 });
+    const priorValue = { query: '原', fieldIndex: 1, endpoint: 'target' as const };
+    expect(store.fillSelection({ ...changed, valueSearch: priorValue }, '窗口一', 4)).toEqual({ added: [small], remaining: 0 });
+    expect(store.fillSelection({ ...changed, valueSearch: { ...priorValue, endpoint: 'source' } }, '窗口一', 4))
+      .toEqual({ added: [], remaining: 0 });
     const preview = (rows: unknown[]) => crossEngineSyncPreviewSchema.parse({ ...route, selection: { snapshotId, rows } });
     expect(store.syncSelection(preview([...changed.selected, small]), '窗口一', 4).selection.tables[1].before).toEqual([['32', hex('原').toUpperCase()]]);
     expect(() => store.syncSelection(preview([...changed.selected, large]), '窗口一', 4)).toThrow('所选差异超过 1 MiB');
@@ -409,6 +447,10 @@ describe('跨库数据核对快照', () => {
     const selectedAcross = crossEngineCompareBatchSelectionSchema.parse({ ...batch, mode: 'remove', tableIndexes: [0],
       selected: [...batch.selected, ...added] });
     expect(store.batchSelection(selectedAcross, '窗口一', 4)).toEqual({ added: [], removed: added.slice(0, 2), matched: 2, remaining: 2 });
+    expect(store.batchSelection({ ...batch, keySearch: undefined, valueSearch: { query: '原' } }, '窗口一', 4))
+      .toEqual({ added: [small], removed: [], matched: 1, remaining: 0 });
+    expect(store.batchSelection({ ...batch, mode: 'remove', selected: [deleteOne, small, far], keySearch: undefined, valueSearch: { query: '原' } }, '窗口一', 4))
+      .toEqual({ added: [], removed: [small], matched: 1, remaining: 1 });
     const overBudget = { ...selectedAcross, selected: [other, large], keySearch: '1' };
     expect(store.batchSelection(overBudget, '窗口一', 4).removed).toEqual([large]);
     expect(() => store.batchSelection({ ...overBudget, mode: 'add' }, '窗口一', 4)).toThrow('所选差异超过 1 MiB');

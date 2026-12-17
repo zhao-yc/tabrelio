@@ -6157,6 +6157,7 @@ for (const reverse of [false, true]) {
       const batch = comparison.getByRole('group', { name: text.batchCompareSelection, exact: true });
       const tableSearch = batch.getByRole('searchbox', { name: text.batchCompareTables, exact: true });
       const batchSearch = batch.getByRole('searchbox', { name: text.batchCompareKeys, exact: true });
+      const batchValue = batch.getByRole('searchbox', { name: text.batchCompareValues, exact: true });
       const selectBatch = batch.getByRole('button', { name: text.batchCompareSelect, exact: true });
       const clearBatch = batch.getByRole('button', { name: text.batchCompareClear, exact: true });
       const hasNine = Array.from({ length: 120 }, (_, index) => String(index + 1)).filter(key => key.includes('9')).length;
@@ -6169,12 +6170,14 @@ for (const reverse of [false, true]) {
       await expect(comparison.getByText(text.compareSyncSelected(1, 100), { exact: true })).toBeVisible();
       await tableSearch.fill('');
       await batchSearch.fill('200');
+      await batchValue.fill('目标原值');
       await selectBatch.click();
       await expect(batch.getByText(text.batchCompareAdded(1, 1, 0), { exact: true })).toBeVisible();
       await review.click();
       await expect(preview).toContainText('更新 1');
       await clearBatch.click();
       await expect(preview).toHaveCount(0);
+      await batchValue.fill('');
       await batchSearch.fill('300');
       await batch.getByLabel(text.differenceSide, { exact: true }).selectOption('target');
       await batch.getByRole('button', { name: text.batchCompareSelectDeletes, exact: true }).click();
@@ -6182,6 +6185,27 @@ for (const reverse of [false, true]) {
       await openPair(secondary.target).click();
       await expect(recordTable.getByRole('checkbox')).toBeChecked();
       await comparison.getByRole('button', { name: text.openDifferences, exact: true }).first().click();
+      await category.selectOption('changed');
+      await details.getByText(text.compareValueFilter, { exact: true }).click();
+      await details.getByLabel(text.compareValueField, { exact: true }).selectOption('1');
+      const valueEndpoint = details.getByLabel(text.compareValueEndpoint, { exact: true });
+      const valueSearch = details.getByRole('searchbox', { name: text.compareValueSearch, exact: true });
+      const findValue = details.getByRole('button', { name: text.findCompareValue, exact: true });
+      const clearValue = details.getByRole('button', { name: text.clearCompareValueSearch, exact: true });
+      await valueEndpoint.selectOption('target');
+      await valueSearch.fill('改后');
+      await findValue.click();
+      await expect(details.getByText(text.noCompareValueMatches, { exact: true })).toBeVisible();
+      await valueSearch.fill('目标原值');
+      await findValue.click();
+      await expect(details.getByText(text.compareValueMatches(1), { exact: true })).toBeVisible();
+      const targetValueReport = await saveCrossEngineReport(dialog, details.getByRole('button', { name: reportText.saveMatches, exact: true }), info, '按目标原值搜索');
+      expect(targetValueReport.scope).toEqual({ mode: 'filtered', side: 'changed',
+        valueSearch: { query: '目标原值', fieldIndex: 1, endpoint: 'target' }, groups: 1 });
+      expect(targetValueReport.tables[0].differences).toEqual([
+        { side: 'changed', source: ['200', '改后'], target: ['200', '目标原值'], changedFields: [1], copies: 1 },
+      ]);
+      await clearValue.click();
       await category.selectOption('target');
       await details.getByRole('button', { name: text.fillCompareDeletes, exact: true }).click();
       await expect(details.getByText(text.compareSelectionFilled(1, 0), { exact: true })).toBeVisible();
@@ -6233,14 +6257,24 @@ for (const reverse of [false, true]) {
       const matching = Array.from({ length: 120 }, (_, index) => index + 1).filter(id => String(id).includes('1'));
       const pages = Math.ceil(matching.length / 20);
       await expect(details.getByText(text.differencePage(1, pages, matching.length), { exact: true })).toBeVisible();
+      await details.getByLabel(text.compareValueField, { exact: true }).selectOption('1');
+      await valueEndpoint.selectOption('source');
+      await valueSearch.fill('1');
+      await findValue.click();
+      await expect(details.getByText(text.noCompareValueMatches, { exact: true })).toBeVisible();
+      await valueSearch.fill('新增');
+      await findValue.click();
+      await expect(details.getByText(text.compareValueMatches(matching.length), { exact: true })).toBeVisible();
       const matchedReport = await saveCrossEngineReport(dialog, details.getByRole('button', { name: reportText.saveMatches, exact: true }), info, '搜索结果');
-      expect(matchedReport.scope).toEqual({ mode: 'filtered', side: 'source', keySearch: '1', groups: matching.length });
+      expect(matchedReport.scope).toEqual({ mode: 'filtered', side: 'source', keySearch: '1',
+        valueSearch: { query: '新增', fieldIndex: 1, endpoint: 'source' }, groups: matching.length });
       expect(matchedReport.tables[0]).toMatchObject({ source: primary.source, target: primary.target, sourceOnly: 120, targetOnly: 2,
         differences: matching.map(id => ({ side: 'source', source: [String(id), '新增'], copies: 1 })) });
       await details.getByRole('button', { name: text.fillCompareMatches, exact: true }).click();
       await expect(details.getByText(text.compareMatchSelectionFilled(matching.length, 0), { exact: true })).toBeVisible();
       for (let index = 1; index < pages; index++) await details.getByRole('button', { name: text.nextDifferences, exact: true }).click();
       await expect(recordTable.getByRole('checkbox', { name: text.compareSyncRow(120), exact: true })).toBeChecked();
+      await clearValue.click();
       await details.getByRole('button', { name: text.clearCompareKeySearch, exact: true }).click();
       await expect(details.getByText(text.differencePage(1, 6, 120), { exact: true })).toBeVisible();
       await expect(recordTable.getByRole('checkbox', { name: text.compareSyncRow(2), exact: true })).toBeChecked();
