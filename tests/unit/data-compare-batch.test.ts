@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { dataCompareBatchConfigurationSchema, reverseComparePair } from '../../src/shared/dataCompareBatch';
 import { batchSyncActionsForPair, batchSyncLimits } from '../../src/shared/dataCompareBatchSync';
 import { sqliteCompareCondition } from '../../src/shared/dataComparePairFilter';
-import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, suggestComparePairs } from '../../src/renderer/dataCompareBatch';
+import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, planBatchFieldSelection, suggestComparePairs } from '../../src/renderer/dataCompareBatch';
 import { validateCommand } from '../../src/shared/validation';
 
 describe('多表数据比较', () => {
@@ -59,6 +59,22 @@ describe('多表数据比较', () => {
       { ordinal: 32, writeBytes: 2 }, { ordinal: 33, writeBytes: 1 }];
     expect(fillBatchPreviewBudget(rows, { rowCount: 1, writeBytes: batchSyncLimits.writeBytes - 7 })).toEqual([30, 32]);
     expect(fillBatchPreviewBudget(rows, { rowCount: 1, writeBytes: batchSyncLimits.writeBytes + 1 })).toEqual([]);
+  });
+
+  it('在当前多表范围按准确目标名调整勾选，并用预计保留的目标值预算补选', () => {
+    const counts = { insert: 0, update: 0, delete: 0 };
+    const row = (key: string, targetColumn: string, retainedWriteBytes: number, writeBytes = 100) => ({
+      action: 'update' as const, key: [key], writeBytes, retainedWriteBytes, cells: [
+        { sourceColumn: 'source_memo', targetColumn, updateField: 2, sourceWriteDelta: 0 },
+        { sourceColumn: 'other', targetColumn: 'other', updateField: 3, sourceWriteDelta: 0 },
+      ],
+    });
+    const tables = [{ table: 'hidden', confirmation: 'hidden', counts, rows: [row('0', 'memo', 450_000, 450_000)] },
+      { table: 'a', confirmation: 'a', counts, rows: [row('1', 'memo', 200), row('2', 'memo', 700_000)] },
+      { table: 'b', confirmation: 'b', counts, rows: [row('3', 'memo_copy', 200), row('4', 'memo', 200)] }];
+    const candidates = indexBatchPreview(tables).slice(1).flatMap(table => table.rows);
+    const result = planBatchFieldSelection(tables, candidates, [0, 1], new Map([[0, [3]], [1, [3]]]), ['memo']);
+    expect(result).toEqual({ masks: new Map([[0, [3]], [1, [2]], [4, [2]]]), added: [4], adjusted: 1, remaining: 1 });
   });
 
   it('严格匹配同名对象，跳过相同连接同库的自比较', () => {

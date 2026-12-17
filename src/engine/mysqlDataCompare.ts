@@ -268,7 +268,7 @@ export class MysqlDataCompareTasks {
         const tableCounts = { insert: 0, update: 0, delete: 0 };
         const rows: MysqlSyncGroup['rows'] = [], details: BatchSyncPreview<CellValue>['tables'][number]['rows'] = [];
         const columns = result.columns.map(column => column.name);
-        const writableFields = evidence && mysqlSyncFieldLayout(evidence).writableFields;
+        const fieldLayout = evidence && mysqlSyncFieldLayout(evidence);
         for (const [index, difference] of result.differences.entries()) {
           const action = actions[difference.kind];
           if (!allowed.includes(action)) continue;
@@ -276,7 +276,7 @@ export class MysqlDataCompareTasks {
           if (!row) throw Error('右侧表不能生成同步证据：' + table);
           candidateTables.add(table);
           if (!matches(table, action, difference.key)) continue;
-          const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, writableFields));
+          const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
           if (!detail) continue;
           tableCounts[action]++; counts[action]++;
           rows.push(row); details.push(detail);

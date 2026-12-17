@@ -1,5 +1,5 @@
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
-import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
+import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareBatchProfilesZh as batchProfiles, dataCompareProfilesZh as profiles } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mkdir } from 'node:fs/promises';
@@ -380,10 +380,17 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await expect(batchReview.or(batchError).first()).toBeVisible();
     expect(await batchError.allTextContents()).toEqual([]);
     await expect(batchReview).toContainText('更新 2');
+    await batchReview.getByRole('button', { name: batchSync.clearAll, exact: true }).click();
+    await batchReview.getByText(batchUpdateFieldsZh.batchCompareChooseUpdateFields, { exact: true }).click();
+    const picker = batchReview.getByLabel(batchUpdateFieldsZh.batchCompareAddUpdateField, { exact: true });
+    await picker.selectOption('qty');
+    await picker.selectOption('label');
+    await batchReview.getByRole('button', { name: batchUpdateFieldsZh.batchCompareApplyUpdateFields(2), exact: true }).click();
+    await expect(batchReview.getByText(batchUpdateFieldsZh.batchCompareRestrictedAdded(2, 0, 0), { exact: true })).toBeVisible();
     for (const [id, unchanged, written] of [[1, 'memo', 'qty'], [2, 'payload', 'label']] as const) {
       await batchReview.getByRole('button', { name: batchSync.details + ' INTEGER ' + id, exact: true }).click();
       const detail = batchReview.getByRole('group', { name: batchSync.detailHeading, exact: true });
-      await detail.getByRole('checkbox', { name: resultText.updateField(unchanged), exact: true }).uncheck();
+      await expect(detail.getByRole('checkbox', { name: resultText.updateField(unchanged), exact: true })).not.toBeChecked();
       await expect(detail.getByRole('checkbox', { name: resultText.updateField(written), exact: true })).toBeDisabled();
     }
     await overview.getByLabel(sync.confirm, { exact: true }).fill('main.batch_pick_right_a 等 2 张表');

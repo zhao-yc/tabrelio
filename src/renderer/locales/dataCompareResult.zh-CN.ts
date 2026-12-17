@@ -14,3 +14,15 @@ export const dataCompareResultZh = {
   updateFieldSummary: (fields: string[]) => '更新字段 ' + fields.join('、'),
   selectionLimit: (limit: number) => `单次最多勾选 ${limit} 条差异，可缩小筛选范围或逐页选择。`,
 } as const;
+
+export const batchUpdateFieldsZh = {
+  batchCompareChooseUpdateFields: '仅更新选定字段',
+  batchCompareAddUpdateField: '添加目标更新字段',
+  batchComparePickUpdateField: '选择目标字段',
+  batchCompareSearchUpdateFields: '搜索目标更新字段',
+  batchCompareRemoveUpdateField: (field: string) => `移除更新字段「${field}」`,
+  batchCompareUpdateFieldOutsideScope: (field: string) => `${field}（当前范围外）`,
+  batchCompareApplyUpdateFields: (count: number) => `跨表勾选并仅更新选定字段（${count}）`,
+  batchCompareRestrictedAdded: (added: number, updated: number, remaining: number) =>
+    `已补选 ${added} 条，调整 ${updated} 条已选记录，还有 ${remaining} 条匹配记录未选。`,
+} as const;

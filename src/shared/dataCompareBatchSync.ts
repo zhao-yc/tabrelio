@@ -37,8 +37,8 @@ export function requireBatchSyncFilterScope(table: string, scope?: DataCompareFi
   if (scope !== 'either-side') throw Error(`表「${table}」的筛选范围无法完整核对，不能生成批量同步预览`);
 }
 
-interface BatchSyncCell<Value> { sourceColumn: string; targetColumn: string; source?: Value; target?: Value; updateField?: number; }
-interface BatchSyncRow<Value> { action: BatchSyncAction; key: Value[]; cells: BatchSyncCell<Value>[]; writeBytes: number; }
+interface BatchSyncCell<Value> { sourceColumn: string; targetColumn: string; source?: Value; target?: Value; updateField?: number; sourceWriteDelta?: number; }
+interface BatchSyncRow<Value> { action: BatchSyncAction; key: Value[]; cells: BatchSyncCell<Value>[]; writeBytes: number; retainedWriteBytes?: number; }
 interface BatchSyncTable<Value> { table: string; confirmation: string; counts: BatchSyncCounts; rows: BatchSyncRow<Value>[]; }
 interface BatchSyncWindow { total: number; start: number; end: number; oversized: number; nextOffset?: number; }
 export interface BatchSyncPreview<Key> {
@@ -51,15 +51,31 @@ export interface BatchSyncPreview<Key> {
 }
 
 export function batchSyncPreviewRow<Value>(action: BatchSyncAction, row: { key: Value[]; cells: { column: number; source?: Value; target?: Value }[] },
-  columns: string[], evidence: unknown, mapping?: DataCompareMapping, writableFields?: readonly number[]): BatchSyncRow<Value> {
-  return { action, key: row.key, writeBytes: jsonBytes(evidence) + 1, cells: row.cells.map(({ column, source, target }) => ({
-    sourceColumn: columns[column], targetColumn: mapping?.[column].target ?? columns[column], source, target,
-    ...(action === 'update' && writableFields?.includes(column) ? { updateField: column } : {}),
-  })) };
+  columns: string[], evidence: { before?: readonly unknown[]; after?: readonly unknown[] }, mapping?: DataCompareMapping,
+  layout?: DataSyncFieldLayout): BatchSyncRow<Value> {
+  const writeBytes = jsonBytes(evidence) + 1;
+  const writable = action === 'update' ? layout?.writableFields : undefined;
+  const { before, after } = evidence;
+  const originals = layout?.originalColumns ?? layout?.columns;
+  // 以全保留目标旧值为基准。差量使用真正的绑定值及原字段顺序，不从界面显示文字估算。
+  const deltas = writable?.length && before && after && layout && originals ? layout.columns.map((name, index) =>
+    jsonBytes(after[index] ?? null) - jsonBytes(before[originals.indexOf(name)] ?? null)) : undefined;
+  const retainedWriteBytes = deltas ? writeBytes - deltas.reduce((total, delta) => total + delta, 0) : undefined;
+  return { action, key: row.key, writeBytes, ...(retainedWriteBytes === undefined ? {} : { retainedWriteBytes }),
+    cells: row.cells.map(({ column, source, target }) => ({
+      sourceColumn: columns[column], targetColumn: mapping?.[column].target ?? columns[column], source, target,
+      ...(writable?.includes(column) ? { updateField: column, ...(deltas?.[column] ? { sourceWriteDelta: deltas[column] } : {}) } : {}),
+    })) };
 }
 
 const utf8 = new TextEncoder();
 const jsonBytes = (value: unknown) => utf8.encode(JSON.stringify(value)).length;
+
+export function batchSyncRowWriteBytes(row: BatchSyncRow<unknown>, fields?: readonly number[]) {
+  if (!fields || row.retainedWriteBytes === undefined) return row.writeBytes;
+  return row.retainedWriteBytes + ',"updateFields":'.length + jsonBytes(fields) + row.cells.reduce((total, cell) =>
+    cell.updateField !== undefined && fields.includes(cell.updateField) ? total + (cell.sourceWriteDelta ?? 0) : total, 0);
+}
 
 /** 只冻结当前候选段，仍遍历其余差异核对范围。证据和字段详情共用原负载预算。 */
 export function createBatchSyncPreviewWindow(offset = 0) {
@@ -95,7 +111,7 @@ export function resolveBatchSyncSelection(tables: readonly BatchSyncTable<unknow
   const masks = updateFields && new Map(updateFields.map(({ rowIndex, fields }) => [rowIndex, fields]));
   if (masks && (!wanted || masks.size !== updateFields?.length)) throw Error('更新字段只能用于已勾选的批次记录');
   const counts: BatchSyncCounts = { insert: 0, update: 0, delete: 0 };
-  let ordinal = 0, matched = 0, writeBytes = 1;
+  let ordinal = 0, matched = 0, writeBytes = 1, projectedWriteBytes = 1;
   const groups = tables.flatMap((table, tableIndex) => {
     const counts: BatchSyncCounts = { insert: 0, update: 0, delete: 0 };
     const localFields: DataSyncFieldSelection = [];
@@ -106,6 +122,7 @@ export function resolveBatchSyncSelection(tables: readonly BatchSyncTable<unknow
       writeBytes += row.writeBytes;
       counts[row.action]++;
       const fields = masks?.get(id);
+      projectedWriteBytes += batchSyncRowWriteBytes(row, fields);
       if (fields) {
         if (row.action !== 'update' || !fields.length || fields.some(field => !row.cells.some(cell => cell.updateField === field)))
           throw Error('所选更新字段不在该记录的可写差异中，请重新选择');
@@ -119,13 +136,14 @@ export function resolveBatchSyncSelection(tables: readonly BatchSyncTable<unknow
   if (selected && matched !== selected.length) throw Error('同步选择包含重复或已失效的预览记录');
   if (masks?.size) throw Error('更新字段只能用于已勾选的批次记录');
   for (const group of groups) for (const action of batchSyncActions) counts[action] += group.counts[action];
-  return { groups, counts, rowCount: matched, writeBytes,
+  return { groups, counts, rowCount: matched, writeBytes, ...(updateFields?.length ? { projectedWriteBytes } : {}),
     confirmation: batchSyncConfirmation(groups.map(group => tables[group.tableIndex].confirmation)) };
 }
 
-export function batchSyncSelectionIssue(selection: { rowCount: number; writeBytes: number }) {
+export function batchSyncSelectionIssue(selection: { rowCount: number; writeBytes: number; projectedWriteBytes?: number }) {
   if (selection.rowCount > batchSyncLimits.selected) return '单次同步最多提交 100 条差异，请减少选择';
-  if (selection.writeBytes > batchSyncLimits.writeBytes) return '所选写入证据超过 1 MiB，请减少选择';
+  if (Math.max(selection.writeBytes, selection.projectedWriteBytes ?? 0) > batchSyncLimits.writeBytes)
+    return '所选写入证据超过 1 MiB，请减少选择';
 }
 
 /** 引擎和 Main 都从可信预览计算预算，不能由页面提供写入大小。 */

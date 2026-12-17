@@ -20,7 +20,7 @@ import { structureScriptExportZh as scriptText } from '../../src/shared/structur
 import { structureSyncReceiptZh as receiptText } from '../../src/shared/structureSyncReceipt';
 import { crossEngineDataCompareProfilesZh as compareProfiles, crossEngineTransferProfilesZh as profiles,
   postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
-import { dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
+import { batchUpdateFieldsZh, dataCompareResultZh as reviewText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchZh as batchCompareText } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { mysqlBatchSyncZh, postgresBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { crossEngineStructureZh as structureText } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
@@ -153,12 +153,17 @@ for (const reverse of [false, true]) {
         await batchReview.getByRole('button', { name: new RegExp('^' + batchText.details + ' "?' + id + '"?$') }).click();
         const detail = batchReview.getByRole('group', { name: batchText.detailHeading, exact: true });
         await expect(detail.getByRole('checkbox', { name: reviewText.updateField('total'), exact: true })).toHaveCount(0);
+        await detail.getByRole('checkbox', { name: reviewText.updateField(keep), exact: true }).check();
         for (const field of skip) await detail.getByRole('checkbox', { name: reviewText.updateField(field), exact: true }).uncheck();
         await expect(detail.getByRole('checkbox', { name: reviewText.updateField(keep), exact: true })).toBeDisabled();
       };
       const selectBatchFields = async () => {
         await prepareBatch.click();
         await expect(batchReview).toContainText('更新 2');
+        await batchReview.getByText(batchUpdateFieldsZh.batchCompareChooseUpdateFields, { exact: true }).click();
+        await batchReview.getByLabel(batchUpdateFieldsZh.batchCompareAddUpdateField, { exact: true }).selectOption('memo');
+        await batchReview.getByRole('button', { name: batchUpdateFieldsZh.batchCompareApplyUpdateFields(1), exact: true }).click();
+        await expect(batchReview.getByText(batchUpdateFieldsZh.batchCompareRestrictedAdded(0, 2, 0), { exact: true })).toBeVisible();
         await restrict(1, 'memo', reverse ? ['factor', 'stamp'] : ['factor']);
         await restrict(2, 'qty', reverse ? ['factor', 'memo', 'stamp'] : ['factor', 'memo']);
         await batchConfirm.fill(confirmation);

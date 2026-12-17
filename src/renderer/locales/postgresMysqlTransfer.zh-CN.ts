@@ -1,5 +1,6 @@
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { fullQueryExportProfilesZh as profiles } from './fullQueryExportProfiles.zh-CN';
+import { batchUpdateFieldsZh } from './dataCompareResult.zh-CN';
 
 export const crossEngineDataCompareProfilesZh = {
   ...profiles,
@@ -151,14 +152,7 @@ export const postgresMysqlTransferZh = {
   batchCompareSelection: '跨表勾选差异', batchCompareTables: '筛选表配对名称', batchCompareKeys: '搜索跨表匹配键',
   batchCompareValues: '搜索跨表字段值',
   batchCompareChangedFields: '搜索变更的目标字段名',
-  batchCompareChooseUpdateFields: '仅更新选定字段',
-  batchCompareAddUpdateField: '添加目标更新字段',
-  batchComparePickUpdateField: '选择目标字段',
-  batchCompareRemoveUpdateField: (field: string) => `移除更新字段「${field}」`,
-  batchCompareUpdateFieldOutsideScope: (field: string) => `${field}（当前范围外）`,
-  batchCompareApplyUpdateFields: (count: number) => `跨表勾选并仅更新选定字段（${count}）`,
-  batchCompareRestrictedAdded: (added: number, updated: number, remaining: number) =>
-    `已补选 ${added} 条，调整 ${updated} 条已选记录，还有 ${remaining} 条匹配记录未选。`,
+  ...batchUpdateFieldsZh,
   batchCompareWrites: '新增和更新', batchCompareSelect: '按预算跨表勾选差异', batchCompareSelectDeletes: '按预算跨表勾选待删除记录',
   batchCompareClear: '取消范围内勾选', batchCompareScope: (count: number) => `当前范围包含 ${count} 对可同步的表。`,
   batchCompareAdded: (added: number, matched: number, remaining: number) =>

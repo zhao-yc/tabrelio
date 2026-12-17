@@ -105,7 +105,7 @@ export async function buildSqliteBatchSync(
     const selected: SqliteSyncEvidence['rows'] = [];
     const rows: SqliteBatchSyncPreview['tables'][number]['rows'] = [];
     const tableCounts = { insert: 0, update: 0, delete: 0 };
-    const { writableFields } = sqliteSyncFieldLayout(evidence);
+    const fieldLayout = sqliteSyncFieldLayout(evidence);
     let found = 0;
     for (const [index, row] of evidence.rows.entries()) {
       const action = row.before ? row.after ? 'update' : 'delete' : 'insert';
@@ -114,7 +114,7 @@ export async function buildSqliteBatchSync(
       const difference = output.differences[index];
       if (!difference || difference.kind !== byDifference[action]) throw Error('SQLite 多表同步证据与比较结果不一致');
       if (!matches(pair.target, action, difference.key)) continue;
-      const detail = candidates.include(() => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping, writableFields));
+      const detail = candidates.include(() => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping, fieldLayout));
       if (!detail) continue;
       selected.push(row); rows.push(detail);
       tableCounts[action]++; counts[action]++;

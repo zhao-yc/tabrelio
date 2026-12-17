@@ -35,7 +35,7 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
     if (!evidence) throw Error('右侧表不能生成同步证据：' + pair.target);
     const tableCounts = { insert: 0, update: 0, delete: 0 };
     const columns = report.columns.map(column => column.name);
-    const { writableFields } = postgresSyncFieldLayout(evidence);
+    const fieldLayout = postgresSyncFieldLayout(evidence);
     const table = evidence.relation.sql;
     candidateTables.push(table);
     const group: PostgresSyncGroup = { table: pair.target, rows: [], evidence: { ...evidence, rows: [] } };
@@ -45,7 +45,7 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
       const row = evidence.rows[index];
       if (!row || !evidence.relation.syncCapabilities[action]) throw Error('右侧表缺少准确行版本或所选写权限：' + pair.target);
       if (!matches(table, action, difference.key)) continue;
-      const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, writableFields));
+      const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
       if (!detail) continue;
       tableCounts[action]++; counts[action]++;
       group.rows.push(row); details.push(detail);

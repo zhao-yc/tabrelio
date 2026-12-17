@@ -12,13 +12,14 @@ import { postgresDataCompareZh, type PostgresDataCompareOutput } from '../../sha
 import { mysqlDataCompareZh } from '../../shared/mysqlDataCompare';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, reverseComparePair, sameCompareScope, type ComparePair, type ComparePairEndpoints, type CompareScope,
   type DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
-import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, suggestComparePairs } from '../dataCompareBatch';
+import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, planBatchFieldSelection, suggestComparePairs } from '../dataCompareBatch';
 import { captureDataCompareReport, collectDataCompareBatchReport, useDataCompareReportSave } from '../dataCompareReport';
 import { mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
 import { DataCompareUpdateFields, toggleDataCompareUpdateField } from './DataCompareResultControls';
-import { dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
+import { BatchUpdateFieldPicker } from './BatchUpdateFieldPicker';
+import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
 import { useWorkspace } from '../store';
 import { dataSyncSqlReviewZh } from '../../shared/dataSyncSqlReview';
@@ -136,6 +137,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [syncPreview, setSyncPreview] = useState<BatchSyncPreview<string>>();
   const [omitted, setOmitted] = useState<ReadonlySet<number>>(new Set());
   const [fieldMasks, setFieldMasks] = useState<ReadonlyMap<number, number[]>>(new Map());
+  const [fieldSelectionStatus, setFieldSelectionStatus] = useState('');
   const [previewPage, setPreviewPage] = useState(0);
   const [previewFilter, setPreviewFilter] = useState(emptyPreviewFilter);
   const [candidateFilter, setCandidateFilter] = useState<BatchPreviewFilter>();
@@ -362,7 +364,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const selected = syncTables.flatMap(item => item.rows.filter(row => !omitted.has(row.ordinal)).map(row => row.ordinal));
   const updateFields = [...fieldMasks].flatMap(([rowIndex, fields]) => omitted.has(rowIndex) ? [] : [{ rowIndex, fields }]);
   const selectionRequest = { selected, ...(updateFields.length ? { updateFields } : {}) };
-  const selection = syncPreview && resolveBatchSyncSelection(syncPreview.tables, selected);
+  const selection = syncPreview && resolveBatchSyncSelection(syncPreview.tables, selected, selectionRequest.updateFields);
   const all = syncPreview && resolveBatchSyncSelection(syncPreview.tables);
   const allFit = !!all?.rowCount && !batchSyncSelectionIssue(all);
   const window = syncPreview?.window;
@@ -371,12 +373,14 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const updateChoices = detail?.cells.flatMap(cell => cell.updateField === undefined ? [] : [cell.updateField]) ?? [];
   const detailFields = detail && fieldMasks.get(detail.ordinal);
   const matchedRows = matchedTables.flatMap(item => item.rows);
+  const writableNames = new Set(matchedRows.flatMap(row =>
+    row.cells.flatMap(cell => cell.updateField === undefined ? [] : [cell.targetColumn])));
   const matching = matchedRows.map(row => row.ordinal);
   const unselectedRows = matchedRows.filter(row => omitted.has(row.ordinal));
   const unselectedMatches = unselectedRows.map(row => row.ordinal);
   const hiddenSelected = selected.length - (matching.length - unselectedMatches.length);
-  const matchingFit = filterActive && syncPreview
-    ? !batchSyncSelectionIssue(resolveBatchSyncSelection(syncPreview.tables, [...selected, ...unselectedMatches])) : allFit;
+  const matchingFit = syncPreview && (filterActive || updateFields.length)
+    ? !batchSyncSelectionIssue(resolveBatchSyncSelection(syncPreview.tables, [...selected, ...unselectedMatches], selectionRequest.updateFields)) : allFit;
   const budgetAdditions = !matchingFit && selection && !reviewSelection ? fillBatchPreviewBudget(unselectedRows, selection) : [];
   const pages = Math.max(1, Math.ceil(matching.length / batchSyncLimits.page));
   const pageStart = previewPage * batchSyncLimits.page;
@@ -393,6 +397,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
 
   function changePreviewFilter(filter: BatchPreviewFilter) {
     setPreviewFilter(filter);
+    setFieldSelectionStatus('');
     changePreviewPage(0);
   }
 
@@ -408,6 +413,20 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       return next;
     });
     setConfirmation('');
+    setFieldSelectionStatus('');
+  }
+
+  function selectMatchingFields(names: string[]) {
+    if (!syncPreview || syncWork.current || reviewSelection) return;
+    const request = planBatchFieldSelection(syncPreview.tables, matchedRows, selected, fieldMasks, names);
+    if (request.issue !== undefined) { setFieldSelectionStatus(''); setError(request.issue); return; }
+    if (request.added.length) markPreviewRows(request.added, true);
+    if (request.added.length || request.adjusted) {
+      setFieldMasks(request.masks);
+      setConfirmation('');
+    }
+    setError('');
+    setFieldSelectionStatus(batchUpdateFieldsZh.batchCompareRestrictedAdded(request.added.length, request.adjusted, request.remaining));
   }
 
   function changeUpdateField(field: number, checked: boolean) {
@@ -420,6 +439,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       return next;
     });
     setConfirmation('');
+    setFieldSelectionStatus('');
   }
 
   async function prepareSync(resume?: PreviewFilters, navigation?: CandidateNavigation) {
@@ -428,7 +448,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     generation.current++;
     syncWork.current = { taskId, phase: 'preview' }; setSyncPhase('preview');
     // 新读取会撤销原预览，失败或取消时也不能继续提交旧序号。
-    setSyncPreview(undefined); setFieldMasks(new Map()); setError(''); setNotice(''); setConfirmation(''); reportSave.clear();
+    setSyncPreview(undefined); setFieldMasks(new Map()); setFieldSelectionStatus('');
+    setError(''); setNotice(''); setConfirmation(''); reportSave.clear();
     try {
       const selected = syncConfiguration.data;
       const request = { taskId, actions, ...(navigation ? { windowOffset: navigation.offset } : {}),
@@ -643,6 +664,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           </div>
           {filterActive && <p>{batchSyncText.matches(matching.length)}
             {hiddenSelected > 0 && ' · ' + batchSyncText.hiddenSelected(hiddenSelected)}</p>}
+          <BatchUpdateFieldPicker key={syncPreview?.previewId} names={writableNames}
+            onChange={() => setFieldSelectionStatus('')} onApply={selectMatchingFields}/>
+          {fieldSelectionStatus && <p role="status">{fieldSelectionStatus}</p>}
           <div className="check-row">
             <button type="button" disabled={!matchingFit || !unselectedMatches.length}
               onClick={() => markPreviewRows(unselectedMatches, true)}>{filterActive ? batchSyncText.selectMatches : batchSyncText.selectAll}</button>
