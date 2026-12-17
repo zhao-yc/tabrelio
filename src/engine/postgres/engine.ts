@@ -13,7 +13,7 @@ import { postgresSequenceTargets, postgresSequenceVisibleSql, readPostgresSequen
 import { randomUUID } from 'node:crypto';
 import { readPostgresSqliteSnapshot } from './sqliteTransferSource';
 import type { SqliteTransferDestination, SqliteTransferReadMode } from '../sqliteTransferSnapshot';
-import { sqliteNetworkCompareColumnsSchema } from '../../shared/sqliteNetworkCompare';
+import { sqliteNetworkCompareProjectionSchema, type SqliteNetworkCompareProjection } from '../../shared/sqliteNetworkCompare';
 import { postgresSqliteSourceSchema, type PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
 import type {
   ConnectionProfile,
@@ -1283,18 +1283,18 @@ export class PostgresEngine {
 
   /** 原取消只归在途的 PostgreSQL 只读快照；SQLite 事务等原快照退出后才开始。 */
   private async sqliteTransferSnapshot(raw: { source: PostgresSqliteSource; taskId: string; destination?: SqliteTransferDestination;
-    mode?: SqliteTransferReadMode; compareColumns?: string[] },
+    mode?: SqliteTransferReadMode; comparison?: SqliteNetworkCompareProjection },
     profile: PostgresConnectionProfile) {
     const source = postgresSqliteSourceSchema.parse(raw.source), { taskId, destination } = raw;
-    const compareColumns = sqliteNetworkCompareColumnsSchema.optional().parse(raw.compareColumns);
+    const comparison = sqliteNetworkCompareProjectionSchema.optional().parse(raw.comparison);
     if (source.connectionId !== profile.id || typeof taskId !== 'string' || !taskId || this.transfers.size >= 32 ||
-        this.stopping || this.closing.has(profile.id) || this.ownsTask(taskId) || compareColumns && (destination || raw.mode !== 'data'))
+        this.stopping || this.closing.has(profile.id) || this.ownsTask(taskId) || comparison && (destination || raw.mode !== 'data' || source.filter))
       throw Error('PostgreSQL 来源快照任务不可用');
     const task: TransferTask = { connectionId: profile.id, cancelled: false, publishing: false };
     const check = () => { if (task.cancelled) throw Error('PostgreSQL 来源读取已取消'); };
     this.transfers.set(taskId, task);
     const done = task.done = this.use(profile, source.database, connection =>
-      readPostgresSqliteSnapshot(connection, source, check, destination, raw.mode, compareColumns), false, false, false,
+      readPostgresSqliteSnapshot(connection, source, check, destination, raw.mode, comparison), false, false, false,
     connection => { check(); task.connection = connection; });
     try { return await done; }
     finally { this.transfers.delete(taskId); }

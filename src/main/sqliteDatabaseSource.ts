@@ -1,12 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { SqliteDatabaseSource } from '../shared/sqliteTableCreate';
+import type { SqliteNetworkCompareProjection } from '../shared/sqliteNetworkCompare';
 import type { SqliteTransferDestination, SqliteTransferReadMode, SqliteTransferSnapshot } from '../engine/sqliteTransferSnapshot';
 import type { SqliteTransferFile } from './sqliteTableImport';
 import { createSqlitePostgresSpool } from './sqlitePostgresImport';
 
 export interface SqliteDatabaseBinding { endpoint: SqliteDatabaseSource; key: string; stamp?: string; mode?: SqliteTransferReadMode; }
 export type SqliteDatabaseRead = (source: SqliteDatabaseSource, taskId: string, key: string, destination?: SqliteTransferDestination,
-  mode?: SqliteTransferReadMode, compareColumns?: string[]) => Promise<SqliteTransferSnapshot>;
+  mode?: SqliteTransferReadMode, comparison?: SqliteNetworkCompareProjection) => Promise<SqliteTransferSnapshot>;
 export type SqliteDatabaseSpool = Awaited<ReturnType<typeof createSqlitePostgresSpool>>;
 
 export function bindSqliteDatabase(endpoint: SqliteDatabaseSource, mode?: SqliteTransferReadMode): SqliteDatabaseBinding {

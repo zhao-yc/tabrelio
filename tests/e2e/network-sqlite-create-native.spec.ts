@@ -3,13 +3,19 @@ import { readFileSync } from 'node:fs';
 import { compareSqliteNetworkReceipt } from './sqlite-network-receipt-review-fixture';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 import { dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
+import { sqliteDataCompareZh as compareText } from '../../src/shared/sqliteDataCompare';
+import { sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { createConnection } from 'mysql2/promise';
 import { Client } from 'pg';
 import { mysqlSqliteImportZh, postgresSqliteImportZh } from '../../src/renderer/locales/sqliteTableImport.zh-CN';
 import { sqliteTableCreateZh as text } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
+import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { sqliteTableBrowseZh as sqliteFilters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
+import { navigationMenuItem } from './navigation-menu';
 import { sidebarMenuItem } from './sidebar-menu';
 
 type Runtime = typeof import('./desktop-fixture');
@@ -191,6 +197,72 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       totals: { sourceRows: 134, targetRows: 133, equal: 132, differences: { 'source-only': 1, 'target-only': 0, different: 1 } },
       differences: expect.arrayContaining([{ kind: 'different', key: [{ type: 'integer', value: '9007199254740993' }],
         cells: [{ column: 1, source: '预览后变化', target: '来源 1' }] }]),
+    });
+
+    // 两侧整表均超过读取门槛。按原生条件缩小范围后，同一字段配对可直接再用。
+    for (let start = 1; start <= 10_001; start += 1000) {
+      const rows = Array.from({ length: Math.min(1000, 10_002 - start) }, (_, index) => `(${-start - index},0)`);
+      await query('INSERT INTO payloads (id,picked) VALUES ' + rows.join(','));
+    }
+    const more = new DatabaseSync(file);
+    try {
+      more.exec(`WITH RECURSIVE ids(value) AS (SELECT -1 UNION ALL SELECT value-1 FROM ids WHERE value > -10001)
+        INSERT INTO complete_copy(id) SELECT value FROM ids`);
+    } finally { more.close(); }
+
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: batch.sqliteNetworkTitle, exact: true })).click();
+    const direct = page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true });
+    await direct.getByLabel(batch.sqliteNetworkDirection, { exact: true }).selectOption('target');
+    await direct.getByLabel(compareText.source + compareText.connection, { exact: true }).selectOption(sourceId);
+    await direct.getByLabel(compareText.source + '数据库', { exact: true }).selectOption(database);
+    await direct.getByLabel(compareText.source + compareText.table, { exact: true }).selectOption(pg ? '"public"."payloads"' : 'payloads');
+    await direct.getByLabel(compareText.target + compareText.connection, { exact: true }).selectOption('network-sqlite-create-target');
+    await direct.getByLabel(compareText.target + compareText.table, { exact: true }).selectOption('complete_copy');
+    await direct.getByLabel(batch.sqliteNetworkDirection, { exact: true }).selectOption('source');
+    await expect(direct.getByLabel(compareText.source + compareText.table, { exact: true })).toHaveValue('complete_copy');
+    await expect(direct.getByLabel(compareText.target + compareText.table, { exact: true })).toHaveValue(pg ? '"public"."payloads"' : 'payloads');
+    await direct.getByRole('button', { name: batch.openNetworkComparison, exact: true }).click();
+    for (const [source, target] of [['id', 'id'], ['备注', 'memo']]) {
+      await direct.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await direct.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await direct.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    const key = direct.getByRole('checkbox', { name: mapping.key + ' id', exact: true });
+    await key.check();
+    const run = direct.getByRole('button', { name: compareText.run, exact: true });
+    await run.click();
+    await expect(direct.getByRole('alert')).toContainText(/10000|10,000|预算|上限/);
+
+    await direct.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
+    const sqliteScope = direct.getByRole('group', { name: batch.sqliteCompareFilter, exact: true });
+    await sqliteScope.getByRole('button', { name: sqliteFilters.addFilter, exact: true }).click();
+    await sqliteScope.getByLabel(sqliteFilters.filterColumn(1), { exact: true }).selectOption('id');
+    await sqliteScope.getByLabel(sqliteFilters.filterKind(1), { exact: true }).selectOption('integer');
+    await sqliteScope.getByLabel(sqliteFilters.filterValue(1), { exact: true }).fill('9007199254740993');
+    const remoteSummary = direct.locator('summary').filter({ hasText: batch.serverCompareFilter });
+    await remoteSummary.click();
+    const serverScope = remoteSummary.locator('..');
+    for (const [column, operator, value] of [['picked', '=', '1'], ['id', '<=', '9007199254740994']]) {
+      await serverScope.getByLabel(zh.table.text009).selectOption(column);
+      await serverScope.getByLabel(zh.table.filterOperatorLabel).selectOption(operator);
+      await serverScope.getByLabel(zh.table.text011).fill(value);
+      await serverScope.getByRole('button', { name: zh.table.text013, exact: true }).click();
+    }
+    await expect(key).toBeChecked();
+    await run.click();
+    await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 0 · 仅左侧 0 · 仅右侧 1 · 字段值不同 1');
+    await expect(direct.getByText(batch.networkCompareIndependent, { exact: true })).toBeVisible();
+    await expect(direct.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true })).toHaveCount(0);
+    const filteredReport = await setDataCompareReportPath(application, info, '跨引擎筛选核对.json', reportText.defaultName);
+    await direct.getByRole('button', { name: reportText.save, exact: true }).click();
+    await expect(direct.getByRole('status').filter({ hasText: reportText.saved(2) })).toBeVisible();
+    expect(dataCompareReportSchema.parse(JSON.parse(readFileSync(filteredReport, 'utf8')))).toMatchObject({
+      engine: 'sqlite-network', filterScope: 'independent',
+      source: { database: 'main', table: 'complete_copy' }, target: { database },
+      sqliteNetworkFilters: { sqliteSide: 'source', sqlite: { mode: 'and', filters: [{ column: 'id', value: { kind: 'integer', value: '9007199254740993' } }] },
+        network: { mode: 'all', rules: [{ column: 'picked', operator: '=', value: '1' }, { column: 'id', operator: '<=', value: '9007199254740994' }] } },
+      totals: { sourceRows: 1, targetRows: 2, equal: 0, differences: { 'target-only': 1, different: 1 } },
     });
   } finally {
     await postgres?.end();

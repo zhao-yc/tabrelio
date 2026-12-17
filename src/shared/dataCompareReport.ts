@@ -3,6 +3,7 @@ import { batchPairLimit } from './dataCompareBatch';
 import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
 import { dataCompareDifferenceFilterSchema } from './dataCompareDifferenceFilter';
 import { transferReviewScopeSchema } from './transferCompareScope';
+import { sqliteNetworkCompareReportFiltersSchema } from './sqliteNetworkCompare';
 
 export const dataCompareReportFormat = 'tabrelio.data-comparison';
 export const dataCompareBatchReportFormat = 'tabrelio.data-comparison-batch';
@@ -41,6 +42,7 @@ export const dataCompareReportSchema = z.object({
   engine: reportEngine, source: endpoint, target: endpoint,
   snapshot: z.enum(['shared', 'separate']),
   comparisonFilter,
+  sqliteNetworkFilters: sqliteNetworkCompareReportFiltersSchema.optional(),
   transferScope,
   filterScope: z.enum(['either-side', 'independent']).optional(),
   scope: z.discriminatedUnion('mode', [
@@ -56,6 +58,9 @@ export const dataCompareReportSchema = z.object({
   ? report.version === transferDataCompareReportVersion && report.engine !== 'sqlite-network' && !report.comparisonFilter && !report.filterScope &&
     (report.engine === 'sqlite') === (report.transferScope.family === 'sqlite')
   : report.version === 1, '报告版本、数据库类型与传输范围不一致')
+  .refine(report => report.engine === 'sqlite-network'
+    ? !report.comparisonFilter && report.filterScope === (report.sqliteNetworkFilters ? 'independent' : undefined)
+    : !report.sqliteNetworkFilters, 'SQLite 跨引擎报告的筛选须与实际读取范围一致')
   .refine(({ scope, columns }) => scope.mode === 'selected' ||
   (scope.changedColumn === undefined || scope.changedColumn < columns.length) &&
   (scope.valueSearch?.column === undefined || scope.valueSearch.column < columns.length), '差异报告的筛选字段与列映射不一致')

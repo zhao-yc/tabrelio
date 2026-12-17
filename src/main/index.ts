@@ -388,15 +388,15 @@ const sqliteEdits = new SqliteTableEditOwners({
   stop: async taskId => { const preparing = preparingTasks.get(taskId); if (preparing) { preparing.cancelled = true; return; } await broker.request('query.cancel', { taskId }); },
 });
 const sqliteWrites = new SqliteWriteRecords({ task: id => tasks.get(id), replace: value => { tasks.set(value.id, value); }, save: value => store.saveTask(value), notify: value => taskEvent({ taskId: value.id, status: value.status, progress: value.progress, message: value.message }) });
-const readDatabaseSqliteSnapshot: SqliteDatabaseRead = (source, taskId, key, destination, mode, compareColumns) => {
+const readDatabaseSqliteSnapshot: SqliteDatabaseRead = (source, taskId, key, destination, mode, comparison) => {
   connectionConfig.assertAvailable(source.connectionId);
   const profile = store.resolveConnection(source.connectionId);
   if ('family' in source) {
     if (profile.dialect !== 'mysql' && profile.dialect !== 'mariadb') throw Error('请先保存 MySQL／MariaDB 来源连接');
-    return broker.request('mysql.table.sqliteTransferSnapshot', { profile, source, taskId, destination, key, mode, compareColumns });
+    return broker.request('mysql.table.sqliteTransferSnapshot', { profile, source, taskId, destination, key, mode, comparison });
   }
   if (profile.dialect !== 'postgresql') throw Error('请先保存 PostgreSQL 来源连接');
-  return broker.request('postgres.table.sqliteTransferSnapshot', { connectionId: profile.id, database: source.database, profile, source, taskId, destination, mode, compareColumns });
+  return broker.request('postgres.table.sqliteTransferSnapshot', { connectionId: profile.id, database: source.database, profile, source, taskId, destination, mode, comparison });
 };
 const sqliteTableCreates = new SqliteTableCreateMain({
   assert: owner => columnsMain.assertCapturedOwner(owner), same: (left, right) => columnsMain.sharesDocumentOwner(left, right),
@@ -1871,7 +1871,8 @@ async function compareSqliteNetworkData(input: SqliteNetworkCompareInput, owner:
     signal.addEventListener('abort', cancel, { once: true });
     try {
       assertOwner();
-      const snapshot = await readDatabaseSqliteSnapshot(input.network, taskId, randomBytes(32).toString('hex'), undefined, 'data', fields);
+      const snapshot = await readDatabaseSqliteSnapshot(input.network, taskId, randomBytes(32).toString('hex'), undefined, 'data',
+        { columns: fields, filter: input.filters?.network });
       assertOwner();
       if (!snapshot.comparisonValues || snapshot.records !== snapshot.comparisonValues.length || fields.length !== snapshot.sourceColumns.length ||
           fields.some((field, index) => field !== snapshot.sourceColumns[index])) throw Error('网络库比较快照与所选字段不符');

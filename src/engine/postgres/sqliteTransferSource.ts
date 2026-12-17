@@ -4,6 +4,7 @@ import { postgresSqliteTransferLimits as limits, type PostgresSqliteSource } fro
 import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import type { DataRow } from '../../shared/contracts';
 import { sqliteDataCompareLimits } from '../../shared/sqliteDataCompare';
+import type { SqliteNetworkCompareProjection } from '../../shared/sqliteNetworkCompare';
 import type { PostgresConnection } from './connection';
 import { readRelation } from './tableWorkspace';
 import { collectSqliteComparisonValues, emptySqliteTransferRows, openSqliteTransferSnapshot, sqliteTransferProjection,
@@ -34,7 +35,7 @@ function sourceColumn(name: string, oid: string) {
 
 /** 开启单一只读快照，先核验普通表和分区树，再按背压流式写入 Main 的私有临时文件。 */
 export async function readPostgresSqliteSnapshot(connection: PostgresConnection, source: PostgresSqliteSource,
-  check: () => void, destination?: SqliteTransferDestination, mode?: SqliteTransferReadMode, compareColumns?: string[]): Promise<SqliteTransferSnapshot> {
+  check: () => void, destination?: SqliteTransferDestination, mode?: SqliteTransferReadMode, comparison?: SqliteNetworkCompareProjection): Promise<SqliteTransferSnapshot> {
   let writer: Awaited<ReturnType<typeof openSqliteTransferSnapshot>> | undefined;
   try {
     check();
@@ -52,7 +53,7 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
         throw Error('PostgreSQL 来源含外部分区或超过分区目录上限');
       partitions = tree.rows;
     }
-    const columns = sqliteTransferProjection(relation.columns.map(({ name }, index) => ({ name, oid: relation.typeOids[index] })), compareColumns);
+    const columns = sqliteTransferProjection(relation.columns.map(({ name }, index) => ({ name, oid: relation.typeOids[index] })), comparison?.columns);
     const names = columns.map(column => column.name);
     const fields = columns.map(column => sourceColumn(column.name, column.oid));
     const definition = { sourceColumns: names, kinds: fields.map(field => field.kind),
@@ -62,26 +63,27 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
       check();
       return { ...emptySqliteTransferRows, ...definition };
     }
-    const namesSet = new Set(names);
-    const where = postgresTableCondition(source.filter, name => {
+    // 筛选按原表的完整目录解析，允许使用未参与比较的列。
+    const namesSet = new Set(relation.columns.map(column => column.name));
+    const where = postgresTableCondition(comparison?.filter ?? source.filter, name => {
       if (!namesSet.has(name)) throw Error('PostgreSQL 来源筛选列已不存在');
       return quote(name);
     }, postgresDdlLiteral);
     const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
     const width = fields.map(field => `COALESCE(pg_catalog.octet_length(${field.sql}), 0)::bigint + 2`).join(' + ');
-    const readBudget = compareColumns ? sqliteDataCompareLimits : limits;
+    const readBudget = comparison ? sqliteDataCompareLimits : limits;
     const sized = await connection.query(`SELECT count(*), COALESCE(sum(width), 0), COALESCE(max(width), 0)
       FROM (SELECT ${width} AS width ${from} LIMIT ${readBudget.rows + 1}) AS input`, undefined, budget());
     const expected = Number(sized.rows[0]?.c0), wireBytes = Number(sized.rows[0]?.c1), largest = Number(sized.rows[0]?.c2);
     if (sized.truncated || sized.rows.length !== 1 || ![expected, wireBytes, largest].every(value => Number.isSafeInteger(value) && value >= 0))
       throw Error('PostgreSQL 来源行数及大小的读取回执不完整');
     if (!expected && mode !== 'data') throw Error('PostgreSQL 来源没有命中所选条件的记录');
-    if (compareColumns && (expected > readBudget.rows || wireBytes > readBudget.bytes * 2))
+    if (comparison && (expected > readBudget.rows || wireBytes > readBudget.bytes * 2))
       throw Error('数据核对每侧最多读取 10,000 行及 8 MiB');
     if (expected > limits.rows || largest > limits.wireRowBytes || wireBytes > limits.bytes * 2)
       throw Error('PostgreSQL 来源超过 10 万行或本次传输的单行或字节预算');
     const snapshot = writer = await openSqliteTransferSnapshot(check, destination,
-      compareColumns ? collectSqliteComparisonValues(names, definition.kinds) : undefined);
+      comparison ? collectSqliteComparisonValues(names, definition.kinds) : undefined);
     let records = 0, pending = '';
     const select = 'SELECT ' + fields.map(field => field.sql).join(', ') + from + ' ORDER BY tableoid, ctid';
     const copied = await connection.copyOut(`COPY (${select}) TO STDOUT WITH (FORMAT text, ENCODING 'UTF8', NULL '-')`, async chunk => {

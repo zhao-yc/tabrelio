@@ -1,3 +1,5 @@
+import { sqliteNetworkCompareTitle } from '../../shared/sqliteNetworkCompare';
+
 export const dataCompareBatchZh = {
   changedTargetField: '发生变化的目标字段',
   valueTargetField: '查找的目标字段',
@@ -9,8 +11,19 @@ export const dataCompareBatchZh = {
   returnToTransfer: '返回数据传输结果',
   fromTransfer: '已带入本次传输的表对及可用字段映射。默认比较整表，包含传输筛选范围之外的记录。',
   fromTransferReceipt: '按历史回执中的表对只读核对当前整表。可重新设置比较字段和匹配键。',
-  sqliteNetworkTitle: '比较 SQLite 与网络数据库表数据',
+  sqliteNetworkTitle: sqliteNetworkCompareTitle,
   sqliteNetworkScope: '两侧分别读取快照。网络库的值按迁移到 SQLite 的类型表示，与 SQLite 实际存储的值比较。',
+  sqliteNetworkReceipt: '已带入历史回执中的库名和表对。',
+  sqliteNetworkDirection: '比较方向',
+  sqliteOnLeft: 'SQLite → 网络库',
+  sqliteOnRight: '网络库 → SQLite',
+  sqliteNetworkFamily: '网络库类型',
+  sqliteCompareFilter: 'SQLite 侧筛选',
+  serverCompareFilter: '网络库侧筛选',
+  networkCompareFilterHint: '筛选仅作用于本侧，可使用未参与比较的字段。',
+  networkCompareIndependent: '两侧分别应用筛选。某个匹配键被一侧筛选排除时，记录会列为仅另一侧存在。',
+  openNetworkComparison: '打开表对比较',
+  returnToNetworkTables: '返回表选择',
   returnToReceiptBinding: '返回连接选择',
   readReceiptPairs: '重试读取回执表对',
   unreadableReceiptPair: (source: string, target: string) => `无法读取回执表对（${source} → ${target}）。`,

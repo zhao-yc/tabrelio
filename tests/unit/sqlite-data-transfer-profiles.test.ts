@@ -149,12 +149,29 @@ it('更换文件或目标改为只读后拒绝载入，更新方案后过期修�
   expect(store.mutateSqliteDataTransferProfiles({ kind: 'delete', selected: fresh })).toEqual([]);
 });
 
-it('IPC 和存储拒绝文件路径、任务确认、目标同端或仅结构的无效筛选', () => {
+it('同文件传输方案可保存并读回，改为只读后拒绝加载', () => {
+  const local = { ...configuration, copy: { ...configuration.copy, sourceConnectionId: target.id } };
+  const input = validateCommand('sqliteDataTransferProfiles.mutate', { ...add, profile: { ...add.profile, configuration: local } });
+  const [saved] = store.mutateSqliteDataTransferProfiles(input);
+  expect(store.readSqliteDataTransferProfile({ selected: saved })).toEqual(local);
+  store.saveConnection({ ...target, sqlite: { ...target.sqlite, readOnly: true } });
+  expect(() => store.readSqliteDataTransferProfile({ selected: saved })).toThrow('只读连接');
+});
+
+it('两端使用不同连接指向同一文件时拒绝保存方案', () => {
+  store.saveConnection({ ...source, sqlite: { ...source.sqlite, filePath: target.sqlite.filePath } });
+  const input = validateCommand('sqliteDataTransferProfiles.mutate', add);
+  expect(() => store.mutateSqliteDataTransferProfiles(input)).toThrow('同一连接');
+  expect(store.listSqliteDataTransferProfiles()).toEqual([]);
+});
+
+it('IPC 和存储拒绝文件路径、任务确认、同文件表冲突或仅结构的无效筛选', () => {
   const before = readFileSync(configFile);
+  const [first, second] = configuration.copy.tables;
   for (const invalid of [
     { ...configuration, sqlite: { filePath: source.sqlite.filePath } },
     { ...configuration, taskId: '运行编号', previewId: '旧能力', confirmation: 'main' },
-    { ...configuration, targetConnectionId: source.id },
+    { ...configuration, copy: { ...configuration.copy, sourceConnectionId: target.id, tables: [{ ...first, name: second.source }, second] } },
     { ...configuration, copy: { ...configuration.copy, mode: 'structure' } },
     { ...configuration, copy: { ...configuration.copy, includeTriggers: true } },
   ]) {

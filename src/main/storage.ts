@@ -1760,7 +1760,9 @@ export class LocalStore {
     };
     const source = find(configuration.copy.sourceConnectionId), target = find(configuration.targetConnectionId);
     if (target.sqlite.readOnly) throw Error('传输方案的 SQLite 目标为只读连接');
-    if (source.sqlite.filePath === target.sqlite.filePath) throw Error('SQLite 传输方案须使用两个不同文件');
+    // 同文件方案明确使用同一连接。两个连接指向同一路径时，跨文件传输无法建立独立来源快照。
+    if (source.id !== target.id && source.sqlite.filePath === target.sqlite.filePath)
+      throw Error('SQLite 同文件传输方案须为两端选择同一连接');
     return [queryConnectionDigest(source), queryConnectionDigest(target)];
   }
   private readBoundDataTransferProfile<Configuration>(raw: unknown, family: DataTransferProfileStore,

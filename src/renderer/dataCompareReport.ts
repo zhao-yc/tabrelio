@@ -7,7 +7,7 @@ import type { SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { errorMessage, invoke } from './lib';
 
 type CompareOutput = SqliteDataCompareOutput | PostgresDataCompareOutput;
-type ReportContext = Pick<DataCompareReport, 'engine' | 'source' | 'target' | 'comparisonFilter' | 'scope' | 'transferScope'>;
+type ReportContext = Pick<DataCompareReport, 'engine' | 'source' | 'target' | 'comparisonFilter' | 'sqliteNetworkFilters' | 'scope' | 'transferScope'>;
 
 /** 原差异使用列序号。报告固化两侧列名和联合键顺序，保留比较返回的原值。 */
 export function captureDataCompareReport(output: CompareOutput, mapping: DataCompareMapping,

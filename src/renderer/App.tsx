@@ -12,6 +12,7 @@ import { MysqlDatabaseBackupDialog } from './components/MysqlDatabaseBackupDialo
 import { MysqlSqlFileDialog } from './components/MysqlSqlFileDialog';
 import { ServerDataCompareDialog } from './components/ServerDataCompareDialog';
 import { SqliteDataCompareDialog } from './components/SqliteDataCompareDialog';
+import { SqliteNetworkCompareDialog } from './components/SqliteNetworkCompareDialog';
 import { SqliteTableTransferDialog } from './components/SqliteTableTransferDialog';
 import { SqliteStructureCompareDialog } from './components/SqliteStructureCompareDialog';
 import type { DataCompareBatchConfiguration } from '../shared/dataCompareBatch';
@@ -290,6 +291,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [postgresArchiveRestore, setPostgresArchiveRestore] = useState<PostgresArchiveRestoreChoice>();
   const [serverDataCompare, setServerDataCompare] = useState<'postgres' | 'mysql'>();
   const [sqliteDataCompare, setSqliteDataCompare] = useState(false);
+  const [sqliteNetworkDataCompare, setSqliteNetworkDataCompare] = useState(false);
   const [sqliteTableTransfer, setSqliteTableTransfer] = useState(false);
   const [sqliteStructureCompare, setSqliteStructureCompare] = useState(false);
   const [routineInvocationTarget, setRoutineInvocationTarget] = useState<RoutineInvocationTarget | null>(null);
@@ -1489,6 +1491,11 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       if (document.querySelector(appModalSelector)) return;
       workbenchNavigation.invalidate(); setSqliteDataCompare(true);
     }, connections.some(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)),
+    'sqlite-network-data-compare': handler(() => {
+      if (document.querySelector(appModalSelector)) return;
+      workbenchNavigation.invalidate(); setSqliteNetworkDataCompare(true);
+    }, connections.some(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length) &&
+      connections.some(profile => profile.dialect !== 'sqlite' && !profile.pendingFiles?.length)),
     'sqlite-structure-compare': handler(() => {
       if (document.querySelector(appModalSelector)) return;
       workbenchNavigation.invalidate(); setSqliteStructureCompare(true);
@@ -1777,6 +1784,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {serverDataCompare && <ServerDataCompareDialog dialect={serverDataCompare} renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => !profile.pendingFiles?.length &&
       (serverDataCompare === 'postgres' ? profile.dialect === 'postgresql' : profile.dialect === 'mysql' || profile.dialect === 'mariadb'))} onClose={() => setServerDataCompare(undefined)}/>}
     {sqliteDataCompare && <SqliteDataCompareDialog renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)} onClose={() => setSqliteDataCompare(false)}/>}
+    {sqliteNetworkDataCompare && <SqliteNetworkCompareDialog connections={connections} onClose={() => setSqliteNetworkDataCompare(false)}/>}
     {sqliteStructureCompare && renderStructureWorkspace('sqlite', () => setSqliteStructureCompare(false))}
     {sqliteTableTransfer && <SqliteTableTransferDialog
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}

@@ -79,6 +79,14 @@ describe('原生菜单状态与原文档命令归属', () => {
     expect(sent).toEqual([{ id: 'execute', revision: 4 }]);
   });
 
+  it.each(['darwin', 'win32'] as const)('在 %s 原生菜单中发出 SQLite 跨引擎比较命令', platform => {
+    const { menu, find, sent } = fixture(platform);
+    menu.update({ revision: 4, commands: [{ id: 'sqlite-network-data-compare', enabled: true }] });
+    expect(find('sqlite-network-data-compare')).toMatchObject({ label: '比较 SQLite 与网络数据库表数据', enabled: true });
+    Reflect.apply(find('sqlite-network-data-compare')!.click!, undefined, []);
+    expect(sent).toEqual([{ id: 'sqlite-network-data-compare', revision: 4 }]);
+  });
+
   it('编辑器行号、匹配括号和局部引用的原生复选状态各自跟随当前工作区', () => {
     for (const platform of ['win32', 'darwin']) {
       const { menu, find, sent } = fixture(platform);

@@ -117,7 +117,8 @@ export async function compareSqliteNetworkRows(driver: SqliteDriverSession, inpu
   const table = await describe(driver, sqlite.table, control, true);
   const columns = mappedColumns(table.columns, mapping, sqliteSide).map(column => column.name);
   const keys = mappedKeyNames(mapping, sqliteSide);
-  const local = await data(driver, sqlite, table, columns, keys, { taskId: input.taskId, filters: [], mode: 'and' }, control);
+  const local = await data(driver, sqlite, table, columns, keys,
+    { taskId: input.taskId, filters: [], mode: 'and', ...input.filters?.sqlite }, control);
   const network: IndexedRows = new Map();
   const keyIndexes = keys.map(key => columns.indexOf(key));
   if (values.length > limits.rows) throw Error(rowLimitError);
@@ -131,6 +132,7 @@ export async function compareSqliteNetworkRows(driver: SqliteDriverSession, inpu
     network.set(id, { key, values: row });
   }
   return { snapshot: 'separate-engines', columns: mapping.map(pair => pair.source), keyColumns: mappedKeyNames(mapping, 'source'),
+    ...(input.filters ? { filterScope: 'independent' } : {}),
     ...(sqliteSide === 'source' ? compareTypedRows(local, network) : compareTypedRows(network, local)) };
 }
 

@@ -70,6 +70,21 @@ describe('表数据比较报告', () => {
     }).success).toBe(false);
   });
 
+  it('跨引擎报告保存两种原生筛选和 SQLite 方向，拒绝错误的范围语义', () => {
+    const filters = { sqliteSide: 'target',
+      sqlite: { mode: 'and', filters: [{ column: 'ref', operator: 'eq', value: { kind: 'integer', value: '9007199254740993' } }] },
+      network: { mode: 'all', rules: [{ column: 'active', operator: '=', value: '1' }] },
+    } as const;
+    const parsed = dataCompareReportSchema.parse({
+      ...captureDataCompareReport({ ...output, snapshot: 'separate-engines', filterScope: 'independent' }, mapping,
+        output.differences, { ...context, engine: 'sqlite-network' }), sqliteNetworkFilters: filters,
+    });
+    expect(JSON.parse(encodeDataCompareReport(parsed)).sqliteNetworkFilters).toEqual(filters);
+    expect(dataCompareReportSchema.safeParse({ ...parsed, engine: 'sqlite' }).success).toBe(false);
+    expect(dataCompareReportSchema.safeParse({ ...parsed, filterScope: 'either-side' }).success).toBe(false);
+    expect(dataCompareReportSchema.safeParse({ ...parsed, sqliteNetworkFilters: undefined }).success).toBe(false);
+  });
+
   it('多表报告逐对计量并保留失败范围，超额时不截断数据或加入不完整的表对', () => {
     const report = captureDataCompareReport(output, mapping, output.differences, { ...context, scope: { mode: 'filtered', key: '', kind: 'all' } });
     const compared = { status: 'compared' as const, report };
