@@ -894,6 +894,8 @@ PostgreSQL 的 `json` 和 `jsonb` 可以写入已有的 MySQL／MariaDB `JSON` �
 
 在「同步字段容量」或「同步字段差异」中可选择受支持的无损缩容。若目标的旧默认值超出新类型容量，选项会标明「并同步来源默认值」或「并清除默认值」。两项变更一起预览和执行。应用仍在目标表锁内核对已有记录，发现超长、越界或需要舍入的值时会拒绝变更。另存的缩容 SQL 用于审阅。
 
+在「同步数值类型」或「同步字段差异」中，可按来源定义将已有字段在有符号整数和指定精度、小数位数的定点数之间转换。提交前在目标表锁内核对存量值。超出目标值域、需要舍入的值，以及转为整数时的 PostgreSQL `NaN` 都会阻止变更。预览会列出需随类型同步或清除的常量默认值，另存的 SQL 用于审阅。[PostgreSQL 数值类型](https://www.postgresql.org/docs/18/datatype-numeric.html) · [MySQL 定点数类型](https://dev.mysql.com/doc/refman/8.4/en/fixed-point-types.html)
+
 以 MySQL／MariaDB 为来源、PostgreSQL 为目标比较已有表时，可勾选「删除目标字段」，也可在批量勾选中选择「删除目标独有字段」类别。可删除的普通字段没有索引、外键、CHECK、视图、生成列或所属序列等依赖。预览 SQL 后，输入目标表名或批量目标库名，再确认删除所选字段及其存量值。同步后的表至少要有一个字段。应用在目标表锁内复核整批依赖，核对成功后才提交。另存的删除 SQL 是注释版审阅稿。
 
 从 PostgreSQL 向 MySQL／MariaDB 同步结构时，也可删除目标独有且无依赖的普通字段。同一张 InnoDB 表的选中字段使用一条 `ALGORITHM=INSTANT` 语句删除，其他结构变更分次确认。应用在发送批次第一条 DDL 前复核已有目标表的依赖，回读表的原生编号、保留字段、索引和出入向外键。视图和触发器目录需要全局 `SELECT`、`SHOW VIEW` 和 `TRIGGER` 权限。支持可即时删列的 MySQL 8.0.29 及更新的 8.0、MySQL 8.4、MariaDB 10.11／11.4。另存 SQL 生成注释版审阅稿。[MySQL 即时删列](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html#online-ddl-column-operations) · [MariaDB 即时删列](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-online-ddl/innodb-online-ddl-operations-with-the-instant-alter-algorithm#alter-table-drop-column)

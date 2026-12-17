@@ -112,7 +112,7 @@ export const crossEngineStructureChangeLimit = 32;
 
 type StructureFieldOperation = { id: string; name: string; target: string; copyTable?: true };
 type StructureCommentOperation = { value: string } & ({ clause: string; comment?: never } | { clause?: never; comment: string });
-type StructureResizeOperation = ({ kind: 'widen' } | { kind: 'narrow' }) & { clause: string; type: string;
+type StructureTypeOperation = ({ kind: 'widen' } | { kind: 'narrow' } | { kind: 'convert' }) & { clause: string; type: string;
   replacementDefault?: { value?: CrossEngineStructureDefault; literal?: string }; comment?: never };
 export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'create'; statements: string[]; foreign: string[]; parents: string[]; clause?: never; comment?: never }
@@ -126,7 +126,7 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
     ({ constraint: 'foreign'; columns: string[]; parent: string } | { constraint: 'check'; expression: string }))
   | { kind: 'default'; clause: string; value?: CrossEngineStructureDefault; requires?: string[]; comment?: never }
   | { kind: 'nullability'; clause: string; nullable: boolean; comment?: never }
-  | StructureResizeOperation
+  | StructureTypeOperation
   | ({ kind: 'column-comment' } & StructureCommentOperation)
   | ({ kind: 'table-comment' } & StructureCommentOperation)
   | ({ kind: 'key'; key: CrossEngineStructureKeyDifference['kind']; columns: string[]; requires: string[]; checkNotNull: string[];
@@ -140,9 +140,19 @@ export type CrossEngineStructureOperation = StructureFieldOperation & (
   | { kind: 'check'; action: 'add' | 'replace' | 'enable' | 'validate'; expression: string;
     requires: string[]; clause: string; comment?: string }
 );
-/** 改名、重排、删除和缩容依赖应用内持锁复核，写盘时生成注释版审阅稿。 */
+export function isCrossEngineStructureTypeChange(field: CrossEngineStructureOperation | undefined):
+  field is StructureFieldOperation & StructureTypeOperation {
+  return field?.kind === 'widen' || field?.kind === 'narrow' || field?.kind === 'convert';
+}
+
+export function needsCrossEngineStructureValueCheck(field: CrossEngineStructureOperation):
+  field is Extract<CrossEngineStructureOperation, { kind: 'narrow' | 'convert' }> {
+  return field.kind === 'narrow' || field.kind === 'convert';
+}
+
+/** 改名、重排、删除、缩容和数值转换依赖应用内持锁复核，写盘时生成注释版审阅稿。 */
 export function crossEngineStructureReviewOnly(selected: readonly string[]) {
-  return selected.some(id => /^(?:narrow|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign|rewire-foreign):/.test(id));
+  return selected.some(id => /^(?:narrow|convert|rename-column|reorder-columns|drop-column|drop-index|drop-foreign|drop-check|replace-foreign|rewire-foreign):/.test(id));
 }
 
 export interface CrossEngineStructurePlan {
@@ -169,6 +179,7 @@ export interface CrossEngineStructureApplyResult {
   changedNullability: number;
   widened: number;
   narrowed?: number;
+  converted?: number;
   changedColumnComments: number;
   changedTableComment: boolean;
   addedKeys: number;
@@ -270,7 +281,7 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
   const lateKeys = new Set(changes.flatMap(field => field.kind === 'key' && field.key === 'unique' && field.createIndex ? [field.id] : []));
   // PostgreSQL 独立唯一索引在扩容和增列后创建，依赖它的本批新外键随后安装。
   const deferred = new Set(changes.filter(field => field.kind === 'foreign' && field.requires.some(id => lateKeys.has(id))));
-  const resizeTargets = new Set(changes.filter(field => field.kind === 'widen' || field.kind === 'narrow').map(field => field.target));
+  const resizeTargets = new Set(changes.filter(isCrossEngineStructureTypeChange).map(field => field.target));
   const newDefaults = new Set(plan.mysql ? [] : changes.filter(field => field.kind === 'default' && resizeTargets.has(field.target)));
   let clauses = changes.flatMap(field => field.clause && !deferred.has(field) && !newDefaults.has(field) ? [field.clause] : []);
   const swaps = changes.filter(isCrossEngineMysqlForeignReplacement);
@@ -295,13 +306,13 @@ export function crossEngineStructureStatements(plan: CrossEngineStructurePlan, i
     const foreignKeys = changes.filter(field => field.kind === 'foreign');
     const supports = new Set(foreignKeys.flatMap(field => field.support ? [field.support.clause] : []));
     clauses.push(...supports, ...foreignKeys.map(field => field.clause));
-    const algorithm = changes.some(field => ['widen', 'narrow', 'foreign', 'check'].includes(field.kind) || field.copyTable) ? 'COPY' :
+    const algorithm = changes.some(field => isCrossEngineStructureTypeChange(field) || field.kind === 'foreign' || field.kind === 'check' || field.copyTable) ? 'COPY' :
       changes.some(field => ['nullability', 'column-comment', 'table-comment', 'key', 'drop-index', 'drop-constraint'].includes(field.kind) ||
         field.kind === 'default' && field.value?.kind === 'timestamp') ? 'INPLACE' : 'INSTANT';
     clauses.push('ALGORITHM=' + algorithm);
     if (swaps.length) clauses.push('LOCK=SHARED');
   }
-  const defaults = plan.mysql ? [] : changes.flatMap(field => (field.kind === 'widen' || field.kind === 'narrow') && field.replacementDefault ?
+  const defaults = plan.mysql ? [] : changes.flatMap(field => isCrossEngineStructureTypeChange(field) && field.replacementDefault ?
     [{ column: postgresIdentifier(field.target), ...field.replacementDefault }] : []);
   const setDefaults = [...defaults.flatMap(({ column, literal }) => literal ? ['ALTER COLUMN ' + column + ' SET DEFAULT ' + literal] : []),
     ...[...newDefaults].map(field => field.clause)];

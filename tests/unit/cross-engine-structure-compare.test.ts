@@ -438,6 +438,7 @@ describe('跨库结构比较', () => {
       tables: [{ source: '"public"."orders"', target: 'invoice' }], selected: ['add:1'] };
     expect(validateCommand('mysql.dataTransfer.crossApplyStructure', input)).toEqual(input);
     expect(validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['widen:4'] })).toMatchObject({ selected: ['widen:4'] });
+    expect(validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['convert:4'] })).toMatchObject({ selected: ['convert:4'] });
     expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, selected: ['add:1', 'add:1'] })).toThrow();
     expect(() => validateCommand('mysql.dataTransfer.crossApplyStructure', { ...input, sql: 'ALTER TABLE a' })).toThrow();
   });
@@ -471,6 +472,28 @@ describe('跨库结构比较', () => {
     expect(crossEngineCapacityIncrease('varchar(90)', 'varchar(20)')).toBeUndefined();
     expect(crossEngineCapacityIncrease('varchar(20)', 'text')).toBeUndefined();
     expect(crossEngineCapacityIncrease('char(20)', 'varchar(90)')).toBeUndefined();
+  });
+
+  it('整数和定点数互转须审阅及锁内比较精确值域', async () => {
+    expect(crossEngineCapacityPlan('bigint', 'numeric(21,2)')).toMatchObject({ kind: 'convert', type: { kind: 'decimal' } });
+    expect(crossEngineCapacityPlan('decimal(24,3)', 'BIGINT')).toMatchObject({ kind: 'convert', type: { kind: 'integer' } });
+    expect(crossEngineCapacityPlan('decimal(24,3) unsigned', 'bigint')).toBeUndefined();
+    expect(crossEngineCapacityPlan('numeric', 'integer')).toBeUndefined();
+    expect(crossEngineStructureReviewOnly(['convert:1'])).toBe(true);
+    const operation = { kind: 'convert' as const, id: 'convert:1', name: 'amount', target: 'amount', type: 'bigint', clause: '' };
+    await expect(assertCrossEngineCapacityValues([operation], [{ ...facts, name: 'amount', type: 'numeric(24,3)' }],
+      'ONLY public.invoice', true, async sql => {
+        expect(sql).toContain('"amount" < -9223372036854775808.0 OR "amount" > 9223372036854775807.0');
+        expect(sql).toContain('pg_catalog.trunc("amount", 0)');
+        expect(sql).not.toContain("<> 'NaN'");
+        return [{ c0: 1 }];
+      })).rejects.toThrow('目标字段「amount」存在无法无损存入新类型的值');
+    await assertCrossEngineCapacityValues([{ ...operation, type: 'DECIMAL(20,2)' }], [{ ...facts, name: 'amount', type: 'BIGINT' }],
+      'invoice', false, async sql => {
+        expect(sql).toContain('`amount` < -999999999999999999.99 OR `amount` > 999999999999999999.99');
+        expect(sql).not.toContain('TRUNCATE');
+        return [];
+      });
   });
 
   it('合并同一列的备注和默认值，PostgreSQL 单独改备注时不生成空 ALTER', () => {

@@ -1,5 +1,6 @@
 import { isExactSchemaNumericType, schemaColumnCapacityChange } from '../shared/schemaCompare';
-import type { CrossEngineStructureColumn, CrossEngineStructureOperation } from '../shared/crossEngineStructureCompare';
+import { isCrossEngineStructureTypeChange, needsCrossEngineStructureValueCheck,
+  type CrossEngineStructureColumn, type CrossEngineStructureOperation } from '../shared/crossEngineStructureCompare';
 import type { ColumnTypePatch, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { crossEngineTimestampType } from './crossEngineStructureDefaults';
 import { assertInnoDbIndexCapacity, readInnoDbIndexCharsetWidths } from './innodbIndexCapacity';
@@ -43,6 +44,7 @@ export function crossEngineCapacityPlan(before: string, after: string) {
     return;
   }
   const direction = schemaColumnCapacityChange(original, type);
+  if (direction === 'convert' && isExactSchemaNumericType(type)) return { kind: 'convert' as const, type };
   if (type && (direction === 'increase' || direction === 'reduce'))
     return { kind: direction === 'increase' ? 'widen' as const : 'narrow' as const, type };
 }
@@ -51,13 +53,13 @@ export function crossEngineCapacityPlan(before: string, after: string) {
 export async function assertCrossEngineCapacityValues(changes: readonly CrossEngineStructureOperation[],
   columns: readonly CrossEngineStructureColumn[], table: string, pg: boolean,
   read: (sql: string) => Promise<readonly Record<string, unknown>[]>): Promise<void> {
-  const edits = changes.filter(field => field.kind === 'narrow');
+  const edits = changes.filter(needsCrossEngineStructureValueCheck);
   if (!edits.length) return;
   const types = new Map(columns.map(column => [column.name, column.type]));
   const predicates = edits.map(field => {
     const oldType = types.get(field.target);
     const plan = oldType ? crossEngineCapacityPlan(oldType, field.type) : undefined;
-    if (plan?.kind !== 'narrow') throw Error('目标字段容量已变化，请重新比较');
+    if (plan?.kind !== field.kind) throw Error('目标字段容量已变化，请重新比较');
     const after = plan.type;
     const column = (pg ? postgresIdentifier : identifier)(field.target);
     if (after.kind === 'timestamp') {
@@ -70,10 +72,11 @@ export async function assertCrossEngineCapacityValues(changes: readonly CrossEng
     const before = oldType ? crossEngineCapacityType(oldType) : undefined;
     if (before?.kind !== 'timestamp' && isExactSchemaNumericType(before) && isExactSchemaNumericType(after)) {
       const outside = numericCapacityPredicate(column, before, after, false, pg ? 'pg_catalog.trunc' : 'TRUNCATE');
-      // PostgreSQL 的定点数缩容可以原样保留 NaN，只有有限数值受声明的精度限制。
-      return pg && before.kind === 'decimal' ? '(' + outside + ') AND ' + column + " <> 'NaN'::pg_catalog.numeric" : outside;
+      // PostgreSQL 的定点数缩容可保留 NaN。转换为整数时，NaN 大于有限上界，必须拒绝。
+      return pg && before.kind === 'decimal' && after.kind === 'decimal' ?
+        '(' + outside + ') AND ' + column + " <> 'NaN'::pg_catalog.numeric" : outside;
     }
-    throw Error('无法核对目标字段的缩容值域');
+    throw Error('无法核对目标字段的值域');
   });
   const cases = predicates.map((predicate, index) => `WHEN (${predicate}) THEN ${index + 1}`);
   const rows = await read('SELECT CASE ' + cases.join(' ') + ' END AS c0 FROM ' + table +
@@ -81,14 +84,14 @@ export async function assertCrossEngineCapacityValues(changes: readonly CrossEng
   if (!rows.length) return;
   const raw = rows[0].c0;
   const matched = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
-  if (rows.length !== 1 || !Number.isInteger(matched) || matched < 1 || matched > edits.length) throw Error('无法核对字段缩容预检结果');
+  if (rows.length !== 1 || !Number.isInteger(matched) || matched < 1 || matched > edits.length) throw Error('无法核对字段值域预检结果');
   throw Error('目标字段「' + edits[matched - 1].target + '」存在无法无损存入新类型的值，未提交结构变更');
 }
 
 /** 检查类型变更影响的旧键和本批新增的键，字节预算按目标最终列定义计算。 */
 export async function assertCrossEngineCapacityIndexes(context: StructureTaskContext, document: TableColumnDefinitionDocument,
   database: string, table: string, changes: readonly CrossEngineStructureOperation[], charsets: ReadonlyMap<string, string | null | undefined>): Promise<void> {
-  const types = new Map(changes.filter(field => field.kind === 'widen' || field.kind === 'narrow').map(field => [field.target, field.type]));
+  const types = new Map(changes.filter(isCrossEngineStructureTypeChange).map(field => [field.target, field.type]));
   const added = new Map(changes.filter(field => field.kind === 'add').map(field => [field.target, field]));
   const newKeys = changes.filter(field => field.kind === 'key').map(key => ({ name: key.target, parts: key.columns.map(columnName => ({ columnName })) }));
   const supports = new Map(changes.flatMap(change => change.kind === 'foreign' && change.support ? [[change.support.name, change.support]] : []));

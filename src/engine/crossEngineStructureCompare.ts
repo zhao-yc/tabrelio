@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { crossEngineMissingParents, crossEngineStructureChangeLimit, crossEngineStructureCombinationKey, crossEngineStructureDependencies,
-  isCrossEngineMysqlForeignReplacement,
+  isCrossEngineMysqlForeignReplacement, isCrossEngineStructureTypeChange, needsCrossEngineStructureValueCheck,
   crossEngineStructureRenameStatements, crossEngineStructureReviewOnly, crossEngineStructureStatements,
   type CrossEngineMysqlForeignReplacement, type CrossEngineStructureOperation, type CrossEngineStructurePlan } from '../shared/crossEngineStructureCompare';
 import type { CrossEngineStructureApplyResult, CrossEngineStructureBatchResult, CrossEngineStructureBatchRow, CrossEngineStructureColumn, CrossEngineStructureColumnChange, CrossEngineStructureColumnDifference,
@@ -483,18 +483,20 @@ function targetStructureDefaultSql(target: Catalogue, value: CrossEngineStructur
     target.dialect === 'postgresql' ? undefined : target.dialect);
 }
 
-/** 原默认值无法随新类型保留时，将已校验的来源默认值和精度变更列为同一项。 */
+/** 原默认值无法随新类型保留时，将已校验的来源默认值和类型变更列为同一项。 */
 function structureCapacityChange(target: Catalogue, existing: Column, source: Column, quoted: string,
   difference: CrossEngineStructureColumnDifference, canCopy: boolean,
-  value: CrossEngineStructureDefault | undefined): Extract<CrossEngineStructureOperation, { kind: 'widen' | 'narrow' }> | undefined {
+  value: CrossEngineStructureDefault | undefined): Extract<CrossEngineStructureOperation, { kind: 'widen' | 'narrow' | 'convert' }> | undefined {
   const type = source.projection?.type;
   const sourceType = crossEngineCapacityType(source.type);
   if (!type || !source.projection?.addType || !sourceType || (source.projection.note && sourceType.kind !== 'timestamp')) return;
   const plan = crossEngineCapacityPlan(existing.type, type);
   if (!plan) return;
+  // PostgreSQL 的序列默认值等表达式不能用常量规则核对，也不能随转换自动移除。
+  if (plan.kind === 'convert' && existing.defaultValue?.kind === 'manual') return;
   const pg = target.dialect === 'postgresql';
   let replacementDefault: { value?: CrossEngineStructureDefault; literal?: string } | undefined;
-  if ((plan.kind === 'narrow' || existing.defaultValue?.kind === 'timestamp') && existing.defaultValue &&
+  if ((plan.kind !== 'widen' || existing.defaultValue?.kind === 'timestamp') && existing.defaultValue &&
       !targetStructureDefaultSql(target, existing.defaultValue, type)) {
     const literal = value && targetStructureDefaultSql(target, value, type);
     if (value && !literal) {
@@ -563,7 +565,7 @@ function structureCombinations(document: TableColumnDefinitionDocument, existing
   const subsets = fields.reduce<CrossEngineStructureOperation[][]>((sets, field) => [...sets, ...sets.map(set => [...set, field])], [[]]);
   return subsets.filter(set => set.length > 1 && set.every(field => crossEngineStructureDependencies(field)
     .every(required => set.some(change => change.id === required)))).map(set => {
-    const resizing = set.find(change => change.kind === 'widen' || change.kind === 'narrow');
+    const resizing = set.find(isCrossEngineStructureTypeChange);
     const clause = mysqlStructureModifiedColumn(document, column, {
       nullable: set.find(change => change.kind === 'nullability')?.nullable,
       currentNullable: existing.nullable,
@@ -586,7 +588,7 @@ function structureKeyChanges(target: Catalogue, table: CrossEngineStructureTable
   const localNames = new Set(target.keyNames?.map(targetName));
   const schemaNames = new Set(target.namespace?.map(targetName));
   const paired = new Map(table.columns.flatMap(diff => diff.source ? [[sourceName(diff.source.name), diff] as const] : []));
-  const changedColumns = new Map(fields.filter(field => ['add', 'widen', 'narrow'].includes(field.kind)).map(field => [field.target, field]));
+  const changedColumns = new Map(fields.filter(field => field.kind === 'add' || isCrossEngineStructureTypeChange(field)).map(field => [field.target, field]));
   const keySignature = (kind: Key['kind'], columns: string[], order?: CrossEngineStructureIndexOrder[]) =>
     JSON.stringify([kind, columns.map(targetName), order]);
   const keys = new Set(target.keys.filter(key => key.portable).map(key => keySignature(key.kind, key.columns, key.order)));
@@ -622,7 +624,7 @@ function structureKeyChanges(target: Catalogue, table: CrossEngineStructureTable
       }
       if (!field.target) prerequisites.add(pending!.id);
       else if (field.changes.includes('type') && !crossEngineCapacityIncrease(field.expectedType, field.target.type)) {
-        if (pending?.kind !== 'widen' && pending?.kind !== 'narrow') { diff.syncUnavailable = 'fields'; return; }
+        if (!isCrossEngineStructureTypeChange(pending)) { diff.syncUnavailable = 'fields'; return; }
         prerequisites.add(pending.id);
       }
       if (kind === 'primary' && field.target?.nullable) checkNotNull.push(name);
@@ -899,7 +901,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
     const createStatements: string[] = [], foreignStatements: string[] = [], renameStatements: string[] = [];
     const pgCreations: MysqlPostgresCreation[] = [];
     const enumAdditions: TransferEnumPlan<PostgresEnumDefinition>[] = [];
-    let strict = false, narrows = false, reorders = false, drops = false, dropsIndexes = false, dropsConstraints = false;
+    let strict = false, narrows = false, converts = false, reorders = false, drops = false, dropsIndexes = false, dropsConstraints = false;
     let swapsForeignKeys = false, rewiresForeignKeys = false, bytes = 0;
     for (const selection of selections) {
       context.checkCancelled();
@@ -924,6 +926,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
         statements.push(...sql.filter(statement => !prerequisites.has(statement)));
       }
       narrows ||= changes.some(change => change.kind === 'narrow');
+      converts ||= changes.some(change => change.kind === 'convert');
       reorders ||= changes.some(change => change.kind === 'reorder-columns');
       drops ||= changes.some(change => change.kind === 'drop-column');
       dropsIndexes ||= changes.some(change => change.kind === 'drop-index');
@@ -945,6 +948,7 @@ export async function exportCrossEngineStructureScript(context: TransferContext,
       const comment = (value: string) => value.split(/\r\n|[\r\n\u0085\u2028\u2029]/u).map(line => '-- ' + line).join('\n');
       return ['-- Tabrelio 跨库结构同步 SQL 审阅稿', comment('目标数据库 ' + database),
         ...(narrows ? ['-- 缩容须在应用内锁定目标表并实时核对原值。'] : []),
+        ...(converts ? ['-- 数值类型转换须在应用内锁定目标表并实时核对原值。'] : []),
         ...(reorders ? ['-- 调整字段顺序须在应用内锁定目标表并重新核对字段定义和依赖。'] : []),
         ...(drops ? ['-- 删除字段须在应用内锁定目标表并重新核对字段依赖。'] : []),
         ...(dropsIndexes ? ['-- 删除索引须在应用内锁定目标表并重新核对索引依赖。'] : []),
@@ -1296,7 +1300,7 @@ async function verifyMysqlDefaultEncoding(context: TransferContext, target: Cata
   }
   const checks = changes.flatMap(change => {
     const value = change.kind === 'default' ? change.value :
-      change.kind === 'widen' || change.kind === 'narrow' ? change.replacementDefault?.value : undefined;
+      isCrossEngineStructureTypeChange(change) ? change.replacementDefault?.value : undefined;
     if (value?.kind !== 'text') return [];
     const column = columns.get(change.target), hex = Buffer.from(value.value, 'utf8').toString('hex').toUpperCase();
     if (column && target.dialect === 'mariadb' && portableTypeKey(column.type, target.dialect) === 'uuid')
@@ -1349,11 +1353,11 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   const droppedChecks = new Set(changes.filter(change => change.kind === 'drop-constraint' && change.constraint === 'check').map(change => change.target));
   const defaults = new Map(changes.flatMap(change => {
     const edit = change.kind === 'default' ? change :
-      change.kind === 'widen' || change.kind === 'narrow' ? change.replacementDefault : undefined;
+      isCrossEngineStructureTypeChange(change) ? change.replacementDefault : undefined;
     return edit ? [[change.target, edit.value] as const] : [];
   }));
   const nullability = new Map(changes.filter(change => change.kind === 'nullability').map(change => [change.target, change.nullable]));
-  const resizing = new Map(changes.filter(change => change.kind === 'widen' || change.kind === 'narrow').map(change => [change.target, change.type]));
+  const resizing = new Map(changes.filter(isCrossEngineStructureTypeChange).map(change => [change.target, change.type]));
   const remarks = new Map(changes.filter(change => change.kind === 'column-comment').map(change => [change.target, change.value]));
   const tableRemark = changes.find(change => change.kind === 'table-comment');
   const keys = new Map(changes.filter(change => change.kind === 'key').map(change => [change.target, change]));
@@ -1477,12 +1481,14 @@ function verifyStructureChanges(pair: Pair, source: Catalogue, before: Catalogue
   const replacedUniqueKeys = [...keys.values()].filter(change => change.key === 'unique' && change.replace).length;
   const replacedPrimaryKey = [...keys.values()].some(change => change.key === 'primary' && change.replace);
   const narrowed = changes.filter(change => change.kind === 'narrow').length;
-  return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: resizing.size - narrowed,
+  const converted = changes.filter(change => change.kind === 'convert').length;
+  return { added: additions.length, changedDefaults: defaults.size, changedNullability: nullability.size, widened: resizing.size - narrowed - converted,
     ...(drops.size ? { droppedColumns: drops.size } : {}),
     ...(droppedIndexes.size ? { droppedIndexes: droppedIndexes.size } : {}),
     ...(droppedForeignKeys.size ? { droppedForeignKeys: droppedForeignKeys.size } : {}),
     ...(droppedChecks.size ? { droppedChecks: droppedChecks.size } : {}),
     ...(narrowed ? { narrowed } : {}),
+    ...(converted ? { converted } : {}),
     changedColumnComments: remarks.size, changedTableComment: !!tableRemark,
     addedKeys: [...keys.values()].filter(key => key.key !== 'index' && !key.replace).length,
     addedIndexes: [...keys.values()].filter(key => key.key === 'index' && !key.replace).length,
@@ -1600,7 +1606,7 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
               (changesNeeded.has(pair) ? 'ACCESS EXCLUSIVE' : 'SHARE ROW EXCLUSIVE') + ' MODE', undefined, noRows);
           }
           const plans = resolve(await readBound(connection));
-          if (plans.some(({ changes }) => changes.some(change => change.kind === 'narrow' ||
+          if (plans.some(({ changes }) => changes.some(change => needsCrossEngineStructureValueCheck(change) ||
               change.kind === 'nullability' && !change.nullable || change.kind === 'key' && change.checkNotNull.length))) {
             await connection.query('SET LOCAL row_security = off', undefined, noRows);
             for (const [index, { changes, pair, target }] of plans.entries()) {
@@ -1726,7 +1732,8 @@ async function applyStructureSelections(context: TransferContext, scope: Scope &
           }
           await verifyMysqlDefaultEncoding(context, target, changes);
           await verifyMysqlForeignChanges(context, { ...scope.target, table: pair.target }, target, changes);
-          const checkIndexes = changes.some(change => ['widen', 'narrow', 'key', 'drop-index', 'foreign'].includes(change.kind));
+          const checkIndexes = changes.some(change => isCrossEngineStructureTypeChange(change) ||
+            change.kind === 'key' || change.kind === 'drop-index' || change.kind === 'foreign');
           if (!checkIndexes && !changes.some(change => ['check', 'drop-constraint', 'nullability', 'column-comment', 'table-comment'].includes(change.kind) ||
             change.kind === 'default' && change.value?.kind === 'timestamp' || change.copyTable)) continue;
           if (!target.mysql) throw Error('无法核对目标原生表定义');

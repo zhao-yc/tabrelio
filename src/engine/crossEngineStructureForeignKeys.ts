@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { crossEngineStructureChangeLimit, type CrossEngineStructureForeignAction, type CrossEngineStructureForeignDifference,
+import { crossEngineStructureChangeLimit, isCrossEngineStructureTypeChange, type CrossEngineStructureForeignAction, type CrossEngineStructureForeignDifference,
   type CrossEngineStructureForeignKey, type CrossEngineStructureKey, type CrossEngineStructureKeyDifference,
   type CrossEngineStructureOperation, type CrossEngineStructureReferencePair, type CrossEngineStructureTableComparison } from '../shared/crossEngineStructureCompare';
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
@@ -80,7 +80,7 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
   const matched = new Set<CrossEngineForeignFact>();
   const unproven = new Set<CrossEngineForeignFact>();
   const supports = new Map<string, NonNullable<Operation['support']>>();
-  const newColumns = new Map(fields.filter(field => field.kind === 'add' || field.kind === 'widen' || field.kind === 'narrow')
+  const newColumns = new Map(fields.filter(field => field.kind === 'add' || isCrossEngineStructureTypeChange(field))
     .map(field => [field.target, field]));
   const replaced = new Set(fields.filter(field => field.kind === 'key' && field.replace).map(field => field.target.toLowerCase()));
   const covers = (index: Key, columns: string[]) => index.portable && columns.every((name, position) =>
@@ -191,7 +191,7 @@ export function planCrossEngineForeignKeys(scope: { source: { database: string }
       if (mysqlForeignColumnFamily(left.type) === mysqlForeignColumnFamily(right.type)) return true;
       const leftType = left.change?.type ?? left.type, rightType = right.change?.type ?? right.type;
       if (mysqlForeignColumnFamily(leftType) !== mysqlForeignColumnFamily(rightType)) return false;
-      for (const column of [left, right]) if (column.change?.kind === 'widen' || column.change?.kind === 'narrow') requires.add(column.change.id);
+      for (const column of [left, right]) if (isCrossEngineStructureTypeChange(column.change)) requires.add(column.change.id);
       return true;
     });
     if (!columnsCompatible) { diff.reason = 'fields'; continue; }

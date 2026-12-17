@@ -3037,6 +3037,95 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库精确数值类型转换 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 保留 64 位整数、默认值和索引`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const table = reverse ? 'numeric_reverse' : 'numeric_forward', pgTable = `"public"."${table}"`;
+    const index = table + '_quantity_idx';
+    const postgres = pg(name);
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      const source = 'quantity bigint DEFAULT 9, amount decimal(20,2)';
+      const target = 'quantity decimal(24,3) DEFAULT 9.125, amount bigint DEFAULT -11';
+      await postgres.query(`CREATE TABLE ${pgTable} (id int PRIMARY KEY, ${reverse ? target : source})`);
+      await mysql.query(`CREATE TABLE ${table} (id int PRIMARY KEY, ${reverse ? source : target}) ENGINE=InnoDB`);
+      await postgres.query(`CREATE INDEX ${index} ON ${pgTable}(quantity)`);
+      await mysql.query(`CREATE INDEX ${index} ON ${table}(quantity)`);
+      const targetTable = reverse ? pgTable : table;
+      const change = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const originalTypes = async () => reverse ?
+        (await postgres.query(`SELECT data_type FROM information_schema.columns WHERE table_schema='public' AND table_name=$1
+          AND column_name IN ('amount','quantity') ORDER BY column_name`, [table])).rows :
+        (await mysql!.query(`SELECT DATA_TYPE AS data_type FROM information_schema.columns WHERE table_schema=? AND table_name=?
+          AND column_name IN ('amount','quantity') ORDER BY column_name`, [mysqlDb, table]))[0];
+      await change(`INSERT INTO ${targetTable}(id,quantity,amount) VALUES
+        (1,9223372036854775806.125,9007199254740993),(2,-9223372036854775808,NULL),(3,NULL,-9007199254740993)`);
+      const before = await originalTypes();
+      const dialog = await open(reverse), result = dialog.getByRole('region', { name: structureText.title, exact: true });
+      const alert = dialog.getByRole('alert');
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : pgTable);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(targetTable);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const preview = async () => {
+        await dialog.getByRole('button', { name: structureText.compare, exact: true }).click();
+        await expect(result.or(alert).first()).toBeVisible();
+        expect(await alert.allTextContents()).toEqual([]);
+        await result.getByText(structureText.syncNumericTypes, { exact: true }).or(result.getByText(structureText.syncFields, { exact: true })).click();
+        await result.getByRole('checkbox', { name: /^quantity.*数值类型转换为.*并同步来源默认值/ }).check();
+        await result.getByRole('checkbox', { name: /^amount.*数值类型转换为/ }).check();
+        await result.getByRole('button', { name: structureText.previewSync, exact: true }).click();
+        await result.getByRole('textbox', { name: structureText.confirmTarget }).fill(reverse ? name + '.public.' + table : mysqlDb + '.' + table);
+      };
+      const confirm = result.getByRole('button', { name: structureText.applySync, exact: true });
+      const reject = async (field: string) => {
+        await confirm.click();
+        await expect(alert).toContainText(`目标字段「${field}」存在无法无损存入新类型的值`);
+        expect(await originalTypes()).toEqual(before);
+      };
+      await preview();
+      const script = info.outputPath('数值类型转换审阅.sql');
+      await stubCrossEngineSqlSave(info, script);
+      await result.getByRole('button', { name: structureText.exportReview, exact: true }).click();
+      await expect(dialog.getByText(structureText.exportedReview('数值类型转换审阅.sql'), { exact: true })).toBeVisible();
+      const review = await readFile(script, 'utf8');
+      expect(review).toContain('数值类型转换须在应用内锁定目标表并实时核对原值');
+      expect(review.split('\n').filter(Boolean).every(line => line.startsWith('-- '))).toBe(true);
+      await reject('quantity');
+      if (reverse) {
+        await postgres.query(`UPDATE ${pgTable} SET quantity='NaN' WHERE id=1`);
+        await preview();
+        await reject('quantity');
+      }
+      await change(`UPDATE ${targetTable} SET quantity=9223372036854775808 WHERE id=1`);
+      await preview();
+      await reject('quantity');
+      await change(`UPDATE ${targetTable} SET quantity=9223372036854775807, amount=9223372036854775807 WHERE id=1`);
+      await preview();
+      await reject('amount');
+      await change(`UPDATE ${targetTable} SET amount=9007199254740993 WHERE id=1`);
+      await preview();
+      await confirm.click();
+      const status = dialog.getByRole('status').filter({ hasText: structureText.converted(2) });
+      await expect(status.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await change(`INSERT INTO ${targetTable}(id) VALUES (4)`);
+      const cast = (field: string) => reverse ? field + '::text' : 'CAST(' + field + ' AS CHAR)';
+      const values = await change(`SELECT id,${cast('quantity')} AS quantity,${cast('amount')} AS amount FROM ${targetTable} ORDER BY id`);
+      expect(Array.isArray(values) ? values[0] : values.rows).toEqual([
+        { id: 1, quantity: '9223372036854775807', amount: '9007199254740993.00' },
+        { id: 2, quantity: '-9223372036854775808', amount: null },
+        { id: 3, quantity: null, amount: '-9007199254740993.00' },
+        { id: 4, quantity: '9', amount: '-11.00' },
+      ]);
+      const indexes = reverse ? (await postgres.query(`SELECT indexname AS name FROM pg_indexes WHERE schemaname='public' AND tablename=$1`, [table])).rows :
+        (await mysql.query(`SELECT INDEX_NAME AS name FROM information_schema.statistics WHERE table_schema=? AND table_name=?`, [mysqlDb, table]))[0];
+      expect(indexes).toContainEqual({ name: index });
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨库备注同步 ${reverse ? 'MySQL／MariaDB → PostgreSQL' : 'PostgreSQL → MySQL／MariaDB'} 单独更新表备注并合并已有字段差异`, async ({}, info) => {
     test.setTimeout(120000);
     const { name, mysqlDb, pg, network, open } = fixture(info);

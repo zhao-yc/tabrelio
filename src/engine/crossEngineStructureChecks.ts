@@ -2,6 +2,7 @@ import type {
   CrossEngineStructureCheck, CrossEngineStructureCheckDifference, CrossEngineStructureColumn,
   CrossEngineStructureColumnDifference, CrossEngineStructureOperation,
 } from '../shared/crossEngineStructureCompare';
+import { isCrossEngineStructureTypeChange } from '../shared/crossEngineStructureCompare';
 import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { postgresIdentifier, scanPostgresFormattingTokens } from '../shared/postgresSql';
 import type { TableDefinitionContext } from '../shared/tableColumnPatches';
@@ -461,9 +462,9 @@ export function planCrossEngineChecks(source: CheckCatalogue, target: CheckCatal
       const sourceFacts = { sourceType: diff.source.type, sourceCheckText: sourceText.get(diff.source.name) ?? null };
       if (diff.target && usable(diff.target) && !diff.changes.includes('type'))
         return { ...diff.target, ...sourceFacts, checkText: targetText.get(diff.target.name) };
-      const change = fields.find(field => (diff.target ? field.kind === 'widen' || field.kind === 'narrow' : field.kind === 'add') &&
+      const change = fields.find(field => (diff.target ? isCrossEngineStructureTypeChange(field) : field.kind === 'add') &&
         field.name === diff.source?.name);
-      if (!change || change.kind !== 'add' && change.kind !== 'widen' && change.kind !== 'narrow' || !change.type) return;
+      if (!change || change.kind !== 'add' && !isCrossEngineStructureTypeChange(change) || !change.type) return;
       requires.add(change.id);
       const checkText = change.kind !== 'add' && diff.target ? targetText.get(diff.target.name) :
         targetDialect === 'postgresql' ? target.utf8CheckText ? 'unknown' : undefined :

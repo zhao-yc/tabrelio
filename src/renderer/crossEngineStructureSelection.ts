@@ -9,7 +9,7 @@ export type CrossEngineDifferenceCategory = 'all' | 'create' | 'columns' | 'rena
 
 function matchesCategory(field: CrossEngineStructureOperation, category: CrossEngineDifferenceCategory) {
   switch (field.kind) {
-    case 'add': case 'default': case 'nullability': case 'widen': case 'narrow': return category === 'columns';
+    case 'add': case 'default': case 'nullability': case 'widen': case 'narrow': case 'convert': return category === 'columns';
     case 'key': return category === 'keys';
     case 'column-comment': case 'table-comment': return category === 'comments';
     default: return field.kind === category;

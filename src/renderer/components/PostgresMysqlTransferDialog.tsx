@@ -818,6 +818,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         outcome.changedNullability ? structureText.nullabilityChanged(outcome.changedNullability) : '',
         outcome.widened ? structureText.widened(outcome.widened) : '',
         outcome.narrowed ? structureText.narrowed(outcome.narrowed) : '',
+        outcome.converted ? structureText.converted(outcome.converted) : '',
         outcome.changedColumnComments ? structureText.changedColumnComments(outcome.changedColumnComments) : '',
         outcome.changedTableComment ? structureText.changedTableComment : '',
         outcome.addedKeys ? structureText.addedKeys(outcome.addedKeys) : '',
@@ -1407,6 +1408,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
           <th scope="row">{structureBatch.targets[row.tableIndex]}</th><td>{receiptText.stages[row.stage]}
             {row.changes?.renamedColumns && <div>{structureText.renamedColumns(row.changes.renamedColumns)}</div>}
             {row.changes?.reorderedColumns && <div>{structureText.reorderedColumns}</div>}
+            {row.changes?.converted && <div>{structureText.converted(row.changes.converted)}</div>}
             {row.changes?.droppedColumns && <div>{structureText.droppedColumns(row.changes.droppedColumns)}</div>}
             {row.changes?.droppedIndexes && <div>{structureText.droppedIndexes(row.changes.droppedIndexes)}</div>}
             {row.changes?.droppedForeignKeys && <div>{structureText.droppedForeignKeys(row.changes.droppedForeignKeys)}</div>}
