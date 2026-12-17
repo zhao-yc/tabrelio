@@ -155,6 +155,16 @@ const reverseStructure = reverseEndpoints.extend({ ...task, tables: transferTabl
 export const crossEngineStructureCompareSchema = z.union([forwardStructure, reverseStructure]);
 export type CrossEngineStructureCompareInput = z.infer<typeof crossEngineStructureCompareSchema>;
 
+/** 结构比较沿用本次核对的实际方向和配对，只读取目录，不携带记录筛选或核对键。 */
+export function crossEngineStructureRequestFromDataComparison(input: CrossEngineTransferCompareInput, taskId: string, tableIndex?: number) {
+  const tables = tableIndex === undefined ? input.tables : input.tables.filter((_, index) => index === tableIndex);
+  return crossEngineStructureCompareSchema.safeParse({
+    source: input.source, target: input.target, taskId,
+    ...('direction' in input ? { direction: input.direction } : {}),
+    tables: tables.map(({ source, target, fields }) => ({ source, target, fields })),
+  });
+}
+
 const structureProfilePair = <T extends typeof forwardStructurePair | typeof reverseStructurePair>(pair: T) =>
   pair.safeExtend({ referenceOnly: z.literal(true).optional() })
     .refine(value => !value.referenceOnly || !value.create && !!value.fields?.length, '已有父表引用需要字段配对');

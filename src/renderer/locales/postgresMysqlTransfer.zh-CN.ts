@@ -80,6 +80,8 @@ export const postgresMysqlTransferZh = {
   compareTarget: '核对目标数据', compareData: '比较两端表数据', comparisonTitle: '目标数据核对结果',
   continueComparisonTransfer: '按勾选表继续到数据传输',
   continueComparisonResultTransfer: '按核对结果继续到数据传输',
+  compareStructureFromData: '按核对范围比较表结构',
+  compareStructureForTable: '比较此表结构',
   comparisonTransferNoWritableFields: (target: string) => `目标表「${target}」的配对中没有可写字段。`,
   comparisonTransferDraft: (count: number, omitted: number, clearedKeys: number) => `已将 ${count} 对表带入追加草稿。` +
     (omitted ? `已略过 ${omitted} 项目标生成列映射。` : '') +

@@ -8,7 +8,7 @@ import { planCrossEngineForeignKeys, type CrossEngineForeignPair } from '../../s
 import { projectStructureDefault, readMysqlStructureDefault, readPostgresStructureDefault, sameStructureDefault, structureDefaultSql,
   timestampStructureDefaultSql } from '../../src/engine/crossEngineStructureDefaults';
 import { crossEngineMissingParents, crossEngineStructureReviewOnly, crossEngineStructureStatements, type CrossEngineStructurePlan } from '../../src/shared/crossEngineStructureCompare';
-import { crossEngineStructureReverseScope, crossEngineTransferSavedConfigurationSchema,
+import { crossEngineStructureRequestFromDataComparison, crossEngineStructureReverseScope, crossEngineTransferCompareSchema, crossEngineTransferSavedConfigurationSchema,
   reverseCrossEngineStructureRequest } from '../../src/shared/postgresMysqlTransfer';
 import { postgresDdlLiteral } from '../../src/shared/postgresCreateTable';
 import { validateCommand } from '../../src/shared/validation';
@@ -18,6 +18,23 @@ const scope = { source: { connectionId: 'pg', database: 'a' }, target: { connect
   taskId: '34cb9707-5af6-4f74-a888-c8ce5efe67cf' };
 
 describe('跨库结构比较', () => {
+  it('从实际数据核对方向和范围生成结构请求，只保留表与字段配对', () => {
+    const actual = crossEngineTransferCompareSchema.parse({ ...scope, direction: 'mysql-to-postgres', source: scope.target, target: scope.source,
+      tables: [
+        { source: 'net_first', target: '"public"."pg_first"', fields: [{ source: 'net_code', target: 'pg_code' }] },
+        { source: 'net_next', target: '"public"."pg_next"', fields: [{ source: 'net_id', target: 'pg_id' }], compareKey: ['pg_id'],
+          filter: { mode: 'all', rules: [{ column: 'net_id', operator: '=', value: '7' }] },
+          targetFilter: { mode: 'all', rules: [{ column: 'pg_id', operator: '=', value: '3' }] } },
+      ] });
+    const taskId = '21e2b4de-716f-420b-83f3-93afc5ba53b5';
+    const table = { source: 'net_next', target: '"public"."pg_next"', fields: [{ source: 'net_id', target: 'pg_id' }] };
+    const expected = { direction: 'mysql-to-postgres', source: scope.target, target: scope.source, taskId, tables: [table] };
+    expect(crossEngineStructureRequestFromDataComparison(actual, taskId, 1)).toMatchObject({ success: true, data: expected });
+    const batch = crossEngineStructureRequestFromDataComparison(actual, taskId);
+    expect(batch.success && batch.data.tables).toEqual([actual.tables[0], table]);
+    expect(crossEngineStructureRequestFromDataComparison(actual, taskId, 2).success).toBe(false);
+  });
+
   it('原生枚举比较使用完整有序标签，常量默认值要求精确成员', () => {
     const pair = { source: '"public"."items"', target: 'items_copy' };
     const labels = ['待办', '1', '', '😀'];

@@ -5076,7 +5076,7 @@ for (const reverse of [false, true]) {
       const mysql = networkTarget = await network(mysqlDb);
       for (const table of [primary, omitted]) {
         await postgres.query(`CREATE TABLE ${pgName(table)} (pg_code int PRIMARY KEY, pg_note varchar(32), pg_scope int)`);
-        await mysql.query(`CREATE TABLE ${table} (net_code int PRIMARY KEY, net_memo varchar(32), net_scope int) ENGINE=InnoDB`);
+        await mysql.query(`CREATE TABLE ${table} (net_code int PRIMARY KEY, net_memo varchar(48), net_scope int) ENGINE=InnoDB`);
       }
       await postgres.query(`INSERT INTO ${pgName(primary)} VALUES (1,'PG已选',1),(2,'PG范围外',0)`);
       await mysql.query(`INSERT INTO ${primary} VALUES (3,'网络库已选',1),(4,'网络库范围外',0)`);
@@ -5102,10 +5102,39 @@ for (const reverse of [false, true]) {
         await form.getByLabel(zh.table.text011).fill('1');
         await form.locator('button[type="submit"]').click();
       }
-      await comparison.getByRole('button', { name: `${text.compareSingleTable} ${originalTarget(primary)}`, exact: true }).click();
       const result = comparison.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const structures = comparison.getByRole('region', { name: structureText.title, exact: true });
+      const details = comparison.getByRole('region', { name: text.differenceDetails, exact: true });
+      const closeStructures = structures.getByRole('button', { name: structureText.close, exact: true });
+      if (reverse) {
+        await comparison.getByRole('button', { name: text.compareData, exact: true }).click();
+        await expect(result.getByRole('rowheader')).toHaveCount(2);
+        await result.getByRole('rowheader').filter({ hasText: primary }).filter({ hasNotText: omitted }).locator('..')
+          .getByRole('button', { name: text.openDifferences, exact: true }).click();
+        await details.getByRole('button', { name: text.compareStructureForTable, exact: true }).click();
+        await expect(structures.getByText(`${originalSource(primary)} → ${originalTarget(primary)}`, { exact: true })).toBeVisible();
+        await expect(structures).not.toContainText(omitted);
+        await closeStructures.click();
+        await expect(result.getByRole('rowheader')).toHaveCount(2);
+      }
+      await comparison.getByRole('button', { name: `${text.compareSingleTable} ${originalTarget(primary)}`, exact: true }).click();
       await result.getByRole('button', { name: text.reverseCompare, exact: true }).click();
       await expect(result.getByRole('rowheader')).toContainText(`${originalTarget(primary)} → ${originalSource(primary)}`);
+      await result.getByRole('button', { name: text.openDifferences, exact: true }).click();
+      const selectedDifference = details.getByRole('checkbox', { name: text.compareSyncRow(1), exact: true });
+      await selectedDifference.check();
+      await result.getByRole('button', { name: text.compareStructureFromData, exact: true }).click();
+      await expect(structures.getByText(`${originalTarget(primary)} → ${originalSource(primary)}`, { exact: true })).toBeVisible();
+      await expect(structures).not.toContainText(omitted);
+      const mapped = structures.getByRole('table', { name: structureText.columnDifferences, exact: true }).getByRole('row')
+        .filter({ hasText: beforeTargetFields[1] });
+      await expect(mapped).toHaveCount(1);
+      await expect(mapped).toContainText(beforeSourceFields[1]);
+      await expect(mapped).toContainText(/(?:varchar|character varying)\(32\)/i);
+      await expect(mapped).toContainText(/(?:varchar|character varying)\(48\)/i);
+      await expect(selectedDifference).toBeChecked();
+      await closeStructures.click();
+      await expect(selectedDifference).toBeChecked();
       const advance = result.getByRole('button', { name: text.continueComparisonResultTransfer, exact: true });
 
       const writeToTransferTarget = (sql: string) => reverse ? mysql.query(sql) : postgres.query(sql);

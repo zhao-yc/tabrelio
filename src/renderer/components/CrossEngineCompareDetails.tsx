@@ -26,8 +26,10 @@ export function CrossEngineCompareRecordView({ record, table }: { record: CrossE
   </section>;
 }
 
-export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, selected, fillResult, onSelect, onFill, onClear, onExport, onExportFiltered, onClose }: {
+export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, selected, fillResult, onSelect, onFill, onClear,
+  onExport, onExportFiltered, onCompareStructure, onClose }: {
   snapshotId: string; tableIndex: number; table: CrossEngineTransferCompareTable; locked: boolean; onExport(): void; onClose(): void;
+  onCompareStructure(): void;
   onExportFiltered(side: CrossEngineSyncRow['side'], keySearch?: string): void;
   fillResult?: CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side'> & { keySearch?: string };
   onFill(side: CrossEngineSyncRow['side'], keySearch?: string): void; onClear(side: CrossEngineSyncRow['side']): void;
@@ -86,6 +88,7 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
       <button type="button" disabled={locked} onClick={onExport}>{reportText.saveTable}</button>
       <button type="button" disabled={locked || pendingSearch || !page} onClick={() => onExportFiltered(side, keySearch || undefined)}>
         {keySearch ? reportText.saveMatches : reportText.saveCategory}</button>
+      <button type="button" disabled={locked} onClick={onCompareStructure}>{text.compareStructureForTable}</button>
       <button type="button" disabled={locked} onClick={onClose}>{text.closeDifferences}</button>
     </div>
     {table.compareKey && <form className="schema-compare-pair-actions" onSubmit={event => {

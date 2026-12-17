@@ -16,7 +16,8 @@ import { postgresIdentifier, postgresRelationName } from '../../shared/postgresS
 import { isPostgresTableFiltered, type PostgresAdvancedTableFilter } from '../../shared/postgresTable';
 import { postgresTableTransferZh as replacementText } from '../../shared/postgresTableTransfer';
 import { canReverseCrossEngineCompareBatch, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema, crossTransferCanCompare,
-  crossEngineStructureReverseScope, crossEngineTransferConfigurationSchema, crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey,
+  crossEngineStructureRequestFromDataComparison, crossEngineStructureReverseScope, crossEngineTransferConfigurationSchema,
+  crossTransferCreatesTable, crossTransferReadsRows, crossTransferUsesKey,
   reverseCrossEngineCompareRequest, reverseCrossEngineStructureRequest,
   crossEngineDataCompareMenu, crossEngineDataCompareProfileConfigurationSchema, crossEngineStructureMenu, crossEngineStructureProfileConfigurationSchema,
   mysqlPostgresTransferTitle, postgresMysqlTransferTitle, type CrossEngineDataCompareProfileConfiguration,
@@ -239,6 +240,15 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   const [batchSelectionFeedback, setBatchSelectionFeedback] = useState<CrossEngineBatchSelectionFeedback>();
   const [comparisonRun, setComparisonRun] = useState<{ request: CrossEngineTransferCompareInput; result: CrossEngineTransferCompareResult }>();
   const [structureRun, setStructureRun] = useState<StructureRun>();
+  const structureResult = useRef<HTMLDivElement>(null);
+  const focusStructureTask = useRef<string | undefined>(undefined);
+  const structureTaskId = structureRun?.request.taskId;
+  useEffect(() => {
+    if (structureTaskId && structureTaskId === focusStructureTask.current) {
+      focusStructureTask.current = undefined;
+      structureResult.current?.focus();
+    }
+  }, [structureTaskId]);
   const [structureStatus, setStructureStatus] = useState('');
   const [structureApplied, setStructureApplied] = useState<{ message: string; followUp: StructureFollowUp }>();
   const [structureBatch, setStructureBatch] = useState<{ result: CrossEngineStructureBatchResult; targets: string[]; followUp: StructureFollowUp }>();
@@ -704,6 +714,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
     const request = crossEngineStructureCompareSchema.safeParse({ ...route, taskId, tables: pairs.map(structurePair) });
     if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
     runStructureComparison(request.data);
+  }
+
+  function compareStructureFromData(tableIndex?: number) {
+    if (active.current || routeDraft || !comparisonRun) return;
+    const request = crossEngineStructureRequestFromDataComparison(comparisonRun.request, uid(), tableIndex);
+    if (!request.success) { setError(request.error.issues[0]?.message || text.invalid); return; }
+    // 只读查阅结构时保留数据快照和勾选。提交结构变更仍走原路径使旧数据快照失效。
+    focusStructureTask.current = request.data.taskId;
+    setStructureRun(undefined);
+    runStructureComparison(request.data, true);
   }
 
   function originalStructurePair(request: CrossEngineStructureCompareInput, index: number) {
@@ -1385,15 +1405,15 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         }}>{text.remove}</button>
       </details>)}
     </fieldset>}
-    {structureRun && <CrossEngineStructureResults key={structureRun.request.taskId} result={structureRun.result} locked={locked}
+    {structureRun && <div ref={structureResult} tabIndex={-1}><CrossEngineStructureResults key={structureRun.request.taskId} result={structureRun.result} locked={locked}
       chosen={structureRun.selected} refreshRequired={!!structureRun.refreshRequired} onRefresh={refreshStructureComparison}
       onChoose={selected => setStructureRun(current => current?.request === structureRun.request && !current.refreshRequired ? { ...current, selected } : current)}
       targetDatabase={structureRun.request.target.database}
       direction={text.comparisonDirection(describeEndpoint(structureRun.request.source), describeEndpoint(structureRun.request.target))}
       reverseScope={crossEngineStructureReverseScope(structureRun.request)} onReverse={reverseStructureComparison}
-      onOriginal={structureRun.derived ? compareStructure : undefined} originalLabel={structureOnly ? structureText.recompare : undefined}
+      onOriginal={structureRun.derived && !dataOnly ? compareStructure : undefined} originalLabel={structureOnly ? structureText.recompare : undefined}
       onClose={() => setStructureRun(undefined)} onSave={exportStructureSql} onSaveReport={exportStructureReport}
-      onApply={applyStructure} onBatchApply={applyStructureBatch}/>}
+      onApply={applyStructure} onBatchApply={applyStructureBatch}/></div>}
     {structureRun?.request.tables.some(pair => pair.create) && pairs.some(pair => pair.destination === 'create') &&
       <p>{structureText.creationRequiresTransfer}</p>}
     {structureStatus && <div role="status">{structureStatus}</div>}
@@ -1434,6 +1454,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         </Field>}
         {dataOnly && <button type="button" disabled={locked} onClick={() => continueToTransfer(comparisonRun.request)}>
           {text.continueComparisonResultTransfer}</button>}
+        <button type="button" disabled={locked} onClick={() => compareStructureFromData()}>{text.compareStructureFromData}</button>
         <button type="button" disabled={locked} onClick={refreshDataComparison}>{text.refreshComparison}</button>
         <button type="button" disabled={locked} onClick={reverseComparison}>{text.reverseCompare}</button>
         <button type="button" disabled={locked || !comparison.snapshotId} onClick={() => exportComparisonReport()}>{reportText.save}</button>
@@ -1469,6 +1490,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
       onFill={(side, keySearch) => fillChanges(comparisonTable, side, keySearch)} onClear={side => clearChanges(comparisonTable, side)}
       onExport={() => exportComparisonReport({ tableIndex: comparisonTable })}
       onExportFiltered={(side, keySearch) => exportComparisonReport({ tableIndex: comparisonTable, scope: { mode: 'filtered', side, keySearch } })}
+      onCompareStructure={() => compareStructureFromData(comparisonTable)}
       onClose={() => setComparisonTable(undefined)}/></div>}
     {comparison?.snapshotId && reviewingSelection && <CrossEngineSelectedDiffReview snapshotId={comparison.snapshotId}
       tables={comparison.tables} selected={selectedChanges} locked={locked} onRemove={row => selectChange(row, false)}
