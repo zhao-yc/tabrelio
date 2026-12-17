@@ -30,7 +30,7 @@ import { capturePostgresStructureReport, captureStructureCompareBatch, structure
 import { postgresViewCompareZh } from '../locales/postgresViewCompare.zh-CN';
 import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
 import { dataCompareBatchZh as dataText } from '../locales/dataCompareBatch.zh-CN';
-import { StructureDataCompareDialog } from './StructureDataCompareDialog';
+import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 import { structureDifferenceSearchZh as searchText } from '../locales/structureDifferenceSearch.zh-CN';
 import { matchesStructureDifferenceName, structureDifferenceQuery } from '../structureDifferenceSearch';
 
@@ -769,7 +769,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
   }
 
   const currentDataCheck = currentStructureDataComparison(dataCheck, source, target);
-  if (checkingData && currentDataCheck) return <StructureDataCompareDialog configuration={currentDataCheck} connections={connections}
+  if (checkingData && currentDataCheck) return <PairedDataCompareDialog configuration={currentDataCheck} connections={connections}
     onClose={() => setCheckingData(false)}/>;
   if (creation) return <PostgresTableTransferDialog connections={connections} onDirtyChange={onDirtyChange}
     fromComparison={{ source: { ...source, table: creation.source }, target: scope(target), targetTable: creation.target,

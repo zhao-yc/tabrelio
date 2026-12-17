@@ -30,7 +30,7 @@ import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { compareSqliteTriggers, sameSqliteTriggerCatalogue, type SqliteTriggerDifference } from '../sqliteTriggerCompare';
 import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
 import { dataCompareBatchZh as dataText } from '../locales/dataCompareBatch.zh-CN';
-import { StructureDataCompareDialog } from './StructureDataCompareDialog';
+import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { useWorkspace } from '../store';
@@ -1312,7 +1312,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
   const close = () => { if (!running.current) onClose(); };
   if (!visible) return null;
   const currentDataCheck = receipt ? currentStructureDataComparison(dataCheck, dataSource, dataTarget) : undefined;
-  if (checkingData && currentDataCheck) return <StructureDataCompareDialog configuration={currentDataCheck} connections={connections}
+  if (checkingData && currentDataCheck) return <PairedDataCompareDialog configuration={currentDataCheck} connections={connections}
     onClose={() => setCheckingData(false)}/>;
   const combined = reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.indexes : undefined;
   const combinedTriggers = reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.triggers : undefined;

@@ -49,6 +49,8 @@ export const dataCompareBatchConfigurationSchema = z.discriminatedUnion('family'
     excludedSyncSources.every(name => pairs.some(pair => pair.source === name)),
   { path: ['excludedSyncSources'], message: '同步范围含重复或未配对的来源表' });
 export type DataCompareBatchConfiguration = z.infer<typeof dataCompareBatchConfigurationSchema>;
+// 草稿可以先接收尚未标记匹配键的字段配对，比较和保存仍校验完整配置。
+export type DataCompareBatchDraft = Omit<DataCompareBatchConfiguration, 'pairs'> & { pairs: ComparePair[] };
 
 export function reverseComparePair(pair: ComparePair): ComparePair {
   return { source: pair.target, target: pair.source, ...(pair.mapping ? { mapping: reverseDataCompareMapping(pair.mapping) } : {}),

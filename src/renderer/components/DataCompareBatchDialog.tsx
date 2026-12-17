@@ -12,10 +12,10 @@ import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles'
 import { postgresDataCompareZh, type PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
 import { mysqlDataCompareZh } from '../../shared/mysqlDataCompare';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, reverseComparePair, sameCompareScope, type ComparePair, type ComparePairEndpoints, type CompareScope,
-  type DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
+  type DataCompareBatchConfiguration, type DataCompareBatchDraft } from '../../shared/dataCompareBatch';
 import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, planBatchFieldSelection, suggestComparePairs } from '../dataCompareBatch';
 import { captureDataCompareReport, collectDataCompareBatchReport, useDataCompareReportSave } from '../dataCompareReport';
-import { mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
+import { dataCompareMappingLimit, mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
 import { DataCompareUpdateFields, DataCompareValueFilter, dataCompareValueCondition, emptyDataCompareValueDraft,
@@ -100,11 +100,12 @@ function BatchPairFilterEditor({ family, initial, disabled, apply }: {
   </>;
 }
 
-export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair, renderStructure, returnLabel = text.return }: {
+export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair, renderStructure, returnLabel = text.return, initialNotice }: {
   family: DataCompareProfileFamily;
-  initial: ComparePairEndpoints | DataCompareBatchConfiguration;
+  initial: ComparePairEndpoints | DataCompareBatchDraft;
   connections: readonly { id: string; name: string }[];
   returnLabel?: string;
+  initialNotice?: string;
   onClose(): void;
   renderPair(pair: ComparePairEndpoints, back: () => void): ReactNode;
   renderStructure?: RenderComparedStructure;
@@ -580,7 +581,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     () => { forget(review); setReview(undefined); });
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
-      <p>{seedPairs ? text.fromStructure : text.intro} {text.scope}</p>
+      <p>{initialNotice ?? (seedPairs ? text.fromStructure : text.intro)} {text.scope}</p>
       <DataCompareProfiles area="batch" family={family} options={configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyProfile}/>
       {hasScope ? <div className="sqlite-data-compare-pair"><strong>{text.source}　{label(source)}</strong><strong>{text.target}　{label(target)}</strong></div> :
@@ -605,12 +606,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           const result = results.get(pair);
           const editor = editing?.table === pair.source ? editing.kind : undefined;
           const needsKey = pair.mapping && !pair.mapping.some(item => item.key);
+          const tooManyFields = (pair.mapping?.length ?? 0) > dataCompareMappingLimit;
           const targets = endpoints({ source, target }, pair);
           return <Fragment key={pair.source}>
             <tr><td><input type="checkbox" aria-label={batchSyncText.includePair(pair.source, pair.target)}
               checked={!excludedSyncSources.has(pair.source)} disabled={locked}
               onChange={event => setSyncIncluded([pair.source], event.target.checked)}/></td><td>{pair.source}</td><td>{pair.target}</td>
-              <td>{needsKey ? text.needsKey : !result ? text.pending : 'error' in result ? <>{text.failed} · {result.error}</> :
+              <td>{tooManyFields ? text.tooManyCompareFields(dataCompareMappingLimit) : needsKey ? text.needsKey : !result ? text.pending : 'error' in result ? <>{text.failed} · {result.error}</> :
                 [text.equal + ' ' + result.equal, text.leftOnly + ' ' + result.counts['source-only'],
                   text.rightOnly + ' ' + result.counts['target-only'], text.different + ' ' + result.counts.different].join(' · ')}
                 {result && 'counts' in result && result.filterScope && <p>{result.filterScope === 'either-side' ? dataCompareFilterScopeZh.matchedScope : dataCompareFilterScopeZh.independentScope}</p>}
@@ -623,7 +625,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                 </option>)}
               </select></td>
               <td>
-                <button disabled={locked || needsKey} onClick={() => { generation.current++; setReview(pair); }}>{text.review}</button>
+                <button disabled={locked || needsKey || tooManyFields} onClick={() => { generation.current++; setReview(pair); }}>{text.review}</button>
                 {renderStructure && result && 'error' in result && <button type="button" disabled={locked}
                   aria-label={text.comparePairStructure(pair.source, pair.target)} onClick={() => openStructure([pair])}>{text.compareTableStructure}</button>}
                 <button disabled={locked} aria-expanded={editor === 'mapping'} onClick={() => {

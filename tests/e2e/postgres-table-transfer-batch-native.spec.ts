@@ -9,6 +9,7 @@ import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresData
 import { postgresTableTransferZh as single, type PostgresTableTransferBatchConfiguration, type PostgresTableTransferBatchInput,
   type PostgresTableTransferInput, type PostgresTableTransferPreview } from '../../src/shared/postgresTableTransfer';
 import { dataCompareMappingZh as mappingText } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { postgresBatchDataTransferProfilesZh as profileText } from '../../src/renderer/locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
 import { postgresTransferParentsZh as parentText } from '../../src/renderer/locales/postgresTransferParents.zh-CN';
@@ -1491,6 +1492,13 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     await plan([[child, childCopy, 1], [parent, parentCopy, 1]]);
     await apply.click();
     await expect(batch.getByRole('status').filter({ hasText: '已确认新建 2 张目标表并核对 2 行' })).toBeVisible();
+    await batch.getByRole('button', { name: comparison.openFromTransfer, exact: true }).click();
+    const compare = page.getByRole('dialog', { name: comparison.title, exact: true });
+    const comparisonRows = compare.getByRole('table', { name: comparison.result, exact: true }).getByRole('row');
+    await expect(comparisonRows).toHaveCount(3);
+    await expect(comparisonRows.filter({ hasText: childCopy })).toContainText(child);
+    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
+    await expect(batch.getByRole('status').filter({ hasText: '已确认新建 2 张目标表并核对 2 行' })).toBeVisible();
     expect((await right.query("SELECT id::text, parent_id::text, value::text, encode(bytes,'hex') AS bytes FROM " + childCopy)).rows)
       .toEqual([{ id: '21', parent_id: '11', value: '12345678901234567.123456789', bytes: '00ff' }]);
     expect((await right.query('SELECT id::text, child_id::text FROM ' + parentCopy)).rows).toEqual([{ id: '11', child_id: '21' }]);
@@ -1570,6 +1578,7 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     await plan([[child, emptyChild, 0], [parent, emptyParent, 0]]);
     await apply.click();
     await expect(batch.getByRole('status')).toHaveText('已确认新建 2 张目标空表');
+    await expect(batch.getByRole('button', { name: comparison.openFromTransfer, exact: true })).toHaveCount(0);
     expect((await right.query('SELECT * FROM ' + emptyParent)).rows).toEqual([]);
     expect((await right.query('SELECT * FROM ' + emptyChild)).rows).toEqual([]);
     expect((await right.query(foreignBinding, [emptyChild, emptyParent, '组合父引用'])).rows).toEqual([{ bound: true }]);
@@ -1656,6 +1665,17 @@ test('单表替换换库时保留字段映射和两侧筛选，核对新目标�
       .toEqual([{ item_id: 1, label: 'one' }, { item_id: 2, label: 'two' }, { item_id: 3, label: 'second kept' }]);
     expect((await right.query(`SELECT * FROM ${targetTable} ORDER BY item_id`)).rows)
       .toEqual([{ item_id: 1, label: 'first old' }, { item_id: 3, label: 'first kept' }]);
+    await modal.getByRole('button', { name: comparison.openFromTransfer, exact: true }).click();
+    const compare = page.getByRole('dialog', { name: comparison.title, exact: true });
+    const paired = compare.getByRole('row').filter({ has: page.getByRole('cell', { name: targetTable, exact: true }) });
+    await expect(paired).toContainText(sourceTable);
+    await paired.getByRole('button', { name: comparison.customFields(2), exact: true }).click();
+    await compare.getByRole('checkbox', { name: mappingText.key + ' id', exact: true }).check();
+    await compare.getByRole('button', { name: comparison.run, exact: true }).click();
+    await expect(paired).toContainText(comparison.equal + ' 2');
+    await expect(paired).toContainText(comparison.different + ' 1');
+    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
+    await expect(modal.getByRole('status').filter({ hasText: '已确认替换' })).toBeVisible();
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: single.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

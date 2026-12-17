@@ -2,6 +2,8 @@ import mysql from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
 import { mysqlDataTransferProfilesZh as profilesText, mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
+import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -153,6 +155,7 @@ test('向现有同名表追加，保留原记录并在冲突时回滚整批', as
     await review.click();
     await submit();
     await expect(receipt).toContainText('ER_DUP_ENTRY');
+    await expect(dialog.getByRole('button', { name: comparison.openFromTransfer, exact: true })).toHaveCount(0);
     expect((await observer.query('SELECT id FROM append_rollback'))[0]).toEqual([{ id: 1 }]);
     expect((await observer.query('SELECT id FROM append_conflict'))[0]).toEqual([{ id: 9 }]);
 
@@ -241,6 +244,21 @@ test('向现有同名表追加，保留原记录并在冲突时回滚整批', as
       { id: '9007199254740997', amount: '-9007199254740995.5000', payload: '00FE', parent_id: 7, stamp: 37 },
     ]);
     await receipt.screenshot({ path: info.outputPath('字段映射追加回执.png') });
+    await dialog.getByRole('button', { name: comparison.openFromTransfer, exact: true }).click();
+    const compare = page.getByRole('dialog', { name: comparison.title, exact: true });
+    const pair = compare.getByRole('row').filter({ has: page.getByRole('cell', { name: 'append_dest_child', exact: true }) });
+    await expect(pair).toContainText('append_map_child');
+    await expect(pair).toContainText(comparison.needsKey);
+    await pair.getByRole('button', { name: comparison.customFields(4), exact: true }).click();
+    const editor = compare.getByRole('region', { name: comparison.fieldEditor('append_map_child', 'append_dest_child') });
+    await expect(editor.getByRole('row').filter({ hasText: 'legacy_amount' })).toContainText('amount');
+    await expect(editor.getByText('retired', { exact: true })).toHaveCount(0);
+    await editor.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    await compare.getByRole('button', { name: comparison.run, exact: true }).click();
+    await expect(pair).toContainText(comparison.equal + ' 1');
+    await expect(pair).toContainText(comparison.rightOnly + ' 1');
+    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
+    await expect(receipt).toContainText(transfer.completed);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

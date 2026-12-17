@@ -4,7 +4,7 @@ import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql'
 
 export type RenderComparedStructure = (batch: DataCompareBatchConfiguration, back: () => void) => ReactNode;
 
-function comparisonTableName(family: DataCompareBatchConfiguration['family'], table: string): string {
+export function comparisonTableName(family: DataCompareBatchConfiguration['family'], table: string): string {
   if (family !== 'postgresql') return table;
   const relation = postgresRelationName(table);
   return postgresIdentifier(relation.schema) + '.' + postgresIdentifier(relation.name);

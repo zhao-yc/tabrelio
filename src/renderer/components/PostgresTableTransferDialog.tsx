@@ -5,17 +5,21 @@ import {
 } from '../../shared/postgresTableTransfer';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompareMapping';
+import type { DataCompareBatchDraft } from '../../shared/dataCompareBatch';
 import type { PostgresStructureCreationPair, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresDataTransferProfilesZh as profileText } from '../locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as batchText } from '../locales/postgresTableTransferBatch.zh-CN';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
+import { postgresTransferredTableComparison, transferFieldPairs } from '../transferDataCompare';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { PostgresTableTransferBatchDialog } from './PostgresTableTransferBatchDialog';
+import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 import { PostgresTransferParents } from './PostgresTransferParents';
 import { PostgresTransferFilter, PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
 import { ErrorBox, Field, Modal } from './ui';
@@ -66,6 +70,8 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   const [busy, setBusy] = useState(false), [cancelling, setCancelling] = useState(false);
   const [confirmation, setConfirmation] = useState('');
   const [error, setError] = useState(''), [message, setMessage] = useState('');
+  const [dataCheck, setDataCheck] = useState<DataCompareBatchDraft>();
+  const [checkingData, setCheckingData] = useState(false);
   const [unknown, setUnknown] = useState(false);
   const [formVersion, setFormVersion] = useState(0);
   const [batch, setBatch] = useState(false);
@@ -104,7 +110,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   const edit = (change: () => void) => {
     if (active.current || disabled) return false;
     revision.current++;
-    change(); setPreview(undefined); setConfirmation(''); setError(''); setMessage('');
+    change(); setPreview(undefined); setConfirmation(''); setError(''); setMessage(''); setDataCheck(undefined);
     return true;
   };
   /** 目录和方案修订均有效时一次性载入。异步读回不能覆盖后来编辑、预览或重开的窗口。 */
@@ -146,13 +152,15 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     const request = { ...configuration.data, taskId: uid(), ...(tablePairs?.length ? { tablePairs } : {}) };
     revision.current++;
     active.current = request.taskId;
-    setBusy(true); setError(''); setMessage(''); setPreview(undefined);
+    setBusy(true); setError(''); setMessage(''); setPreview(undefined); setDataCheck(undefined);
     try {
       if (!write) setPreview(await invoke('postgres.tableTransfer.preview', request));
       else {
         const result = await invoke('postgres.tableTransfer.apply', { ...request, token: preview!.token, confirmation });
         if (result.outcome === 'committed') {
           setMessage(result.message);
+          const fieldPairs = request.mapping && transferFieldPairs(request.mapping, preview!.merge?.columns);
+          setDataCheck(postgresTransferredTableComparison(request.source, request.target, result, new Map([[request.source.table, fieldPairs]])));
           if (creating) onCreated(request.target.connectionId, request.target.table);
         }
         else {
@@ -178,6 +186,8 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   }
   const close = () => { if (!active.current) onClose(); };
   const connectionName = (id: string) => connections.find(item => item.id === id)?.name ?? id;
+  if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
+    afterTransfer onClose={() => setCheckingData(false)}/>;
   if (batch) return <PostgresTableTransferBatchDialog connections={connections} initial={{ source, target }}
     onDirtyChange={onDirtyChange} onCreated={(connection, tables) => onCreated(connection, tables[0].target)}
     onClose={onClose} onBack={() => setBatch(false)}/>;
@@ -263,6 +273,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
       <ErrorBox message={error}/>
     </div>
     <footer className="modal-footer">
+      {dataCheck && <button type="button" disabled={busy} onClick={() => setCheckingData(true)}>{compareText.openFromTransfer}</button>}
       <button disabled={busy} onClick={close}>{fromComparison ? text.backToComparison : text.close}</button>
       {fromComparison?.onStage && <button disabled={disabled || !targetReady || !configuration.success} onClick={() => {
         if (!active.current && configuration.success) setError(fromComparison.onStage?.({ source: source.table, target: requestTarget.table,

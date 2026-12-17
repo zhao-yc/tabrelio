@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import type { DataCompareBatchDraft } from '../../shared/dataCompareBatch';
 import { createsMysqlDataTransferTable, isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, isMysqlDataTransferReplacement,
   mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferTableModes, mysqlDataTransferFieldMappingSchema,
   mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableContents, mysqlDataTransferTableKey, mysqlDataTransferTitle,
@@ -12,8 +13,11 @@ import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { errorMessage, invoke, uid } from '../lib';
 import { collectMysqlTransferDependencies } from '../mysqlDataTransferDependencies';
 import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
+import { transferredTableComparison, transferFieldPairs } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
+import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
 import '../schemaCompare.css';
@@ -108,6 +112,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     matchKey?: MysqlDataTransferMatchKey;
   } | null>(null);
   const [preview, setPreview] = useState<MysqlDataTransferPreview | null>(null), [result, setResult] = useState<MysqlDataTransferResult | null>(null);
+  const [dataCheck, setDataCheck] = useState<DataCompareBatchDraft>();
+  const [checkingData, setCheckingData] = useState(false);
   const [confirm, setConfirm] = useState(''), [acknowledge, setAcknowledge] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [dependencyNotice, setDependencyNotice] = useState('');
@@ -117,7 +123,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     if (previewId) void invoke('mysql.dataTransfer.release', { previewId }).catch(() => undefined);
   }
   useEffect(() => { alive.current = true; return () => { alive.current = false; release(); }; }, []);
-  function invalidate() { release(); setPreview(null); setResult(null); setConfirm(''); setAcknowledge(false); setError(''); setDependencyNotice(''); }
+  function invalidate() { release(); setPreview(null); setResult(null); setDataCheck(undefined); setConfirm(''); setAcknowledge(false); setError(''); setDependencyNotice(''); }
   function clearCollationChoices() { setCollationMappings([]); setCollationChoices([]); }
   /** 同步占用窗口，确保重复点击或关闭不能发出第二个请求。 */
   async function run(operation: () => Promise<void | boolean>, taskId?: string): Promise<boolean> {
@@ -448,13 +454,26 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   }
   function apply() {
     if (!preview?.tables.length || lease.current !== preview.previewId || !acknowledge || confirm !== target.database) return;
-    const taskId = uid(), previewId = preview.previewId;
+    const taskId = uid(), approval = preview, previewId = approval.previewId;
     void run(async () => {
       lease.current = null; setPreview(null);
       let response: MysqlDataTransferResult | undefined;
       try {
         response = await invoke('mysql.dataTransfer.apply', { taskId, previewId, source, target, confirmation: confirm, acknowledge: true });
-        if (alive.current) setResult(response);
+        if (alive.current) {
+          setResult(response);
+          if (response.status === 'completed' && response.dataOutcome === 'committed') {
+            const configured = new Set(mappings.map(mapping => mapping.table));
+            const fieldsByTable = new Map(approval.mappings?.filter(mapping => configured.has(mapping.table)).map(mapping => [mapping.table, mapping]));
+            const keysByTarget = new Map(approval.merge?.map(table => [table.name, table.keys]));
+            const pairs = response.tables.filter(table => table.kind !== 'view' && table.rows !== null).map(table => {
+              const sourceName = table.sourceName ?? table.name;
+              const mapping = fieldsByTable.get(sourceName);
+              return { source: sourceName, target: table.name, mapping: mapping && transferFieldPairs(mapping.fields, keysByTarget.get(table.name)) };
+            });
+            setDataCheck(transferredTableComparison('mysql', source, target, pairs));
+          }
+        }
       } finally {
         onRefresh(target.connectionId, response);
         await invoke('mysql.dataTransfer.release', { previewId }).catch(() => undefined);
@@ -542,6 +561,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     ...preview.replacement?.deletes ?? [], ...preview.merge?.flatMap(item => item.updateSql ? [{ sql: item.updateSql }] : []) ?? [],
     ...preview.tables.filter(item => item.kind !== 'view' && (mixedCreation ? isMysqlDataTransferExistingTableMode(item.content) : existingTableMode)),
   ].filter(item => item.sql) : [];
+  if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
+    afterTransfer onClose={() => setCheckingData(false)}/>;
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -850,6 +871,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         void invoke('query.cancel', { taskId: task.taskId }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
       }
     }}>{text.stop}</button>
-    <span className="grow"/><button disabled={busy} onClick={close}>{closeLabel}</button>
+    <span className="grow"/>{dataCheck && <button type="button" disabled={busy} onClick={() => {
+      if (!active.current) setCheckingData(true);
+    }}>{compareText.openFromTransfer}</button>}
+    <button disabled={busy} onClick={close}>{closeLabel}</button>
   </footer></Modal>;
 }

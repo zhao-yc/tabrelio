@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
+import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { dataTransferReceiptZh as receiptText } from '../../src/shared/dataTransferReceipt';
@@ -126,6 +127,16 @@ test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交
     const verified = new DatabaseSync(alternatePath, { readOnly: true });
     try { expect(verified.prepare('SELECT id, note FROM orders_archive ORDER BY id').all()).toEqual([{ id: 1, note: '选中' }, { id: 3, note: '原有' }]); }
     finally { verified.close(); }
+    await dialog.getByRole('button', { name: comparison.openFromTransfer, exact: true }).click();
+    const compare = page.getByRole('dialog', { name: comparison.title, exact: true });
+    await expect(compare.getByText(comparison.fromTransfer, { exact: false })).toBeVisible();
+    const pair = compare.getByRole('row').filter({ has: page.getByRole('cell', { name: 'orders_archive', exact: true }) });
+    await expect(pair).toContainText('orders');
+    await compare.getByRole('button', { name: comparison.run, exact: true }).click();
+    await expect(pair).toContainText(comparison.leftOnly + ' 1');
+    await expect(pair).toContainText(comparison.rightOnly + ' 1');
+    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
+    await expect(dialog.getByText('已向 1 张 SQLite 表追加 1 行', { exact: true })).toBeVisible();
     await confirmOwnedDesktopExit(info);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
 });
@@ -191,6 +202,7 @@ test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({
     await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '输出列与来源不一致' })).toContainText('整批已回滚');
+    await expect(dialog.getByRole('button', { name: comparison.openFromTransfer, exact: true })).toHaveCount(0);
     expect(readFileSync(targetPath)).toEqual(targetBytes);
     const rolledBack = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
       task.dataTransferReceipt?.outcome === 'rolled-back');
@@ -205,6 +217,14 @@ test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({
     await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '已确认创建 2 个 SQLite 视图' })).toBeVisible();
+    await dialog.getByRole('button', { name: comparison.openFromTransfer, exact: true }).click();
+    const compare = page.getByRole('dialog', { name: comparison.title, exact: true });
+    const compared = compare.getByRole('table', { name: comparison.result, exact: true });
+    await expect(compared.getByRole('row')).toHaveCount(3);
+    await expect(compared).toContainText('carrier_archive');
+    await expect(compared).toContainText('detail_archive');
+    await expect(compared.getByRole('cell', { name: '归档汇总', exact: true })).toHaveCount(0);
+    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
     const committed = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
       task.dataTransferReceipt?.outcome === 'completed');
     expect(committed).toMatchObject({ status: 'completed', sqliteCreate: { commitAcknowledged: true }, dataTransferReceipt: {
@@ -233,6 +253,7 @@ test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({
     await dialog.getByLabel(text.confirmView, { exact: true }).fill('main.static_view');
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '已确认创建 1 个 SQLite 视图' })).toBeVisible();
+    await expect(dialog.getByRole('button', { name: comparison.openFromTransfer, exact: true })).toHaveCount(0);
     const final = new DatabaseSync(targetPath, { readOnly: true });
     try { expect(final.prepare('SELECT * FROM static_view').all()).toEqual([{ value: 42 }]); }
     finally { final.close(); }

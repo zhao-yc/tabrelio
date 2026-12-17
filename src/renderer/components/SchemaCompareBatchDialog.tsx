@@ -28,7 +28,7 @@ import { structureDifferenceSearchZh as searchText } from '../locales/structureD
 import { matchesStructureDifferenceName, structureDifferenceQuery } from '../structureDifferenceSearch';
 import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
 import { dataCompareBatchZh as dataText } from '../locales/dataCompareBatch.zh-CN';
-import { StructureDataCompareDialog } from './StructureDataCompareDialog';
+import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 
 type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
 type Review = { report: SchemaCompareResult; selection: SchemaCompareSelection };
@@ -826,7 +826,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   }
 
   const currentDataCheck = currentStructureDataComparison(dataCheck, source, target);
-  if (checkingData && currentDataCheck) return <StructureDataCompareDialog configuration={currentDataCheck} connections={connections}
+  if (checkingData && currentDataCheck) return <PairedDataCompareDialog configuration={currentDataCheck} connections={connections}
     onClose={() => setCheckingData(false)}/>;
   if (creation) return renderCreate(creation, () => setCreation(undefined), invalidateAfterCreation);
 
