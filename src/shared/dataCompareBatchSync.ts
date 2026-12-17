@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { DataCompareMapping } from './dataCompareMapping';
 import type { DataCompareFilterScope } from './dataCompareFilterScope';
+import { createDataCompareCellValueMatcher, dataCompareValueConditionSchema, type DataCompareCellValues } from './dataCompareDifferenceFilter';
 import { createDataCompareKeyMatcher, dataCompareKeySearchLimit } from './dataCompareValues';
 import { dataSyncFieldSelection, selectDataSyncRows, validDataSyncFieldSelection, type DataSyncFieldLayout,
   type DataSyncFieldSelection } from './dataCompareSyncSelection';
@@ -18,18 +19,39 @@ export function batchSyncActionsForPair(batch: readonly BatchSyncAction[], allow
 export type BatchSyncCounts = Record<BatchSyncAction, number>;
 export const batchSyncLimits = { candidates: 2000, previewBytes: 8 * 1024 * 1024, selected: 100, writeBytes: 1024 * 1024, page: 25 } as const;
 export const batchSyncWindowOffsetSchema = z.number().int().nonnegative().optional();
-export const batchPreviewFilterSchema = z.object({
-  table: z.string().max(1024).refine(value => !value.includes('\0')),
+export const batchSyncTargetNameLimit = 1024;
+const targetName = z.string().max(batchSyncTargetNameLimit).refine(value => !value.includes('\0'));
+const targetField = targetName.min(1).optional();
+const batchPreviewFilterFields = z.object({
+  table: targetName,
   action: z.enum(['', ...batchSyncActions]),
   key: z.string().max(dataCompareKeySearchLimit),
-}).strict().refine(filter => !!(filter.table || filter.action || filter.key.trim()), '至少设置一个差异查找条件');
-export type BatchPreviewFilter = z.infer<typeof batchPreviewFilterSchema>;
+  changedField: targetField,
+  valueSearch: dataCompareValueConditionSchema.safeExtend({ field: targetField }).optional(),
+}).strict();
+export type BatchPreviewFilter = z.infer<typeof batchPreviewFilterFields>;
+export const batchPreviewFilterSchema = batchPreviewFilterFields.refine(hasBatchPreviewFilter, '至少设置一个差异查找条件')
+  .refine(({ changedField, action }) => !changedField || !action || action === 'update', '变更字段筛选须用于更新差异');
 
-/** 两种查找沿用界面显示的精确键文本，保留大整数、复合键和二进制原值。 */
+export function hasBatchPreviewFilter({ table, action, key, changedField, valueSearch }: BatchPreviewFilter): boolean {
+  return !!(table || action || key.trim() || changedField || valueSearch);
+}
+
+/** 当前段和全量查找都按映射后的目标字段名与原值匹配。字段序号可能因表而异。 */
 export function createBatchPreviewMatcher<Value>(filter: BatchPreviewFilter | undefined, display: (value: Value) => string) {
   const matchesKey = createDataCompareKeyMatcher(filter?.key ?? '', display);
-  return (table: string, action: BatchSyncAction, key: readonly Value[]): boolean =>
-    (!filter?.table || table === filter.table) && (!filter?.action || action === filter.action) && matchesKey(key);
+  const { changedField, valueSearch } = filter ?? {};
+  const matchCell = valueSearch && createDataCompareCellValueMatcher(valueSearch);
+  return <Cell extends DataCompareCellValues>(table: string, action: BatchSyncAction, key: readonly Value[],
+    cells: readonly Cell[] = [], targetFieldName?: (cell: Cell) => string): boolean =>
+    (!filter?.table || table === filter.table) && (!filter?.action || action === filter.action) && matchesKey(key) &&
+    (!changedField || action === 'update' && cells.some(cell => targetFieldName?.(cell) === changedField)) &&
+    (!matchCell || cells.some(cell => (!valueSearch?.field || targetFieldName?.(cell) === valueSearch.field) && matchCell(cell)));
+}
+
+/** 预览和引擎查找共用同一个目标字段解析规则。 */
+export function batchSyncTargetColumn(columns: readonly string[], column: number, mapping?: DataCompareMapping) {
+  return mapping?.[column]?.target ?? columns[column];
 }
 
 /** 即使两侧独立筛选恰好显示零差异，也不能据此签发其它表的批量写入预览。 */
@@ -63,7 +85,7 @@ export function batchSyncPreviewRow<Value>(action: BatchSyncAction, row: { key: 
   const retainedWriteBytes = deltas ? writeBytes - deltas.reduce((total, delta) => total + delta, 0) : undefined;
   return { action, key: row.key, writeBytes, ...(retainedWriteBytes === undefined ? {} : { retainedWriteBytes }),
     cells: row.cells.map(({ column, source, target }) => ({
-      sourceColumn: columns[column], targetColumn: mapping?.[column].target ?? columns[column], source, target,
+      sourceColumn: columns[column], targetColumn: batchSyncTargetColumn(columns, column, mapping), source, target,
       ...(writable?.includes(column) ? { updateField: column, ...(deltas?.[column] ? { sourceWriteDelta: deltas[column] } : {}) } : {}),
     })) };
 }

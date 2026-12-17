@@ -1,4 +1,6 @@
 export const dataCompareBatchZh = {
+  changedTargetField: '发生变化的目标字段',
+  valueTargetField: '查找的目标字段',
   open: '多表比较',
   title: '多表数据比较',
   intro: '按表对及其筛选汇总差异。打开任一表对后，可重新比较并审阅逐行原值。',

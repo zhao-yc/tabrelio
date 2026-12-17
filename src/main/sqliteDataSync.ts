@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow,
+import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, createBatchSyncPreviewWindow,
   requireBatchSyncFilterScope, selectBatchSyncGroups, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
 import { displaySqliteCompareValue } from '../shared/dataCompareValues';
 import { selectDataSyncRows, type DataSyncFieldSelection } from '../shared/dataCompareSyncSelection';
@@ -113,7 +113,8 @@ export async function buildSqliteBatchSync(
       found++;
       const difference = output.differences[index];
       if (!difference || difference.kind !== byDifference[action]) throw Error('SQLite 多表同步证据与比较结果不一致');
-      if (!matches(pair.target, action, difference.key)) continue;
+      if (!matches(pair.target, action, difference.key, difference.cells,
+        cell => batchSyncTargetColumn(output.columns, cell.column, pair.mapping))) continue;
       const detail = candidates.include(() => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping, fieldLayout));
       if (!detail) continue;
       selected.push(row); rows.push(detail);

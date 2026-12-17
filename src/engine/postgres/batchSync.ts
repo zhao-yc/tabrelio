@@ -4,7 +4,7 @@ import type { PostgresDataCompareInput, PostgresDataCompareOutput } from '../../
 import { postgresSyncFieldLayout, type PostgresSyncEvidence } from './dataCompare';
 import type { CellValue } from '../../shared/contracts';
 import { requireDistinctPostgresSyncTargets, type PostgresSyncGroup } from './tableWorkspace';
-import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope } from '../../shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope } from '../../shared/dataCompareBatchSync';
 import { displayServerCompareValue } from '../../shared/dataCompareValues';
 
 type Compare = (input: Pick<PostgresDataCompareInput, 'source' | 'target' | 'mapping' | 'filter'>, capture: boolean) =>
@@ -44,7 +44,8 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
     for (const { action, row: difference, index } of selected) {
       const row = evidence.rows[index];
       if (!row || !evidence.relation.syncCapabilities[action]) throw Error('右侧表缺少准确行版本或所选写权限：' + pair.target);
-      if (!matches(table, action, difference.key)) continue;
+      if (!matches(table, action, difference.key, difference.cells,
+        cell => batchSyncTargetColumn(columns, cell.column, pair.mapping))) continue;
       const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
       if (!detail) continue;
       tableCounts[action]++; counts[action]++;

@@ -1,9 +1,10 @@
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { batchSyncActions, batchSyncActionsForPair, batchSyncLimits, batchSyncSelectionIssue, resolveBatchSyncSelection,
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { batchSyncActions, batchSyncActionsForPair, batchSyncLimits, batchSyncSelectionIssue, batchSyncTargetNameLimit, hasBatchPreviewFilter, resolveBatchSyncSelection,
   type BatchPreviewFilter, type BatchSyncAction, type BatchSyncPreview } from '../../shared/dataCompareBatchSync';
 import { sqliteDataSyncZh as syncText } from '../../shared/sqliteDataCompare';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from '../../shared/dataCompareFilterScope';
 import { compareFilterColumn, networkCompareFilterSchema, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
+import type { DataCompareDifferenceValue } from '../../shared/dataCompareDifferenceFilter';
 import { dataCompareKeySearchLimit, displayServerCompareValue, displaySqliteCompareValue } from '../../shared/dataCompareValues';
 import { dataCompareReportZh as reportText } from '../../shared/dataCompareReport';
 import { sqliteBatchSyncZh, postgresBatchSyncZh, mysqlBatchSyncZh } from '../locales/sqliteBatchSync.zh-CN';
@@ -17,7 +18,8 @@ import { captureDataCompareReport, collectDataCompareBatchReport, useDataCompare
 import { mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
-import { DataCompareUpdateFields, toggleDataCompareUpdateField } from './DataCompareResultControls';
+import { DataCompareUpdateFields, DataCompareValueFilter, dataCompareValueCondition, emptyDataCompareValueDraft,
+  toggleDataCompareUpdateField, type DataCompareValueDraft } from './DataCompareResultControls';
 import { BatchUpdateFieldPicker } from './BatchUpdateFieldPicker';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
@@ -38,7 +40,8 @@ type Active = { stopped: boolean; taskId?: string };
 type PairEditor = { table: string; kind: 'mapping' | 'filter' };
 type CandidateNavigation = { offset: number; previous: number[] };
 type PreviewFilters = { filter: BatchPreviewFilter; search?: BatchPreviewFilter };
-const emptyPreviewFilter: BatchPreviewFilter = { table: '', action: '', key: '' };
+type PreviewRowFilter = Omit<BatchPreviewFilter, 'valueSearch'>;
+const emptyPreviewFilter: PreviewRowFilter = { table: '', action: '', key: '' };
 const pairActionChoices: BatchSyncAction[][] = [
   ['insert'], ['update'], ['delete'], ['insert', 'update'], ['insert', 'delete'], ['update', 'delete'], [...batchSyncActions],
 ];
@@ -96,14 +99,6 @@ function BatchPairFilterEditor({ family, initial, disabled, apply }: {
   </>;
 }
 
-function displayBatchValues<Key>(preview: BatchSyncPreview<Key> | null, display: (value: Key | undefined) => string): BatchSyncPreview<string> | null {
-  return preview && { ...preview, tables: preview.tables.map(item => ({
-    ...item, rows: item.rows.map(row => ({ ...row, key: row.key.map(display), cells: row.cells.map(cell => ({
-      ...cell, source: display(cell.source), target: display(cell.target),
-    })) })),
-  })) };
-}
-
 export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair }: {
   family: DataCompareProfileFamily;
   initial: ComparePairEndpoints;
@@ -134,12 +129,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [running, setRunning] = useState(false);
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [actions, setActions] = useState<BatchSyncAction[]>(['insert', 'update']);
-  const [syncPreview, setSyncPreview] = useState<BatchSyncPreview<string>>();
+  const [syncPreview, setSyncPreview] = useState<BatchSyncPreview<DataCompareDifferenceValue>>();
   const [omitted, setOmitted] = useState<ReadonlySet<number>>(new Set());
   const [fieldMasks, setFieldMasks] = useState<ReadonlyMap<number, number[]>>(new Map());
   const [fieldSelectionStatus, setFieldSelectionStatus] = useState('');
   const [previewPage, setPreviewPage] = useState(0);
-  const [previewFilter, setPreviewFilter] = useState(emptyPreviewFilter);
+  const [rowFilter, setRowFilter] = useState(emptyPreviewFilter);
+  const [valueDraft, setValueDraft] = useState<DataCompareValueDraft & { field?: string }>(emptyDataCompareValueDraft);
   const [candidateFilter, setCandidateFilter] = useState<BatchPreviewFilter>();
   const [remainingPreview, setRemainingPreview] = useState<PreviewFilters>();
   const [previousOffsets, setPreviousOffsets] = useState<number[]>([]);
@@ -152,6 +148,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const reviewDetail = useRef<HTMLFieldSetElement>(null);
   const reviewRows = useRef<HTMLDivElement>(null);
   const detailId = useId();
+  const fieldNamesId = useId();
   const active = useRef<Active | undefined>(undefined);
   const applying = useRef(false);
   const mounted = useRef(false);
@@ -352,6 +349,16 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
 
   const networkDialect = family === 'postgresql' ? 'postgres' : 'mysql';
   const batchSyncText = family === 'sqlite' ? sqliteBatchSyncZh : family === 'postgresql' ? postgresBatchSyncZh : mysqlBatchSyncZh;
+  const displayValue = useCallback((value: DataCompareDifferenceValue | undefined) => {
+    if (value && typeof value === 'object' && value.type !== 'binary') return displaySqliteCompareValue(value);
+    if (family === 'sqlite' && typeof value !== 'number' && typeof value !== 'boolean') return displaySqliteCompareValue(value);
+    return displayServerCompareValue(value, networkDialect);
+  }, [family, networkDialect]);
+  const previewFilter = useMemo<BatchPreviewFilter>(() => {
+    const condition = dataCompareValueCondition(valueDraft);
+    if (!condition) return rowFilter;
+    return { ...rowFilter, valueSearch: { ...condition, ...(valueDraft.field ? { field: valueDraft.field } : {}) } };
+  }, [rowFilter, valueDraft]);
   const syncTables = useMemo(() => indexBatchPreview(syncPreview?.tables ?? []), [syncPreview]);
   // 核对清单始终取完整勾选范围，沿用原序号，并与普通浏览的筛选独立。
   const matchedTables = useMemo(() => reviewSelection
@@ -359,8 +366,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       const rows = table.rows.filter(row => !omitted.has(row.ordinal));
       return rows.length ? [{ ...table, rows }] : [];
     })
-    : filterBatchPreview(syncTables, previewFilter), [syncTables, previewFilter, reviewSelection, omitted]);
-  const filterActive = !!(previewFilter.table || previewFilter.action || previewFilter.key.trim());
+    : filterBatchPreview(syncTables, previewFilter, displayValue), [syncTables, previewFilter, displayValue, reviewSelection, omitted]);
+  const filterActive = hasBatchPreviewFilter(previewFilter);
   const selected = syncTables.flatMap(item => item.rows.filter(row => !omitted.has(row.ordinal)).map(row => row.ordinal));
   const updateFields = [...fieldMasks].flatMap(([rowIndex, fields]) => omitted.has(rowIndex) ? [] : [{ rowIndex, fields }]);
   const selectionRequest = { selected, ...(updateFields.length ? { updateFields } : {}) };
@@ -389,16 +396,34 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const tableLabel = (table: string) => family === 'sqlite' ? 'main.' + table : table;
   const candidateTables = syncPreview?.candidateTables ?? syncTables.map(item => item.table);
 
+  const candidateFields = useMemo(() => {
+    const names = new Set<string>();
+    for (const table of syncTables) for (const row of table.rows) for (const cell of row.cells) names.add(cell.targetColumn);
+    return [...names].sort();
+  }, [syncTables]);
+  const candidateValue = candidateFilter?.valueSearch;
+
   function changePreviewPage(page: number) {
     setPreviewPage(page);
     setInspected(undefined);
     if (reviewRows.current) reviewRows.current.scrollTop = 0;
   }
 
-  function changePreviewFilter(filter: BatchPreviewFilter) {
-    setPreviewFilter(filter);
+  function changePreviewFilter(filter: PreviewRowFilter) {
+    setRowFilter(filter);
     setFieldSelectionStatus('');
     changePreviewPage(0);
+  }
+
+  function changePreviewValue(next: typeof valueDraft) {
+    setValueDraft(next);
+    setFieldSelectionStatus('');
+    changePreviewPage(0);
+  }
+
+  function restorePreviewFilter({ valueSearch, ...filter }: BatchPreviewFilter) {
+    setValueDraft(valueSearch ? { ...valueSearch, query: valueSearch.query ?? '' } : emptyDataCompareValueDraft);
+    changePreviewFilter(filter);
   }
 
   function markPreviewRows(ordinals: number[], checked: boolean) {
@@ -455,10 +480,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       const request = { taskId, actions, ...(navigation ? { windowOffset: navigation.offset } : {}),
         ...(resume?.search ? { candidateFilter: resume.search } : {}) };
       const preview = selected.family === 'sqlite'
-        ? displayBatchValues(await invoke('sqlite.compareSync.batchPreview', { ...request, pairs: selected.pairs,
-          sourceConnectionId: source.connectionId, targetConnectionId: target.connectionId }), displaySqliteCompareValue)
-        : displayBatchValues(await invoke(`${networkDialect}.compareData.batchPreview`, { ...request, pairs: selected.pairs, source, target }),
-          key => displayServerCompareValue(key, networkDialect));
+        ? await invoke('sqlite.compareSync.batchPreview', { ...request, pairs: selected.pairs,
+          sourceConnectionId: source.connectionId, targetConnectionId: target.connectionId })
+        : await invoke(`${networkDialect}.compareData.batchPreview`, { ...request, pairs: selected.pairs, source, target });
       if (!resume || !preview) setRemainingPreview(undefined);
       if (preview) {
         const scope = resolveBatchSyncSelection(preview.tables);
@@ -466,7 +490,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         setOmitted(new Set(resume || preview.window || batchSyncSelectionIssue(scope) ? Array.from({ length: scope.rowCount }, (_, index) => index) : []));
         setPreviousOffsets(navigation?.previous ?? []);
         setCandidateFilter(resume?.search);
-        changePreviewFilter(resume?.filter ?? emptyPreviewFilter);
+        restorePreviewFilter(resume?.filter ?? emptyPreviewFilter);
         setReviewSelection(false);
         setSyncPreview(preview);
       } else setNotice(batchSyncText.noChanges);
@@ -626,6 +650,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         </> : <>
           {candidateFilter && <p>{batchSyncText.candidateSearchMatches(window?.total ?? all?.rowCount ?? 0, [
             candidateFilter.table && tableLabel(candidateFilter.table), candidateFilter.action && syncText[candidateFilter.action], candidateFilter.key.trim(),
+            candidateFilter.changedField && [text.changedTargetField, candidateFilter.changedField].join(' '),
+            candidateValue && [candidateValue.field || resultText.anyField, resultText.valueSides[candidateValue.side],
+              resultText.valueModes[candidateValue.mode], candidateValue.query].filter(Boolean).join(' '),
           ].filter(Boolean).join(' · '))}</p>}
           {window && <>
             <p role="status">{window.start < window.end
@@ -643,7 +670,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           <div className="sqlite-data-compare-pair">
             <Field label={batchSyncText.filterTable}>
               <select aria-label={batchSyncText.filterTable} value={previewFilter.table}
-                onChange={event => changePreviewFilter({ ...previewFilter, table: event.target.value })}>
+                onChange={event => changePreviewFilter({ ...rowFilter, table: event.target.value })}>
                 <option value="">{batchSyncText.allTables}</option>
                 {previewFilter.table && !candidateTables.includes(previewFilter.table) &&
                   <option value={previewFilter.table}>{tableLabel(previewFilter.table)}</option>}
@@ -652,16 +679,32 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             </Field>
             <Field label={batchSyncText.filterAction}>
               <select aria-label={batchSyncText.filterAction} value={previewFilter.action}
-                onChange={event => changePreviewFilter({ ...previewFilter, action: event.target.value as BatchPreviewFilter['action'] })}>
+                onChange={event => {
+                  const action = event.target.value as BatchPreviewFilter['action'];
+                  changePreviewFilter({ ...rowFilter, action, changedField: !action || action === 'update' ? rowFilter.changedField : undefined });
+                }}>
                 <option value="">{batchSyncText.allActions}</option>
                 {batchSyncActions.map(action => <option key={action} value={action}>{syncText[action]}</option>)}
               </select>
             </Field>
             <Field label={batchSyncText.filterKey}>
               <input aria-label={batchSyncText.filterKey} maxLength={dataCompareKeySearchLimit} value={previewFilter.key}
-                onChange={event => changePreviewFilter({ ...previewFilter, key: event.target.value })}/>
+                onChange={event => changePreviewFilter({ ...rowFilter, key: event.target.value })}/>
+            </Field>
+            <Field label={text.changedTargetField}>
+              <input aria-label={text.changedTargetField} list={fieldNamesId} maxLength={batchSyncTargetNameLimit}
+                disabled={rowFilter.action === 'insert' || rowFilter.action === 'delete'} value={rowFilter.changedField ?? ''}
+                onChange={event => changePreviewFilter({ ...rowFilter, changedField: event.target.value || undefined })}/>
             </Field>
           </div>
+          <datalist id={fieldNamesId}>{candidateFields.map(field => <option key={field} value={field}/>)}</datalist>
+          <DataCompareValueFilter draft={valueDraft} change={changePreviewValue} fieldControl={
+            <Field label={text.valueTargetField}>
+              <input aria-label={text.valueTargetField} list={fieldNamesId} maxLength={batchSyncTargetNameLimit}
+                placeholder={resultText.anyField} value={valueDraft.field ?? ''}
+                onChange={event => changePreviewValue({ ...valueDraft, field: event.target.value || undefined })}/>
+            </Field>
+          }/>
           {filterActive && <p>{batchSyncText.matches(matching.length)}
             {hiddenSelected > 0 && ' · ' + batchSyncText.hiddenSelected(hiddenSelected)}</p>}
           <BatchUpdateFieldPicker key={syncPreview?.previewId} names={writableNames}
@@ -675,7 +718,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             <button type="button" disabled={!selected.length} onClick={() => markPreviewRows(selected, false)}>{batchSyncText.clearAll}</button>
             {pages > 1 && <button type="button" disabled={pageOrdinals.every(ordinal => !omitted.has(ordinal))}
               onClick={() => markPreviewRows(pageOrdinals, true)}>{batchSyncText.selectPage}</button>}
-            {filterActive && <button type="button" onClick={() => changePreviewFilter(emptyPreviewFilter)}>{batchSyncText.clearFilter}</button>}
+            {filterActive && <button type="button" onClick={() => restorePreviewFilter(emptyPreviewFilter)}>{batchSyncText.clearFilter}</button>}
             {(window || candidateFilter) && <button type="button" disabled={!filterActive}
               onClick={() => void prepareSync({ filter: previewFilter, search: previewFilter }, { offset: 0, previous: [] })}>{batchSyncText.searchAllCandidates}</button>}
             {candidateFilter && <button type="button" onClick={() => void prepareSync({ filter: emptyPreviewFilter },
@@ -696,10 +739,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                 onClick={() => markPreviewRows(item.rows.map(row => row.ordinal), !checked)}>{tableAction}</button>}
               <ul>{rows.map(row => <li key={row.ordinal}>
                 <div className="sqlite-data-sync-preview-choice">
-                  {reviewSelection ? <span>{syncText[row.action]}　{row.key.join(' / ')}</span> : <label className="check"><input type="checkbox" checked={!omitted.has(row.ordinal)}
+                  {reviewSelection ? <span>{syncText[row.action]}　{row.key.map(displayValue).join(' / ')}</span> : <label className="check"><input type="checkbox" checked={!omitted.has(row.ordinal)}
                     onChange={event => markPreviewRows([row.ordinal], event.target.checked)}/>
-                    {syncText[row.action]}　{row.key.join(' / ')}</label>}
-                  <button type="button" aria-label={batchSyncText.details + ' ' + row.key.join(' / ')}
+                    {syncText[row.action]}　{row.key.map(displayValue).join(' / ')}</label>}
+                  <button type="button" aria-label={batchSyncText.details + ' ' + row.key.map(displayValue).join(' / ')}
                     aria-expanded={inspected === row.ordinal} aria-controls={inspected === row.ordinal ? detailId : undefined}
                     onClick={() => setInspected(inspected === row.ordinal ? undefined : row.ordinal)}>{batchSyncText.details}</button>
                   {fieldMasks.has(row.ordinal) && <small>{resultText.updateFieldSummary(
@@ -720,11 +763,11 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         </div>}
         {detail && <fieldset id={detailId} ref={reviewDetail} className="sqlite-data-compare-endpoint">
           <legend>{batchSyncText.detailHeading}</legend>
-          <p>{syncText[detail.action]}　{detail.key.join(' / ')}</p>
+          <p>{syncText[detail.action]}　{detail.key.map(displayValue).join(' / ')}</p>
           <table><thead><tr><th>{batchSyncText.field}</th><th>{batchSyncText.sourceValue}</th><th>{batchSyncText.targetValue}</th></tr></thead>
             <tbody>{detail.cells.map(cell => <tr key={cell.sourceColumn}>
               <th scope="row">{cell.sourceColumn}{cell.sourceColumn !== cell.targetColumn && ' → ' + cell.targetColumn}</th>
-              <td><pre>{cell.source}</pre></td><td><pre>{cell.target}</pre></td>
+              <td><pre>{displayValue(cell.source)}</pre></td><td><pre>{displayValue(cell.target)}</pre></td>
             </tr>)}</tbody>
           </table>
           {updateChoices.length > 1 && !omitted.has(detail.ordinal) && <DataCompareUpdateFields locked={!!syncPhase}

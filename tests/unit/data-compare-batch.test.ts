@@ -47,6 +47,19 @@ describe('多表数据比较', () => {
     expect(filterBatchPreview(tables, { table: '', action: '', key: '  ' })).toEqual(tables);
   });
 
+  it('当前候选段按原值筛选并保留匹配行的原序号', () => {
+    const rows = [null, 'NULL', ''].map((target, index) => ({
+      action: 'update' as const, key: [String(index)], writeBytes: 12,
+      cells: [{ sourceColumn: 'old_name', targetColumn: 'memo', source: '来源值', target }],
+    }));
+    const tables = indexBatchPreview([{ table: 'main.a', confirmation: 'main.a', counts: { insert: 0, update: 3, delete: 0 }, rows }]);
+    const filter = { table: '', action: '', key: '', changedField: 'memo' } as const;
+    expect(filterBatchPreview(tables, { ...filter, valueSearch: { field: 'memo', side: 'target', mode: 'empty' } })
+      .flatMap(table => table.rows.map(row => row.ordinal))).toEqual([2]);
+    expect(filterBatchPreview(tables, { ...filter, valueSearch: { side: 'target', mode: 'contains', query: 'null' } })
+      .flatMap(table => table.rows.map(row => row.ordinal))).toEqual([1]);
+  });
+
   it('按原预览顺序补选，已有的隐藏记录同样占用条数预算', () => {
     const rows = Array.from({ length: 150 }, (_, index) => ({ ordinal: index + 30, writeBytes: 1 }));
     expect(fillBatchPreviewBudget(rows, { rowCount: 25, writeBytes: 26 })).toEqual(

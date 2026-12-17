@@ -3,7 +3,7 @@ import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { selectDataSyncRows } from '../shared/dataCompareSyncSelection';
 import { randomUUID } from 'node:crypto';
 import type { CellValue, TaskEvent } from '../shared/contracts';
-import { batchSyncActionsForPair, batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, selectBatchSyncGroups, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import { batchSyncActionsForPair, batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, selectBatchSyncGroups, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
 import type { DataSyncSqlReviewInput } from '../shared/dataSyncSqlReview';
 import { dataSyncSqlReviewText } from '../shared/dataSyncSqlReviewText';
 import { displayServerCompareValue } from '../shared/dataCompareValues';
@@ -275,7 +275,8 @@ export class MysqlDataCompareTasks {
           const row = evidence?.rows[index];
           if (!row) throw Error('右侧表不能生成同步证据：' + table);
           candidateTables.add(table);
-          if (!matches(table, action, difference.key)) continue;
+          if (!matches(table, action, difference.key, difference.cells,
+            cell => batchSyncTargetColumn(columns, cell.column, pair.mapping))) continue;
           const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
           if (!detail) continue;
           tableCounts[action]++; counts[action]++;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { batchSyncLimits, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncSelection, resolveBatchSyncSelection,
+import { batchPreviewFilterSchema, batchSyncLimits, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncSelection, resolveBatchSyncSelection,
   selectBatchSyncGroups, type BatchSyncPreview } from '../../src/shared/dataCompareBatchSync';
 import { displayServerCompareValue, displaySqliteCompareValue } from '../../src/shared/dataCompareValues';
 import type { CellValue } from '../../src/shared/contracts';
@@ -78,12 +78,38 @@ describe('多表预览的差异选择', () => {
       const candidateFilter = { table: 'main.b', action: 'insert', key: '22000' };
       expect(validateCommand(command, { ...input, windowOffset: 2000, candidateFilter }))
         .toEqual({ ...input, windowOffset: 2000, candidateFilter });
+      const byField = { table: '', action: '', key: '', changedField: '目标字段', valueSearch: { side: 'target', mode: 'null', field: '目标字段' } };
+      expect(validateCommand(command, { ...input, candidateFilter: byField })).toEqual({ ...input, candidateFilter: byField });
       for (const windowOffset of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '2000'])
         expect(() => validateCommand(command, { ...input, windowOffset })).toThrow();
       expect(() => validateCommand(command, { ...input, candidateFilter: { ...candidateFilter, sql: 'SELECT 1' } })).toThrow();
       expect(() => validateCommand(command, { ...input, candidateFilter: { table: '', action: '', key: '  ' } })).toThrow();
     }
     expect(() => validateCommand('sqlite.compareSync.batchApply', { previewId: taskId, taskId, confirmation: 'main.b', windowOffset: 1 })).toThrow();
+  });
+
+  it('按映射后的目标字段名与指定侧原值查找，区分空值、缺行及字节大小写', () => {
+    const mapping = [{ source: 'id', target: 'id', key: true }, { source: 'left_note', target: '目标备注', key: false },
+      { source: 'payload', target: '字节', key: false }];
+    const columns = mapping.map(({ source }) => source);
+    const cells = [{ column: 1, source: null, target: '' },
+      { column: 2, source: { type: 'binary' as const, base64: 'AP8=' }, target: 'NULL' }];
+    const target = ({ column }: { column: number }) => batchSyncTargetColumn(columns, column, mapping);
+    const base = { table: '', key: '', action: '' } as const;
+    const filter = (options: { changedField?: string; valueSearch?: { side: string; mode: string; query?: string; field?: string } }) =>
+      createBatchPreviewMatcher(batchPreviewFilterSchema.parse({ ...base, ...options }), displaySqliteCompareValue);
+    expect(filter({ changedField: '目标备注', valueSearch: { field: '字节', side: 'source', mode: 'contains', query: 'AP8=' } })
+      ('表', 'update', [], cells, target)).toBe(true);
+    expect(filter({ changedField: 'left_note' })('表', 'update', [], cells, target)).toBe(false);
+    expect(filter({ changedField: '目标备注' })('表', 'insert', [], cells, target)).toBe(false);
+    expect(filter({ valueSearch: { side: 'source', mode: 'contains', query: 'ap8=' } })('表', 'update', [], cells, target)).toBe(false);
+    expect(filter({ valueSearch: { side: 'target', mode: 'null' } })('表', 'update', [], cells, target)).toBe(false);
+    expect(filter({ valueSearch: { side: 'target', mode: 'empty' } })('表', 'update', [], cells, target)).toBe(true);
+    expect(filter({ valueSearch: { side: 'source', mode: 'null' } })('表', 'update', [], cells, target)).toBe(true);
+    expect(filter({ valueSearch: { side: 'target', mode: 'null' } })('表', 'insert', [], [{ column: 1, source: null }], target)).toBe(false);
+    expect(batchPreviewFilterSchema.safeParse({ ...base, action: 'insert', changedField: '目标备注' }).success).toBe(false);
+    expect(batchPreviewFilterSchema.safeParse({ ...base, valueSearch: { side: 'target', mode: 'contains' } }).success).toBe(false);
+    expect(batchPreviewFilterSchema.safeParse({ ...base, valueSearch: { side: 'target', mode: 'null', query: 'NULL' } }).success).toBe(false);
   });
 
   it('全范围查找用准确表名和操作，联合键按显示的数值、文本及字节匹配', () => {

@@ -1,6 +1,7 @@
 import type { ComparePair } from '../shared/dataCompareBatch';
 import { batchSyncLimits, batchSyncRowWriteBytes, batchSyncSelectionIssue, createBatchPreviewMatcher, resolveBatchSyncSelection,
   type BatchPreviewFilter, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import type { DataCompareDifferenceValue } from '../shared/dataCompareDifferenceFilter';
 import { postgresRelationName } from '../shared/postgresSql';
 
 /** 先匹配准确全名。PostgreSQL 两端仅在同一个短名各自唯一时才跨 Schema 建议映射。 */
@@ -26,16 +27,16 @@ export function suggestComparePairs(left: string[], right: string[], postgres: b
 }
 
 /** 序号在原预览中生成。筛选、分页和批量勾选只引用该序号。 */
-export function indexBatchPreview(tables: BatchSyncPreview<string>['tables']) {
+export function indexBatchPreview<Value>(tables: BatchSyncPreview<Value>['tables']) {
   let ordinal = 0;
   return tables.map(table => ({ ...table, rows: table.rows.map(row => ({ ...row, ordinal: ordinal++ })) }));
 }
 
-/** 在界面已显示的精确键文本上匹配，避免把大整数或二进制键转成数值。 */
-export function filterBatchPreview(tables: ReturnType<typeof indexBatchPreview>, filter: BatchPreviewFilter) {
-  const matches = createBatchPreviewMatcher(filter, (value: string) => value);
+export function filterBatchPreview<Value extends DataCompareDifferenceValue>(tables: ReturnType<typeof indexBatchPreview<Value>>,
+  filter: BatchPreviewFilter, display: (value: Value) => string = String) {
+  const matches = createBatchPreviewMatcher(filter, display);
   return tables.flatMap(table => {
-    const rows = table.rows.filter(row => matches(table.table, row.action, row.key));
+    const rows = table.rows.filter(row => matches(table.table, row.action, row.key, row.cells, cell => cell.targetColumn));
     return rows.length ? [{ ...table, rows }] : [];
   });
 }
@@ -57,8 +58,8 @@ export function fillBatchPreviewBudget(rows: readonly { ordinal: number; writeBy
 }
 
 /** 已选匹配行先调整字段范围。剩余预算按原预览顺序补选，保留筛选外的勾选及范围。 */
-export function planBatchFieldSelection(tables: BatchSyncPreview<string>['tables'],
-  candidates: readonly ReturnType<typeof indexBatchPreview>[number]['rows'][number][], selected: readonly number[],
+export function planBatchFieldSelection<Value>(tables: BatchSyncPreview<Value>['tables'],
+  candidates: readonly ReturnType<typeof indexBatchPreview<Value>>[number]['rows'][number][], selected: readonly number[],
   fieldMasks: ReadonlyMap<number, number[]>, names: readonly string[]) {
   const wanted = new Set(names), marked = new Set(selected), masks = new Map(fieldMasks);
   const pending: { ordinal: number; writeBytes: number; projectedWriteBytes: number; fields?: number[] }[] = [];

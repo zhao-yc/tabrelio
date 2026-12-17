@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { createDataCompareDifferenceMatcher, dataCompareDifferenceKinds, dataCompareValueSearchLimit, hasDataCompareDifferenceFilter,
-  type DataCompareDifferenceFilter, type DataCompareResultRow, type DataCompareValueSearch } from '../../shared/dataCompareDifferenceFilter';
+  type DataCompareDifferenceFilter, type DataCompareResultRow, type DataCompareValueCondition } from '../../shared/dataCompareDifferenceFilter';
 import { dataCompareKeySearchLimit } from '../../shared/dataCompareValues';
 import type { DataSyncFieldSelection } from '../../shared/dataCompareSyncSelection';
 import { dataCompareResultZh as text } from '../locales/dataCompareResult.zh-CN';
@@ -9,9 +9,42 @@ import { Field } from './ui';
 export { dataCompareDifferenceKinds };
 type DifferenceKind = typeof dataCompareDifferenceKinds[number];
 type DifferenceFilter = Omit<DataCompareDifferenceFilter, 'valueSearch'>;
-type ValueDraft = Pick<DataCompareValueSearch, 'mode' | 'side' | 'column'> & { query: string };
+export type DataCompareValueDraft = DataCompareValueCondition & { query: string };
+type ValueDraft = DataCompareValueDraft & { column?: number };
 const emptyFilter: DifferenceFilter = { kind: 'all', key: '' };
-const emptyValueFilter: ValueDraft = { mode: 'contains', side: 'either', query: '' };
+export const emptyDataCompareValueDraft: DataCompareValueDraft = { mode: 'contains', side: 'either', query: '' };
+const emptyValueFilter: ValueDraft = emptyDataCompareValueDraft;
+
+export function dataCompareValueCondition({ mode, side, query }: DataCompareValueDraft): DataCompareValueCondition | undefined {
+  return mode === 'contains' ? (query ? { mode, side, query } : undefined) : { mode, side };
+}
+
+export function DataCompareValueFilter<Draft extends DataCompareValueDraft>({ draft, change, locked, fieldControl }: {
+  draft: Draft; change(next: Draft): void; locked?: boolean; fieldControl: ReactNode;
+}) {
+  return <details>
+    <summary>{text.valueFilter}</summary>
+    <div className="sqlite-data-compare-pair">
+      {fieldControl}
+      <Field label={text.valueSide}>
+        <select aria-label={text.valueSide} disabled={locked} value={draft.side}
+          onChange={event => change({ ...draft, side: event.target.value as DataCompareValueDraft['side'] })}>
+          {(['either', 'source', 'target'] as const).map(side => <option key={side} value={side}>{text.valueSides[side]}</option>)}
+        </select>
+      </Field>
+      <Field label={text.valueMode}>
+        <select aria-label={text.valueMode} disabled={locked} value={draft.mode}
+          onChange={event => change({ ...draft, mode: event.target.value as DataCompareValueDraft['mode'] })}>
+          {(['contains', 'null', 'empty'] as const).map(mode => <option key={mode} value={mode}>{text.valueModes[mode]}</option>)}
+        </select>
+      </Field>
+      {draft.mode === 'contains' && <Field label={text.valueQuery}>
+        <input type="search" aria-label={text.valueQuery} maxLength={dataCompareValueSearchLimit} disabled={locked} value={draft.query}
+          onChange={event => change({ ...draft, query: event.target.value })}/>
+      </Field>}
+    </div>
+  </details>;
+}
 
 export function toggleDataCompareUpdateField(choices: number[], current: number[] | undefined, field: number, checked: boolean) {
   const selected = current ?? choices;
@@ -46,10 +79,9 @@ export function useDataCompareResultView<Row extends DataCompareResultRow>(
   const [pageIndex, setPageIndex] = useState(0);
   const [detail, setDetail] = useState<Row>();
   const filter: DataCompareDifferenceFilter = useMemo(() => {
-    const { mode, side, column, query } = valueDraft;
-    if (mode === 'contains' && !query) return rowFilter;
-    const scope = { side, ...(column !== undefined ? { column } : {}) };
-    return { ...rowFilter, valueSearch: mode === 'contains' ? { ...scope, mode, query } : { ...scope, mode } };
+    const condition = dataCompareValueCondition(valueDraft);
+    const { column } = valueDraft;
+    return condition ? { ...rowFilter, valueSearch: { ...condition, ...(column === undefined ? {} : { column }) } } : rowFilter;
   }, [rowFilter, valueDraft]);
   const filterActive = hasDataCompareDifferenceFilter(filter);
   const matches = useMemo(() => filterActive ? rows?.filter(createDataCompareDifferenceMatcher<Row['key'][number]>(filter, display)) ?? [] : rows ?? [],
@@ -187,33 +219,14 @@ export function DataCompareResultControls<Row extends DataCompareResultRow>({
           </select>
         </Field>
       </div>
-      <details>
-        <summary>{text.valueFilter}</summary>
-        <div className="sqlite-data-compare-pair">
-          <Field label={text.valueField}>
-            <select aria-label={text.valueField} disabled={locked} value={valueDraft.column ?? ''}
-              onChange={event => changeValueFilter({ ...valueDraft, column: event.target.value === '' ? undefined : Number(event.target.value) })}>
-              <option value="">{text.anyField}</option>{fieldOptions}
-            </select>
-          </Field>
-          <Field label={text.valueSide}>
-            <select aria-label={text.valueSide} disabled={locked} value={valueDraft.side}
-              onChange={event => changeValueFilter({ ...valueDraft, side: event.target.value as ValueDraft['side'] })}>
-              {(['either', 'source', 'target'] as const).map(side => <option key={side} value={side}>{text.valueSides[side]}</option>)}
-            </select>
-          </Field>
-          <Field label={text.valueMode}>
-            <select aria-label={text.valueMode} disabled={locked} value={valueDraft.mode}
-              onChange={event => changeValueFilter({ ...valueDraft, mode: event.target.value as ValueDraft['mode'] })}>
-              {(['contains', 'null', 'empty'] as const).map(mode => <option key={mode} value={mode}>{text.valueModes[mode]}</option>)}
-            </select>
-          </Field>
-          {valueDraft.mode === 'contains' && <Field label={text.valueQuery}>
-            <input type="search" aria-label={text.valueQuery} maxLength={dataCompareValueSearchLimit} disabled={locked} value={valueDraft.query}
-              onChange={event => changeValueFilter({ ...valueDraft, query: event.target.value })}/>
-          </Field>}
-        </div>
-      </details>
+      <DataCompareValueFilter draft={valueDraft} change={changeValueFilter} locked={locked} fieldControl={
+        <Field label={text.valueField}>
+          <select aria-label={text.valueField} disabled={locked} value={valueDraft.column ?? ''}
+            onChange={event => changeValueFilter({ ...valueDraft, column: event.target.value === '' ? undefined : Number(event.target.value) })}>
+            <option value="">{text.anyField}</option>{fieldOptions}
+          </select>
+        </Field>
+      }/>
       {filterActive && <p>{text.matches(matches.length)}{hidden > 0 && ' · ' + text.hidden(hidden)}</p>}
     </>}
     {(canSync || filterActive) && <div className="sqlite-data-sync-preview-choice">
