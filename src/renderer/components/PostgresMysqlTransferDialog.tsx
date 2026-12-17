@@ -1530,7 +1530,12 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
         {showDeletionCount && <th>{text.replacementTitle}</th>}{(hasKeyed || syncPreview) && <th>{text.keyPreview}</th>}</tr></thead><tbody>
         {preview.tables.map(table => <tr key={table.target}><td>{table.source} → {table.target}</td><td>{table.referenceOnly ? text.reference : table.records}</td><td>{table.defaultFields.join('、')}</td>
           {showDeletionCount && <td>{table.deleted ?? table.replacement?.deleted}</td>}
-          {(hasKeyed || syncPreview) && <td>{table.matching && `${table.matching.key} · ${text.keyCounts(table.matching.counts)}`}</td>}</tr>)}
+          {(hasKeyed || syncPreview) && <td>{table.matching && `${table.matching.key} · ${text.keyCounts(table.matching.counts)}`}
+            {table.matching?.updateFields?.length ? <details>
+              <summary>{text.syncUpdateFields(table.matching.updateFields.length)}</summary>
+              <ul>{table.matching.updateFields.map(field => <li key={field}><code>{field}</code></li>)}</ul>
+            </details> : null}
+          </td>}</tr>)}
       </tbody></table>
       {preview.tables.map(table => table.creation && <div key={table.target}>
         {!!table.creation.notes.length && <ul>{table.creation.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}

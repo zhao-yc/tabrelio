@@ -6114,6 +6114,88 @@ for (const reverse of [false, true]) {
     await confirmOwnedDesktopExit(info);
   });
 
+  test(`跨库按变化字段筛选并核对写入列 ${reverse ? 'PostgreSQL' : 'InnoDB'}`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), prefix = reverse ? 'changed_fields_rev' : 'changed_fields_fwd';
+    const pairs = [prefix, prefix + '_other'].map(table => {
+      const pgTable = `"public"."${table}"`;
+      return { table, pgTable, source: reverse ? table : pgTable, target: reverse ? pgTable : table };
+    });
+    const [primary, secondary] = pairs;
+    const sourceTitle = reverse ? 'net_title' : 'pg_title', targetTitle = reverse ? 'pg_title' : 'net_title';
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      for (const { pgTable, table } of pairs) {
+        await postgres.query(`CREATE TABLE ${pgTable} (id INT PRIMARY KEY, pg_title varchar(32), note varchar(40), mark INT)`);
+        await mysql.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, net_title varchar(32), note varchar(40), mark INT) ENGINE=InnoDB`);
+      }
+      const sourceSql = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      await sourceSql(`INSERT INTO ${primary.source} VALUES (1,'新标题一','共同备注',1),(2,'共同标题',NULL,1),(3,'新标题三','新备注',1)`);
+      await targetSql(`INSERT INTO ${primary.target} VALUES (1,'旧标题一','共同备注',1),(2,'共同标题','旧说明',1),(3,'旧标题三','旧备注',1)`);
+      await sourceSql(`INSERT INTO ${secondary.source} VALUES (4,'另一表',NULL,1)`);
+      await targetSql(`INSERT INTO ${secondary.target} VALUES (4,'另一表','另一表旧备注',1)`);
+      const dialog = await open(reverse, 'data');
+      for (const { source, target } of pairs) {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source);
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+        await dialog.getByLabel(`${target} ${sourceTitle} ${text.targetField}`, { exact: true }).selectOption(targetTitle);
+        await dialog.getByText(text.compareKey, { exact: true }).last().click();
+        await dialog.getByRole('checkbox', { name: 'id → id', exact: true }).last().check();
+      }
+      await dialog.getByRole('button', { name: text.compareData, exact: true }).click();
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      await comparison.getByRole('button', { name: text.openDifferences, exact: true }).first().click();
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      await details.getByLabel(text.compareChangedField, { exact: true }).selectOption({ label: 'note → note' });
+      await expect(details.getByText(text.compareFilteredMatches(2), { exact: true })).toBeVisible();
+      await details.getByText(text.compareValueFilter, { exact: true }).click();
+      await details.getByLabel(text.compareValueField, { exact: true }).selectOption({ label: `${sourceTitle} → ${targetTitle}` });
+      await details.getByLabel(text.compareValueEndpoint, { exact: true }).selectOption('source');
+      await details.getByRole('searchbox', { name: text.compareValueSearch, exact: true }).fill('标题三');
+      await details.getByRole('button', { name: text.findCompareValue, exact: true }).click();
+      await expect(details.getByText(text.compareFilteredMatches(1), { exact: true })).toBeVisible();
+      const report = await saveCrossEngineReport(dialog, details.getByRole('button', { name: reportText.saveMatches, exact: true }), info, '变化字段筛选报告');
+      const note = report.tables[0].fields.findIndex(field => field.target === 'note');
+      const title = report.tables[0].fields.findIndex(field => field.target === targetTitle);
+      expect(report.scope).toEqual({ mode: 'filtered', side: 'changed', changedFieldIndex: note, groups: 1,
+        valueSearch: { query: '标题三', fieldIndex: title, endpoint: 'source' } });
+      expect(report.tables[0].differences).toEqual([
+        { side: 'changed', source: ['3', '新标题三', '新备注', '1'], target: ['3', '旧标题三', '旧备注', '1'],
+          changedFields: [title, note].sort((left, right) => left - right), copies: 1 },
+      ]);
+      await details.getByRole('button', { name: text.fillCompareMatches, exact: true }).click();
+      await expect(details.getByText(text.compareMatchSelectionFilled(1, 0), { exact: true })).toBeVisible();
+      const batch = comparison.getByRole('group', { name: text.batchCompareSelection, exact: true });
+      await batch.getByLabel(text.differenceSide, { exact: true }).selectOption('changed');
+      await batch.getByRole('searchbox', { name: text.batchCompareChangedFields, exact: true }).fill('NOTE');
+      await batch.getByRole('button', { name: text.batchCompareSelect, exact: true }).click();
+      await expect(batch.getByText(text.batchCompareAdded(2, 3, 0), { exact: true })).toBeVisible();
+      await comparison.getByRole('button', { name: text.compareSyncPreview, exact: true }).click();
+      const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+      const targetRow = preview.getByRole('cell', { name: `${primary.source} → ${primary.target}`, exact: true }).locator('..');
+      await targetRow.getByText(text.syncUpdateFields(3), { exact: true }).click();
+      await expect(targetRow.locator('code')).toHaveText([targetTitle, 'note', 'mark']);
+      await dialog.getByRole('button', { name: text.compareSyncApply, exact: true }).click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toBeVisible();
+      const read = async (table: string) => {
+        const result = await targetSql(`SELECT id,${targetTitle} AS title,note,mark FROM ${table} ORDER BY id`);
+        return Array.isArray(result) ? result[0] : result.rows;
+      };
+      expect(await read(primary.target)).toEqual([
+        { id: 1, title: '旧标题一', note: '共同备注', mark: 1 },
+        { id: 2, title: '共同标题', note: null, mark: 1 },
+        { id: 3, title: '新标题三', note: '新备注', mark: 1 },
+      ]);
+      expect(await read(secondary.target)).toEqual([{ id: 4, title: '另一表', note: null, mark: 1 }]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+
   test(`跨页补选差异并同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，保留其它表与待删除勾选`, async ({}, info) => {
     test.setTimeout(120000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);
@@ -6195,10 +6277,10 @@ for (const reverse of [false, true]) {
       await valueEndpoint.selectOption('target');
       await valueSearch.fill('改后');
       await findValue.click();
-      await expect(details.getByText(text.noCompareValueMatches, { exact: true })).toBeVisible();
+      await expect(details.getByText(text.noCompareFilteredMatches, { exact: true })).toBeVisible();
       await valueSearch.fill('目标原值');
       await findValue.click();
-      await expect(details.getByText(text.compareValueMatches(1), { exact: true })).toBeVisible();
+      await expect(details.getByText(text.compareFilteredMatches(1), { exact: true })).toBeVisible();
       const targetValueReport = await saveCrossEngineReport(dialog, details.getByRole('button', { name: reportText.saveMatches, exact: true }), info, '按目标原值搜索');
       expect(targetValueReport.scope).toEqual({ mode: 'filtered', side: 'changed',
         valueSearch: { query: '目标原值', fieldIndex: 1, endpoint: 'target' }, groups: 1 });
@@ -6261,10 +6343,10 @@ for (const reverse of [false, true]) {
       await valueEndpoint.selectOption('source');
       await valueSearch.fill('1');
       await findValue.click();
-      await expect(details.getByText(text.noCompareValueMatches, { exact: true })).toBeVisible();
+      await expect(details.getByText(text.noCompareFilteredMatches, { exact: true })).toBeVisible();
       await valueSearch.fill('新增');
       await findValue.click();
-      await expect(details.getByText(text.compareValueMatches(matching.length), { exact: true })).toBeVisible();
+      await expect(details.getByText(text.compareFilteredMatches(matching.length), { exact: true })).toBeVisible();
       const matchedReport = await saveCrossEngineReport(dialog, details.getByRole('button', { name: reportText.saveMatches, exact: true }), info, '搜索结果');
       expect(matchedReport.scope).toEqual({ mode: 'filtered', side: 'source', keySearch: '1',
         valueSearch: { query: '新增', fieldIndex: 1, endpoint: 'source' }, groups: matching.length });

@@ -218,6 +218,16 @@ describe('跨库数据核对快照', () => {
     });
     expect(JSON.parse(store.report({ ...valueFilter, scope: { ...valueFilter.scope, keySearch: '9' } }, '窗口一', 4).json))
       .toMatchObject({ scope: { groups: 0 }, tables: [{ differences: [] }] });
+    const changedField = { ...valueFilter, scope: { ...valueFilter.scope, changedFieldIndex: 1 } };
+    expect(validateCommand('dataCompare.crossEngineReport.save', changedField)).toEqual(changedField);
+    expect(JSON.parse(store.report(changedField, '窗口一', 4).json)).toMatchObject({
+      scope: { ...changedField.scope, groups: 1 }, tables: [{ differences: [report.tables[0].differences[2]] }],
+    });
+    // 搜索命中的二进制字段本身没有变化，不能把值搜索误作变化字段筛选。
+    expect(JSON.parse(store.report({ ...changedField, scope: { ...changedField.scope, changedFieldIndex: 2 } }, '窗口一', 4).json))
+      .toMatchObject({ scope: { groups: 0 }, tables: [{ differences: [] }] });
+    expect(() => store.page({ snapshotId: snapshotId!, tableIndex: 0, side: 'source', page: 0, changedFieldIndex: 1 }, '窗口一', 4))
+      .toThrow('按变化字段筛选须选择同键值不同');
     const selected = { ...request, scope: { mode: 'selected' as const, rows: [
       { tableIndex: 0, side: 'changed' as const, rowIndex: 0 }, { tableIndex: 0, side: 'target' as const, rowIndex: 0 },
     ] } };
@@ -425,6 +435,10 @@ describe('跨库数据核对快照', () => {
     expect(store.fillSelection(changed, '窗口一', 4)).toEqual({ added: [small], remaining: 1 });
     const priorValue = { query: '原', fieldIndex: 1, endpoint: 'target' as const };
     expect(store.fillSelection({ ...changed, valueSearch: priorValue }, '窗口一', 4)).toEqual({ added: [small], remaining: 0 });
+    expect(store.fillSelection({ ...changed, valueSearch: priorValue, changedFieldIndex: 1 }, '窗口一', 4))
+      .toEqual({ added: [small], remaining: 0 });
+    expect(store.fillSelection({ ...changed, valueSearch: priorValue, changedFieldIndex: 0 }, '窗口一', 4))
+      .toEqual({ added: [], remaining: 0 });
     expect(store.fillSelection({ ...changed, valueSearch: { ...priorValue, endpoint: 'source' } }, '窗口一', 4))
       .toEqual({ added: [], remaining: 0 });
     const preview = (rows: unknown[]) => crossEngineSyncPreviewSchema.parse({ ...route, selection: { snapshotId, rows } });
@@ -451,6 +465,12 @@ describe('跨库数据核对快照', () => {
       .toEqual({ added: [small], removed: [], matched: 1, remaining: 0 });
     expect(store.batchSelection({ ...batch, mode: 'remove', selected: [deleteOne, small, far], keySearch: undefined, valueSearch: { query: '原' } }, '窗口一', 4))
       .toEqual({ added: [], removed: [small], matched: 1, remaining: 1 });
+    const byChangedField = crossEngineCompareBatchSelectionSchema.parse({ ...batch, category: 'changed', keySearch: undefined,
+      valueSearch: { query: '原' }, changedFieldSearch: 'NoTe' });
+    expect(store.batchSelection(byChangedField, '窗口一', 4)).toEqual({ added: [small], removed: [], matched: 1, remaining: 0 });
+    expect(store.batchSelection({ ...byChangedField, changedFieldSearch: 'id' }, '窗口一', 4))
+      .toEqual({ added: [], removed: [], matched: 0, remaining: 0 });
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareBatchSelection', { ...byChangedField, category: 'writes' })).toThrow('按变化字段批选须选择同键值不同');
     const overBudget = { ...selectedAcross, selected: [other, large], keySearch: '1' };
     expect(store.batchSelection(overBudget, '窗口一', 4).removed).toEqual([large]);
     expect(() => store.batchSelection({ ...overBudget, mode: 'add' }, '窗口一', 4)).toThrow('所选差异超过 1 MiB');

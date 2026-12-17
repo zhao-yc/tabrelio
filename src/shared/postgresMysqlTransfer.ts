@@ -291,9 +291,10 @@ const differenceValueSearch = z.object({
   endpoint: z.enum(['source', 'target']).optional(),
 }).strict();
 const valueSearch = differenceValueSearch.optional();
+const changedFieldIndex = differenceValueSearch.shape.fieldIndex;
 export const crossEngineComparePageSchema = crossEngineCompareDetailSchema.extend({
   page: z.number().int().min(0).max(Math.ceil(limits.rows / crossEngineComparePageSize) - 1),
-  keySearch, valueSearch,
+  keySearch, valueSearch, changedFieldIndex,
 });
 export const crossEngineCompareRecordSchema = crossEngineCompareDetailSchema.extend({
   rowIndex: z.number().int().min(0).max(limits.rows - 1),
@@ -312,7 +313,7 @@ export const crossEngineTransferCompareCommandSchema = z.union([
 ]);
 export type CrossEngineTransferCompareCommand = z.infer<typeof crossEngineTransferCompareCommandSchema>;
 export type CrossEngineComparePreviousSelection = z.infer<typeof crossEngineSyncSelection>;
-export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows, keySearch, valueSearch });
+export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows, keySearch, valueSearch, changedFieldIndex });
 const crossEngineBatchCategories = ['writes', 'source', 'changed', 'target'] as const;
 export type CrossEngineBatchCategory = typeof crossEngineBatchCategories[number];
 export function crossEngineBatchSides(category: CrossEngineBatchCategory): readonly CrossEngineSyncRow['side'][] {
@@ -323,7 +324,8 @@ export const crossEngineCompareBatchSelectionSchema = crossEngineCompareReleaseS
     .refine(indexes => new Set(indexes).size === indexes.length, '表配对不能重复'),
   category: z.enum(crossEngineBatchCategories), mode: z.enum(['add', 'remove']), selected: crossEngineSyncRows, keySearch,
   valueSearch: differenceValueSearch.omit({ fieldIndex: true }).optional(),
-});
+  changedFieldSearch: z.string().max(128).trim().min(1).optional(),
+}).refine(input => !input.changedFieldSearch || input.category === 'changed', '按变化字段批选须选择同键值不同');
 export const crossEngineCompareSelectionPageSchema = crossEngineSyncSelection.extend({
   page: z.number().int().nonnegative().max(Math.ceil(crossEngineSyncLimit / crossEngineComparePageSize) - 1),
 });
@@ -347,7 +349,7 @@ export interface CrossEngineCompareBatchSelectionResult extends CrossEngineCompa
   matched: number;
 }
 export type CrossEngineComparePageInput = z.infer<typeof crossEngineComparePageSchema>;
-export type CrossEngineCompareSearch = Pick<CrossEngineComparePageInput, 'keySearch' | 'valueSearch'>;
+export type CrossEngineCompareSearch = Pick<CrossEngineComparePageInput, 'keySearch' | 'valueSearch' | 'changedFieldIndex'>;
 export type CrossEngineCompareValueSearch = z.infer<typeof differenceValueSearch>;
 export type CrossEngineCompareRecordInput = z.infer<typeof crossEngineCompareRecordSchema>;
 interface CrossEngineCompareRow {
@@ -389,7 +391,7 @@ export interface PostgresMysqlTransferPreview {
   expiresAt: string;
   tables: { source: string; target: string; records: number; defaultFields: string[];
     referenceOnly?: true;
-    matching?: { key: string; counts: FileImportConflictCounts };
+    matching?: { key: string; counts: FileImportConflictCounts; updateFields?: string[] };
     replacement?: { deleted: number }; deleted?: number;
     creation?: { statements: string[]; notes: string[]; structureOnly: boolean } }[];
   records: number;

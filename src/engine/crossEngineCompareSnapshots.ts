@@ -129,7 +129,7 @@ function previewDifference(row: PackedCompareRow | PackedChangedRow, table: Comp
 }
 
 type CompareReportRoute = { source: CrossEngineCompareReportConnection; target: CrossEngineCompareReportConnection };
-type SelectionScope = Pick<CrossEngineCompareFillInput, 'tableIndex' | 'side'> & CrossEngineCompareSearch;
+type SelectionScope = Pick<CrossEngineCompareFillInput, 'tableIndex' | 'side'> & CrossEngineCompareSearch & { changedFieldSearch?: string };
 const scopeId = ({ tableIndex, side }: SelectionScope) => `${tableIndex}/${side}`;
 interface Snapshot extends CompletedCrossEngineCompare {
   owner: string;
@@ -364,7 +364,9 @@ export class CrossEngineCompareSnapshots {
     const snapshot = this.get(input.snapshotId, owner, revision);
     const sides = crossEngineBatchSides(input.category);
     const scopes = [...input.tableIndexes].sort((left, right) => left - right).flatMap(tableIndex =>
-      sides.map(side => ({ tableIndex, side, keySearch: input.keySearch, valueSearch: input.valueSearch })));
+      sides.map(side => ({
+        tableIndex, side, keySearch: input.keySearch, valueSearch: input.valueSearch, changedFieldSearch: input.changedFieldSearch,
+      })));
     return this.adjustSelection(snapshot, scopes, input.selected, input.mode);
   }
 
@@ -467,22 +469,29 @@ export class CrossEngineCompareSnapshots {
     return { snapshot, table, rows: differenceRows(table, input.side), formats: side.formats };
   }
 
-  /** 交叠应用两种搜索并保留原差异序号。每份快照只缓存最近一次筛选，供翻页、补选和报告复用。 */
-  private matchingIndexes(snapshot: Snapshot, { tableIndex, side, keySearch, valueSearch }: SelectionScope,
+  /** 组合键、值和实际变化字段并保留原差异序号。每份快照只缓存最近一次筛选。 */
+  private matchingIndexes(snapshot: Snapshot, { tableIndex, side, keySearch, valueSearch, changedFieldIndex, changedFieldSearch }: SelectionScope,
     rows: readonly (PackedCompareRow | PackedChangedRow)[], table: CompareTableSnapshot) {
     const keyQuery = keySearch?.trim().toLowerCase(), valueQuery = valueSearch?.query.trim().toLowerCase();
-    if (!keyQuery && !valueQuery) return;
+    const fieldQuery = changedFieldSearch?.trim().toLowerCase();
+    const byChangedField = changedFieldIndex !== undefined || !!fieldQuery;
+    if (!keyQuery && !valueQuery && !byChangedField) return;
+    if (byChangedField && side !== 'changed') throw Error('按变化字段筛选须选择同键值不同');
     const { fieldIndex, endpoint } = valueSearch ?? {};
-    const key = JSON.stringify([keyQuery, valueQuery, fieldIndex, endpoint]);
+    const key = JSON.stringify([keyQuery, valueQuery, fieldIndex, endpoint, changedFieldIndex, fieldQuery]);
     const cached = snapshot.filterMatches;
     if (cached?.tableIndex === tableIndex && cached.side === side && cached.key === key) return cached.indexes;
     const summary = snapshot.tables[tableIndex], formats = table[side === 'target' ? 'target' : 'source'].formats;
     if (fieldIndex !== undefined && !summary.fields[fieldIndex]) throw Error('搜索字段已变化，请重新核对');
+    if (changedFieldIndex !== undefined && !summary.fields[changedFieldIndex]) throw Error('所筛选的变化字段不存在，请重新核对');
+    const wantedChanges = changedFieldIndex !== undefined ? new Set([changedFieldIndex]) : fieldQuery
+      ? new Set(summary.fields.flatMap(({ target }, index) => target.toLowerCase().includes(fieldQuery) ? [index] : [])) : undefined;
     const matchesKey = keyQuery ? matchingKey(summary, formats, keyQuery) : undefined;
     const searchSource = side !== 'target' && endpoint !== 'target';
     const searchTarget = side !== 'source' && endpoint !== 'source';
     const indexes: number[] = [];
     for (const [rowIndex, row] of rows.entries()) {
+      if (wantedChanges && !('fieldIndexes' in row && row.fieldIndexes.some(index => wantedChanges.has(index)))) continue;
       const source = 'fieldIndexes' in row ? row.source : row;
       if (matchesKey && !matchesKey(source)) continue;
       if (valueQuery && !(searchSource && matchesFieldValue(source, table.source.formats, valueQuery, fieldIndex) ||

@@ -390,11 +390,12 @@ export class PostgresMysqlTransferTasks {
           return { source: input.tables[index].source, target: blueprint.target, records: result.evidence[index].rows.records, defaultFields: [],
             creation: { statements: [create, ...foreign], notes: blueprint.notes, structureOnly: blueprint.entry.mode === 'create-structure' } };
         }
-        const { keyed, defaults, referenceOnly } = result.targets.entries[index], counts = result.observed[index]?.counts, replacement = result.replacements[index];
+        const { write, keyed, defaults, referenceOnly } = result.targets.entries[index], counts = result.observed[index]?.counts, replacement = result.replacements[index];
         const deleted = crossSyncDeleteCount(sync, index);
         return { source: input.tables[index].source, target: input.tables[index].target, records: result.evidence[index].rows.records,
           defaultFields: counts && !counts.inserted ? [] : defaults, ...(referenceOnly ? { referenceOnly: true } : {}),
-          ...(keyed && counts ? { matching: { key: keyed.name, counts } } : {}),
+          ...(keyed && counts ? { matching: { key: keyed.name, counts,
+            ...(sync && counts.matchedUpdates ? { updateFields: keyed.columns.update.map(column => write.columns[column].name) } : {}) } } : {}),
           ...(replacement ? { replacement: { deleted: replacement.records } } : {}), ...(deleted ? { deleted } : {}) };
       });
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;

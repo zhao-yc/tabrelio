@@ -17,6 +17,7 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
   const [tableSearch, setTableSearch] = useState('');
   const [keySearch, setKeySearch] = useState('');
   const [valueSearch, setValueSearch] = useState('');
+  const [changedFieldSearch, setChangedFieldSearch] = useState('');
   const [category, setCategory] = useState<CrossEngineBatchCategory>('writes');
   const needle = tableSearch.trim().toLowerCase(), sides = crossEngineBatchSides(category);
   const tableIndexes = tables.flatMap((table, index) => {
@@ -27,7 +28,8 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
   const canClear = [...selected.values()].some(row => tableIndexes.includes(row.tableIndex) && sides.includes(row.side));
   const adjust = (mode: BatchSelection['mode']) => {
     const query = valueSearch.trim();
-    onAdjust({ mode, category, tableIndexes, keySearch: keySearch.trim() || undefined, valueSearch: query ? { query } : undefined });
+    onAdjust({ mode, category, tableIndexes, keySearch: keySearch.trim() || undefined, valueSearch: query ? { query } : undefined,
+      changedFieldSearch: category === 'changed' ? changedFieldSearch.trim() || undefined : undefined });
   };
 
   return <fieldset disabled={locked}>
@@ -46,6 +48,9 @@ export function CrossEngineCompareBatchSelection({ tables, selected, locked, fee
         onChange={event => { setKeySearch(event.currentTarget.value); onScopeChange(); }}/></Field>
       <Field label={text.batchCompareValues}><input type="search" aria-label={text.batchCompareValues} value={valueSearch} maxLength={dataCompareKeySearchLimit}
         onChange={event => { setValueSearch(event.currentTarget.value); onScopeChange(); }}/></Field>
+      {category === 'changed' && <Field label={text.batchCompareChangedFields}><input type="search" aria-label={text.batchCompareChangedFields}
+        value={changedFieldSearch} maxLength={128}
+        onChange={event => { setChangedFieldSearch(event.currentTarget.value); onScopeChange(); }}/></Field>}
       <button type="button" disabled={!tableIndexes.length || selected.size >= crossEngineSyncLimit} onClick={() => adjust('add')}>
         {category === 'target' ? text.batchCompareSelectDeletes : text.batchCompareSelect}
       </button>

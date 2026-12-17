@@ -18,7 +18,7 @@ export const crossEngineCompareReportZh = {
 export const crossEngineCompareReportInputSchema = crossEngineCompareReleaseSchema.extend({
   tableIndex: z.number().int().nonnegative().max(mysqlDataTransferLimits.tables - 1).optional(),
   scope: z.discriminatedUnion('mode', [
-    crossEngineComparePageSchema.pick({ side: true, keySearch: true, valueSearch: true }).extend({ mode: z.literal('filtered') }),
+    crossEngineComparePageSchema.pick({ side: true, keySearch: true, valueSearch: true, changedFieldIndex: true }).extend({ mode: z.literal('filtered') }),
     crossEngineCompareSelectionPageSchema.pick({ rows: true }).extend({ mode: z.literal('selected') }),
   ]).optional(),
 }).refine(({ tableIndex, scope }) => !scope || (scope.mode === 'filtered') === (tableIndex !== undefined), '报告范围与表配对不一致');

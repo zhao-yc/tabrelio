@@ -340,7 +340,8 @@ export class MysqlPostgresTransferTasks {
         return { source: pair.source, target: pair.target, records: evidence[index].rows.records,
           defaultFields: (sync || matched) && !matched?.counts.inserted ? [] : targets[index].defaults,
           ...(pair.mode === 'reference' ? { referenceOnly: true as const } : {}),
-          ...(keyed && matched ? { matching: { key: keyed.name, counts: matched.counts } } : {}),
+          ...(keyed && matched ? { matching: { key: keyed.name, counts: matched.counts,
+            ...(sync && matched.counts.matchedUpdates ? { updateFields: keyed.updates } : {}) } } : {}),
           ...(replacement ? { replacement: { deleted: replacement.deleted } } : {}), ...(deleted ? { deleted } : {}),
           ...(creation ? { creation: { statements: [...mysqlPostgresCreationTypes([creation]), ...creation.statements, ...creation.foreign], notes: creation.notes,
             structureOnly: pair.mode === 'create-structure' } } : {}) };
