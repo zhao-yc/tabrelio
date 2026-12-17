@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
-import type { DataCompareBatchDraft } from '../../shared/dataCompareBatch';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import { foldSqliteCompletionName as fold } from '../../shared/sqliteCompletion';
 import { sameSqliteTableTransferMatchKey, sqliteTableTransferModes, sqliteTableCopyBatchLimit, sqliteTableTransferConfigurationSchema,
@@ -9,8 +8,7 @@ import { sameSqliteTableTransferMatchKey, sqliteTableTransferModes, sqliteTableC
 import { errorMessage, invoke, uid } from '../lib';
 import { collectSqliteTransferDependencies } from '../sqliteTransferDependencies';
 import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../locales/sqliteTableTransfer.zh-CN';
-import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
-import { transferFieldPairs, transferredTableComparison } from '../transferDataCompare';
+import { transferFieldPairs, transferredTableComparison, type TransferReview } from '../transferDataCompare';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { assertSqliteTableMaintenanceTargetAvailable } from '../sqliteTableMaintenanceAvailability';
 import { useWorkspace } from '../store';
@@ -20,7 +18,7 @@ import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
 import type { SqliteForeignKeyDraft } from './SqliteTransferForeignKeys';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
-import { PairedDataCompareDialog } from './PairedDataCompareDialog';
+import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
 
 const transferHints = {
   append: text.appendHint, merge: text.mergeHint, 'update-existing': text.updateExistingHint,
@@ -81,8 +79,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [findingDependencies, setFindingDependencies] = useState(false), [dependencyNotice, setDependencyNotice] = useState('');
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
-  const [dataCheck, setDataCheck] = useState<DataCompareBatchDraft>();
-  const [checkingData, setCheckingData] = useState(false);
+  const [dataCheck, setDataCheck] = useState<TransferReview>();
+  const [checkingData, setCheckingData] = useState<TransferReviewMode>();
   const active = useRef<string | undefined>(undefined), ownedPreview = useRef<Preview | undefined>(undefined), alive = useRef(true);
   const readingProfile = useRef(false), currentVersions = useRef(versions);
   const dependencyRead = useRef<{ cancelled: boolean } | undefined>(undefined);
@@ -322,6 +320,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
             const pairs = copy.tables.filter(pair => (pair.mode ?? copy.mode) !== 'structure').map(pair => ({
               source: pair.source, target: pair.name, mapping: pair.columns && transferFieldPairs(
                 pair.columns.map(({ source, name }) => ({ source, target: name })), pair.matchKey?.columns),
+              transferScope: { family: 'sqlite' as const, range: { sourceFilter: pair.sourceFilter,
+                targetRange: (pair.mode ?? copy.mode) === 'replace' ? pair.targetFilter ?? 'all' as const : 'keys' as const } },
             }));
             setDataCheck(transferredTableComparison('sqlite', { connectionId: copy.sourceConnectionId, database: 'main' },
               { connectionId: targetConnectionId, database: 'main' }, pairs));
@@ -364,7 +364,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const confirmationLabel = replacing ? text.confirmReplace : plan?.tables || (plan?.views?.length ?? 0) > 1 ? text.confirm :
     plan?.views ? text.confirmView : text.confirmTable;
   if (checkingData && receipt && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
-    afterTransfer onClose={() => setCheckingData(false)}/>;
+    afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content">
       <TransferNamedProfiles kind="sqlite" options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
@@ -509,9 +509,9 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       <ErrorBox message={unknown ? text.unknown : error}/>
     </div>
     <footer className="modal-footer">
-      {receipt && dataCheck && <button type="button" disabled={disabled} onClick={() => {
-        if (!active.current && !readingProfile.current) setCheckingData(true);
-      }}>{compareText.openFromTransfer}</button>}
+      {receipt && dataCheck && <TransferReviewActions disabled={disabled} open={mode => {
+        if (!active.current && !readingProfile.current) setCheckingData(mode);
+      }}/>}
       <button disabled={busy || loadingProfile} onClick={close}>{text.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
       <button disabled={disabled || loading || !validEndpoints || !planReady || !targetFiltersReady} onClick={() => void run(false)}>{text.preview}</button>

@@ -4,6 +4,7 @@ import type { CellValue, DataRow } from '../../shared/contracts';
 import { postgresDataCompareLimits as limits, type PostgresDataCompareEndpoint, type PostgresDataCompareInput, type PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
 import { postgresIdentifier } from '../../shared/postgresSql';
 import { postgresTableCondition } from '../../shared/postgresTableReadSql';
+import type { NetworkTransferCompareScope } from '../../shared/transferCompareScope';
 import type { PostgresConnection } from './connection';
 import { readPostgresCompareKeys, type PostgresCompareKeyScope } from './compareKeys';
 import { readRelation } from './tableWorkspace';
@@ -62,7 +63,7 @@ export async function inPostgresCompareSnapshot<T>(connection: PostgresConnectio
 
 /** 列名和表名取自真实目录。调用方保持原读事务，先读筛选结果，再按两侧命中键回读。 */
 export async function readPostgresCompareTable(connection: PostgresConnection, endpoint: PostgresDataCompareEndpoint, filter: PostgresDataCompareInput['filter'], check: () => void,
-  { capture, mapping, side }: { capture: boolean; mapping?: DataCompareMapping; side: CompareSide }): Promise<PostgresCompareRead> {
+  { capture, mapping, side, range }: { capture: boolean; mapping?: DataCompareMapping; side: CompareSide; range?: NetworkTransferCompareScope['targetRange'] }): Promise<PostgresCompareRead> {
   check();
   const target = capture && side === 'target';
   const relation = await readRelation(connection, endpoint.table, { partitionSync: target });
@@ -83,7 +84,8 @@ export async function readPostgresCompareTable(connection: PostgresConnection, e
   const columns = mapping ? mappedColumns(fullColumns, mapping, side) : fullColumns;
   const keys = mapping ? mappedKeyNames(mapping, side) : relation.keys;
   const args: unknown[] = [limits.rows + 1];
-  const condition = postgresTableCondition(filter && { column: compareFilterColumn(filter, side), text: filter.text }, name => {
+  const selectedFilter = typeof range === 'object' ? range : filter && { column: compareFilterColumn(filter, side), text: filter.text };
+  const condition = range === 'keys' ? 'FALSE' : postgresTableCondition(selectedFilter, name => {
     if (!fullColumns.some(column => column.name === name)) throw Error((side === 'source' ? '左侧' : '右侧') + '表缺少筛选列「' + name + '」');
     return postgresIdentifier(name);
   }, value => '$' + args.push(value));

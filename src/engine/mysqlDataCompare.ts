@@ -1,6 +1,8 @@
 import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataCompareMapping';
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { selectDataSyncRows } from '../shared/dataCompareSyncSelection';
+import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
+import type { NetworkTransferCompareScope } from '../shared/transferCompareScope';
 import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from './dataCompareSelectionEvidence';
 import { batchSyncRequestStamp, captureBatchSyncSelection, createBatchSyncCandidates } from './batchSyncRetainedSelection';
 import { randomUUID } from 'node:crypto';
@@ -101,13 +103,18 @@ async function describe(context: QueryContext, target: Pick<Endpoint, 'database'
 
 /** 先验目录，实际读取持有元数据锁，再复核原目录，防止混入并发 DDL。 */
 async function readTable(context: Context, target: Endpoint, filter: Input['filter'], mapping: Input['mapping'], side: CompareSide,
-  captureOriginals: boolean): Promise<ReadSnapshot> {
+  captureOriginals: boolean, range?: NetworkTransferCompareScope['targetRange']): Promise<ReadSnapshot> {
   const before = await describe(context, target, !!mapping);
   const columns = mapping ? mappedColumns(before.columns, mapping, side) : before.columns;
   const keys = mapping ? mappedKeyNames(mapping, side) : before.keys;
   const params: string[] = [];
   let where = '';
-  if (filter?.text) {
+  if (range === 'keys') where = ' WHERE FALSE';
+  else if (typeof range === 'object') {
+    const condition = buildTableFilterSql(before, range.rules, range.mode, range.group, tableReadTextLiteral).where;
+    if (!condition) throw Error('传输比较需要已启用的筛选条件');
+    where = ' WHERE ' + condition;
+  } else if (filter?.text) {
     const column = compareFilterColumn(filter, side);
     if (!before.columns.some(item => item.name === column)) throw Error((side === 'source' ? '左侧' : '右侧') + '表缺少筛选列「' + column + '」');
     where = ' WHERE LOCATE(CAST(? AS BINARY), CAST(CONVERT(' + identifier(column) + ' USING utf8mb4) AS BINARY)) > 0';
@@ -218,12 +225,19 @@ export class MysqlDataCompareTasks {
         if (input.mapping ? mysqlMappedSyncSupported(candidate.source, names) : mysqlSyncSupported(candidate.source, names, snapshot.keys)) metadata = candidate;
       } catch { context.checkCancelled(); check(); }
     };
-    const a = await source(context => readTable(context, input.source, input.filter, input.mapping, 'source', false));
-    const b = await target(context => readTable(context, input.target, input.filter, input.mapping, 'target', captureRight && !!input.mapping));
+    const transferScope = input.transferScope;
+    const a = await source(context => readTable(context, input.source, input.filter, input.mapping, 'source', false, transferScope?.sourceFilter));
+    const b = await target(context => readTable(context, input.target, input.filter, input.mapping, 'target', captureRight && !!input.mapping, transferScope?.targetRange));
     let left = a.filtered, right = b.filtered;
     let matched = false;
-    const keys = filtered ? tableCompareKeyScope(left, right, !!input.mapping, 'MySQL／MariaDB') : undefined;
-    if (keys) {
+    const keys = filtered || transferScope && transferScope.targetRange !== 'all'
+      ? tableCompareKeyScope(left, right, !!input.mapping, 'MySQL／MariaDB') : undefined;
+    if (transferScope && transferScope.targetRange !== 'all') {
+      // 回查目标真实同键行，同时保留替换范围内没有来源的记录。
+      const complete = keys && await target(() => b.readKeys(keys.values, keys.rightKeys));
+      if (!complete) throw Error('MySQL／MariaDB 无法完整核对本次传输的目标范围');
+      right = complete;
+    } else if (keys) {
       const completeSource = await source(() => a.readKeys(keys.values, a.filtered.keys));
       const completeTarget = completeSource && await target(() => b.readKeys(keys.values, keys.rightKeys));
       if (completeSource && completeTarget) {

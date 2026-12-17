@@ -23,6 +23,7 @@ import { DataCompareUpdateFields, DataCompareValueFilter, dataCompareValueCondit
 import { BatchUpdateFieldPicker } from './BatchUpdateFieldPicker';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
+import type { TransferReviewScope } from '../transferDataCompare';
 import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
 import { useWorkspace } from '../store';
 import { dataSyncSqlReviewZh } from '../../shared/dataSyncSqlReview';
@@ -65,16 +66,17 @@ function endpoints(scopes: Scopes, pair: ComparePair): ComparePairEndpoints {
     ...(pair.mapping ? { mapping: pair.mapping } : {}), ...(pair.filter ? { filter: pair.filter } : {}) };
 }
 
-function compare(family: DataCompareProfileFamily, { source, target, mapping, filter }: ComparePairEndpoints, taskId: string, details: boolean) {
-  const mode = details ? { readOnly: true as const } : { summaryOnly: true as const };
+function compare(family: DataCompareProfileFamily, { source, target, mapping, filter }: ComparePairEndpoints, taskId: string, details: boolean, verification?: TransferReviewScope) {
+  const mode = { ...(details || verification ? { readOnly: true as const } : {}), ...(!details ? { summaryOnly: true as const } : {}) };
   if (family === 'sqlite') {
     return invoke('sqlite.compareData', {
       source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
       ...mode, ...sqliteCompareCondition(filter && 'value' in filter ? filter : undefined), mapping,
+      transferScope: verification?.family === 'sqlite' ? verification.range : undefined,
     });
   }
   return invoke(family === 'postgresql' ? 'postgres.compareData' : 'mysql.compareData', { source, target, taskId, ...mode, mapping,
-    ...(filter && 'text' in filter ? { filter } : {}) });
+    ...(filter && 'text' in filter ? { filter } : {}), transferScope: verification?.family === 'network' ? verification.range : undefined });
 }
 
 function BatchPairFilterEditor({ family, initial, disabled, apply }: {
@@ -100,12 +102,13 @@ function BatchPairFilterEditor({ family, initial, disabled, apply }: {
   </>;
 }
 
-export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair, renderStructure, returnLabel = text.return, initialNotice }: {
+export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair, renderStructure, returnLabel = text.return, initialNotice, transferScopes }: {
   family: DataCompareProfileFamily;
   initial: ComparePairEndpoints | DataCompareBatchDraft;
   connections: readonly { id: string; name: string }[];
   returnLabel?: string;
   initialNotice?: string;
+  transferScopes?: ReadonlyMap<string, TransferReviewScope>;
   onClose(): void;
   renderPair(pair: ComparePairEndpoints, back: () => void): ReactNode;
   renderStructure?: RenderComparedStructure;
@@ -308,7 +311,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         if (work.stopped) break;
         work.taskId = uid();
         const targets = endpoints({ source, target }, pair);
-        const compared = await compare(family, targets, work.taskId, exportDetails)
+        const verification = transferScopes?.get(pair.source);
+        if (transferScopes && !verification) throw Error(text.missing(pair.source, pair.target));
+        const compared = await compare(family, targets, work.taskId, exportDetails, verification)
           .then(output => ({ output }), reason => ({ error: errorMessage(reason) }));
         if (work.stopped || !mounted.current) break;
         const result: Result = 'error' in compared ? compared : {
@@ -582,12 +587,12 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
       <p>{initialNotice ?? (seedPairs ? text.fromStructure : text.intro)} {text.scope}</p>
-      <DataCompareProfiles area="batch" family={family} options={configuration.success ? configuration.data : undefined}
-        disabled={locked} onApply={applyProfile}/>
+      {!transferScopes && <DataCompareProfiles area="batch" family={family} options={configuration.success ? configuration.data : undefined}
+        disabled={locked} onApply={applyProfile}/>}
       {hasScope ? <div className="sqlite-data-compare-pair"><strong>{text.source}　{label(source)}</strong><strong>{text.target}　{label(target)}</strong></div> :
         <p>{text.chooseScope}</p>}
       {((hasScope && !catalogues && !catalogueError) || loadingProfile) && <p role="status">{text.loading}</p>}
-      {catalogues && <fieldset disabled={locked} className="sqlite-data-compare-endpoint">
+      {catalogues && !transferScopes && <fieldset disabled={locked} className="sqlite-data-compare-endpoint">
         <div className="sqlite-data-compare-pair">
           {(['source', 'target'] as const).map((side, index) => <Field key={side} label={text[side]}>
             <select aria-label={text[side]} value={draft[side]} onChange={event => { generation.current++; setDraft({ ...draft, [side]: event.target.value }); }}>
@@ -601,7 +606,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         </div>
       </fieldset>}
       {!!pairs.length && <table aria-label={text.result}>
-        <thead><tr><th>{batchSyncText.includeTable}</th><th>{text.source}</th><th>{text.target}</th><th>{text.result}</th><th>{text.syncActions}</th><th>{text.review}</th></tr></thead>
+        <thead><tr>{!transferScopes && <th>{batchSyncText.includeTable}</th>}<th>{text.source}</th><th>{text.target}</th><th>{text.result}</th>
+          {!transferScopes && <th>{text.syncActions}</th>}<th>{text.review}</th></tr></thead>
         <tbody>{pairs.map(pair => {
           const result = results.get(pair);
           const editor = editing?.table === pair.source ? editing.kind : undefined;
@@ -609,21 +615,21 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           const tooManyFields = (pair.mapping?.length ?? 0) > dataCompareMappingLimit;
           const targets = endpoints({ source, target }, pair);
           return <Fragment key={pair.source}>
-            <tr><td><input type="checkbox" aria-label={batchSyncText.includePair(pair.source, pair.target)}
+            <tr>{!transferScopes && <td><input type="checkbox" aria-label={batchSyncText.includePair(pair.source, pair.target)}
               checked={!excludedSyncSources.has(pair.source)} disabled={locked}
-              onChange={event => setSyncIncluded([pair.source], event.target.checked)}/></td><td>{pair.source}</td><td>{pair.target}</td>
+              onChange={event => setSyncIncluded([pair.source], event.target.checked)}/></td>}<td>{pair.source}</td><td>{pair.target}</td>
               <td>{tooManyFields ? text.tooManyCompareFields(dataCompareMappingLimit) : needsKey ? text.needsKey : !result ? text.pending : 'error' in result ? <>{text.failed} · {result.error}</> :
                 [text.equal + ' ' + result.equal, text.leftOnly + ' ' + result.counts['source-only'],
                   text.rightOnly + ' ' + result.counts['target-only'], text.different + ' ' + result.counts.different].join(' · ')}
                 {result && 'counts' in result && result.filterScope && <p>{result.filterScope === 'either-side' ? dataCompareFilterScopeZh.matchedScope : dataCompareFilterScopeZh.independentScope}</p>}
               </td>
-              <td><select aria-label={text.syncActionsForPair(pair.source, pair.target)} disabled={locked} value={pairActionKey(pair.syncActions)}
+              {!transferScopes && <td><select aria-label={text.syncActionsForPair(pair.source, pair.target)} disabled={locked} value={pairActionKey(pair.syncActions)}
                 onChange={event => updatePair(pair, { ...pair, syncActions: pairActionChoices.find(choice => pairActionKey(choice) === event.target.value) }, true)}>
                 <option value="">{text.inheritSyncActions}</option>
                 {pairActionChoices.map(choice => <option key={pairActionKey(choice)} value={pairActionKey(choice)}>
                   {choice.map(action => syncText[action]).join('、')}
                 </option>)}
-              </select></td>
+              </select></td>}
               <td>
                 <button disabled={locked || needsKey || tooManyFields} onClick={() => { generation.current++; setReview(pair); }}>{text.review}</button>
                 {renderStructure && result && 'error' in result && <button type="button" disabled={locked}
@@ -633,9 +639,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                 }}>
                   {editor === 'mapping' ? text.finishFields : pair.mapping ? text.customFields(pair.mapping.length) : text.editFields}
                 </button>
-                <button disabled={locked} aria-expanded={editor === 'filter'} onClick={() => {
+                {!transferScopes && <button disabled={locked} aria-expanded={editor === 'filter'} onClick={() => {
                   generation.current++; setEditing(editor === 'filter' ? undefined : { table: pair.source, kind: 'filter' });
-                }}>{pair.filter ? text.configuredFilter(pair.filter.column, pair.filter.targetColumn) : text.editFilter}</button>
+                }}>{pair.filter ? text.configuredFilter(pair.filter.column, pair.filter.targetColumn) : text.editFilter}</button>}
                 <button disabled={locked} onClick={() => {
                   generation.current++; setPairs(pairs.filter(item => item !== pair)); forget(pair); setRemainingPreview(undefined);
                   setSyncIncluded([pair.source], true);
@@ -643,7 +649,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                 }}>{text.remove}</button>
               </td>
             </tr>
-            {editor === 'mapping' && <tr><td colSpan={6}>
+            {editor === 'mapping' && <tr><td colSpan={transferScopes ? 4 : 6}>
               <section aria-label={text.fieldEditor(pair.source, pair.target)}>
                 <h3>{text.fieldEditor(pair.source, pair.target)}</h3>
                 <DataCompareMapping inline family={family} source={targets.source} target={targets.target}
@@ -659,7 +665,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           </Fragment>;
         })}</tbody>
       </table>}
-      {pairs.length > 0 && <fieldset className="sqlite-data-compare-endpoint" disabled={locked}>
+      {!transferScopes && pairs.length > 0 && <fieldset className="sqlite-data-compare-endpoint" disabled={locked}>
         <legend>{batchSyncText.title}</legend>
         <p>{batchSyncText.hint}</p>
         <div className="check-row">
@@ -848,7 +854,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     </div>
     <footer className="modal-footer sqlite-data-sync-preview-choice">
       <button className="primary" disabled={locked || !configuration.success} onClick={() => void run()}>{text.run}</button>
-      {!syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run(true)}>
+      {!transferScopes && !syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run(true)}>
         {reportSave.pending ? reportText.saving : text.runAndExport}
       </button>}
       {renderStructure && !syncPreview && <button type="button" disabled={locked || !configuration.success}
@@ -863,13 +869,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         <button disabled={!!syncPhase} onClick={() => { setSyncPreview(undefined); setConfirmation(''); }}>{batchSyncText.back}</button>
         <button className="danger" disabled={!!syncPhase || !selection?.groups.length || !!selectionIssue || confirmation !== selection.confirmation}
           onClick={() => void applySync()}>{batchSyncText.apply}</button>
-      </> : pairs.length > 0 && <>
+      </> : !transferScopes && pairs.length > 0 && <>
         <button disabled={locked || !eligiblePairs.length || !syncConfiguration.success} onClick={() => void prepareSync()}>{batchSyncText.preview}</button>
         {remainingPreview && <button disabled={locked || !eligiblePairs.length || !syncConfiguration.success}
           onClick={() => void prepareSync(remainingPreview)}>{batchSyncText.previewRemaining}</button>}
       </>}
       <span className="grow"/>
-      <button disabled={locked || !catalogues} onClick={swap}>{profileText.swap}</button>
+      {!transferScopes && <button disabled={locked || !catalogues} onClick={swap}>{profileText.swap}</button>}
       <button disabled={busy} onClick={close}>{returnLabel}</button>
     </footer>
   </Modal>;

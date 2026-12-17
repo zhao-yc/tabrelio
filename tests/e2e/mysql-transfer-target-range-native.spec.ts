@@ -2,6 +2,8 @@ import mysql from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataTransferTitle, type MysqlDataTransferPreviewInput } from '../../src/shared/mysqlDataTransfer';
 import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
+import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -297,6 +299,21 @@ test('按目标范围替换数据，保留未命中记录并校验其外键', as
     ]);
     expect((await target.query('SELECT id,tenant,SHA2(payload,256) AS content FROM live_orders WHERE id IN (20,30) ORDER BY id'))[0])
       .toEqual((baseline[0] as { id: number }[]).filter(row => row.id === 20 || row.id === 30));
+
+    await target.query("UPDATE live_orders SET tenant=2 WHERE id=1");
+    await target.query("INSERT INTO live_orders VALUES (12,1,X'12')");
+    await dialog.getByRole('button', { name: comparison.openTransferScope, exact: true }).click();
+    const compare = page.getByRole('dialog', { name: comparison.title, exact: true });
+    const pair = compare.getByRole('row').filter({ has: page.getByRole('cell', { name: 'live_orders', exact: true }) });
+    await pair.getByRole('button', { name: comparison.customFields(3), exact: true }).click();
+    await compare.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    await compare.getByRole('button', { name: comparison.run, exact: true }).click();
+    await expect(pair).toContainText(comparison.different + ' 1');
+    await expect(pair).toContainText(comparison.leftOnly + ' 0');
+    await expect(pair).toContainText(comparison.rightOnly + ' 1');
+    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
+    await target.query('DELETE FROM live_orders WHERE id=12');
+    await target.query('UPDATE live_orders SET tenant=1 WHERE id=1');
 
     if (reuseDb) {
       const next = await connect(ports[1], reuseDb);

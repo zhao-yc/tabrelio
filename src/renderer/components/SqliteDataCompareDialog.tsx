@@ -1,3 +1,4 @@
+import type { SqliteTransferCompareScope } from '../../shared/transferCompareScope';
 import { useEffect, useRef, useState } from 'react';
 import { displaySqliteCompareValue as display, sqliteCompareKeyLabel } from '../../shared/dataCompareValues';
 import { sqliteDataCompareLimits as limits, sqliteDataCompareZh as text, sqliteDataSyncLimits, sqliteDataSyncZh as syncText, type SqliteDataSyncPreview, type SqliteDataCompareOutput } from '../../shared/sqliteDataCompare';
@@ -60,10 +61,11 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
   </fieldset>;
 }
 
-export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure }: {
+export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, transferScope }: {
   connections: readonly Connection[]; onClose(): void;
   initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
+  transferScope?: SqliteTransferCompareScope;
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState<Selection>(initialPair?.source ?? initial), [target, setTarget] = useState<Selection>(initialPair?.target ?? initial);
@@ -135,7 +137,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     try {
       const next = await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
         ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}),
-        ...(previousSelection ? { previousSelection } : {}) });
+        ...(transferScope ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
       view.finishRefresh(output, next);
       setOutput(next);
     }
@@ -184,14 +186,14 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     <div className="modal-content sqlite-data-compare">
       <p>{text.intro}</p>
       <div className="sqlite-data-compare-pair">
-        <SqliteCompareEndpoint label={text.source} connections={connections} disabled={locked} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
-        <SqliteCompareEndpoint label={text.target} connections={connections} disabled={locked} selection={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
+        <SqliteCompareEndpoint label={text.source} connections={connections} disabled={locked || !!transferScope} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
+        <SqliteCompareEndpoint label={text.target} connections={connections} disabled={locked || !!transferScope} selection={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
       </div>
-      <SqliteCompareFilterFields value={filter} disabled={locked} change={next => { setFilter(next); clear(); }}/>
+      {transferScope ? <p>{batchText.fromTransferScope}</p> : <SqliteCompareFilterFields value={filter} disabled={locked} change={next => { setFilter(next); clear(); }}/>}
       {distinct && <DataCompareMapping key={JSON.stringify([source.connectionId, source.table, target.connectionId, target.table])} family={family} source={{ ...source, database: 'main' }} target={{ ...target, database: 'main' }}
         disabled={locked} mapping={mapping} change={next => { setMapping(next); clear(); }}/>}
-      <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
-        disabled={locked} onApply={applyConfiguration}/>
+      {!transferScope && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
+        disabled={locked} onApply={applyConfiguration}/>}
       <ErrorBox message={error}/>
       <ErrorBox message={reportSave.error}/>
       {reportSave.status && <p role="status">{reportSave.status}</p>}
@@ -253,7 +255,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         <button disabled={syncBusy} onClick={() => { setPreview(undefined); setConfirmation(''); }}>{syncText.back}</button>
         <button className="danger" disabled={syncBusy || confirmation !== preview.confirmation} onClick={() => void applySync()}>{syncText.apply}</button>
       </> : output?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{syncText.preview}</button>}
-      {output && !preview && <button disabled={locked} onClick={() => void saveReport()}>
+      {!transferScope && output && !preview && <button disabled={locked} onClick={() => void saveReport()}>
         {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
       </button>}
       <span className="grow"/>
@@ -264,6 +266,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         }
         clear(); setBatch(true);
       }}>{batchText.open}</button>}
-      <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button><button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{text.close}</button></footer>
+      {!transferScope && <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button>}
+      <button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{text.close}</button></footer>
   </Modal>;
 }

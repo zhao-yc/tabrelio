@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { sqliteTablePageSchema, type SqliteTablePageInput } from './sqliteTableBrowse';
+import { sqliteTransferFilterSchema } from './transferCompareScope';
+export type { SqliteTransferSourceFilter } from './transferCompareScope';
 import type { SqliteValue } from './sqliteInsertLiteral';
 import { sqliteResultCellMatches } from './sqliteResultStorage';
 import { mysqlSqliteSourceSchema } from './mysqlSqliteTransfer';
@@ -182,16 +183,10 @@ export const sqliteTableCopyDraftSchema = z.object({ source: objectName, name: o
 }).strict().refine(value => value.sourceConnectionId !== undefined || fold(value.source) !== fold(value.name), 'SQLite来源和副本名称必须不同')
   .refine(value => !value.parentTables || value.sourceConnectionId !== undefined, '已有父表配对仅用于跨文件复制')
   .refine(value => !value.parentTables || distinctBindings([value], value.parentTables), 'SQLite 新表与已有父表的来源和目标分别不能重复');
-// 沿用表浏览的原类型、筛选值和参数预算。显式条件必须实际启用，避免意外传输整表。
-export type SqliteTransferSourceFilter = Pick<SqliteTablePageInput, 'mode' | 'filters'>;
-const transferFilter: z.ZodType<SqliteTransferSourceFilter> = z.object({ mode: sqliteTablePageSchema.shape.mode, filters: sqliteTablePageSchema.shape.filters.min(1) }).strict()
-  .refine(value => value.filters.some(filter => filter.enabled !== false) && sqliteTablePageSchema.safeParse({
-    ...value, connectionId: 'transfer', taskId: 'transfer', database: 'main', table: 'transfer', sort: [], limit: 1, offset: 0,
-  }).success, '传输筛选必须包含启用的条件，并符合 SQLite 筛选预算');
-const copyPair = z.object({ source: objectName, name: objectName, sourceFilter: transferFilter.optional() }).strict();
+const copyPair = z.object({ source: objectName, name: objectName, sourceFilter: sqliteTransferFilterSchema.optional() }).strict();
 const createCopyPair = copyPair.extend({ mode: sqliteTableCopyDraftSchema.shape.mode.optional() });
 export const sqliteNewTableCopyDataSchema = z.object({
-  mode: sqliteTableCopyDraftSchema.shape.mode, sourceFilter: transferFilter.optional(),
+  mode: sqliteTableCopyDraftSchema.shape.mode, sourceFilter: sqliteTransferFilterSchema.optional(),
 }).strict().refine(value => value.mode === 'data' || !value.sourceFilter, '仅结构传输不能指定来源筛选');
 const validCreateCopyFilter = (pair: z.infer<typeof createCopyPair>, mode: 'structure' | 'data') =>
   (pair.mode ?? mode) === 'data' || !pair.sourceFilter;
@@ -256,7 +251,7 @@ export const sqliteExistingTransferAction = {
 type SqliteExistingTransferAction = keyof typeof sqliteExistingTransferAction;
 
 const transferPair = copyPair.extend({ mode: transferMode.optional(), columns: appendColumns.optional(),
-  matchKey: sqliteTableTransferMatchKeySchema.optional(), targetFilter: transferFilter.optional(), foreignKeyRemaps: transferForeignKeys.optional() });
+  matchKey: sqliteTableTransferMatchKeySchema.optional(), targetFilter: sqliteTransferFilterSchema.optional(), foreignKeyRemaps: transferForeignKeys.optional() });
 const transferView = z.object({ source: objectName, name: objectName }).strict();
 /** 联合同步的补建清单只写入新表，沿用表、视图和已有父表的配对规则。 */
 export const sqliteStructureViewsCopySchema = z.object({

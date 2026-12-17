@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompareMapping';
-import type { DataCompareBatchDraft } from '../../shared/dataCompareBatch';
 import type { PostgresStructureCreationPair, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import {
   postgresTableTransferBatchConfigurationSchema, postgresTableTransferBatchLimits, postgresTableTransferCreatesTable,
@@ -15,13 +14,12 @@ import { errorMessage, invoke, uid } from '../lib';
 import { collectPostgresTransferDependencies } from '../postgresTransferDependencies';
 import { postgresBatchDataTransferProfilesZh as profileText } from '../locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../locales/postgresTableTransferBatch.zh-CN';
-import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
-import { postgresTransferredTableComparison, transferFieldPairs } from '../transferDataCompare';
+import { postgresTransferReviewScope, postgresTransferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
-import { PairedDataCompareDialog } from './PairedDataCompareDialog';
+import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
 import { PostgresTransferFilter, PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
 import { PostgresTransferParents } from './PostgresTransferParents';
 import { PostgresTransferViews, type TransferView } from './PostgresTransferViews';
@@ -99,8 +97,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   const [running, setRunning] = useState<'catalogue' | 'dependencies' | 'transfer'>();
   const [cancelling, setCancelling] = useState(false);
   const [message, setMessage] = useState(''), [error, setError] = useState('');
-  const [dataCheck, setDataCheck] = useState<DataCompareBatchDraft>();
-  const [checkingData, setCheckingData] = useState(false);
+  const [dataCheck, setDataCheck] = useState<TransferReview>();
+  const [checkingData, setCheckingData] = useState<TransferReviewMode>();
   const [dependencyNotice, setDependencyNotice] = useState('');
   const [unknown, setUnknown] = useState(false);
   const active = useRef<string | undefined>(undefined);
@@ -334,7 +332,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
           setMessage(result.message);
           const keys = new Map(approval.tables.map(table => [table.source, table.merge?.columns]));
           const mappings = new Map(request.tables.map(pair => [pair.source, pair.mapping && transferFieldPairs(pair.mapping, keys.get(pair.source))]));
-          setDataCheck(postgresTransferredTableComparison(request.source, request.target, result, mappings));
+          const scopes = new Map(request.tables.map(pair => [pair.source, postgresTransferReviewScope(pair)]));
+          setDataCheck(postgresTransferredTableComparison(request.source, request.target, result, mappings, scopes));
           const created = approval.tables.filter(table => postgresTableTransferCreatesTable(table.mode ?? mode));
           if (created.length || approval.views?.length) onCreated(target.connectionId, created.length ? created : approval.views!);
         } else {
@@ -360,7 +359,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   const close = () => { if (!active.current) onClose(); };
   const connectionName = (id: string) => connections.find(connection => connection.id === id)?.name ?? id;
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
-    afterTransfer onClose={() => setCheckingData(false)}/>;
+    afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
@@ -491,7 +490,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       <ErrorBox message={error}/>
     </div>
     <footer className="modal-footer">
-      {dataCheck && <button type="button" disabled={busy} onClick={() => setCheckingData(true)}>{compareText.openFromTransfer}</button>}
+      {dataCheck && <TransferReviewActions disabled={busy} open={mode => { if (!active.current) setCheckingData(mode); }}/>}
       <button disabled={busy} onClick={close}>{fromComparison ? text.backToComparison : text.close}</button>
       {fromComparison?.onStage && <button disabled={disabled || !ready} onClick={() => {
         if (!active.current && configuration.success) setError(fromComparison.onStage?.(configuration.data.tables.map(({ source, target, sourceFilter, mode: tableMode }) =>

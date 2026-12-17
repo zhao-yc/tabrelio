@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { dataCompareBatchConfigurationSchema } from '../../src/shared/dataCompareBatch';
-import { postgresTransferredTableComparison, transferFieldPairs } from '../../src/renderer/transferDataCompare';
+import { postgresTransferReviewScope, postgresTransferredTableComparison, transferFieldPairs } from '../../src/renderer/transferDataCompare';
+import { postgresDataCompareSchema } from '../../src/shared/postgresDataCompare';
 
 describe('从数据传输结果复核整表', () => {
   const source = { connectionId: 'left', database: '来源库' };
@@ -24,7 +25,21 @@ describe('从数据传输结果复核整表', () => {
     const mappings = new Map([['orders', fields]]);
     const draft = postgresTransferredTableComparison(source, target, outcome, mappings);
     expect(draft?.pairs).toEqual([{ source: '"public"."orders"', target: '"归 档"."orders_archive"', mapping: fields }]);
-    expect(dataCompareBatchConfigurationSchema.safeParse(draft).success).toBe(true);
+    const { transferScopes, ...wholeTableDraft } = draft!;
+    expect(transferScopes.size).toBe(0);
+    expect(dataCompareBatchConfigurationSchema.safeParse(wholeTableDraft).success).toBe(true);
     expect(postgresTransferredTableComparison(source, target, { ...outcome, outcome: 'unknown' }, mappings)).toBeUndefined();
+  });
+
+  it('保持来源和目标过滤语义，且传输范围只允许用于只读比较', () => {
+    const sourceFilter = { rules: [{ column: 'region', operator: '=' as const, value: '南区' }], mode: 'all' as const };
+    const targetFilter = { rules: [{ column: 'district', operator: '=' as const, value: '归档区' }], mode: 'all' as const };
+    const scope = postgresTransferReviewScope({ sourceFilter, replacement: { scope: 'filtered', filter: targetFilter } });
+    expect(scope.range).toEqual({ sourceFilter, targetRange: targetFilter });
+    const input = { source: { ...source, table: 'orders' }, target: { ...target, table: 'orders' },
+      taskId: '861394e6-59db-4a07-8afb-e56148983c57', transferScope: scope.range };
+    expect(postgresDataCompareSchema.safeParse(input).success).toBe(false);
+    expect(postgresDataCompareSchema.safeParse({ ...input, readOnly: true }).success).toBe(true);
+    expect(postgresDataCompareSchema.safeParse({ ...input, readOnly: true, filter: { column: 'region', text: '北区' } }).success).toBe(false);
   });
 });

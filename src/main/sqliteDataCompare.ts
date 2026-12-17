@@ -92,6 +92,7 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
   if (oneFile && input.source.table === input.target.table) throw Error('请选择两张不同的表');
   check();
   const { mapping } = input;
+  const transferScope = input.transferScope;
   const source = await describe(left, input.source.table, control, !!mapping);
   const target = await describe(right, input.target.table, control, !!mapping);
   const columns = (mapping ? mappedColumns(source.columns, mapping, 'source') : source.columns).map(column => column.name);
@@ -108,15 +109,24 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
   const targetFilterColumns = input.targetFilterColumns;
   const targetInput = targetFilterColumns
     ? { ...input, filters: input.filters.map((filter, index) => ({ ...filter, column: targetFilterColumns[index] })) }
-    : input;
-  let a = await data(left, input.source, source, columns, sourceKeys, input, control);
-  let b = await data(right, input.target, target, targetColumns, targetKeys, targetInput, control);
+    : typeof transferScope?.targetRange === 'object' ? { ...input, ...transferScope.targetRange } : input;
+  let a = await data(left, input.source, source, columns, sourceKeys, { ...input, ...transferScope?.sourceFilter }, control);
+  let b = await data(right, input.target, target, targetColumns, targetKeys, targetInput, control,
+    transferScope?.targetRange === 'keys' ? new Map() : undefined);
+  if (transferScope && transferScope.targetRange !== 'all') {
+    // 保留来源筛选，只回查目标同键行。替换条件在目标侧额外纳入原清理范围。
+    const keys = new Map<string, SqliteValue[]>();
+    for (const table of [a, b]) for (const [id, row] of table) keys.set(id, row.key);
+    const complete = await data(right, input.target, target, targetColumns, targetKeys, input, control, keys);
+    if ([...b.keys()].some(key => !complete.has(key))) throw Error('SQLite 无法完整核对本次传输的目标范围');
+    b = complete;
+  }
   const differences: SqliteDataCompareRow[] = [];
   const syncRows: SqliteSyncEvidence['rows'] = [];
   const identity = right.identity;
   const writable = target.columns.filter(column => !column.generated).map(column => column.name);
   const writableNames = new Set(writable);
-  const writableTarget = !!capture && identity && targetColumns.every(name => writableNames.has(name));
+  const writableTarget = !!capture && !transferScope && identity && targetColumns.every(name => writableNames.has(name));
   const filtered = input.filters.some(filter => filter.enabled !== false);
   let matched: KeyScope | undefined;
   if (filtered) {

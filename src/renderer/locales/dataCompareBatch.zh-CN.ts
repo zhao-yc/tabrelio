@@ -4,6 +4,8 @@ export const dataCompareBatchZh = {
   openFromStructure: '打开已核验表的数据比较',
   returnToStructure: '返回结构同步结果',
   openFromTransfer: '核对已传输的整表数据',
+  openTransferScope: '按本次传输范围核对',
+  fromTransferScope: '按原来源筛选读取当前记录，再核对目标同键行。替换传输同时核对原目标替换范围。',
   returnToTransfer: '返回数据传输结果',
   fromTransfer: '已带入本次传输的表对及可用字段映射。默认比较整表，包含传输筛选范围之外的记录。',
   fromStructure: '已带入本次结构同步核验的表对。默认比较整表，可逐表设置字段映射和筛选。',

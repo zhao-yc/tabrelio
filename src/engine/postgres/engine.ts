@@ -959,7 +959,7 @@ export class PostgresEngine {
   /** 同一任务的所有表对复用两侧快照，取消只投递到当前执行语句的独占连接。 */
   private async withCompareTask<T>(taskId: string, left: PostgresConnectionProfile, right: PostgresConnectionProfile,
     scope: { source: { database: string }; target: { database: string } },
-    run: (compare: (input: Pick<import('../../shared/postgresDataCompare').PostgresDataCompareInput, 'source' | 'target' | 'filter' | 'mapping'>,
+    run: (compare: (input: Pick<import('../../shared/postgresDataCompare').PostgresDataCompareInput, 'source' | 'target' | 'filter' | 'mapping' | 'transferScope'>,
       capture: boolean) => Promise<{ report: import('../../shared/postgresDataCompare').PostgresDataCompareOutput; evidence?: PostgresSyncEvidence }>) => Promise<T>): Promise<T> {
     if (this.stopping || this.closing.has(left.id) || this.closing.has(right.id) || this.ownsTask(taskId) || this.transfers.size >= 32)
       throw Error('PostgreSQL 比较任务已存在、连接关闭中或已达并发上限');
@@ -997,13 +997,19 @@ export class PostgresEngine {
     timer.unref();
     const shared = left.id === right.id && scope.source.database === scope.target.database;
     const compareInSnapshots = (sourceConnection: PostgresConnection, targetConnection: PostgresConnection) =>
-      run(async ({ source, target, filter, mapping }, capture) => {
+      run(async ({ source, target, filter, mapping, transferScope }, capture) => {
         const a = await onConnection(sourceConnection, () =>
-          readPostgresCompareTable(sourceConnection, source, filter, check, { capture, mapping, side: 'source' }));
+          readPostgresCompareTable(sourceConnection, source, filter, check, { capture, mapping, side: 'source', range: transferScope?.sourceFilter }));
         const b = await onConnection(targetConnection, () =>
-          readPostgresCompareTable(targetConnection, target, filter, check, { capture, mapping, side: 'target' }));
-        const keys = filter?.text ? postgresCompareKeyScope(a.filtered, b.filtered, !!mapping) : undefined;
-        if (keys) {
+          readPostgresCompareTable(targetConnection, target, filter, check, { capture, mapping, side: 'target', range: transferScope?.targetRange }));
+        const keys = filter?.text || transferScope && transferScope.targetRange !== 'all'
+          ? postgresCompareKeyScope(a.filtered, b.filtered, !!mapping) : undefined;
+        if (transferScope && transferScope.targetRange !== 'all') {
+          // 按来源选中键和目标原替换范围回读目标。只读核对不能在回查失败时降级为不完整结果。
+          const complete = keys && await onConnection(targetConnection, () => b.readKeys(keys.values, keys.rightKeys));
+          if (!complete) throw Error('PostgreSQL 无法完整核对本次传输的目标范围');
+          b.filtered = complete;
+        } else if (keys) {
           a.complete = await onConnection(sourceConnection, () => a.readKeys(keys.values, a.filtered.keys));
           if (a.complete) b.complete = await onConnection(targetConnection, () => b.readKeys(keys.values, keys.rightKeys));
         }
@@ -1030,9 +1036,9 @@ export class PostgresEngine {
 
   /** 同库共用一次只读事务。跨库筛选保留两个原快照，核对命中键后释放各自的租约。 */
   private async compareData(raw: Input) {
-    const { source, target, taskId, filter, summaryOnly, readOnly, mapping, previousSelection } = postgresDataCompareSchema.parse({
+    const { source, target, taskId, filter, summaryOnly, readOnly, mapping, previousSelection, transferScope } = postgresDataCompareSchema.parse({
       source: raw.source, target: raw.target, taskId: raw.taskId, filter: raw.filter, summaryOnly: raw.summaryOnly, readOnly: raw.readOnly, mapping: raw.mapping,
-      previousSelection: raw.previousSelection,
+      previousSelection: raw.previousSelection, transferScope: raw.transferScope,
     });
     const left = raw.sourceProfile as PostgresConnectionProfile, right = raw.targetProfile as PostgresConnectionProfile;
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== source.connectionId || right.id !== target.connectionId)
@@ -1043,7 +1049,7 @@ export class PostgresEngine {
       prior.revision === raw.connectionRevision && prior.expires > Date.now()
       ? captureDataCompareSelection(previousSelection, prior.selectionStamp, prior.evidence.rows, postgresSyncFieldLayout(prior.evidence)) : undefined;
     const { report, evidence } = await this.withCompareTask(taskId, left, right, { source, target }, compare =>
-      compare({ source, target, filter, mapping }, capture));
+      compare({ source, target, filter, mapping, transferScope }, capture));
     // 两侧只读事务均已正常结束，才能发布同步证据。
     if (summaryOnly) return { ...report, differences: [] };
     if (!evidence) return report;

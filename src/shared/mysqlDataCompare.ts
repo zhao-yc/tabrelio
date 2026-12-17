@@ -1,6 +1,6 @@
-import { postgresDataCompareZh, tableDataCompareRequestSchema } from './postgresDataCompare';
+import { postgresDataCompareZh, scopedTableDataCompareRequestSchema } from './postgresDataCompare';
 
-export const mysqlDataCompareSchema = tableDataCompareRequestSchema.refine(({ source, target }) =>
+export const mysqlDataCompareSchema = scopedTableDataCompareRequestSchema.refine(({ source, target }) =>
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table,
 '请选择不同的 MySQL／MariaDB 比较目标');
 

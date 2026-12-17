@@ -5,6 +5,7 @@ import { dataComparePreviousSelectionSchema, dataSyncFieldSelection, validDataSy
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from './dataCompareFilterScope';
 import { sqliteTableBrowseLimits, sqliteTableFilterSchema, sqliteTablePageSchema } from './sqliteTableBrowse';
 import type { SqliteValue } from '../engine/sqlite/protocol';
+import { sqliteTransferCompareScopeSchema } from './transferCompareScope';
 
 export const sqliteDataCompareLimits = { rows: 10000, bytes: 8 * 1024 * 1024, timeoutMs: 60_000, page: 25 } as const;
 const fields = sqliteTablePageSchema.shape;
@@ -15,11 +16,14 @@ export const sqliteDataCompareSchema = z.object({
   mapping: dataCompareMappingSchema.optional(), filters: fields.filters, mode: fields.mode,
   targetFilterColumns: z.array(sqliteTableFilterSchema.shape.column).min(1).max(sqliteTableBrowseLimits.filters).optional(),
   previousSelection: dataComparePreviousSelectionSchema.optional(),
+  transferScope: sqliteTransferCompareScopeSchema.optional(),
 }).strict().superRefine((input, context) => {
   if (!sqliteTablePageSchema.safeParse({ ...input.source, taskId: input.taskId, filters: input.filters, mode: input.mode, sort: [], limit: 1, offset: 0 }).success)
     context.addIssue({ code: 'custom', message: 'SQLite 比较筛选条件无效或超过预算' });
   if (input.targetFilterColumns && input.targetFilterColumns.length !== input.filters.length)
     context.addIssue({ code: 'custom', message: 'SQLite 比较的右侧筛选列须逐项对应左侧条件' });
+  if (input.transferScope && (!input.readOnly || input.filters.length || input.targetFilterColumns || input.previousSelection))
+    context.addIssue({ code: 'custom', message: 'SQLite 传输范围仅用于使用原筛选的只读比较' });
 });
 export type SqliteDataCompareInput = z.infer<typeof sqliteDataCompareSchema>;
 export type SqliteDataCompareEndpoint = z.infer<typeof endpoint>;

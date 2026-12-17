@@ -1676,6 +1676,15 @@ test('单表替换换库时保留字段映射和两侧筛选，核对新目标�
     await expect(paired).toContainText(comparison.different + ' 1');
     await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认替换' })).toBeVisible();
+    await left.query(`INSERT INTO ${targetTable} VALUES (0,'替换范围残留')`);
+    await modal.getByRole('button', { name: comparison.openTransferScope, exact: true }).click();
+    await paired.getByRole('button', { name: comparison.customFields(2), exact: true }).click();
+    await compare.getByRole('checkbox', { name: mappingText.key + ' id', exact: true }).check();
+    await compare.getByRole('button', { name: comparison.run, exact: true }).click();
+    await expect(paired).toContainText(comparison.equal + ' 2');
+    await expect(paired).toContainText(comparison.different + ' 0');
+    await expect(paired).toContainText(comparison.rightOnly + ' 1');
+    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: single.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

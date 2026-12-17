@@ -1,5 +1,4 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { DataCompareBatchDraft } from '../../shared/dataCompareBatch';
 import { createsMysqlDataTransferTable, isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, isMysqlDataTransferReplacement,
   mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferTableModes, mysqlDataTransferFieldMappingSchema,
   mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableContents, mysqlDataTransferTableKey, mysqlDataTransferTitle,
@@ -13,11 +12,10 @@ import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { errorMessage, invoke, uid } from '../lib';
 import { collectMysqlTransferDependencies } from '../mysqlDataTransferDependencies';
 import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
-import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
-import { transferredTableComparison, transferFieldPairs } from '../transferDataCompare';
+import { transferredTableComparison, transferFieldPairs, type TransferReview, type TransferReviewScope } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
-import { PairedDataCompareDialog } from './PairedDataCompareDialog';
+import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
 import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
 import '../schemaCompare.css';
@@ -33,6 +31,17 @@ function mutateProfiles(change: NamedProfileChange<MysqlDataTransferConfiguratio
   if (change.kind === 'delete') return invoke('mysqlDataTransferProfiles.mutate', change);
   const profile = { name: change.profile.name, configuration: change.profile.options };
   return invoke('mysqlDataTransferProfiles.mutate', { ...change, profile });
+}
+
+/** MySQL 传输按来源表名保存两侧筛选。核对时保留原条件、范围与目标异名配对。 */
+function mysqlTransferReviewScope(table: string, content: string | undefined, configuration: MysqlDataTransferConfiguration): TransferReviewScope | undefined {
+  const filter = (filters?: MysqlDataTransferRowFilter[]) => {
+    const selected = filters?.find(item => item.table === table);
+    return selected && { rules: selected.filters, mode: selected.filterMode };
+  };
+  const targetRange = content === 'replaceRange' ? filter(configuration.targetFilters) : content === 'replace' ? 'all' : 'keys';
+  if (!targetRange) return undefined;
+  return { family: 'network', range: { sourceFilter: filter(configuration.sourceFilters), targetRange } };
 }
 
 function DependencyMappingFields({ labels, references, drafts, targetDatabase, disabled, onChange }: {
@@ -112,8 +121,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     matchKey?: MysqlDataTransferMatchKey;
   } | null>(null);
   const [preview, setPreview] = useState<MysqlDataTransferPreview | null>(null), [result, setResult] = useState<MysqlDataTransferResult | null>(null);
-  const [dataCheck, setDataCheck] = useState<DataCompareBatchDraft>();
-  const [checkingData, setCheckingData] = useState(false);
+  const [dataCheck, setDataCheck] = useState<TransferReview>();
+  const [checkingData, setCheckingData] = useState<TransferReviewMode>();
   const [confirm, setConfirm] = useState(''), [acknowledge, setAcknowledge] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [dependencyNotice, setDependencyNotice] = useState('');
@@ -453,7 +462,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     }, parsed.data.taskId);
   }
   function apply() {
-    if (!preview?.tables.length || lease.current !== preview.previewId || !acknowledge || confirm !== target.database) return;
+    if (!preview?.tables.length || lease.current !== preview.previewId || !acknowledge || confirm !== target.database || !configuration.success) return;
+    const configuredTransfer = configuration.data;
     const taskId = uid(), approval = preview, previewId = approval.previewId;
     void run(async () => {
       lease.current = null; setPreview(null);
@@ -469,7 +479,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
             const pairs = response.tables.filter(table => table.kind !== 'view' && table.rows !== null).map(table => {
               const sourceName = table.sourceName ?? table.name;
               const mapping = fieldsByTable.get(sourceName);
-              return { source: sourceName, target: table.name, mapping: mapping && transferFieldPairs(mapping.fields, keysByTarget.get(table.name)) };
+              return { source: sourceName, target: table.name, mapping: mapping && transferFieldPairs(mapping.fields, keysByTarget.get(table.name)),
+                transferScope: mysqlTransferReviewScope(sourceName, table.content ?? contents.get(sourceName), configuredTransfer) };
             });
             setDataCheck(transferredTableComparison('mysql', source, target, pairs));
           }
@@ -562,7 +573,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     ...preview.tables.filter(item => item.kind !== 'view' && (mixedCreation ? isMysqlDataTransferExistingTableMode(item.content) : existingTableMode)),
   ].filter(item => item.sql) : [];
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
-    afterTransfer onClose={() => setCheckingData(false)}/>;
+    afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -871,9 +882,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         void invoke('query.cancel', { taskId: task.taskId }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
       }
     }}>{text.stop}</button>
-    <span className="grow"/>{dataCheck && <button type="button" disabled={busy} onClick={() => {
-      if (!active.current) setCheckingData(true);
-    }}>{compareText.openFromTransfer}</button>}
+    <span className="grow"/>{dataCheck && <TransferReviewActions disabled={busy} open={mode => { if (!active.current) setCheckingData(mode); }}/>}
     <button disabled={busy} onClick={close}>{closeLabel}</button>
   </footer></Modal>;
 }

@@ -7,13 +7,18 @@ import { networkCompareRequestFilterSchema } from './dataComparePairFilter';
 import type { CellValue } from './contracts';
 import { parsePostgresCatalogName } from './postgresSql';
 import { postgresTableTargetSchema } from './postgresTable';
+import { networkTransferCompareScopeSchema } from './transferCompareScope';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
 export const tableDataCompareRequestSchema = z.object({
   source: endpoint, target: endpoint, taskId: z.uuid(), summaryOnly: z.literal(true).optional(), readOnly: z.literal(true).optional(),
   mapping: dataCompareMappingSchema.optional(), filter: networkCompareRequestFilterSchema.optional(), previousSelection: dataComparePreviousSelectionSchema.optional(),
 }).strict();
-export const postgresDataCompareSchema = tableDataCompareRequestSchema.refine(({ source, target }) =>
+export const scopedTableDataCompareRequestSchema = tableDataCompareRequestSchema.extend({
+  transferScope: networkTransferCompareScopeSchema.optional(),
+}).strict().refine(input => !input.transferScope || input.readOnly === true && !input.filter && !input.previousSelection,
+  '传输范围仅用于使用原筛选的只读比较');
+export const postgresDataCompareSchema = scopedTableDataCompareRequestSchema.refine(({ source, target }) =>
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table,
 '请选择不同的 PostgreSQL 比较目标');
 

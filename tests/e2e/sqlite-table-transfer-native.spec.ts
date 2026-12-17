@@ -137,6 +137,18 @@ test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交
     await expect(pair).toContainText(comparison.rightOnly + ' 1');
     await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
     await expect(dialog.getByText('已向 1 张 SQLite 表追加 1 行', { exact: true })).toBeVisible();
+    await dialog.getByRole('button', { name: comparison.openTransferScope, exact: true }).click();
+    await expect(compare.getByText(comparison.fromTransferScope, { exact: false })).toBeVisible();
+    await compare.getByRole('button', { name: comparison.run, exact: true }).click();
+    await expect(pair).toContainText(comparison.equal + ' 1');
+    await expect(pair).toContainText(comparison.leftOnly + ' 0');
+    await expect(pair).toContainText(comparison.rightOnly + ' 0');
+    await pair.getByRole('button', { name: comparison.review, exact: true }).click();
+    const detail = page.getByRole('dialog', { name: '比较 SQLite 表数据', exact: true });
+    await detail.getByRole('button', { name: '比较数据', exact: true }).click();
+    await expect(detail.getByText('没有符合当前筛选的差异', { exact: true })).toBeVisible();
+    await detail.getByRole('button', { name: '关闭', exact: true }).click();
+    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
     await confirmOwnedDesktopExit(info);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
 });
@@ -254,6 +266,7 @@ test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '已确认创建 1 个 SQLite 视图' })).toBeVisible();
     await expect(dialog.getByRole('button', { name: comparison.openFromTransfer, exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: comparison.openTransferScope, exact: true })).toHaveCount(0);
     const final = new DatabaseSync(targetPath, { readOnly: true });
     try { expect(final.prepare('SELECT * FROM static_view').all()).toEqual([{ value: 42 }]); }
     finally { final.close(); }
