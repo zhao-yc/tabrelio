@@ -97,6 +97,25 @@ function assertOnUpdateCatalog(patches: readonly ColumnPatch[], refs: Map<string
   for (const patch of patches) if (patch.kind === 'alter' && Object.hasOwn(patch.changes, 'onUpdate') && unreliable.has(refs.get(patch.columnRef)!)) throw new Error('自动更新时间目录与原定义不一致，未发送结构修改');
 }
 
+/** 新文本列继承目标表编码。预览及执行前都让服务器按该编码逐字节验证常量。 */
+async function verifyNewColumnTextDefaults(context: ColumnTaskContext, patches: readonly ColumnPatch[], read: DefinitionRead) {
+  const literals = patches.flatMap(patch => patch.kind === 'add' && patch.default.kind === 'literal' && patch.default.valueType === 'text' &&
+    ((patch.type.kind === 'string' && /^(?:VAR)?CHAR$/.test(patch.type.type)) ||
+      (patch.type.kind === 'large' && /TEXT$/.test(patch.type.type))) ? [{ name: patch.name, value: patch.default.value }] : []);
+  if (!literals.length) return;
+  const charset = read.tableEncoding.charset;
+  if (!/^[A-Za-z0-9_]{1,64}$/.test(charset)) throw Error('无法核对目标表默认字符集');
+  const keys = literals.map((_, index) => 'v' + index);
+  // 绑定原始 UTF-8 字节，避免准备语句先按目标字符集推断并转换参数。
+  const roundTrip = `CONVERT(CONVERT(CONVERT(CAST(? AS BINARY) USING utf8mb4) USING ${charset}) USING utf8mb4)`;
+  const sql = 'SELECT ' + keys.map(key => `CAST(${roundTrip} AS BINARY) <=> CAST(? AS BINARY) AS ${key}`).join(', ');
+  const parameters = literals.flatMap(({ value }) => { const bytes = Buffer.from(value, 'utf8'); return [bytes, bytes]; });
+  const { rows } = await columnTaskQuery<Record<string, number | string>[]>(context, sql, undefined, parameters);
+  if (rows.length !== 1 || Object.keys(rows[0]).length !== keys.length) throw Error('目标字符集默认值核验回包不完整');
+  const mismatch = literals.find((_, index) => ![1, '1'].includes(rows[0][keys[index]]));
+  if (mismatch) throw Error('字段默认值无法无损写入目标表字符集：' + mismatch.name);
+}
+
 /** 精确十进制规范化只操作字符串和有界指数，不经过 JS 浮点。 */
 function exactNumber(value: string): string | undefined {
   const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d{1,5}))?$/.exec(value);
@@ -144,6 +163,8 @@ function defaultMatches(request: ColumnDefaultPatch, column: TableColumnDefiniti
   if (request.valueType === 'text') return actual.valueType === 'text' && actual.value === request.value && Buffer.from(actual.value, 'utf8').toString('utf8') === actual.value;
   const requested = request.valueType === 'boolean' ? request.value === 'true' ? '1' : '0' : request.value;
   const observed = actual.valueType === 'boolean' ? actual.value === 'true' ? '1' : '0' : actual.value;
+  if (/^(?:FLOAT|DOUBLE|REAL)\b/i.test(column.type.raw) && exactNumber(requested) !== undefined && exactNumber(observed) !== undefined &&
+      Number.isFinite(Number(requested)) && Number.isFinite(Number(observed))) return Object.is(Number(requested), Number(observed));
   if (/^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|BOOL|BOOLEAN)\b/i.test(column.type.raw)) return exactNumber(requested) !== undefined && exactNumber(requested) === exactNumber(observed);
   return requested === observed;
 }
@@ -393,6 +414,7 @@ export class TableColumnPatchTasks {
         }
       }
       const plan = buildTableColumnPatchSql(documentOf(snapshot), patches, { database: snapshot.target.database, serverVersion: snapshot.serverVersion, columnRefs: snapshot.refs });
+      await verifyNewColumnTextDefaults(context, patches, read);
       const bytes = snapshot.bytes + (generated?.bytes ?? 0) + Buffer.byteLength(plan.sql) + Buffer.byteLength(JSON.stringify(patches)) + 2048;
       this.capacity(bytes, 'preview'); value = { kind: 'legacy', snapshot, plan, patches, ...(generated ? { generated } : {}), expires: this.now() + columnTaskLimits.ttlMs, bytes };
       return { previewToken: token, expiresAt: new Date(value.expires).toISOString(), target: { ...snapshot.target }, ddlHash: hash(snapshot.source), sql: plan.sql, changes: patches.map(patch => ({ ...(patch.kind !== 'add' ? { columnRef: patch.columnRef } : {}), description: patch.kind === 'add' ? '新增字段' : patch.kind === 'drop' ? '删除字段及其数据' : '修改指定字段属性' })), warnings: plan.warnings, requiredAcknowledgements: ['ddl-implicit-commit', 'external-ddl-window', ...plan.requiredAcknowledgements], concurrencyPolicy: 'recheck-before-ddl' as const };
@@ -452,6 +474,7 @@ export class TableColumnPatchTasks {
         collationBefore = fresh.value;
       }
       if (preview.patches.some(patch => patch.kind === 'alter' && Object.hasOwn(patch.changes, 'onUpdate'))) assertOnUpdateCatalog(preview.patches, snapshot.refs, await onUpdateCatalog(context, snapshot.target, documentOf(current)));
+      if (preview.kind === 'legacy') await verifyNewColumnTextDefaults(context, preview.patches, current);
       if (preview.expires <= this.now()) throw new Error('预览在准备期间已过期，请重新预览；未发送 DDL');
       if (preview.kind === 'auto-increment') {
         // 先以原快照模式核完实体/目录，再仅在本结构会话追加保零模式并严格读回。

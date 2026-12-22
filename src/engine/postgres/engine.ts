@@ -64,6 +64,7 @@ import { readPostgresRoutine, readPostgresRoutineCatalog, readPostgresRoutineOwn
 import { readPostgresDependencies, readPostgresRoutineDependencies } from './dependencies';
 import { PostgresStructureEditWorkspace } from './structureEdit';
 import { matchesPostgresColumnPlan, postgresColumnPlan, type PostgresColumnPreviewInput } from '../../shared/postgresColumnEdit';
+import { matchesPostgresAddedLiteral, postgresAddedLiteralColumns } from './columnEditDefaults';
 import { matchesCreatedPostgresIndex, postgresIndexPlan, type PostgresIndexPreviewInput } from '../../shared/postgresIndexEdit';
 import { matchesCreatedPostgresKey, postgresKeyPlan, type PostgresKeyPreviewInput } from '../../shared/postgresKeyEdit';
 import { preparePostgresForeignEdit, readPostgresForeignTargets } from './foreignKeyEdit';
@@ -184,11 +185,19 @@ export class PostgresEngine {
   private readonly columnEdits = new PostgresStructureEditWorkspace('字段', async ({ output }, input: PostgresColumnPreviewInput, connection) => {
     const { connectionId, database, table, editStamp, changes } = input;
     const plan = postgresColumnPlan(output, { connectionId, database, table, editStamp, changes });
+    const added = postgresAddedLiteralColumns(changes);
     await validatePostgresDefaultPresets(connection, plan.presets);
     if (plan.usesGeneration) await parsePostgresColumnStatements(connection, plan.statements);
     return { ...plan, protocol: plan.usesGeneration ? 'extended' : undefined,
-      before: current => validatePostgresDefaultPresets(current, plan.presets),
-      verify: final => matchesPostgresColumnPlan(final.output.columns, plan.columns) };
+      before: async current => {
+        await validatePostgresDefaultPresets(current, plan.presets);
+        if (added.some(field => field.type === 'double precision'))
+          await current.query('SET LOCAL extra_float_digits = 3', undefined, { rows: 0, bytes: 0 });
+        if (added.some(field => field.type === 'bytea'))
+          await current.query("SET LOCAL bytea_output = 'hex'", undefined, { rows: 0, bytes: 0 });
+      },
+      verify: final => matchesPostgresColumnPlan(final.output.columns, plan.columns) &&
+        added.every(field => matchesPostgresAddedLiteral(field, final.output.columns.find(column => column.name === field.name))) };
   });
   private readonly indexEdits = new PostgresStructureEditWorkspace('索引', ({ output, indexIds }, input: PostgresIndexPreviewInput) => {
     const { connectionId, database, table, editStamp, changes } = input;

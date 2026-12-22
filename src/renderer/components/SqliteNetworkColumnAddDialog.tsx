@@ -19,6 +19,7 @@ const mysqlTypes: Record<SqliteNetworkColumnAddition['storage'], ColumnTypePatch
   integer: { kind: 'integer', type: 'BIGINT', unsigned: false }, real: { kind: 'float', type: 'DOUBLE', unsigned: false },
   text: { kind: 'large', type: 'LONGTEXT' }, blob: { kind: 'large', type: 'LONGBLOB' },
 };
+const mysqlLiteralTypes = { integer: 'number', real: 'number', text: 'text', blob: 'binary' } as const;
 type Preview = { token: string; sql: string; warnings: string[]; acknowledgements: { id: string; label: string }[] };
 
 /** 跨库来源只决定补列计划。底层预览令牌、目标复核和执行回执仍由目标引擎管理。 */
@@ -70,11 +71,12 @@ export function SqliteNetworkColumnAddDialog({ target, family, additions, assert
         if (!lastColumn) throw Error(text.networkTargetUnavailable);
         let appendAfter = lastColumn.columnRef;
         // 同一条 ALTER 只能有一个末尾位置。批量补列逐个引用前一字段，保持来源顺序。
-        const patches = additions.map<ColumnPatch>(({ name, storage }) => {
+        const patches = additions.map<ColumnPatch>(({ name, storage, nullable, literal }) => {
           const clientKey = uid();
           const position = additions.length === 1 ? { kind: 'last' as const } : { kind: 'after' as const, columnRef: appendAfter };
           appendAfter = clientKey;
-          return { kind: 'add', clientKey, name, type: mysqlTypes[storage], nullable: true, default: { kind: 'none' }, comment: '', position };
+          return { kind: 'add', clientKey, name, type: mysqlTypes[storage], nullable, comment: '', position,
+            default: literal === undefined ? { kind: 'none' } : { kind: 'literal', valueType: mysqlLiteralTypes[storage], value: literal } };
         });
         const result = await columnPatchServices.preview({ snapshotId: before.snapshotId, taskId: uid(), patches });
         tokens.current = { ...tokens.current, previewToken: result.previewToken };
@@ -91,8 +93,9 @@ export function SqliteNetworkColumnAddDialog({ target, family, additions, assert
         await verifyTarget();
         check();
         const result = await invoke('postgres.columnEdit.preview', { ...target, editStamp: before.editStamp,
-          changes: additions.map<PostgresColumnChange>(({ name, storage }) => ({ kind: 'add', field: { name, type: postgresTypes[storage],
-            nullable: true, primary: false, unique: false, identity: 'none', default: { mode: 'none' }, comment: '' } })) });
+          changes: additions.map<PostgresColumnChange>(({ name, storage, nullable, literal }) => ({ kind: 'add', field: { name, type: postgresTypes[storage],
+            nullable, primary: false, unique: false, identity: 'none', comment: '', default: literal === undefined ? { mode: 'none' }
+              : { mode: 'literal', value: storage === 'blob' ? '\\x' + literal : literal } } })) });
         prepared = { token: result.token, sql: result.statements.join('\n'), warnings: [], acknowledgements: [] };
       }
       check();
@@ -162,6 +165,7 @@ export function SqliteNetworkColumnAddDialog({ target, family, additions, assert
       {preview && <fieldset disabled={busy}>
         <legend>{text.networkPreview}</legend>
         <pre aria-label={text.networkSql}>{preview.sql}</pre>
+        {additions.some(column => column.literal !== undefined) && <p>{text.networkBackfill}</p>}
         {!!preview.warnings.length && <ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
         {preview.acknowledgements.map(({ id, label }) => <label key={id}>
           <input type="checkbox" checked={accepted.includes(id)} onChange={event => setAccepted(current =>

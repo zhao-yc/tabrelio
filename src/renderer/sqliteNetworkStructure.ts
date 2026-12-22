@@ -4,13 +4,13 @@ import { mappedColumns } from '../shared/dataCompareMapping';
 import type { SqliteNetworkStructureCatalogue, SqliteNetworkStructureColumn } from '../shared/sqliteNetworkStructure';
 import type { CompareSide } from '../shared/dataCompareMapping';
 import type { StructureCompareReport } from '../shared/structureCompareReport';
-import { sqliteTableCreateColumnSchema } from '../shared/sqliteTableCreate';
-import { inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
-import { postgresNewIdentifier } from '../shared/postgresCreateTable';
+import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema } from '../shared/sqliteTableCreate';
+import { inspectSqliteColumnDefault, inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
+import { postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { sqliteNetworkStructureZh as text } from './locales/sqliteNetworkStructure.zh-CN';
 
 type Column = Pick<SqliteNetworkStructureColumn, 'name' | 'declaredType' | 'nullable' | 'generated' | 'hasDefault' | 'primaryOrder'>;
-export type SqliteNetworkColumnAddition = { name: string; storage: 'integer' | 'real' | 'text' | 'blob' };
+export type SqliteNetworkColumnAddition = { name: string; storage: 'integer' | 'real' | 'text' | 'blob'; nullable: boolean; literal?: string };
 export interface SqliteNetworkStructureRow {
   source?: Column; target?: Column; network: SqliteNetworkStructureColumn | undefined;
   changes: string[]; add?: Extract<SqliteColumnsAction, { kind: 'add' }>; networkAdd?: SqliteNetworkColumnAddition;
@@ -30,6 +30,29 @@ function networkStorage(declared: string): SqliteNetworkColumnAddition['storage'
   if (type === 'BLOB') return 'blob';
 }
 
+/** 只转移可证明与源字段存储类别一致的常量。保留整数文字和 BLOB 字节。 */
+function networkAddition(column: SqliteColumnsInspectOutput['columns'][number], family: 'mysql' | 'postgresql'): SqliteNetworkColumnAddition | undefined {
+  const { name, notNull } = column;
+  const storage = networkStorage(column.declaredType);
+  if (!storage || (family === 'postgresql' ? !postgresNewIdentifier.safeParse(name).success
+    : !/^[\u0020-\u007e\u0080-\ud7ff\ue000-\uffff]{1,64}$/u.test(name) || name.trimEnd() !== name)) return;
+  const result = { name, storage, nullable: !notNull };
+  let parsed: ReturnType<typeof sqliteTableCreateDefaultSchema.safeParse>;
+  try { parsed = sqliteTableCreateDefaultSchema.safeParse(inspectSqliteColumnDefault(column.defaultSql)); }
+  catch { return; }
+  if (!parsed.success) return;
+  const value = parsed.data;
+  if (value.kind === 'none' || value.kind === 'null') return result.nullable ? result : undefined;
+  if (storage === 'real' && (value.kind === 'real' || value.kind === 'integer')) {
+    const number = Number(value.value);
+    if (!Number.isFinite(number) || Object.is(number, -0) || (value.kind === 'integer' && BigInt(number) !== BigInt(value.value))) return;
+    return { ...result, literal: number.toExponential() };
+  }
+  if (value.kind !== storage) return;
+  if (family === 'postgresql' && !postgresDdlText.safeParse(value.kind === 'blob' ? '\\x' + value.value : value.value).success) return;
+  return { ...result, literal: value.value };
+}
+
 /** 显式配对优先，同名字段只补未占用的位置。原生类型和存储投影分别显示。 */
 export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput, server: SqliteNetworkStructureCatalogue,
   sqliteSide: CompareSide, mapping: DataCompareMapping, family?: 'mysql' | 'postgresql'): SqliteNetworkStructureRow[] {
@@ -45,10 +68,16 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
   const serverNames = new Map<string, number>();
   for (const column of server.columns) serverNames.set(fold(column.name), (serverNames.get(fold(column.name)) ?? 0) + 1);
   const remote = new Map(server.columns.map(column => [column.name, column]));
-  const ordinary = new Set<string>();
+  const outbound = new Map<string, SqliteNetworkColumnAddition>();
   if (sqliteSide === 'source' && family) try {
-    for (const column of inspectSqliteTableColumnDefinitions({ table: sqlite.target.table, tableSql: sqlite.tableSql, columns: sqlite.columns }))
-      if (column.simple && column.collation === 'BINARY') ordinary.add(column.name);
+    const definitions = new Map(inspectSqliteTableColumnDefinitions({ table: sqlite.target.table, tableSql: sqlite.tableSql, columns: sqlite.columns })
+      .map(definition => [definition.name, definition]));
+    for (const column of sqlite.columns) {
+      const definition = definitions.get(column.name);
+      if (!definition?.simple || definition.collation !== 'BINARY' || column.primaryKey || serverNames.has(fold(column.name))) continue;
+      const addition = networkAddition(column, family);
+      if (addition) outbound.set(column.name, addition);
+    }
   } catch { /* 目录仍可比较，无法确认的声明不生成目标补列。 */ }
 
   function row(source?: Column, target?: Column): SqliteNetworkStructureRow {
@@ -69,13 +98,9 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     const column = mayAdd && network ? sqliteTableCreateColumnSchema.safeParse({
       name: network.name, declaredType: network.sqliteType, nullable: true, default: { kind: 'none' },
     }) : undefined;
-    const name = source?.name;
-    const canAddToServer = sqliteSide === 'source' && !!source && !target && source.nullable && !source.generated && !source.hasDefault &&
-      source.primaryOrder === 0 && ordinary.has(source.name) && !serverNames.has(fold(source.name)) &&
-      (family === 'postgresql' ? postgresNewIdentifier.safeParse(source.name).success : /^[^\u0000-\u001f\u007f\uD800-\uDFFF]{1,64}$/u.test(source.name) && source.name.trimEnd() === source.name);
-    const storage = canAddToServer && source && networkStorage(source.declaredType);
+    const networkAdd = source && !target ? outbound.get(source.name) : undefined;
     return { source, target, network, changes, ...(column?.success ? { add: { kind: 'add', column: column.data } } : {}),
-      ...(storage && name ? { networkAdd: { name, storage } } : {}) };
+      ...(networkAdd ? { networkAdd } : {}) };
   }
 
   const pairs = left.map(source => {

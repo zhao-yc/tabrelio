@@ -1,6 +1,6 @@
 # Navicat 全功能覆盖目标
 
-SQLite 为来源的跨库结构比较支持向 PostgreSQL、MySQL 或 MariaDB 补建选定的普通可空字段。预览展示目标引擎原生 SQL，提交前重新核对来源结构，目标引擎复核原表并读取实际字段定义。[使用说明](user-guide.md)
+SQLite 为来源的跨库结构比较支持向 PostgreSQL、MySQL 或 MariaDB 补建选定的普通字段。受支持的同类型常量默认值和带常量默认值的 `NOT NULL` 可一同补建。预览展示目标引擎原生 SQL，提交前重新核对来源结构，目标引擎复核原表并读取实际字段定义。[使用说明](user-guide.md)
 
 SQLite 向 PostgreSQL、MySQL 或 MariaDB 的整表及按筛选命中键比较可同步所选新增、删除或指定字段更新。筛选范围内的匹配键会回查两侧原快照，网络目标沿用原生事务和行凭据复核。[使用说明](user-guide.md)
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { matchesPostgresColumnPlan, postgresColumnPlan } from '../../src/shared/postgresColumnEdit';
 import type { PostgresStructureResult } from '../../src/shared/postgresStructure';
+import { matchesPostgresAddedLiteral } from '../../src/engine/postgres/columnEditDefaults';
 
 const stamp = 'a'.repeat(64);
 const source: PostgresStructureResult = {
@@ -12,6 +13,19 @@ const source: PostgresStructureResult = {
 const target = { connectionId: '连接', database: '库', table: '"甲"."带""引号"', editStamp: stamp };
 
 describe('PostgreSQL 已有表字段修改', () => {
+  it('核对新增字段的实际常量、类型与非空性', () => {
+    const draft = { name: 'id', type: 'bigint', nullable: false, primary: false, unique: false,
+      identity: 'none', comment: '', default: { mode: 'literal', value: '-9223372036854775808' } } as const;
+    const actual = { ...source.columns[0], name: 'id', type: 'bigint', nullable: false,
+      defaultExpression: "'-9223372036854775808'::bigint" };
+    expect(matchesPostgresAddedLiteral(draft, actual)).toBe(true);
+    expect(matchesPostgresAddedLiteral(draft, { ...actual, nullable: true })).toBe(false);
+    expect(matchesPostgresAddedLiteral(draft, { ...actual, defaultExpression: "'-9223372036854775807'::bigint" })).toBe(false);
+    const binary = { ...draft, type: 'bytea', default: { mode: 'literal', value: '\\x00FF80' } } as const;
+    expect(matchesPostgresAddedLiteral(binary, { ...actual, type: 'bytea', defaultExpression: "'\\x00ff80'::bytea" })).toBe(true);
+    expect(matchesPostgresAddedLiteral(binary, { ...actual, type: 'bytea', defaultExpression: "decode('00ff80', 'hex')" })).toBe(false);
+  });
+
   it('按批次顺序保持原列序号，并准确编译新增字段默认值', () => {
     const plan = postgresColumnPlan(source, { ...target, changes: [
       { kind: 'rename', from: 'old', name: '现"值' },

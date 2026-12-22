@@ -662,35 +662,54 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       ALTER TABLE push_source ADD COLUMN extra_bytes BLOB;
       ALTER TABLE push_source ADD COLUMN extra_value REAL;
       ALTER TABLE push_source ADD COLUMN extra_count INTEGER;
-      ALTER TABLE push_source ADD COLUMN required_value TEXT DEFAULT '常量';
+      ALTER TABLE push_source ADD COLUMN required_value TEXT NOT NULL DEFAULT '默认''文字';
+      ALTER TABLE push_source ADD COLUMN default_count INTEGER NOT NULL DEFAULT -9223372036854775808;
+      ALTER TABLE push_source ADD COLUMN default_value REAL DEFAULT 0.125;
+      ALTER TABLE push_source ADD COLUMN default_bytes BLOB DEFAULT X'00FF80';
+      ALTER TABLE push_source ADD COLUMN mixed_default INTEGER DEFAULT '不转换';
       ALTER TABLE push_source ADD COLUMN mixed_value ANY;
       ALTER TABLE push_source ADD COLUMN QTY INT;`);
     await direct.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
     const outboundStructure = page.getByRole('dialog', { name: structureText.networkDraftTitle, exact: true });
-    const additions = ['补建说明', 'extra_bytes', 'extra_value', 'extra_count'];
+    const additions = ['补建说明', 'extra_bytes', 'extra_value', 'extra_count', 'required_value', 'default_count', 'default_value', 'default_bytes'];
     const addField = (name: string) => structure.getByRole('checkbox', { name: structureText.addField(name), exact: true });
     async function addedFields() {
       const predicate = pg ? "table_schema='public'" : 'table_schema=DATABASE()';
       const sql = `SELECT column_name AS name, data_type AS type, is_nullable AS nullable
         FROM information_schema.columns WHERE ${predicate} AND table_name='push_target'
-        AND column_name IN ('补建说明','extra_bytes','extra_value','extra_count') ORDER BY ordinal_position`;
+        AND column_name IN (${additions.map(name => "'" + name + "'").join(',')}) ORDER BY ordinal_position`;
       return pg ? (await postgres!.query(sql)).rows : (await mysql!.query<RowDataPacket[]>(sql))[0];
     }
-    async function previewNetworkColumns() {
+    async function openNetworkColumns() {
       for (const name of additions) await addField(name).check();
-      for (const name of ['QTY', 'required_value', 'mixed_value']) await expect(addField(name)).toHaveCount(0);
+      for (const name of ['QTY', 'mixed_default', 'mixed_value']) await expect(addField(name)).toHaveCount(0);
       await structure.getByRole('button', { name: structureText.openNetworkDraft, exact: true }).click();
+    }
+    async function previewNetworkColumns() {
+      await openNetworkColumns();
       const sql = outboundStructure.getByLabel(structureText.networkSql, { exact: true });
       const alert = outboundStructure.getByRole('alert');
       await expect(sql.or(alert).first()).toBeVisible();
       if (await alert.isVisible()) throw Error(await alert.innerText());
       await expect(sql).toContainText(/ADD COLUMN.*补建说明/i);
+      await expect(sql).toContainText('-9223372036854775808');
+      await expect(outboundStructure.getByText(structureText.networkBackfill, { exact: true })).toBeVisible();
       for (const acknowledgement of await outboundStructure.getByRole('checkbox').all()) await acknowledgement.check();
       await outboundStructure.getByRole('textbox', { name: structureText.networkConfirm, exact: true })
         .fill(database + (pg ? '."public"."push_target"' : '.push_target'));
       expect(await addedFields()).toEqual([]);
     }
     const applyNetworkColumns = outboundStructure.getByRole('button', { name: structureText.networkApply, exact: true });
+    if (!pg) {
+      // 在补列之前设置不兼容的目标编码，避免测试准备改写已有文本默认值。
+      await query('ALTER TABLE push_target DEFAULT CHARACTER SET latin1');
+      await structure.getByRole('button', { name: structureText.read, exact: true }).click();
+      await openNetworkColumns();
+      await expect(outboundStructure.getByRole('alert')).toContainText('字段默认值无法无损写入目标表字符集');
+      expect(await addedFields()).toEqual([]);
+      await query('ALTER TABLE push_target DEFAULT CHARACTER SET utf8mb4');
+      await outboundStructure.getByRole('button', { name: structureText.networkBack, exact: true }).click();
+    }
     await previewNetworkColumns();
     writeLocal('ALTER TABLE push_source ADD COLUMN after_preview TEXT');
     await applyNetworkColumns.click();
@@ -699,13 +718,23 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await outboundStructure.getByRole('button', { name: structureText.networkBack, exact: true }).click();
     await previewNetworkColumns();
     await applyNetworkColumns.click();
-    await expect(outboundStructure.getByRole('status')).toHaveText(structureText.networkCommitted);
-    const types = pg ? ['text', 'bytea', 'double precision', 'bigint'] : ['longtext', 'longblob', 'double', 'bigint'];
-    expect(await addedFields()).toEqual(additions.map((name, index) => ({ name, type: types[index], nullable: 'YES' })));
+    await expect(outboundStructure.getByRole('status').filter({ hasText: structureText.networkCommitted })).toHaveText(structureText.networkCommitted);
+    const types = pg ? ['text', 'bytea', 'double precision', 'bigint', 'text', 'bigint', 'double precision', 'bytea']
+      : ['longtext', 'longblob', 'double', 'bigint', 'longtext', 'bigint', 'double', 'longblob'];
+    expect(await addedFields()).toEqual(additions.map((name, index) => ({ name, type: types[index], nullable: [4, 5].includes(index) ? 'NO' : 'YES' })));
     const nonNull = `SELECT 1 FROM push_target WHERE ${pg ? '"补建说明"' : '`补建说明`'} IS NOT NULL
       OR extra_bytes IS NOT NULL OR extra_value IS NOT NULL OR extra_count IS NOT NULL LIMIT 1`;
     expect(pg ? (await postgres!.query(nonNull)).rows : (await mysql!.query<RowDataPacket[]>(nonNull))[0]).toEqual([]);
     expect(await readPushTarget()).toEqual(originalShape);
+    const readDefaults = async (range: string) => {
+      const sql = `SELECT DISTINCT required_value AS label, CAST(default_count AS ${pg ? 'TEXT' : 'CHAR'}) AS count_text,
+        default_value AS amount, ${pg ? "encode(default_bytes,'hex')" : 'LOWER(HEX(default_bytes))'} AS bytes FROM push_target ${range}`;
+      return pg ? (await postgres!.query(sql)).rows : (await mysql!.query<RowDataPacket[]>(sql))[0];
+    };
+    const defaults = [{ label: "默认'文字", count_text: '-9223372036854775808', amount: 0.125, bytes: '00ff80' }];
+    expect(await readDefaults('')).toEqual(defaults);
+    await query("INSERT INTO push_target(ref,label) VALUES (10, '补列后新增')");
+    expect(await readDefaults('WHERE ref=10')).toEqual(defaults);
   } finally {
     await postgres?.end();
     await mysql?.end();
