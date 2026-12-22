@@ -9,6 +9,7 @@ import { errorMessage, invoke, uid } from '../lib';
 import { sqliteMysqlTransferZh as text } from '../locales/sqliteMysqlTransfer.zh-CN';
 import { sqliteOutboundTransferProfilesZh as profileText } from '../locales/sqliteOutboundTransferProfiles.zh-CN';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
+import type { SqliteOutboundStart } from '../comparedTableTransfer';
 import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
 import { committedTransferReview, existingTransferReview, type ExistingTransferReview, type SqliteTransferReview } from '../sqliteTransferReview';
 import { SqliteNetworkTransferReview } from './SqliteNetworkTransferReview';
@@ -29,7 +30,7 @@ const readFields = (connectionId: string, table: string) => invoke('metadata.tab
 /** 目录和预览只属于当前表页；写入阶段由主进程复核原预览，窗口只展示真实回执。 */
 export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onClose, onCommitted, initialDraft }: {
   target: MysqlDataTransferEndpoint; table: string; tabId: string; isCurrent(): boolean; onClose(): void; onCommitted(): void;
-  initialDraft?: Extract<SqliteOutboundTransferConfiguration, { dialect: 'mysql' }>;
+  initialDraft?: Extract<SqliteOutboundStart, { dialect: 'mysql' }>;
 }) {
   const connections = useWorkspace(state => state.connections);
   const [connectionId, setConnectionId] = useState(initialDraft?.source.connectionId ?? '');
@@ -41,7 +42,7 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
   const [filter, setFilter] = useState(() => initialDraft
     ? { mode: initialDraft.source.mode, filters: sqliteFilterDrafts(initialDraft.source.filters, uid) } : emptyFilter());
   const [mapping, setMapping] = useState<Record<string, string>>(() =>
-    Object.fromEntries(initialDraft?.mapping.map(pair => [pair.target, pair.source]) ?? []));
+    Object.fromEntries(initialDraft?.mapping?.map(pair => [pair.target, pair.source]) ?? []));
   const [mode, setMode] = useState<SqliteMysqlTransferPreviewInput['mode']>('append'), [keyName, setKeyName] = useState('');
   const [reviewAfter, setReviewAfter] = useState(false);
   const [review, setReview] = useState<SqliteTransferReview>();
@@ -53,7 +54,7 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
   const [loaded, setLoaded] = useState<{ selected: DataTransferProfileSummary; configuration: SqliteOutboundTransferConfiguration }>();
   const targetColumns = targetInfo?.columns.filter(field => !field.generated) ?? [];
   const sourceFor = (name: string) => Object.hasOwn(mapping, name) ? mapping[name]
-    : !initialDraft && !loaded && sourceFields?.includes(name) ? name : '';
+    : !initialDraft?.mapping && !loaded && sourceFields?.includes(name) ? name : '';
   const fields = targetColumns.flatMap(({ name }) => {
     const source = sourceFor(name);
     return source && sourceFields?.includes(source) ? [{ source, target: name }] : [];
@@ -226,7 +227,7 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
   return <Modal title={text.entry} wide onClose={() => { if (!active.current && !readingProfile.current) onClose(); }}>
     <div className="modal-content">
       <p>{target.database}.{table}</p>
-      {initialDraft && <p>{profileText.comparisonDraft}</p>}
+      {initialDraft && <p>{initialDraft.mapping ? profileText.comparisonDraft : compareText.transferDraftFromTree}</p>}
       <SqliteOutboundTransferProfiles options={profileOptions} disabled={frozen} onApply={initialDraft ? undefined : applyProfile}/>
       <Field label={text.sourceConnection}><select aria-label={text.sourceConnection} value={connectionId} disabled={frozen || !!initialDraft} onChange={event => {
         setLoaded(undefined); setConnectionId(event.target.value); setSourceTable(''); setSourceFields(undefined); setMapping({}); setFilter(emptyFilter()); setError('');

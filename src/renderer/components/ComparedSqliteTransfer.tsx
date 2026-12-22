@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PostgresTablePage, PostgresTableTarget } from '../../shared/postgresTable';
-import type { SqliteNetworkImportDraft } from '../../shared/sqliteNetworkImportProfiles';
-import type { SqliteOutboundTransferConfiguration } from '../../shared/sqliteOutboundTransferProfiles';
-import type { ComparedSqliteTransferDraft } from '../comparedTableTransfer';
+import type { ComparedSqliteTransferDraft, SqliteInboundStart, SqliteOutboundStart } from '../comparedTableTransfer';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqlitePostgresImportZh as postgresText } from '../locales/postgresTableImport.zh-CN';
 import { sqliteOutboundTransferProfilesZh as profileText } from '../locales/sqliteOutboundTransferProfiles.zh-CN';
@@ -46,7 +44,7 @@ export function ComparedSqliteTransfer({ draft, onCommitted, onDirtyChange, onCl
 
 /** PostgreSQL 原页令牌属于独立表页，无需切换或覆盖工作区标签。 */
 function ComparedSqliteOutboundTransfer({ draft, target, current, onCommitted, onClose }: {
-  draft: SqliteOutboundTransferConfiguration; target: PostgresTableTarget;
+  draft: SqliteOutboundStart; target: PostgresTableTarget;
   current(): boolean; onCommitted(): void; onClose(): void;
 }) {
   const [review, setReview] = useState<SqliteTransferReview>();
@@ -87,12 +85,12 @@ function ComparedSqliteOutboundTransfer({ draft, target, current, onCommitted, o
       else onClose();
     }}/>;
 
-  return <TargetCheck title={postgresText.title} loading={postgresText.targetLoading} error={error} onClose={onClose}/>;
+  return <TargetCheck fromTree={!draft.mapping} title={postgresText.title} loading={postgresText.targetLoading} error={error} onClose={onClose}/>;
 }
 
 /** 单行只读定位确认目标表。检查、预览和写入继续由原 SQLite 导入控制器负责。 */
 function ComparedSqliteInboundTransfer({ draft, tabId, current, onCommitted, onDirtyChange, onClose }: {
-  draft: SqliteNetworkImportDraft; tabId: string; current(): boolean;
+  draft: SqliteInboundStart; tabId: string; current(): boolean;
   onCommitted(): void; onDirtyChange(dirty: boolean): void; onClose(): void;
 }) {
   const [source, setSource] = useState<SqliteTableImportSource>();
@@ -112,7 +110,7 @@ function ComparedSqliteInboundTransfer({ draft, tabId, current, onCommitted, onD
     return () => { active = false; };
   }, [current, draft.target]);
 
-  if (!source) return <TargetCheck title={family === 'mysql' ? mysqlSqliteImportZh.title : postgresSqliteImportZh.title}
+  if (!source) return <TargetCheck fromTree={!draft.mapping} title={family === 'mysql' ? mysqlSqliteImportZh.title : postgresSqliteImportZh.title}
     loading={sqliteText.compareTargetLoading} error={error} onClose={onClose}/>;
   return <SqliteTableImportDialog source={source} initialDatabase={draft} databaseFamily={family} onClose={onClose}
     onDirtyChange={onDirtyChange} onActivity={delta => {
@@ -128,9 +126,9 @@ function ComparedSqliteInboundTransfer({ draft, tabId, current, onCommitted, onD
     }} onCleanupError={message => useWorkspace.getState().notify(message, true)}/>;
 }
 
-function TargetCheck({ title, loading, error, onClose }: { title: string; loading: string; error: string; onClose(): void }) {
+function TargetCheck({ title, loading, error, onClose, fromTree }: { fromTree: boolean; title: string; loading: string; error: string; onClose(): void }) {
   return <Modal title={title} onClose={onClose}>
     <div className="modal-content"><ErrorBox message={error}/>{!error && <p role="status">{loading}</p>}</div>
-    <footer className="modal-footer"><button onClick={onClose}>{compareText.backToDataComparison}</button></footer>
+    <footer className="modal-footer"><button onClick={onClose}>{fromTree ? compareText.closeTableTool : compareText.backToDataComparison}</button></footer>
   </Modal>;
 }

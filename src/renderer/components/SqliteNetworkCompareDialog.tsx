@@ -12,20 +12,27 @@ import { Field, Modal } from './ui';
 
 const blanks = { connectionId: '', table: '' };
 
-export function SqliteNetworkCompareDialog({ connections, renderTransfer, renderNetworkStructure, onClose }: {
+export function SqliteNetworkCompareDialog({ connections, renderTransfer, renderNetworkStructure, onClose, initialPair, startStructure }: {
+  startStructure?: boolean;
+  initialPair?: SqliteNetworkCompareScope;
   connections: readonly ConnectionProfile[]; renderTransfer?: RenderComparedTransfer; renderNetworkStructure?: RenderSqliteNetworkStructure; onClose(): void;
 }) {
   const sqliteConnections = connections.filter(item => item.dialect === 'sqlite' && !!item.sqlite.filePath && !item.pendingFiles?.length);
   const postgres = connections.filter(item => item.dialect === 'postgresql' && !item.pendingFiles?.length);
   const mysql = connections.filter(item => (item.dialect === 'mysql' || item.dialect === 'mariadb') && !item.pendingFiles?.length);
-  const [sqliteSide, setSqliteSide] = useState<SqliteNetworkCompareScope['sqliteSide']>('source');
-  const [dialect, setDialect] = useState<'postgres' | 'mysql'>(postgres.length ? 'postgres' : 'mysql');
-  const [sqlite, setSqlite] = useState(blanks);
-  const [network, setNetwork] = useState({ ...blanks, database: '' });
+  const [sqliteSide, setSqliteSide] = useState<SqliteNetworkCompareScope['sqliteSide']>(initialPair?.sqliteSide ?? 'source');
+  const [dialect, setDialect] = useState<'postgres' | 'mysql'>(initialPair
+    ? 'family' in initialPair.network ? 'mysql' : 'postgres' : postgres.length ? 'postgres' : 'mysql');
+  const [sqlite, setSqlite] = useState(initialPair?.sqlite ?? blanks);
+  const [network, setNetwork] = useState(() => {
+    if (!initialPair) return { ...blanks, database: '' };
+    const { connectionId, database, table } = initialPair.network;
+    return { connectionId, database, table };
+  });
   const [comparison, setComparison] = useState<Omit<SqliteNetworkCompareScope, 'sqliteSide'> & {
     version: number; profile?: SqliteNetworkCompareProfile;
-  }>();
-  const [structure, setStructure] = useState<SqliteNetworkCompareScope>();
+  } | undefined>(initialPair && !startStructure ? { sqlite: initialPair.sqlite, network: initialPair.network, version: 0 } : undefined);
+  const [structure, setStructure] = useState<SqliteNetworkCompareScope | undefined>(startStructure ? initialPair : undefined);
   const networkConnections = dialect === 'postgres' ? postgres : mysql;
   const generation = useRef(0);
   const alive = useRef(false);

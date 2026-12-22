@@ -8,6 +8,8 @@ import { sqlitePostgresImportZh as text } from '../locales/postgresTableImport.z
 import { sqliteOutboundTransferProfilesZh as profileText } from '../locales/sqliteOutboundTransferProfiles.zh-CN';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { acquireWorkspaceBusy, useWorkspace } from '../store';
+import type { SqliteOutboundStart } from '../comparedTableTransfer';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
 import type { SqliteTransferReview } from '../sqliteTransferReview';
 import { PostgresTableImportDialog } from './PostgresTableImportDialog';
 import { readSqliteOutboundProfile, SqliteOutboundTransferProfiles } from './SqliteOutboundTransferProfiles';
@@ -20,7 +22,7 @@ const emptyFilter = (): SqliteTransferFilterDraft => ({ mode: 'and', filters: []
 export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, onOutcome, initialDraft }: {
   target: PostgresTableTarget; page: PostgresTablePage; isCurrent(): boolean; onClose(): void;
   onOutcome(message: string, committed: boolean, review?: SqliteTransferReview): void;
-  initialDraft?: Extract<SqliteOutboundTransferConfiguration, { dialect: 'postgresql' }>;
+  initialDraft?: Extract<SqliteOutboundStart, { dialect: 'postgresql' }>;
 }) {
   const connections = useWorkspace(state => state.connections);
   const [connectionId, setConnectionId] = useState(initialDraft?.source.connectionId ?? '');
@@ -99,7 +101,7 @@ export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, o
       let conflict: PostgresImportConflict | undefined;
       let mapping: Record<string, string>;
       const savedConfiguration = loaded?.configuration ?? initialDraft;
-      if (savedConfiguration) {
+      if (savedConfiguration?.mapping) {
         const columns = new Map(page.columns.filter(isPostgresSqlExportColumn).map(column => [column.key, column.name]));
         const writable = new Set(columns.values());
         const { mapping: savedMapping, conflict: saved } = savedConfiguration;
@@ -138,7 +140,7 @@ export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, o
   const locked = previewing || profileBusy;
   return <Modal title={text.title} wide onClose={() => { if (!operation.current && !readingProfile.current) onClose(); }}>
     <div className="modal-content">
-      {initialDraft ? <p>{profileText.comparisonDraft}</p> : <SqliteOutboundTransferProfiles disabled={locked} onApply={applyProfile}/>}
+      {initialDraft ? <p>{initialDraft.mapping ? profileText.comparisonDraft : compareText.transferDraftFromTree}</p> : <SqliteOutboundTransferProfiles disabled={locked} onApply={applyProfile}/>}
       <Field label={text.source}><select aria-label={text.source} value={connectionId} disabled={locked || !!initialDraft} onChange={event => {
         setLoaded(undefined); setConnectionId(event.target.value); setTable(''); setCatalogue(undefined); setFilter(emptyFilter()); setError('');
       }}>

@@ -1,8 +1,10 @@
+import type { TestInfo } from '@playwright/test';
 import { Client } from 'pg';
+import { tableMenu } from './sidebar-table-tools-fixture';
 import mysql from 'mysql2/promise';
 import type { ConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
-import { crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { crossEngineDataCompareMenu, crossEngineStructureMenu, mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresTableTransferZh as replacementText } from '../../src/shared/postgresTableTransfer';
 import { crossEngineStructureProfilesZh as structureProfiles, crossEngineStructureZh as structure } from '../../src/renderer/locales/crossEngineStructure.zh-CN';
 import { crossEngineTransferProfilesZh as profiles, postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
@@ -14,8 +16,8 @@ import { roundTripCompareProfile } from './compare-profile-file-fixture';
 test.skip(process.env.DBARK_POSTGRES_MYSQL_TRANSFER !== '1', '需要 PostgreSQL 和 MySQL／MariaDB 隔离回环实例');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 
-test('重开窗口恢复双向核对和传输方案，目标筛选或键失效时保留原确认', async ({}, info) => {
-  test.setTimeout(180000);
+/** 两个原生场景共用独占回环校验。建好各自的表后才将临时连接交给对应的测试窗口。 */
+function isolatedCase(info: TestInfo) {
   const pgDb = process.env.DBARK_TRANSFER_DATABASE ?? '', mysqlDb = pgDb + '_target';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '', dialect = process.env.DBARK_TRANSFER_TARGET_DIALECT;
   const pgPort = Number(process.env.DBARK_TRANSFER_SOURCE_PORT), mysqlPort = Number(process.env.DBARK_TRANSFER_TARGET_PORT);
@@ -26,10 +28,95 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
   const { page, application } = ownedDesktopResources(info);
   const login = { host: '127.0.0.1', user: pgDb, password };
   const pg = new Client({ ...login, database: pgDb, port: pgPort });
+  const openNetwork = () => mysql.createConnection({ ...login, database: mysqlDb, port: mysqlPort, charset: 'utf8mb4_bin' });
+  const bind = async () => {
+    const logins: ConnectionProfile[] = [
+      { ...login, database: pgDb, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
+      { ...login, database: mysqlDb, port: mysqlPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
+    ];
+    return page.evaluate(async connections => {
+      const saved: string[] = [];
+      for (const connection of connections) saved.push((await window.dbark.invoke('connections.save', connection)).id);
+      return saved;
+    }, logins);
+  };
+  return { page, application, pgDb, mysqlDb, pg, openNetwork, bind };
+}
+
+test('从对象树双向打开 PostgreSQL 与 MySQL 或 MariaDB 表对并预览，不提交写入', async ({}, info) => {
+  test.setTimeout(120000);
+  const { page, pgDb, mysqlDb, pg, openNetwork, bind } = isolatedCase(info);
   let network: Awaited<ReturnType<typeof mysql.createConnection>> | undefined;
   try {
     await pg.connect();
-    network = await mysql.createConnection({ ...login, database: mysqlDb, port: mysqlPort, charset: 'utf8mb4_bin' });
+    network = await openNetwork();
+    await pg.query("CREATE TABLE public.tree_pg(id int PRIMARY KEY, memo varchar(32)); INSERT INTO public.tree_pg VALUES(1,'甲')");
+    await network.query('CREATE TABLE tree_mysql(id int PRIMARY KEY, memo varchar(32)) ENGINE=InnoDB');
+    await network.query("INSERT INTO tree_mysql VALUES(2,'乙')");
+    const [pgId, networkId] = await bind();
+    await page.reload();
+    const pgTable = '"public"."tree_pg"', networkTable = 'tree_mysql';
+    const postgres = await tableMenu(page, pgId, pgDb, pgTable);
+    const mysqlSide = await tableMenu(page, networkId, mysqlDb, networkTable);
+    await postgres.action('setSource');
+    for (const reverse of [false, true]) {
+      if (reverse) await mysqlSide.action('changeSource');
+      const target = reverse ? postgres : mysqlSide;
+      const transfer = reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle;
+      const name = reverse ? pgTable : networkTable;
+      const from = reverse ? networkTable : pgTable;
+      const checked = async (title: string, continued = false) => {
+        const dialog = page.getByRole('dialog', { name: title, exact: true });
+        await expect(dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }))
+          .toHaveValue(continued ? '' : from);
+        await expect(dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }))
+          .toHaveValue(continued ? '' : name);
+        // 从比较继续时，“新增表对”的两个下拉框会重置。实际传输的是下方重新核验过的清单。
+        await expect(dialog.locator('details > summary').filter({ hasText: from + ' → ' + name })).toHaveCount(1);
+        await expect(dialog.getByRole('button', { name: text.remove + ' ' + name, exact: true })).toHaveCount(1);
+        return dialog;
+      };
+      await target.action('compareData');
+      const data = await checked(crossEngineDataCompareMenu);
+      const compare = data.getByRole('button', { name: text.compareData, exact: true });
+      const counts = data.getByRole('region', { name: text.comparisonTitle, exact: true }).getByRole('row').nth(1).getByRole('cell');
+      // 不设键时按整行核对。明确选择 id 后才有按键匹配的更新计数。
+      await compare.click();
+      await expect(counts).toHaveText(['0', '1', '1', text.openDifferences]);
+      await data.getByText(text.compareKey, { exact: true }).click();
+      await data.getByRole('checkbox', { name: 'id → id', exact: true }).check();
+      await compare.click();
+      await expect(counts).toHaveText(['0', '1', '1', '0', text.openDifferences]);
+      await data.getByRole('button', { name: text.continueComparisonTransfer, exact: true }).click();
+      const continued = await checked(transfer, true);
+      await expect(continued.getByText(text.comparisonTransferDraft(1, 0, 0), { exact: true })).toBeVisible();
+      await continued.getByRole('button', { name: text.close, exact: true }).click();
+      await target.action('compareStructure');
+      const schema = await checked(crossEngineStructureMenu);
+      await schema.getByRole('button', { name: structure.compare, exact: true }).click();
+      await expect(schema.getByRole('region', { name: structure.title, exact: true })).toContainText(name);
+      await schema.getByRole('button', { name: text.close, exact: true }).click();
+      await target.action('transferData');
+      const draft = await checked(transfer);
+      await draft.getByRole('button', { name: text.preview, exact: true }).click();
+      await expect(draft.getByRole('region', { name: text.previewTitle, exact: true })).toContainText(text.totalRows(1));
+      await draft.getByRole('button', { name: text.close, exact: true }).click();
+    }
+    expect((await pg.query('SELECT * FROM public.tree_pg')).rows).toEqual([{ id: 1, memo: '甲' }]);
+    expect((await network.query('SELECT * FROM tree_mysql'))[0]).toEqual([{ id: 2, memo: '乙' }]);
+    expect(pageErrors).toEqual([]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await network?.end(); await pg.end(); }
+  await confirmOwnedDesktopExit(info);
+});
+
+test('重开窗口恢复双向核对和传输方案，目标筛选或键失效时保留原确认', async ({}, info) => {
+  test.setTimeout(180000);
+  const { page, application, pgDb, mysqlDb, pg, openNetwork, bind } = isolatedCase(info);
+  let network: Awaited<ReturnType<typeof mysql.createConnection>> | undefined;
+  try {
+    await pg.connect();
+    network = await openNetwork();
     await pg.query(`CREATE TABLE public.profile_pg_src (id int PRIMARY KEY, ref text, incoming_note text, region text, tag text);
       INSERT INTO public.profile_pg_src VALUES (10,'A','已归档','东区','照合'),(11,'B','应过滤','西区','照合');
       CREATE TABLE public.profile_pg_dst (id int PRIMARY KEY, memo text);
@@ -40,15 +127,7 @@ test('重开窗口恢复双向核对和传输方案，目标筛选或键失效�
     await network.query("INSERT INTO profile_mysql_dst VALUES (100,'A','原值','照合','活动'),(200,'B','应保留','照合','备用')");
     await network.query('CREATE TABLE profile_mysql_src (id int PRIMARY KEY, note varchar(40)) ENGINE=InnoDB');
     await network.query("INSERT INTO profile_mysql_src VALUES (1,'已回写'),(2,'不补入')");
-    const logins: ConnectionProfile[] = [
-      { ...login, database: pgDb, port: pgPort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
-      { ...login, database: mysqlDb, port: mysqlPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
-    ];
-    const ids = await page.evaluate(async connections => {
-      const saved: string[] = [];
-      for (const connection of connections) saved.push((await window.dbark.invoke('connections.save', connection)).id);
-      return saved;
-    }, logins);
+    const ids = await bind();
     const open = async () => {
       await page.reload();
       await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: postgresMysqlTransferMenu, exact: true })).click();

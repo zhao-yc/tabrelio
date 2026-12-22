@@ -16,9 +16,9 @@ import { SqliteNetworkCompareDialog } from './components/SqliteNetworkCompareDia
 import { SqliteNetworkStructureDialog, type RenderSqliteNetworkStructure } from './components/SqliteNetworkStructureDialog';
 import { SqliteTableTransferDialog } from './components/SqliteTableTransferDialog';
 import { SqliteStructureCompareDialog } from './components/SqliteStructureCompareDialog';
-import type { DataCompareBatchConfiguration } from '../shared/dataCompareBatch';
+import type { ComparePairEndpoints, DataCompareBatchConfiguration } from '../shared/dataCompareBatch';
 import type { RenderComparedStructure } from './structureDataCompare';
-import type { RenderComparedTransfer } from './comparedTableTransfer';
+import type { ComparedTransferDraft } from './comparedTableTransfer';
 import { ComparedSqliteTransfer } from './components/ComparedSqliteTransfer';
 import { DatabaseBackupArchiveDialog } from './components/DatabaseBackupArchiveDialog';
 import { PostgresTableBackupDialog } from './components/PostgresTableBackupDialog';
@@ -259,6 +259,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   // 暂存替换不允许旧菜单命令接管新批次，也不把记录内容放入菜单状态。
   const incomingCommandVersion = useMemo(() => incomingQuery ? uid() : '', [incomingQuery]);
   const treeSelection = useSidebarSelection();
+  const tableTool = treeSelection.request, closeTableTool = treeSelection.finishRequest;
   const [objectInformation, setObjectInformation] = useState<'closed' | 'normal' | 'expanded'>('closed');
   const state = useWorkspace(); const { settings, ready, connections, notice } = state;
   const closeRequests = useMemo(() => new QueryCloseRequests(), []);
@@ -414,6 +415,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [databaseCreateEdits, setDatabaseCreateEdits] = useState(false);
   const workbenchNavigation = useMemo(() => createWorkbenchNavigation(setDdl), []);
   useLayoutEffect(() => { workbenchNavigation.activate(); return () => workbenchNavigation.dispose(); }, [workbenchNavigation]);
+  useLayoutEffect(() => { if (tableTool) workbenchNavigation.invalidate(); }, [tableTool, workbenchNavigation]);
   const openWorkbenchTarget = workbenchNavigation.open;
   useExternalObjectUris(ready, openWorkbenchTarget, closingOtherQueries || !!queryCloseRequest || !!queryCloseCommit);
   const [importNewTable, setImportNewTable] = useState<{ connectionId: string; database: string } | null>(null);
@@ -1552,14 +1554,17 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   };
   useUiCommandScope('app', appCommands, { active: ready, contextKey: JSON.stringify([settings.activeTabId, state.selection, selectedObject, state.connectionVersions, workbench.snapshot.revision, tabOrderKey, incomingCommandVersion]) });
   function renderStructureWorkspace(family: DataCompareBatchConfiguration['family'], onClose: () => void,
-    initialBatch?: DataCompareBatchConfiguration) {
+    initialBatch?: DataCompareBatchConfiguration, initialPair?: ComparePairEndpoints) {
     const onRefresh = (id: string) => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
     if (family === 'mysql') return <SchemaCompareWorkspace connections={networkConnections} services={schemaCompareServices}
-      initialBatch={initialBatch} onRefresh={onRefresh} onClose={onClose}/>;
+      initialBatch={initialBatch} initialPair={initialPair} onRefresh={onRefresh} onClose={onClose}/>;
     if (family === 'postgresql') return <PostgresStructureCompareDialog
       connections={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
-      initialBatch={initialBatch} onRefresh={onRefresh} onDirtyChange={setPostgresStructureCompareBusy} onClose={onClose}/>;
-    return <SqliteStructureCompareDialog initialBatch={initialBatch}
+      initialBatch={initialBatch} initialPair={initialPair} onRefresh={onRefresh} onDirtyChange={setPostgresStructureCompareBusy} onClose={onClose}/>;
+    return <SqliteStructureCompareDialog initialBatch={initialBatch} initialPair={initialPair && {
+        source: { connectionId: initialPair.source.connectionId, table: initialPair.source.table },
+        target: { connectionId: initialPair.target.connectionId, table: initialPair.target.table },
+      }}
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onApplied={(target, version, confirmed, scope, refreshDependencies) =>
         (scope === 'rebuild' || refreshDependencies ? refreshSqliteRebuildTarget :
@@ -1580,22 +1585,29 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       result.outcome === 'committed' && result.fact.commitAcknowledged && result.definitionVerified === true)}
     onUncertain={(target, version) => refreshSqliteColumnsTarget(target, version, false)}
     onRebuildFinished={refreshSqliteRebuildTarget} onNetworkApplied={markStructureTarget} onIndexFinished={refreshSqliteIndexesTarget}/>;
-  const renderComparedTransfer: RenderComparedTransfer = (draft, back) => {
+  const renderComparedTransfer = (draft: ComparedTransferDraft, back: () => void, fromTree = false) => {
     const refresh = (id: string) => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
     if (draft.family === 'sqlite-outbound' || draft.family === 'sqlite-inbound') return <ComparedSqliteTransfer draft={draft}
       onDirtyChange={setSqliteComparedTransferDirty} onCommitted={() => markStructureTarget(draft.configuration.target, true)} onClose={back}/>;
-    if (draft.family === 'sqlite') return <SqliteTableTransferDialog initialDraft={draft.configuration}
+    if (draft.family === 'sqlite') return <SqliteTableTransferDialog initialDraft={draft.configuration} fromTree={fromTree}
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={back}/>;
-    if (draft.family === 'mysql') return <MysqlDataTransferDialog initialDraft={draft.configuration}
+    if (draft.family === 'mysql') return <MysqlDataTransferDialog initialDraft={draft.configuration} fromTree={fromTree}
       connections={networkConnections.filter(profile => !profile.pendingFiles?.length)} onRefresh={refresh} onClose={back}/>;
     const postgres = connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length);
-    if (draft.family === 'postgresql') return <PostgresTableTransferDialog initialDraft={draft.configuration}
+    if (draft.family === 'postgresql') return <PostgresTableTransferDialog initialDraft={draft.configuration} fromTree={fromTree}
       connections={postgres} onCreated={refresh} onDirtyChange={setPostgresTableTransferBusy} onClose={back}/>;
     const { source, target } = draft.configuration;
     return <PostgresTableTransferBatchDialog initialDraft={draft.configuration} initial={{ source: { ...source, table: '' }, target: { ...target, table: '' } }}
       connections={postgres} onCreated={refresh} onDirtyChange={setPostgresTableTransferBusy} onClose={back}/>;
   };
+  // 菜单只提供开始时的表对。后续换向、预览、确认和脏状态仍由对应工作区管理。
+  const selectedData = tableTool?.kind === 'data' ? tableTool : undefined;
+  const selectedNetwork = tableTool?.kind === 'sqlite-network' ? tableTool : undefined;
+  const selectedCross = tableTool?.kind === 'cross' ? tableTool : undefined;
+  const serverDialect = serverDataCompare ?? (selectedData && selectedData.family !== 'sqlite'
+    ? selectedData.family === 'postgresql' ? 'postgres' : 'mysql' : undefined);
+  const crossPurpose = crossEngineWorkspace ?? selectedCross?.action;
   if (!ready) return <div className="boot-screen"><Brand/><Spinner text={zh.app.text004}/></div>;
   return <div className={`app platform-${platform} ${workbench.snapshot.document.focusMode ? 'focus-mode' : ''}`}><header className="app-titlebar"><Brand/><span className="title-divider"/><span className="window-title">{zh.app.text005}</span><span className="grow"/><span className="version-label">v{version}</span><button className="icon-button" title={settings.theme === 'dark' ? zh.app.text006 : zh.app.text007} aria-label={zh.app.text008} onClick={() => state.updateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })}>{settings.theme === 'dark' ? <Sun size={15}/> : <Moon size={15}/>}</button><button className="icon-button" title={zh.app.text009} aria-label={zh.app.text009} onClick={() => setPreferences(true)}><Settings2 size={15}/></button></header><NavigationToolbar sqliteObjects={sqliteObjects} postgresObjects={connections.find(profile => profile.id === state.selection?.connectionId)?.dialect === 'postgresql'} onBrowse={category => openObjectBrowser(category)} onQueries={() => showHistoryPanel('queries')} onHistory={openHistoryPanel} connectionsAvailable={!!connections.length} runningCount={runningCount} objectTarget={state.selection ? `${connections.find(item => item.id === state.selection!.connectionId)?.name ?? ''}${state.selection.database ? ` / ${state.selection.database}` : ''}` : navigationZh.selectDatabase}/>
 <div className="app-body"><div className="sidebar-container" style={{ width: settings.sidebarWidth }} inert={expandedObjectInformation}><Sidebar onDesignElement={openDesignElement} onSqliteTableRebuild={openSqliteTableRebuild} onSqliteObjects={(connectionId, database, kind, action, name, sourceView) => openSqliteObjects({ connectionId, database: database as 'main', kind, name }, action, sourceView)} onTableMaintenance={(connectionId, database, table, action) => { openSqliteTableMaintenance({ connectionId, database, table }, action); }} onImportNewTable={(connectionId, database) => { if (!document.querySelector('[role=dialog], [role=alertdialog]')) setImportNewTable({ connectionId, database }); }} onTableChecks={(connectionId, database, table) => openTableChecks({ connectionId, database, table })} onRoutineInvocation={openRoutineInvocation} connectionRefreshVersions={connectionRefreshVersions} onDatabaseDrop={(connectionId, database) => openDatabaseDrop({ connectionId, database })} onDatabaseDefaultEncoding={(connectionId, database) => openDatabaseDefaultEncoding({ connectionId, database })} onTableAutoIncrement={(connectionId, database, table) => openTableAutoIncrement({ connectionId, database, table })} objectRefreshVersions={objectRefreshVersions} onTableCopyData={(connectionId, database, table) => openTableCopyData({ connectionId, database, table })} onTableCopyStructure={(connectionId, database, table) => openTableCopyStructure({ connectionId, database, table })} onTableRename={(connectionId, database, table) => openTableRename({ connectionId, database, table })} onTableDefaultEncoding={(connectionId, database, table) => openTableDefaultEncoding({ connectionId, database, table })} onTableComment={(connectionId, database, table) => openTableComment({ connectionId, database, table })} onOpenWorkbench={openWorkbenchTarget} onNewConnection={() => setConnectionDialog('new')} onEditConnection={setConnectionDialog} onForeignKeyPatches={(connectionId, database, table) => openForeignKeyPatches({ connectionId, database, table })} onIndexPatches={(connectionId, database, table) => openIndexPatches({ connectionId, database, table })} onColumnPatches={(connectionId, database, table) => openColumnPatches({ connectionId, database, table })} onCopyConnection={profile => { setConnectionCopy(copyConnectionOverview(profile)); setConnectionDialog('new'); }} onDesign={(connectionId, database, table, createView) => setSchema({ connectionId, database, table, createView })} onDdl={(connectionId, database, object, management) => setDdl({ connectionId, database, object, management })} refreshVersion={refreshVersion}/></div><div className="vertical-resize" inert={expandedObjectInformation} role="separator" aria-label={zh.app.text011} aria-orientation="vertical" onPointerDown={resizeSidebar}/><main className="main-workspace" inert={expandedObjectInformation}><WorkspaceTabStrip onTogglePin={toggleQueryTabPin} onRename={openQueryTabRename} onCloseSide={(anchor, side) => closeWorkspaceTabs(anchor, side)} stripRef={tabStripRef} onClose={id => { void closeTab(id); }} onNew={openQueryTabEntry} blocked={closingOtherQueries || !!queryCloseRequest}/>{settings.tabs.length ? <div className="tab-content">{settings.tabs.map(tab => <section key={tab.id} className="tab-pane" hidden={tab.id !== activeTab?.id}><GridZoomProvider>{tab.kind === 'query' ? connections.find(profile=>profile.id===tab.connectionId)?.dialect==='postgresql' ? <PostgresQueryTab onCreateView={openQueryView} onChooseQueryTarget={openQueryTarget} historyInsertionRegistry={historyInsertionRegistry} searchNavigation={Object.hasOwn(querySearchPositions,tab.id)?querySearchPositions[tab.id]:undefined} tab={tab} closeRequest={queryCloseRequest?.tabId===tab.id?queryCloseRequest:undefined} onCloseRequestFinished={finishQueryClose} onHistory={()=>showHistoryPanel('history',tab)}/> : <QueryTab onCreateView={openQueryView} onChooseQueryTarget={openQueryTarget} historyInsertionRegistry={historyInsertionRegistry} tab={tab} closeRequest={queryCloseRequest?.tabId === tab.id ? queryCloseRequest : undefined} onCloseRequestFinished={finishQueryClose} searchNavigation={Object.hasOwn(querySearchPositions,tab.id)?querySearchPositions[tab.id]:undefined} onHistory={() => showHistoryPanel('history', tab)}/> : tab.kind === 'objects' ? <ObjectBrowser onNewRoutine={() => setSchema({ connectionId: tab.connectionId, database: tab.database!, createView: 'routine' })} onNewSequence={() => setSchema({ connectionId: tab.connectionId, database: tab.database!, createView: 'sequence' })} onSqliteCreate={kind => openSqliteObjects({ connectionId: tab.connectionId, database: tab.database as 'main', kind }, 'create')} tab={tab} active={tab.id === activeTab.id} refreshVersion={refreshVersion + (objectRefreshVersions[JSON.stringify([tab.connectionId, tab.database])] ?? 0) + (connectionRefreshVersions[tab.connectionId] ?? 0)} onOpen={object => openBrowserObject(tab, object)} onDesignTable={table => designBrowserTable(tab, table)} onNewTable={() => setSchema({ connectionId: tab.connectionId, database: tab.database! })} onImportNewTable={() => { if (!document.querySelector('[role=dialog], [role=alertdialog]')) setImportNewTable({ connectionId: tab.connectionId, database: tab.database! }); }} actions={(object, refresh) => browserActions(tab, object, refresh)}/> : isPostgresRelatedTabId(tab.id) ? <PostgresRelatedTableTab tab={tab} active={tab.id === activeTab.id}/> : isPostgresPresetTabId(tab.id) || !isTablePresetTabId('sqlite', tab.id) && !isTablePresetTabId('mysql', tab.id) && connections.find(profile => profile.id === tab.connectionId)?.dialect === 'postgresql' ? <PostgresTableTab onChooseTransfer={chooseCollectedTransfer} stagedDraftTransfer={pendingDraft?.tab === tab ? pendingDraft : undefined} key={structureRefresh[columnTargetKey({ connectionId: tab.connectionId, database: tab.database ?? 'postgres', table: tab.table! })]?.version ?? 0} tab={tab} active={tab.id === activeTab.id} onInspect={() => setDdl({ connectionId: tab.connectionId, database: tab.database ?? 'postgres', object: { name: tab.table!, kind: 'table' } })} onCopyTable={() => {
@@ -1793,21 +1805,29 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {editorIndentPreferences && <EditorIndentPreferencesDialog onClose={() => { workbenchNavigation.invalidate(); setEditorIndentPreferences(false); }}/>}
     {navigationHelp && <Modal title={navigationHelp === 'usage' ? navigationZh.helpTitle : navigationZh.shortcutsTitle} onClose={() => setNavigationHelp(null)}><div className="modal-content">{navigationHelp === 'usage' ? navigationZh.help.map(line => <p key={line}>{line}</p>) : <table><tbody>{navigationZh.shortcuts.map(([label, keys]) => <tr key={label}><td>{label}</td><td><kbd>{keys}</kbd></td></tr>)}</tbody></table>}</div></Modal>}
     {explainSnapshot && <ExplainSnapshotDialog onClose={closeExplainSnapshot}/>}
-    {serverDataCompare && <ServerDataCompareDialog dialect={serverDataCompare} renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => !profile.pendingFiles?.length &&
-      (serverDataCompare === 'postgres' ? profile.dialect === 'postgresql' : profile.dialect === 'mysql' || profile.dialect === 'mariadb'))} onClose={() => setServerDataCompare(undefined)}/>}
-    {sqliteDataCompare && <SqliteDataCompareDialog renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)} onClose={() => setSqliteDataCompare(false)}/>}
-    {sqliteNetworkDataCompare && <SqliteNetworkCompareDialog connections={connections} renderTransfer={renderComparedTransfer} renderNetworkStructure={renderSqliteNetworkStructure}
-      onClose={() => setSqliteNetworkDataCompare(false)}/>}
+    {tableTool?.kind === 'transfer' && renderComparedTransfer(tableTool.draft, closeTableTool, true)}
+    {tableTool?.kind === 'structure' && renderStructureWorkspace(tableTool.family, closeTableTool, undefined, tableTool.pair)}
+    {serverDialect && <ServerDataCompareDialog dialect={serverDialect} initialPair={selectedData?.pair}
+      renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => !profile.pendingFiles?.length &&
+        (serverDialect === 'postgres' ? profile.dialect === 'postgresql' : profile.dialect === 'mysql' || profile.dialect === 'mariadb'))}
+      onClose={selectedData ? closeTableTool : () => setServerDataCompare(undefined)}/>}
+    {(sqliteDataCompare || selectedData?.family === 'sqlite') && <SqliteDataCompareDialog initialPair={selectedData?.pair}
+      renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer}
+      connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
+      onClose={selectedData ? closeTableTool : () => setSqliteDataCompare(false)}/>}
+    {(sqliteNetworkDataCompare || selectedNetwork) && <SqliteNetworkCompareDialog initialPair={selectedNetwork?.scope} startStructure={selectedNetwork?.action === 'structure'}
+      connections={connections} renderTransfer={renderComparedTransfer} renderNetworkStructure={renderSqliteNetworkStructure}
+      onClose={selectedNetwork ? closeTableTool : () => setSqliteNetworkDataCompare(false)}/>}
     {sqliteStructureCompare && renderStructureWorkspace('sqlite', () => setSqliteStructureCompare(false))}
     {sqliteTableTransfer && <SqliteTableTransferDialog
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={() => setSqliteTableTransfer(false)}/>}
     {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
-    {crossEngineWorkspace && <PostgresMysqlTransferDialog purpose={crossEngineWorkspace}
+    {crossPurpose && <PostgresMysqlTransferDialog purpose={crossPurpose} initialPair={selectedCross?.pair}
       onContinueToTransfer={() => setCrossEngineWorkspace('transfer')}
       postgres={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
-      mysql={networkConnections.filter(profile => !profile.pendingFiles?.length)} onClose={() => setCrossEngineWorkspace(undefined)}
+      mysql={networkConnections.filter(profile => !profile.pendingFiles?.length)} onClose={() => { setCrossEngineWorkspace(undefined); if (selectedCross) closeTableTool(); }}
       onBusy={setPostgresMysqlTransferBusy} onCommitted={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))}/>}
     {stagedNetwork && <ResultInsertDialog fixed={stagedNetwork.fixed} intent={stagedNetwork.intent}
       onActivity={delta => setStagedNetworkBusy(delta === 1)}

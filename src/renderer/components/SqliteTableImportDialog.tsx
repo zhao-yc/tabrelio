@@ -31,9 +31,10 @@ import { ImportPresets } from './ImportPresets';
 import { importPresetsZh as presetsText } from '../locales/importPresets.zh-CN';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import { sqliteNetworkImportConfigurationSchema, verifySqliteNetworkImportConfiguration,
-  type SqliteNetworkImportConfiguration, type SqliteNetworkImportDraft } from '../../shared/sqliteNetworkImportProfiles';
+  type SqliteNetworkImportConfiguration } from '../../shared/sqliteNetworkImportProfiles';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
+import type { SqliteInboundStart } from '../comparedTableTransfer';
 import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
 import { committedTransferReview, existingTransferReview, type ExistingTransferReview, type SqliteTransferReview } from '../sqliteTransferReview';
 import { SqliteNetworkTransferReview } from './SqliteNetworkTransferReview';
@@ -99,7 +100,7 @@ export const sqliteTableImportServices: SqliteTableImportServices = {
   choose: input => invoke('files.choose', input), inspect: input => invoke('sqlite.tableImport.inspect', input), preview: input => invoke('sqlite.tableImport.preview', input), apply: input => invoke('sqlite.tableImport.apply', input), release: input => invoke('sqlite.tableImport.release', input), cancel: taskId => invoke('query.cancel', { taskId }), subscribe: listener => window.dbark.onTask(listener),
 };
 export interface SqliteTableImportInitialSource { file: FileChoice; sourceId: string; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; csvDelimiter?: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; csvHasHeader?: boolean; csvRowRange?: ImportRecordRange; xmlOptions?: SqliteXmlImportOptions; txtOptions?: TxtImportOptions; excelOptions?: ExcelImportOptions; }
-interface Props { source: SqliteTableImportSource; initialSource?: SqliteTableImportInitialSource; initialDatabase?: SqliteNetworkImportDraft; databaseFamily?: 'postgresql' | 'mysql'; services?: SqliteTableImportServices; onActivity(delta: 1 | -1): void; onDirtyChange?(dirty: boolean): void; onClose(): void; onCommitted?(output: SqliteTableImportOutcome, sourceChanged: boolean): void; onCleanupError(message: string): void; }
+interface Props { source: SqliteTableImportSource; initialSource?: SqliteTableImportInitialSource; initialDatabase?: SqliteInboundStart; databaseFamily?: 'postgresql' | 'mysql'; services?: SqliteTableImportServices; onActivity(delta: 1 | -1): void; onDirtyChange?(dirty: boolean): void; onClose(): void; onCommitted?(output: SqliteTableImportOutcome, sourceChanged: boolean): void; onCleanupError(message: string): void; }
 type Mapping = { id: string; source: string | null; target: string; kind: SqliteTableImportMapping['kind'] };
 type Draft = {
   networkProfile?: { selected: DataTransferProfileSummary; configuration: SqliteNetworkImportConfiguration };
@@ -374,7 +375,7 @@ export function SqliteTableImportDialog({ source, initialSource, initialDatabase
             verifiedMatch = verifySqliteNetworkImportConfiguration(saved.configuration, value);
             restored = saved.configuration.mapping;
           } catch (reason) { await releaseOne('inspectionId', value.inspectionId); throw reason; }
-        } else if (owner.initialDatabase) {
+        } else if (owner.initialDatabase?.mapping) {
           // 对照本次来源的真实字段和转换，失效配对不能自动丢弃或按同名补入。
           const kinds = new Map(value.sourceColumns.map((name, index) => [name, value.transferKinds?.[index]]));
           const targets = new Set(value.columns.filter(column => !column.generated).map(column => column.name));
@@ -567,7 +568,7 @@ export function SqliteTableImportDialog({ source, initialSource, initialDatabase
   return <Modal title={owner.databaseFamily ? databaseText.title : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-import" aria-busy={busy || closing || presetBusy}>
     <p>{owner.source.target.connectionId} / {owner.source.target.database} / {owner.source.target.table}</p><UsageHelp><p>{owner.databaseFamily ? databaseText.note : text.inspectHint}</p>{owner.databaseFamily && <p>{databaseText.jsonb}</p>}<p>{text.mappingHint}</p><p>{draft.format === 'xml' ? draft.xmlOptions?.documentResult === undefined ? xmlImportZh.hint : xmlImportZh.documentHint : text.nullHint}</p><p>{text.triggerHint}</p></UsageHelp>{owner.source.readOnly && <p className="warning-text">{text.readonly}</p>}{(!valid || stale) && !draft.outcome?.fact.commitAcknowledged && <ErrorBox message={text.stale}/>}
     {owner.databaseFamily ? <>
-      {owner.initialDatabase && <p>{networkProfileText.comparisonDraft}</p>}
+      {owner.initialDatabase && <p>{owner.initialDatabase.mapping ? networkProfileText.comparisonDraft : compareText.transferDraftFromTree}</p>}
       <TransferNamedProfiles kind="sqlite_network" options={networkOptions} disabled={configurationDisabled || owner.source.readOnly}
         allowApply={!owner.initialDatabase} limits={dataTransferProfileLimits} text={networkProfileText}
         list={listNetworkProfiles} mutate={mutateNetworkProfiles} onApply={applyNetworkProfile}/>

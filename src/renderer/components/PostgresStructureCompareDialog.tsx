@@ -27,12 +27,12 @@ type Props = {
   onRefresh(id: string, renamed?: boolean): void;
 };
 
-export function PostgresStructureCompareDialog({ initialBatch, ...props }: Props & { initialBatch?: DataCompareBatchConfiguration }) {
+export function PostgresStructureCompareDialog({ initialBatch, initialPair, ...props }: Props & { initialBatch?: DataCompareBatchConfiguration; initialPair?: Sides }) {
   const [batch, setBatch] = useState<Sides | undefined>(() => initialBatch && {
     source: { ...initialBatch.source, table: '' }, target: { ...initialBatch.target, table: '' },
   });
   const [seedPairs, setSeedPairs] = useState(initialBatch?.pairs);
-  const [single, setSingle] = useState<Sides>();
+  const [single, setSingle] = useState<Sides | undefined>(initialPair);
   const [views, setViews] = useState<Sides>();
   if (views) return <PostgresViewCompareDialog {...props} initial={views} onBack={() => { setSingle(views); setViews(undefined); }}/>;
   if (batch) return <PostgresStructureBatchDialog {...props} initial={batch} initialPairs={seedPairs}

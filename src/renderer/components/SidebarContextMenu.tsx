@@ -1,5 +1,5 @@
 import { Children, Fragment, cloneElement, createContext, isValidElement, useContext, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactElement, type ReactNode } from 'react';
-import { ChevronRight, Copy, FileCode2 } from 'lucide-react';
+import { ArrowRightToLine, ChevronRight, Columns3, Copy, FileCode2, Pin, PinOff, Rows3, X } from 'lucide-react';
 import { createPortal } from 'react-dom';
 import type { WorkbenchTarget } from '../../shared/workbench';
 import type { ConnectionProfile, SqlSnippet } from '../../shared/contracts';
@@ -12,6 +12,8 @@ import { appModalSelector, isAppModalNode } from '../modalSelectors';
 import type { HistoryInsertionRegistry, HistoryInsertionTarget, SqlEditorDrop } from '../historyInsertion';
 import { writeTableClipboardEvent } from '../gridClipboard';
 import { errorMessage, uid } from '../lib';
+import { currentSidebarTable, sameSidebarTable, sidebarTable, sidebarTableRequest,
+  type SidebarTable, type SidebarTableRequest, type SidebarTool } from '../sidebarTableTools';
 import '../sidebarContextMenu.css';
 
 export type SidebarNodeTarget = { kind: 'connection'; connectionId: string } | WorkbenchTarget;
@@ -28,6 +30,10 @@ interface EditorDragOwner {
 }
 interface EditorInsertionCapture { tabId: string; insertion: HistoryInsertionTarget; isCurrent(): boolean; }
 interface TreeContext {
+  source?: SidebarTable;
+  clearSource(source: SidebarTable): void;
+  request?: SidebarTableRequest;
+  finishRequest(): void;
   target?: SidebarNodeTarget;
   current(): SidebarNodeTarget | undefined;
   selected(target: SidebarNodeTarget): boolean;
@@ -45,10 +51,21 @@ const Context = createContext<TreeContext | null>(null);
 export function useSqlEditorDrop() { return useContext(Context); }
 
 /** 左树与中央对象列表共用明确选择，不将当前编辑标签作为对象菜单的隐式目标。 */
-export function useSidebarSelection(): { target?: SidebarNodeTarget; current(): SidebarNodeTarget | undefined; select(target: SidebarNodeTarget): void } {
+export function useSidebarSelection(): Pick<TreeContext, 'target' | 'current' | 'select' | 'request' | 'finishRequest'> {
   const context = useContext(Context);
   if (!context) throw new Error('对象导航必须位于统一选择容器内');
-  return { target: context.target, current: context.current, select: context.select };
+  return context;
+}
+
+/** 独立于树的展开、搜索及虚拟列表滚动，切到另一个库时仍可核对来源。 */
+export function SidebarTableSource() {
+  const context = useContext(Context), source = context?.source;
+  if (!source) return null;
+  const label = text.sourceLabel(source.connection, source.endpoint.database, source.endpoint.table);
+  return <div className="sidebar-table-source" role="group" aria-label={text.source} title={label + '\n' + text.sourceHint}>
+    <Pin size={13}/><span>{text.source}</span><strong dir="auto">{label}</strong>
+    <button type="button" aria-label={text.clearSource} title={text.clearSource} onClick={() => context.clearSource(source)}><X size={14}/></button>
+  </div>;
 }
 
 /** 名称中的分隔符不能混淆连接、库或同名不同种类对象。 */
@@ -78,6 +95,8 @@ export function SidebarTreeProvider({ children, queryInsertion }: { children: Re
   const selectedOwner = useRef<{ profile: unknown; revision: number; lease?: RowLease; invalid: boolean } | undefined>(undefined);
   const fallbackSelection = useRef<{ selection: ReturnType<typeof useWorkspace.getState>['selection']; profile: unknown; revision: number; target: SidebarNodeTarget } | undefined>(undefined);
   const [menu, setMenu] = useState<MenuOwner>(), ownerRef = useRef<MenuOwner | undefined>(undefined);
+  const [source, setSource] = useState<SidebarTable>(), sourceRef = useRef<SidebarTable>(undefined);
+  const [request, setRequest] = useState<SidebarTableRequest>();
   const dragRef = useRef<EditorDragOwner | undefined>(undefined);
   const menuRef = useRef<HTMLDivElement>(null), mounted = useRef(false);
 
@@ -243,6 +262,45 @@ export function SidebarTreeProvider({ children, queryInsertion }: { children: Re
     return targetFallback;
   }
 
+  function clearSource(original: SidebarTable) {
+    if (original !== sourceRef.current) return;
+    sourceRef.current = undefined;
+    setSource(undefined);
+    retire();
+  }
+
+  /** 菜单执行先恢复原行焦点。焦点事件可能改变连接或来源，打开工具前再次核对两端身份。 */
+  function tableActions(owner: MenuOwner, table: SidebarTable) {
+    const left = sourceRef.current;
+    const same = left && sameSidebarTable(left, table);
+    const valid = () => !ownerRef.current && targetCurrent(owner) && left === sourceRef.current &&
+      (!left || currentSidebarTable(left, useWorkspace.getState()));
+    const launch = (action: SidebarTool) => {
+      if (!left || !valid()) return;
+      try {
+        const next = sidebarTableRequest(left, table, action);
+        if (next) { setRequest(next); return; }
+      } catch { /* 不把内部合同报错或连接信息带入通知。 */ }
+      useWorkspace.getState().notify(text.invalidPair, true);
+    };
+    if (same) return <button data-menu-group="compare" aria-label={text.clearSource}
+      onClick={() => { if (valid()) clearSource(left); }}><PinOff size={13}/></button>;
+    return <>
+      {left && <>
+        <button data-menu-group="compare" aria-label={text.compareData} onClick={() => launch('data')}><Rows3 size={13}/></button>
+        <button data-menu-group="compare" aria-label={text.compareStructure} onClick={() => launch('structure')}><Columns3 size={13}/></button>
+        <button data-menu-group="compare" aria-label={text.transferData} disabled={table.readOnly}
+          onClick={() => launch('transfer')}><ArrowRightToLine size={13}/></button>
+      </>}
+      <button data-menu-group="compare" aria-label={left ? text.changeSource : text.setSource} onClick={() => {
+        if (!valid()) return;
+        sourceRef.current = table;
+        setSource(table);
+        useWorkspace.getState().notify(text.sourceHint);
+      }}><Pin size={13}/></button>
+    </>;
+  }
+
   /** 指针和键盘共用目标捕获；打开菜单不会调用节点的左键展开处理器。 */
   function open(target: SidebarNodeTarget, name: string, node: HTMLElement, lease: RowLease, actions: ReactNode, point?: { x: number; y: number }, elementMenu = false) {
     retire();
@@ -281,6 +339,10 @@ export function SidebarTreeProvider({ children, queryInsertion }: { children: Re
         }}><FileCode2 size={12}/></button>}
       </>;
     }
+    if (!elementMenu && target.kind === 'table') {
+      const table = sidebarTable(profile, target.database, target.name, owner.revision);
+      if (table) owner.actions = <>{owner.actions}{tableActions(owner, table)}</>;
+    }
     ownerRef.current = owner;
     const pointer = (event: PointerEvent) => { if (!menuRef.current?.contains(event.target as Node)) retire(owner); };
     const escape = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape' && !(event.target instanceof Element && event.target.closest('[data-sidebar-submenu]'))) { event.preventDefault(); event.stopPropagation(); retire(owner, true); } };
@@ -296,7 +358,9 @@ export function SidebarTreeProvider({ children, queryInsertion }: { children: Re
   }
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; retire(); cancelDrag(); }; }, []);
-  useEffect(() => useWorkspace.subscribe(() => {
+  useEffect(() => useWorkspace.subscribe((state, previous) => {
+    if (sourceRef.current && (state.connections !== previous.connections || state.connectionVersions !== previous.connectionVersions) &&
+        !currentSidebarTable(sourceRef.current, state)) clearSource(sourceRef.current);
     const target = selectedRef.current;
     if (target && selectedTarget() !== target) { selectedRef.current = undefined; selectedOwner.current = undefined; setSelected(undefined); }
   }), []);
@@ -323,6 +387,7 @@ export function SidebarTreeProvider({ children, queryInsertion }: { children: Re
   }
 
   const context: TreeContext = {
+    source, clearSource, request, finishRequest: () => setRequest(current => current === request ? undefined : current),
     target: selectedTarget(),
     current: selectedTarget,
     selected(target) {
@@ -360,7 +425,7 @@ function SidebarMenuActions({ actions, execute }: { actions: ReactNode; execute(
     if (child.type === Fragment) visit(child.props.children); else items.push(child);
   }); visit(actions);
   const groupFor = (item: ReactElement<ActionProps>) => item.props['data-menu-group'] ?? (item.props.menu ? 'favorite' : 'open');
-  const groups = (['open', 'copy', 'create', 'structure', 'transfer', 'favorite', 'refresh', 'danger'] as const)
+  const groups = (['open', 'copy', 'compare', 'create', 'structure', 'transfer', 'favorite', 'refresh', 'danger'] as const)
     .map(group => ({ group, items: items.filter(item => groupFor(item) === group || group === 'open' && groupFor(item) === 'general')
       .sort((a, b) => (a.props['data-menu-order'] ?? 10) - (b.props['data-menu-order'] ?? 10)) })).filter(group => group.items.length);
   return <>{groups.map(({ group, items: groupItems }, index) => <Fragment key={group}>

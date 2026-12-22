@@ -29,6 +29,9 @@ import { sqliteTableBrowseZh as sqliteFilters } from '../../src/renderer/locales
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
 import { sidebarMenuItem } from './sidebar-menu';
+import { tableMenu } from './sidebar-table-tools-fixture';
+import { postgresDataCompareZh } from '../../src/shared/postgresDataCompare';
+import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 
 type Runtime = typeof import('./desktop-fixture');
 const enabled = !process.argv.includes('--list') && process.env.DBARK_NETWORK_SQLITE_CREATE_NATIVE === '1';
@@ -79,6 +82,115 @@ async function bindNetworkCase(info: TestInfo, file: string) {
   await page.reload();
   return { targetName, sourceId };
 }
+
+test('从对象树双向打开 SQLite 与网络表的比较、结构和传输，只有确认后才写入', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page } = runtime.ownedDesktopResources(info);
+  const { pg, database, config } = networkCase(info);
+  const file = join(runtime.dataDir, '对象树双向传输.sqlite');
+  const local = new DatabaseSync(file);
+  const postgres = pg ? new Client({ ...config, connectionTimeoutMillis: 5000 }) : undefined;
+  const mysql = pg ? undefined : await createConnection({ ...config, connectTimeout: 5000 });
+  const query = (sql: string) => postgres ? postgres.query(sql) : mysql!.query(sql);
+  const table = (name: string) => pg ? '"public"."' + name + '"' : name;
+  const remoteRows = async () => {
+    const sql = 'SELECT memo FROM tree_remote ORDER BY id';
+    return postgres ? (await postgres.query(sql)).rows : (await mysql!.query<RowDataPacket[]>(sql))[0];
+  };
+  const copied = () => local.prepare('SELECT memo FROM tree_copy ORDER BY id').all();
+  try {
+    await postgres?.connect();
+    local.exec(`CREATE TABLE tree_local(id INTEGER PRIMARY KEY, memo TEXT NOT NULL);
+      CREATE TABLE tree_copy(id INTEGER PRIMARY KEY, memo TEXT NOT NULL);
+      INSERT INTO tree_local VALUES(1,'本地')`);
+    for (const name of ['tree_remote', 'tree_second']) {
+      await query('CREATE TABLE ' + name + '(id BIGINT PRIMARY KEY, memo VARCHAR(64) NOT NULL)' +
+        (pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'));
+    }
+    await query("INSERT INTO tree_remote VALUES(2,'远程')");
+    await query("INSERT INTO tree_second VALUES(2,'另一侧')");
+    const { sourceId } = await bindNetworkCase(info, file);
+    const sqliteId = 'network-sqlite-create-target';
+    const left = await tableMenu(page, sqliteId, 'main', 'tree_local');
+    const right = await tableMenu(page, sourceId, database, table('tree_remote'));
+    await left.action('setSource');
+    await right.action('compareData');
+    const data = page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true });
+    const scope = async (side: 'source' | 'target') => {
+      await expect(data.getByLabel(batch.sqliteNetworkDirection, { exact: true })).toHaveValue(side);
+      await expect(data.getByLabel((side === 'source' ? compareText.target : compareText.source) + compareText.table,
+        { exact: true })).toHaveValue(table('tree_remote'));
+      await page.keyboard.press('Escape');
+      await expect(data).toBeHidden();
+    };
+    // 异构数据库必须由用户明确选择匹配键，菜单不根据字段名替用户选键。
+    const run = data.getByRole('button', { name: compareText.run, exact: true });
+    await expect(run).toBeDisabled();
+    for (const name of ['id', 'memo']) {
+      await data.getByLabel(mapping.source, { exact: true }).selectOption(name);
+      await data.getByLabel(mapping.target, { exact: true }).selectOption(name);
+      await data.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await data.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    await run.click();
+    await expect(data.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('仅左侧 1 · 仅右侧 1');
+    await data.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+    await scope('source');
+
+    await right.action('transferData');
+    const draft = page.getByRole('dialog', { name: mysqlTransfer.entry, exact: true });
+    await expect(draft.getByLabel(pg ? pgTransfer.table : mysqlTransfer.sourceTable, { exact: true })).toHaveValue('tree_local');
+    if (!pg) await expect(draft.getByLabel(mysqlTransfer.field('memo'), { exact: true })).toHaveValue('memo');
+    await draft.getByRole('button', { name: pg ? pgTransfer.preview : mysqlTransfer.preview, exact: true }).click();
+    await expect(draft.getByText(pg ? pgImport.records(1) : mysqlTransfer.previewed(1))).toBeVisible();
+    expect(await remoteRows()).toEqual([{ memo: '远程' }]);
+    await draft.getByRole('button', { name: pg ? pgImport.confirm : mysqlTransfer.apply, exact: true }).click();
+    const expected = [{ memo: '本地' }, { memo: '远程' }];
+    await expect.poll(remoteRows).toEqual(expected);
+    if (!pg) await draft.getByRole('button', { name: mysqlTransfer.close, exact: true }).click();
+    await expect(draft).toBeHidden();
+
+    // 提交可能刷新对象目录，必须重新从原始库、表定位，并显式切换来源。
+    const server = await tableMenu(page, sourceId, database, table('tree_remote'));
+    await server.action('changeSource');
+    const other = await tableMenu(page, sourceId, database, table('tree_second'));
+    await other.action('compareData');
+    const labels = pg ? postgresDataCompareZh : mysqlDataCompareZh;
+    const same = page.getByRole('dialog', { name: labels.title, exact: true });
+    await expect(same.getByLabel(labels.source + labels.table, { exact: true })).toHaveValue(table('tree_remote'));
+    await expect(same.getByLabel(labels.target + labels.table, { exact: true })).toHaveValue(table('tree_second'));
+    await same.getByRole('button', { name: labels.run, exact: true }).click();
+    await expect(same.getByRole('status').filter({ hasText: labels.sourceRows })).toContainText('字段值不同 1');
+    await page.keyboard.press('Escape');
+    await expect(same).toBeHidden();
+
+    const copy = await tableMenu(page, sqliteId, 'main', 'tree_copy');
+    await copy.action('compareStructure');
+    const fields = page.getByRole('dialog', { name: structureText.title, exact: true });
+    await fields.getByRole('button', { name: structureText.read, exact: true }).click();
+    await expect(fields.getByRole('table', { name: structureText.fields, exact: true })).toContainText('memo');
+    await fields.getByRole('button', { name: structureText.choose, exact: true }).click();
+    await scope('target');
+    await copy.action('transferData');
+    const fromNetwork = pg ? postgresSqliteImportZh : mysqlSqliteImportZh;
+    const inbound = page.getByRole('dialog', { name: fromNetwork.title, exact: true });
+    await expect(inbound.getByLabel(fromNetwork.table, { exact: true })).toHaveValue(table('tree_remote'));
+    await inbound.getByRole('button', { name: fromNetwork.inspect, exact: true }).click();
+    await expect(inbound.getByText(fromNetwork.records(2))).toBeVisible();
+    await inbound.getByRole('button', { name: sqliteImport.preview, exact: true }).click();
+    await inbound.getByLabel(sqliteImport.confirmation, { exact: true }).fill('main.tree_copy');
+    expect(copied()).toEqual([]);
+    await inbound.getByRole('button', { name: sqliteImport.apply, exact: true }).click();
+    await expect(inbound.getByText(sqliteImport.committed(2), { exact: true })).toBeVisible();
+    expect(copied()).toEqual(expected);
+    await inbound.getByRole('button', { name: sqliteImport.close, exact: true }).click();
+    await expect(inbound).toBeHidden();
+  } finally {
+    local.close();
+    await postgres?.end();
+    await mysql?.end();
+  }
+});
 
 test('仅按一侧匹配键核对大表，保留原表范围并双向同步所选差异', async ({}, info) => {
   const runtime = require('./desktop-fixture') as Runtime;

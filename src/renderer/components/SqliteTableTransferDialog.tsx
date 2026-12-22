@@ -65,9 +65,10 @@ async function readCatalogue(id: string, version: number): Promise<Catalogue> {
     views: objects.filter(item => item.kind === 'view').map(item => item.name) };
 }
 
-export function SqliteTableTransferDialog({ connections, versions, onCommitted, onClose, initialDraft }: {
+export function SqliteTableTransferDialog({ connections, versions, onCommitted, onClose, initialDraft, fromTree }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
   onCommitted(result: SqliteTableCreateOutcome, version: number, writtenTables?: readonly string[]): void; onClose(): void;
+  fromTree?: boolean;
   initialDraft?: SqliteTableTransferConfiguration;
 }) {
   const [source, setSource] = useState(initialDraft?.copy.sourceConnectionId ?? ''), [target, setTarget] = useState(initialDraft?.targetConnectionId ?? '');
@@ -376,7 +377,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content">
-      {initialDraft && <p>{compareText.transferDraftFromComparison}</p>}
+      {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : compareText.transferDraftFromComparison}</p>}
       <TransferNamedProfiles kind="sqlite" options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
         list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <fieldset disabled={disabled}>
@@ -533,7 +534,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       {receipt && dataCheck && <TransferReviewActions disabled={disabled} open={mode => {
         if (!active.current && !readingProfile.current) setCheckingData(mode);
       }}/>}
-      <button disabled={busy || loadingProfile} onClick={close}>{initialDraft ? compareText.backToDataComparison : text.close}</button>
+      <button disabled={busy || loadingProfile} onClick={close}>{initialDraft && !fromTree ? compareText.backToDataComparison : text.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
       <button disabled={disabled || loading || !validEndpoints || !planReady || !targetFiltersReady} onClick={() => void run(false)}>{text.preview}</button>
       <button className="primary" disabled={disabled || !currentPreview || confirmation !== currentPreview.plan.confirmation}

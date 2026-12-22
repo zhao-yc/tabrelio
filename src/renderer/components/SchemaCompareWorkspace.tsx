@@ -6,14 +6,15 @@ import { MysqlDataTransferDialog } from './MysqlDataTransferDialog';
 import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 
 /** 批量清单在单表详情打开时保持挂载；同步返回后标记原统计需重新核对。 */
-export function SchemaCompareWorkspace({ initialBatch, ...props }: Pick<SchemaCompareDialogProps, 'connections' | 'services' | 'onClose' | 'onRefresh'> & {
+export function SchemaCompareWorkspace({ initialBatch, initialPair, ...props }: Pick<SchemaCompareDialogProps, 'connections' | 'services' | 'onClose' | 'onRefresh'> & {
   initialBatch?: DataCompareBatchConfiguration;
+  initialPair?: SchemaCompareSides;
 }) {
   const [batch, setBatch] = useState<SchemaCompareSides | undefined>(() => initialBatch && {
     source: { ...initialBatch.source, table: '' }, target: { ...initialBatch.target, table: '' },
   });
   const [seedPairs, setSeedPairs] = useState(initialBatch?.pairs);
-  const [single, setSingle] = useState<SchemaCompareSides>();
+  const [single, setSingle] = useState<SchemaCompareSides | undefined>(initialPair);
   if (batch) return <SchemaCompareBatchDialog connections={props.connections} services={props.services} initial={batch} onClose={props.onClose}
     initialPairs={seedPairs}
     onSingle={sides => { setSingle(sides); setBatch(undefined); setSeedPairs(undefined); }}

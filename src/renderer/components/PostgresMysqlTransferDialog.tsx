@@ -216,18 +216,19 @@ async function readConfiguredPair(reverse: boolean, route: Route, settings: Pair
     fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) };
 }
 
-export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transfer', receiptReview, onClose, onCommitted, onBusy, onContinueToTransfer }: {
+export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transfer', receiptReview, initialPair, onClose, onCommitted, onBusy, onContinueToTransfer }: {
   postgres: readonly Connection[]; mysql: readonly Connection[]; purpose?: 'transfer' | 'structure' | 'data';
   receiptReview?: CrossEngineTransferReview;
+  initialPair?: Route & { reverse: boolean };
   onClose(): void; onCommitted?(id: string): void; onBusy?(busy: boolean): void; onContinueToTransfer?(): void;
 }) {
   const history = !!receiptReview;
   const structureOnly = !history && purpose === 'structure';
   const dataOnly = history || purpose === 'data';
   const transferOnly = !history && purpose === 'transfer';
-  const [source, setSource] = useState<Endpoint>(receiptReview ? { ...receiptReview.source, table: '' } : blank);
-  const [target, setTarget] = useState<Endpoint>(receiptReview ? { ...receiptReview.target, table: '' } : blank);
-  const [reverse, setReverse] = useState(!!receiptReview && 'direction' in receiptReview);
+  const [source, setSource] = useState<Endpoint>(receiptReview ? { ...receiptReview.source, table: '' } : initialPair?.source ?? blank);
+  const [target, setTarget] = useState<Endpoint>(receiptReview ? { ...receiptReview.target, table: '' } : initialPair?.target ?? blank);
+  const [reverse, setReverse] = useState(receiptReview ? 'direction' in receiptReview : !!initialPair?.reverse);
   const [destination, setDestination] = useState<MysqlPostgresTransferMode>('append');
   const [schemas, setSchemas] = useState<string[]>([]), [schema, setSchema] = useState('');
   const [newName, setNewName] = useState<string>();
@@ -360,12 +361,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, purpose = 'transf
   }
 
   useEffect(() => {
-    if (!receiptReview) return;
+    if (!receiptReview && !initialPair) return;
     let current = true;
     // 等待挂载完成后再占用目录读取任务，避免开发模式的重复挂载发出第二次读取。
-    queueMicrotask(() => { if (current) loadReceiptPairs(receiptReview); });
+    queueMicrotask(() => {
+      if (!current) return;
+      if (receiptReview) loadReceiptPairs(receiptReview);
+      else addPair(); // 只读取所选表的字段。切换到传输时保留用户调整，不重复追加表对。
+    });
     return () => { current = false; };
-  }, [receiptReview]);
+  }, [receiptReview, initialPair]);
   function resetSuggestions(next?: Suggestions, keepFilter = false) {
     setSuggestions(next); setSuggestionPage(0); setCheckedSuggestions(new Set());
     if (!keepFilter) setSuggestionFilter('');

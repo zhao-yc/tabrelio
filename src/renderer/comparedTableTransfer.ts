@@ -11,13 +11,18 @@ import type { SqliteNetworkCompareInput, SqliteNetworkCompareScope } from '../sh
 import type { DataCompareMapping } from '../shared/dataCompareMapping';
 import { sqliteNetworkImportDraftSchema, sqliteNetworkSourceWithFilter, type SqliteNetworkImportDraft } from '../shared/sqliteNetworkImportProfiles';
 
+/** 从对象列表直接打开时尚无显式配对，须根据当前目录匹配同名字段。此类型只用于渲染层。 */
+type ByName<T> = T extends unknown ? Omit<T, 'mapping' | 'conflict'> & { mapping?: never; conflict?: never } : never;
+export type SqliteOutboundStart = SqliteOutboundTransferConfiguration | ByName<SqliteOutboundTransferConfiguration>;
+export type SqliteInboundStart = SqliteNetworkImportDraft | ByName<SqliteNetworkImportDraft>;
+
 export type ComparedTransferDraft =
   | { family: 'sqlite'; configuration: SqliteTableTransferConfiguration }
   | { family: 'mysql'; configuration: MysqlDataTransferConfiguration }
   | { family: 'postgresql'; configuration: PostgresTableTransferConfiguration }
   | { family: 'postgresql-batch'; configuration: PostgresTableTransferBatchConfiguration }
-  | { family: 'sqlite-outbound'; configuration: SqliteOutboundTransferConfiguration }
-  | { family: 'sqlite-inbound'; configuration: SqliteNetworkImportDraft };
+  | { family: 'sqlite-outbound'; configuration: SqliteOutboundStart }
+  | { family: 'sqlite-inbound'; configuration: SqliteInboundStart };
 export type ComparedSqliteTransferDraft = Extract<ComparedTransferDraft, { family: 'sqlite-outbound' | 'sqlite-inbound' }>;
 export type RenderComparedTransfer = (draft: ComparedTransferDraft, back: () => void) => ReactNode;
 

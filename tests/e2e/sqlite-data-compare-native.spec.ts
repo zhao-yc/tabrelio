@@ -7,6 +7,11 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { tableMenu } from './sidebar-table-tools-fixture';
+import { sidebarMenuItem } from './sidebar-menu';
+import { sidebarContextMenuZh as menu } from '../../src/renderer/locales/sidebarContextMenu.zh-CN';
+import { sqliteStructureCompareZh as structure } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { sqliteTableTransferZh as transfer } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { sqliteBatchSyncZh as batchSync } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -15,6 +20,97 @@ import { dataCompareReportSchema, dataCompareReportZh as reportText } from '../.
 
 test.skip(process.env.DBARK_SQLITE_DATA_COMPARE_NATIVE !== '1', '须显式启用 SQLite 数据比较专项');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
+
+test('对象树标记来源表，中央列表打开比较和传输，关闭不写入且重新加载不保留标记', async ({}, info) => {
+  if (!['darwin', 'win32'].includes(process.platform) || info.config.workers !== 1 || info.retry ||
+      process.env.DBARK_INTEGRATION_ENABLED !== '0' || ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key]))
+    throw Error('只允许隔离的源码 Electron SQLite 比较专项');
+  const { page, application } = ownedDesktopResources(info);
+  const paths = ['左', '右'].map(name => join(dataDir, name + '.sqlite'));
+  const left = '订单.明细', right = '对照表';
+  for (const [index, path] of paths.entries()) {
+    const database = new DatabaseSync(path);
+    try {
+      database.exec(`CREATE TABLE "${left}"(id INTEGER PRIMARY KEY, memo TEXT);
+        INSERT INTO "${left}" VALUES (1, '相同'),(2,'${index}');
+        CREATE TABLE "${right}"(id INTEGER PRIMARY KEY, memo TEXT);
+        INSERT INTO "${right}" VALUES (3,'保留')`);
+    } finally { database.close(); }
+  }
+  try {
+    await application.evaluate(({ dialog }, paths) => {
+      const original = dialog.showOpenDialog;
+      dialog.showOpenDialog = (async (...args: unknown[]) => {
+        const path = paths.shift(), options = args.at(-1) as Electron.OpenDialogOptions;
+        if (!path || !options.filters?.[0]?.extensions.includes('sqlite')) throw Error('未授权的文件选择');
+        if (!paths.length) dialog.showOpenDialog = original;
+        return { canceled: false, filePaths: [path] };
+      }) as typeof original;
+    }, paths);
+    await page.evaluate(async () => {
+      for (const id of ['left', 'right']) {
+        const picked = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
+        if (!picked) throw Error('未选择测试文件');
+        await window.dbark.invoke('connections.save', { id, dialect: 'sqlite', name: id, group: '', color: '#123456',
+          sqlite: { fileToken: picked.token, readOnly: id === 'left', busyTimeoutMs: 1000 } });
+      }
+      const settings = await window.dbark.invoke('settings.get', {});
+      await window.dbark.invoke('settings.save', { ...settings, activeTabId: 'objects', tabs: [
+        { id: 'objects', title: '目标对象', kind: 'objects', connectionId: 'right', database: 'main', objectCategory: 'table' },
+      ] });
+    });
+    await page.reload();
+    const source = await tableMenu(page, 'left', 'main', left);
+    const target = await tableMenu(page, 'right', 'main', left, true);
+    const other = await tableMenu(page, 'right', 'main', right, true);
+    const strip = page.getByRole('group', { name: menu.source, exact: true });
+    await source.element.locator(':scope > .tree-label').press('Shift+F10');
+    await page.getByRole('menuitem', { name: menu.setSource, exact: true }).click();
+    await expect(strip).toContainText(menu.sourceLabel('left', 'main', left));
+    await source.action('clearSource');
+    await expect(strip).toHaveCount(0);
+    await source.action('setSource');
+    await page.locator('.sidebar .connection-row > .tree-label').filter({ hasText: 'left' }).click();
+    await target.action('compareData');
+    const data = page.getByRole('dialog', { name: text.title, exact: true });
+    await expect(data.getByLabel(text.source + text.connection, { exact: true })).toHaveValue('left');
+    await expect(data.getByLabel(text.target + text.connection, { exact: true })).toHaveValue('right');
+    await data.getByRole('button', { name: text.run, exact: true }).click();
+    await expect(data.getByRole('status')).toContainText('相同 1 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await data.getByRole('button', { name: text.close, exact: true }).click();
+    await other.action('compareStructure');
+    const schema = page.getByRole('dialog', { name: structure.title, exact: true });
+    await expect(schema.getByLabel(structure.source + structure.table, { exact: true })).toHaveValue(left);
+    await expect(schema.getByLabel(structure.target + structure.table, { exact: true })).toHaveValue(right);
+    await schema.getByRole('button', { name: structure.compare, exact: true }).click();
+    await expect(schema.getByRole('row').filter({ hasText: structure.tableChanged }).locator('pre'))
+      .toHaveText([left, right].map(name => `CREATE TABLE "${name}"(id INTEGER PRIMARY KEY, memo TEXT)`));
+    await schema.getByRole('button', { name: structure.close, exact: true }).click();
+    await other.action('transferData');
+    const draft = page.getByRole('dialog', { name: transfer.title, exact: true });
+    await expect(draft.getByLabel(transfer.name(left), { exact: true })).toHaveValue(right);
+    await expect(draft.getByLabel(transfer.source, { exact: true })).toHaveValue('left');
+    await expect(draft.getByLabel(transfer.target, { exact: true })).toHaveValue('right');
+    await draft.getByRole('button', { name: transfer.close, exact: true }).click();
+    await other.action('changeSource');
+    await expect(strip).toContainText(menu.sourceLabel('right', 'main', right));
+    const readonly = await tableMenu(page, 'left', 'main', left);
+    await expect(await sidebarMenuItem(readonly.element, { name: menu.transferData, exact: true })).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await strip.getByRole('button', { name: menu.clearSource }).click();
+    await expect(strip).toHaveCount(0);
+    await readonly.action('setSource');
+    await page.reload();
+    await expect(page.locator('.object-browser:visible')).toBeVisible();
+    await expect(strip).toHaveCount(0);
+    const actual = new DatabaseSync(paths[1], { readOnly: true });
+    try { expect(actual.prepare('SELECT * FROM "对照表"').all()).toEqual([{ id: 3, memo: '保留' }]); }
+    finally { actual.close(); }
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+});
 
 test('在真实窗口比较同库及跨文件表，并按差异类型翻页、预览及同步所选行', async ({}, info) => {
   if (!['darwin', 'win32'].includes(process.platform) || info.config.workers !== 1 || info.retry ||

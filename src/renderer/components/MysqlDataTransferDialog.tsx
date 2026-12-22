@@ -68,11 +68,12 @@ function DependencyMappingFields({ labels, references, drafts, targetDatabase, d
 }
 
 /** 用当前窗口的一次性预览确认目标；切换来源或选择立即废弃旧预览。 */
-export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initialStructure, initialDraft, title = mysqlDataTransferTitle,
-  closeLabel = initialDraft ? compareText.backToDataComparison : text.close }: {
+export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initialStructure, initialDraft, fromTree, title = mysqlDataTransferTitle,
+  closeLabel = initialDraft && !fromTree ? compareText.backToDataComparison : text.close }: {
   connections: readonly { id: string; name: string; database?: string }[];
   onClose(): void; onRefresh(connectionId: string, result?: MysqlDataTransferResult): void;
   initialStructure?: MysqlDataTransferStructureSelection; title?: string; closeLabel?: string;
+  fromTree?: boolean;
   initialDraft?: MysqlDataTransferConfiguration;
 }) {
   const [source, setSource] = useState<MysqlDataTransferEndpoint>(initialStructure?.source ?? initialDraft?.source ?? blank);
@@ -601,7 +602,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
-    {initialDraft && <p>{compareText.transferDraftFromComparison}</p>}
+    {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : compareText.transferDraftFromComparison}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
       {existingTableMode && <p>{text.existingVersionLimits}</p>}

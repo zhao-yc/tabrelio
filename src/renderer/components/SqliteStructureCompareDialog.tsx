@@ -66,11 +66,11 @@ interface Props {
   onClose(): void;
 }
 
-export function SqliteStructureCompareDialog({ initialBatch, ...props }: Props & { initialBatch?: DataCompareBatchConfiguration }) {
+export function SqliteStructureCompareDialog({ initialBatch, initialPair, ...props }: Props & { initialBatch?: DataCompareBatchConfiguration; initialPair?: SqliteStructurePair }) {
   const [mode, setMode] = useState<'single' | 'batch' | 'views'>(initialBatch ? 'batch' : 'single');
-  const [initial, setInitial] = useState<SqliteStructurePair | undefined>(() => initialBatch && {
+  const [initial, setInitial] = useState<SqliteStructurePair | undefined>(() => initialBatch ? {
     source: { connectionId: initialBatch.source.connectionId, table: '' }, target: { connectionId: initialBatch.target.connectionId, table: '' },
-  });
+  } : initialPair);
   const [seedPairs, setSeedPairs] = useState(initialBatch?.pairs);
   const [detail, setDetail] = useState<SqliteStructurePair>();
   const [batchViews, setBatchViews] = useState<SqliteViewSyncScope>();

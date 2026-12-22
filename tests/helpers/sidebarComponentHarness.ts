@@ -32,7 +32,7 @@ function compile(): Promise<string> {
       icons: 'export const ChevronDown="down",ChevronRight="right",Database="database",Table2="table",Search="search",Plus="plus",Pencil="pencil",RefreshCw="refresh",FileCode2="file",Folder="folder",Unplug="unplug",Trash2="trash",Copy="copy",HardDriveDownload="backup",HardDriveUpload="restore",ListChecks="list-checks",ListFilter="list-filter",LocateFixed="locate-fixed",Star="star",ChevronsDownUp="collapse",Columns3="columns",KeyRound="key",List="list",Link2="link";',
       lib: 'export const invoke=(...a)=>globalThis.sidebarIpcInvoke(...a),uid=()=>globalThis.sidebarUid(),qualifiedName=globalThis.sidebarQualifiedName,errorMessage=e=>e instanceof Error?e.message:String(e),kindLabels={table:"表",view:"视图"};',
       store: 'export const useWorkspace=s=>s(globalThis.store);useWorkspace.getState=()=>globalThis.store;',
-      ui: 'export const Spinner="spinner",ErrorBox="error-box",FavoriteButton="favorite",WorkbenchShelf="shelf",SidebarTreeRow="tree-row",SidebarTreeProvider="tree-provider";'
+      ui: 'export const Spinner="spinner",ErrorBox="error-box",FavoriteButton="favorite",WorkbenchShelf="shelf",SidebarTreeRow="tree-row",SidebarTableSource="table-source",SidebarTreeProvider="tree-provider";'
     } as Record<string, string>)[args.path] }));
   } }] }).then(result => result.outputFiles[0].text);
 }

@@ -64,6 +64,8 @@ export const dataCompareBatchZh = {
   returnedFromStructure: '已返回数据比较。请按当前表对重新读取差异。',
   backToDataComparison: '返回数据比较',
   openTransferDraft: '按当前表对打开数据传输草稿',
+  transferDraftFromTree: '已从对象列表带入来源表和目标表。请核对字段映射和写入方式，预览后再确认传输。',
+  closeTableTool: '关闭',
   transferDraftFromComparison: '已带入原表对、字段映射和来源筛选。草稿默认追加到已有表，请核对预览后再确认传输。',
   returnedFromTransfer: '已返回数据比较。请重新读取差异。',
   missingStructurePairs: (count: number) => `目录中有 ${count} 对表已不可用，请核对两侧对象。`,
