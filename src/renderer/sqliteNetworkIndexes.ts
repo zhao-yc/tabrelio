@@ -8,7 +8,8 @@ import { indexDefinitionSchema, tableIndexPatchLimits } from '../shared/tableInd
 type LocalIndex = SqliteIndexesInspectOutput['indexes'][number];
 type Status = 'sqliteOnly' | 'networkOnly' | 'same' | 'changed' | 'review';
 type OrderedColumn = { name: string; order: 'asc' | 'desc' };
-export type SqliteNetworkIndexChange = { name: string; replace: boolean; unique: boolean; keys: OrderedColumn[] };
+export type SqliteNetworkIndexChange = { kind: 'add' | 'replace'; name: string; unique: boolean; keys: OrderedColumn[] }
+  | { kind: 'drop'; name: string };
 export type SqliteNetworkIndexRow = { sqlite?: LocalIndex; network?: SqliteNetworkIndex; status: Status;
   actions?: SqliteIndexesAction[]; networkChange?: SqliteNetworkIndexChange };
 const fold = (name: string) => name.replace(/[A-Z]/g, char => char.toLowerCase());
@@ -45,22 +46,30 @@ export function compareSqliteNetworkIndexes(local: SqliteIndexesInspectOutput, r
     if (!(family === 'postgresql' ? postgresNewIdentifier : indexDefinitionSchema.shape.name).safeParse(name).success) return;
     const mapped = keys.map(key => ({ name: networkFields.get(key.name), order: key.order }));
     if (mapped.some(key => key.name === undefined) || new Set(mapped.map(key => key.name)).size !== mapped.length) return;
-    return { name, replace: !!network, unique: sqlite.unique, keys: mapped as OrderedColumn[] };
+    return { kind: network ? 'replace' : 'add', name, unique: sqlite.unique, keys: mapped as OrderedColumn[] };
   }
 
   const localIndexes = new Map(local.indexes.filter(index => index.origin !== 'pk').map(index => [fold(index.name), index]));
+  // 主键索引不参与普通索引配对，但仍占用来源名称，不能误判同名目标索引为可删除。
+  const localPrimary = new Set(local.indexes.filter(index => index.origin === 'pk').map(index => fold(index.name)));
+  const networkPrimary = new Set(remote.primaryIndexNames.map(fold));
   const networkNames = new Map<string, number>();
   for (const index of remote.indexes) networkNames.set(fold(index.name), (networkNames.get(fold(index.name)) ?? 0) + 1);
   const rows = remote.indexes.map((network): SqliteNetworkIndexRow => {
     const name = fold(network.name), sqlite = localIndexes.get(name);
-    if (networkNames.get(name) !== 1) return { sqlite, network, status: 'review' };
+    if (networkNames.get(name) !== 1 || localPrimary.has(name)) return { sqlite, network, status: 'review' };
     const targetKeys = network.parts.map(part => ({ name: part.name === null ? undefined : fields.get(part.name), order: part.order }));
     const existingKeys = sqlite && localKeys(sqlite, local.columns);
     const comparable = network.plain && targetKeys.every(key => key.name !== undefined);
     if (sqlite && (!comparable || !existingKeys || sqlite.unique !== network.unique)) return { sqlite, network, status: 'review' };
     if (sqlite && JSON.stringify(existingKeys) === JSON.stringify(targetKeys)) return { sqlite, network, status: 'same' };
     const status = sqlite ? 'changed' : 'networkOnly';
-    if (sqliteSide === 'source') return { sqlite, network, status, networkChange: sqlite && outbound(sqlite, existingKeys, network) };
+    if (sqliteSide === 'source') {
+      const networkChange = sqlite ? outbound(sqlite, existingKeys, network)
+        : remote.editStamp && family && network.plain && !network.unique && !network.replacementProtected
+          ? { kind: 'drop' as const, name: network.name } : undefined;
+      return { sqlite, network, status, networkChange };
+    }
     if (!comparable || local.readOnly) return { sqlite, network, status };
     const keys = targetKeys.map((key): SqliteIndexesKey => ({ kind: 'column', name: key.name!, order: key.order }));
     const parsed = sqliteIndexesActionsSchema.safeParse([
@@ -69,7 +78,13 @@ export function compareSqliteNetworkIndexes(local: SqliteIndexesInspectOutput, r
     ]);
     return { sqlite, network, status, ...(parsed.success ? { actions: parsed.data } : {}) };
   });
-  for (const [name, sqlite] of localIndexes) if (!networkNames.has(name)) rows.push({ sqlite, status: 'sqliteOnly',
-    networkChange: outbound(sqlite, localKeys(sqlite, local.columns)) });
+  for (const [name, sqlite] of localIndexes) {
+    if (networkNames.has(name)) continue;
+    if (networkPrimary.has(name)) { rows.push({ sqlite, status: 'review' }); continue; }
+    const keys = localKeys(sqlite, local.columns);
+    const actions = sqliteSide === 'target' && !local.readOnly && !sqlite.unique && keys
+      ? sqliteIndexesActionsSchema.safeParse([{ kind: 'drop', name: sqlite.name }]) : undefined;
+    rows.push({ sqlite, status: 'sqliteOnly', networkChange: outbound(sqlite, keys), ...(actions?.success ? { actions: actions.data } : {}) });
+  }
   return rows;
 }

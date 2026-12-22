@@ -208,17 +208,17 @@ export class PostgresEngine {
     const creates = new Map(changes.flatMap(change => change.kind === 'create' ? [[change.name, change.unique] as const] : []));
     if (fullColumnsOnly && (output.kind !== 'r' || changes.some(change => change.kind === 'rename' || change.kind === 'create' &&
       (change.method !== 'btree' || change.include.length || change.keys.some(key => key.nulls !== 'default'))) ||
-      drops.some(name => !creates.has(name) || creates.get(name) !== output.indexes.find(index => index.name === name)?.unique)))
-      throw Error('跨库同步只能新增全列 B-tree 索引，或保持唯一性重建同名索引');
-    // 原生结构摘要之外的注释、聚簇标记等属性也在写锁内复核，防止重建时清除目标专有属性。
-    const checkReplacements = fullColumnsOnly && drops.length ? async (current: PostgresConnection) => {
+      drops.some(name => (creates.get(name) ?? false) !== output.indexes.find(index => index.name === name)?.unique)))
+      throw Error('跨库索引同步仅允许全列 B-tree 索引，同名重建须保持唯一性，单独删除只支持普通索引');
+    // 持有目标写锁后再次验证受保护属性及依赖。实际删除使用 RESTRICT。
+    const checkDrops = fullColumnsOnly && drops.length ? async (current: PostgresConnection) => {
       const candidates = await readPostgresFullColumnIndexFacts(current, oid);
       if (drops.some(name => candidates.get(indexIds.get(name)!) !== true))
         throw Error('目标索引已变化或带有需要保留的属性，请重新比较');
     } : undefined;
-    await checkReplacements?.(connection);
+    await checkDrops?.(connection);
     const originals = new Set(indexIds.values());
-    return { ...plan, before: checkReplacements, ...(output.kind === 'm' ? {
+    return { ...plan, before: checkDrops, ...(output.kind === 'm' ? {
       // 同 schema DDL 只锁原物化视图及其结构，支持目录核对后的整批索引提交。
       materializedGuard: 'ALTER MATERIALIZED VIEW ' + plan.table + ' SET SCHEMA ' + postgresIdentifier(output.schema),
     } : {}), verify: final => final.output.indexes.length === plan.indexes.size && final.output.indexes.every(index => {

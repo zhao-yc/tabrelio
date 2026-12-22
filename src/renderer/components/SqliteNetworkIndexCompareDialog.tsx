@@ -43,11 +43,11 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
     try { return { rows: result && !stale ? compareSqliteNetworkIndexes(result.local, result.network, sqliteSide, mapping, family) : [], mappingError: '' }; }
     catch (reason) { return { rows: [], mappingError: errorMessage(reason) }; }
   }, [result, stale, sqliteSide, mapping, family]);
-  const selectionName = (row: SqliteNetworkIndexRow) => inbound ? row.network?.name : row.sqlite?.name;
+  const selectionName = (row: SqliteNetworkIndexRow) => inbound ? (row.network ?? row.sqlite)?.name : (row.sqlite ?? row.network)?.name;
   const actionCount = (row: SqliteNetworkIndexRow) => inbound ? row.actions?.length ?? 0
-    : row.networkChange ? family === 'postgresql' && row.networkChange.replace ? 2 : 1 : 0;
+    : row.networkChange ? family === 'postgresql' && row.networkChange.kind === 'replace' ? 2 : 1 : 0;
   const actionLimit = inbound ? sqliteIndexesLimits.actions : family === 'postgresql' ? 16 : tableIndexPatchLimits.patches;
-  const selectedRows = rows.filter(row => selected.includes(selectionName(row) ?? ''));
+  const selectedRows = rows.filter(row => actionCount(row) && selected.includes(selectionName(row) ?? ''));
   const usedActions = selectedRows.reduce((count, row) => count + actionCount(row), 0);
 
   async function read() {
@@ -94,7 +94,7 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
         const [source, target] = inbound ? [row.network, row.sqlite] : [row.sqlite, row.network];
         const fragment = (index: NonNullable<typeof source>) => ({ definition: 'definition' in index ? index.definition : index.sql });
         return [{ category: 'indexes', name: (source ?? target)!.name,
-          status: !target ? 'added' : !source ? 'removed' : row.status === 'changed' ? 'changed' : 'unknown',
+          status: row.status === 'review' ? 'unknown' : !target ? 'added' : !source ? 'removed' : 'changed',
           ...(source ? { source: fragment(source) } : {}), ...(target ? { target: fragment(target) } : {}),
           ...(row.status === 'review' ? { blocked: text.manual } : {}) }];
       }) };
@@ -113,8 +113,9 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
       const workspace = useWorkspace.getState();
       assertSqliteIndexesTargetAvailable(sqlite, workspace);
       const baseline = sqliteIndexCatalogueKey(result.local);
-      const selection = selectedRows.flatMap(row => row.network && row.actions ? [{
-        label: row.sqlite ? text.replace(row.sqlite.name) : text.addition(row.network.name), actions: row.actions,
+      const selection = selectedRows.flatMap(row => row.actions ? [{
+        label: row.sqlite ? row.network ? text.replace(row.sqlite.name) : text.removal(row.sqlite.name) : text.addition(row.network!.name),
+        actions: row.actions,
       }] : []);
       setDraft({ kind: 'sqlite', target: { ...sqlite }, version: workspace.connectionVersions[sqlite.connectionId] ?? 0, selection,
         services: { ...sqliteIndexesServices,
@@ -169,6 +170,7 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
         <tbody>{rows.map(row => {
           const name = (inbound ? row.network?.name ?? row.sqlite?.name : row.sqlite?.name ?? row.network?.name)!;
           const onlySource = row.status === (inbound ? 'networkOnly' : 'sqliteOnly');
+          const onlyTarget = row.status === (inbound ? 'sqliteOnly' : 'networkOnly');
           const status = row.status === 'same' ? text.same : row.status === 'changed' ? text.changed : row.status === 'review' ? text.manual
             : onlySource ? text.sourceOnly : text.targetOnly;
           const eligible = actionCount(row), choice = selectionName(row);
@@ -180,10 +182,10 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
               {row.network && <pre>{row.network.definition}</pre>}
               {row.sqlite && <pre>{row.sqlite.sql ?? text.automatic}</pre>}
             </details></td>
-            <td>{status}{!eligible && (onlySource || row.status === 'changed') && ` · ${text.manual}`}</td>
-            <td>{!!eligible && choice && <input type="checkbox" checked={checked} aria-label={text.selected(choice)}
+            <td>{status}{!eligible && (onlySource || onlyTarget || row.status === 'changed') && ` · ${text.manual}`}</td>
+            <td>{!!eligible && choice && <label><input type="checkbox" checked={checked} aria-label={onlyTarget ? text.removal(choice) : text.selected(choice)}
               disabled={!checked && usedActions + eligible > actionLimit}
-              onChange={event => setSelected(event.target.checked ? [...selected, choice] : selected.filter(value => value !== choice))}/>}</td>
+              onChange={event => setSelected(event.target.checked ? [...selected, choice] : selected.filter(value => value !== choice))}/>{onlyTarget && ` ${text.remove}`}</label>}</td>
           </tr>;
         })}</tbody>
       </table> : <p>{text.none}</p>)}

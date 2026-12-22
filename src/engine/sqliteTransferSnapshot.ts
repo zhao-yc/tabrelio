@@ -18,6 +18,7 @@ export interface SqliteTransferSnapshot {
   comparisonKeyScopeVerified?: true;
   structure?: SqliteNetworkStructureColumn[];
   indexes?: SqliteNetworkIndex[];
+  primaryIndexNames?: string[];
   indexEditStamp?: string;
 }
 

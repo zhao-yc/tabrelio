@@ -21,22 +21,23 @@ type Props = {
 };
 type Preview = { token: string; sql: string; warnings: string[]; acknowledgements: string[]; expiresAt?: string };
 
-/** MySQL/MariaDB 的同名重建只替换键列，保留目标注释，依赖和键长交给原生索引计划核对。 */
+/** 只从目标目录领取索引及字段引用。重建保留目标注释，删除依赖由原生计划核对。 */
 function mysqlIndexPatches(snapshot: TableIndexGetOutput, changes: SqliteNetworkIndexChange[]): IndexPatch[] {
   const columns = new Map(snapshot.columns.map(column => [column.name, column.columnRef]));
   return validateIndexDrafts(snapshot, changes.map<IndexPatch>(change => {
+    const kind = change.kind !== 'drop' && change.unique ? 'unique' : 'ordinary';
+    const original = change.kind !== 'add' ? snapshot.indexes.find(index => index.name === change.name) : undefined;
+    if (change.kind !== 'add' && (original?.editableDefinition?.kind !== kind || original.unsupportedReasons.length ||
+        original.editableDefinition.keyParts.some(key => key.prefixLength !== undefined))) throw Error(text.networkTargetChanged);
+    if (change.kind === 'drop') return { op: 'drop', indexRef: original!.indexRef };
     const keyParts = change.keys.map(key => {
       const columnRef = columns.get(key.name);
       if (!columnRef) throw Error(text.networkTargetChanged);
       return { columnRef, direction: key.order };
     });
-    const kind = change.unique ? 'unique' : 'ordinary';
-    if (!change.replace) return { op: 'add', clientKey: uid(),
+    if (change.kind === 'add') return { op: 'add', clientKey: uid(),
       definition: { kind, name: change.name, method: 'BTREE', keyParts, comment: '' } };
-    const original = snapshot.indexes.find(index => index.name === change.name);
-    if (original?.editableDefinition?.kind !== kind || original.unsupportedReasons.length ||
-        original.editableDefinition.keyParts.some(key => key.prefixLength !== undefined)) throw Error(text.networkTargetChanged);
-    return { op: 'alter', indexRef: original.indexRef, changes: { keyParts } };
+    return { op: 'alter', indexRef: original!.indexRef, changes: { keyParts } };
   }));
 }
 
@@ -51,9 +52,11 @@ export function SqliteNetworkIndexSyncDialog({ target, family, changes, editStam
   const [confirmation, setConfirmation] = useState(''), [accepted, setAccepted] = useState(new Set<string>());
   const [replacement, setReplacement] = useState(false);
   const [uniqueConfirmed, setUniqueConfirmed] = useState(false);
+  const [removalConfirmed, setRemovalConfirmed] = useState(false);
   const confirmationText = `${target.database}.${target.table}`;
-  const confirmReplacement = family === 'postgresql' && changes.some(change => change.replace);
-  const confirmUnique = changes.some(change => change.unique);
+  const confirmReplacement = family === 'postgresql' && changes.some(change => change.kind === 'replace');
+  const confirmUnique = changes.some(change => change.kind !== 'drop' && change.unique);
+  const confirmRemoval = changes.some(change => change.kind === 'drop');
 
   function check() {
     if (!alive.current) throw Error(structureText.routesChanged);
@@ -93,11 +96,13 @@ export function SqliteNetworkIndexSyncDialog({ target, family, changes, editStam
       lease = acquireWorkspaceBusy(owner);
       await verify();
       if (family === 'postgresql') {
-        const patches = changes.flatMap<PostgresIndexChange>(change => [
-          ...(change.replace ? [{ kind: 'drop' as const, from: change.name }] : []),
-          { kind: 'create', name: change.name, method: 'btree', unique: change.unique, include: [],
-            keys: change.keys.map(key => ({ column: key.name, direction: key.order, nulls: 'default' })) },
-        ]);
+        const patches = changes.flatMap<PostgresIndexChange>(change => {
+          const drop = { kind: 'drop' as const, from: change.name };
+          if (change.kind === 'drop') return [drop];
+          const create: PostgresIndexChange = { kind: 'create', name: change.name, method: 'btree', unique: change.unique, include: [],
+            keys: change.keys.map(key => ({ column: key.name, direction: key.order, nulls: 'default' })) };
+          return change.kind === 'replace' ? [drop, create] : [create];
+        });
         const planned = await invoke('postgres.indexEdit.preview', { ...target, editStamp, changes: patches, fullColumnsOnly: true });
         check();
         setPreview({ token: planned.token, sql: planned.statements.join('\n'), warnings: [], acknowledgements: [] });
@@ -130,7 +135,7 @@ export function SqliteNetworkIndexSyncDialog({ target, family, changes, editStam
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
   const confirmed = !!preview && confirmation === confirmationText && (!confirmReplacement || replacement) &&
-    (!confirmUnique || uniqueConfirmed) &&
+    (!confirmUnique || uniqueConfirmed) && (!confirmRemoval || removalConfirmed) &&
     (family === 'postgresql' || indexAcknowledgementsComplete(preview.acknowledgements, accepted));
 
   async function apply() {
@@ -191,6 +196,8 @@ export function SqliteNetworkIndexSyncDialog({ target, family, changes, editStam
           onChange={event => setReplacement(event.target.checked)}/>{text.postgresReplacement}</label>}
         {confirmUnique && <label><input type="checkbox" checked={uniqueConfirmed}
           onChange={event => setUniqueConfirmed(event.target.checked)}/>{text.confirmUnique}</label>}
+        {confirmRemoval && <label><input type="checkbox" checked={removalConfirmed}
+          onChange={event => setRemovalConfirmed(event.target.checked)}/>{text.confirmRemoval}</label>}
         <Field label={structureText.networkConfirmHint(confirmationText)}>
           <input aria-label={text.networkConfirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/>
         </Field>

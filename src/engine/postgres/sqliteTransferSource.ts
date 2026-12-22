@@ -77,6 +77,7 @@ async function readPostgresSqliteIndexes(connection: PostgresConnection, table: 
   await connection.query('ROLLBACK', undefined, budget());
   check();
   return { ...emptySqliteTransferRows, sourceColumns: output.columns.map(column => column.name), kinds: [], indexes,
+    primaryIndexNames: output.indexes.filter(index => index.primary).map(index => index.name),
     ...(output.kind === 'r' && output.editStamp ? { indexEditStamp: output.editStamp } : {}),
     schema: JSON.stringify([connection.serverIdentity, oid, [...indexIds], output.columns, indexes]) };
 }

@@ -12,7 +12,7 @@ const local: SqliteIndexesInspectOutput = {
 };
 const index = (name: string, field: string): SqliteNetworkIndex => ({ name, unique: false, plain: true, method: 'btree',
   definition: `CREATE INDEX ${name} ON items (${field})`, parts: [{ name: field, order: 'desc' }] });
-const remote: SqliteNetworkIndexCatalogue = { fingerprint: '0'.repeat(64), columns: ['label', '备注', 'amount'], indexes: [
+const remote: SqliteNetworkIndexCatalogue = { fingerprint: '0'.repeat(64), primaryIndexNames: [], columns: ['label', '备注', 'amount'], indexes: [
   index('by_label', 'label'), index('by_other', '备注'), index('owned', 'label'), index('Dupe', 'label'), index('dupe', 'amount'),
 ] };
 const mapping = [{ source: 'label', target: '备注', key: true }];
@@ -46,9 +46,9 @@ test('SQLite 来源按异名键列生成网络目标动作，并保留受保护�
     { ...index('to_keep', 'amount'), replacementProtected: true as const }] };
   const rows = compareSqliteNetworkIndexes(source, destination, 'source', [{ source: '备注', target: 'label', key: true }], 'postgresql');
   expect(rows.map(row => row.networkChange)).toEqual([
-    { name: 'to_replace', replace: true, unique: false, keys: [{ name: 'label', order: 'desc' }] },
+    { kind: 'replace', name: 'to_replace', unique: false, keys: [{ name: 'label', order: 'desc' }] },
     undefined,
-    { name: 'to_add', replace: false, unique: false, keys: [{ name: 'label', order: 'desc' }] },
+    { kind: 'add', name: 'to_add', unique: false, keys: [{ name: 'label', order: 'desc' }] },
   ]);
   expect(rows.every(row => row.actions === undefined)).toBe(true);
 });
@@ -69,6 +69,24 @@ test('显式唯一索引可双向同步，同时保护约束索引及唯一性�
   expect(inbound[2]).toMatchObject({ status: 'review' });
   expect(inbound[2].actions).toBeUndefined();
   const outbound = compareSqliteNetworkIndexes(source, destination, 'source', [{ source: '备注', target: 'label', key: true }], 'postgresql');
-  expect(outbound[0].networkChange).toEqual({ name: 'owned', replace: true, unique: true, keys: [{ name: 'amount', order: 'asc' }] });
+  expect(outbound[0].networkChange).toEqual({ kind: 'replace', name: 'owned', unique: true, keys: [{ name: 'amount', order: 'asc' }] });
   expect(outbound[2].networkChange).toBeUndefined();
+});
+
+test('两个方向只允许删除来源目录确实缺失的普通索引，保护同名主键、唯一索引及专有属性', () => {
+  const named = (name: string): SqliteIndexesInspectOutput['indexes'][number] => ({ ...local.indexes[0], name, unique: false,
+    sql: `CREATE INDEX "${name}" ON "items"("amount")` });
+  const sourceWithCombos = { ...local, indexes: [...local.indexes, named('extra'), named('pk_remote'),
+    { ...named('pk_local'), unique: true, origin: 'pk' as const, sql: null }] };
+  const destination = { ...remote, editStamp: '5'.repeat(64), primaryIndexNames: ['PK_Remote'], indexes: [index('extra_remote', 'label'),
+    index('PK_Local', 'amount'), { ...index('special_remote', 'amount'), replacementProtected: true as const },
+    { ...index('unique_remote', 'amount'), unique: true }] };
+  const inbound = compareSqliteNetworkIndexes(sourceWithCombos, destination, 'target', mapping);
+  expect(inbound.filter(row => row.actions?.some(action => action.kind === 'drop')).map(row => row.actions))
+    .toEqual([[{ kind: 'drop', name: 'extra' }]]);
+  expect(inbound.find(row => row.sqlite?.name === 'pk_remote')).toMatchObject({ status: 'review' });
+  const outbound = compareSqliteNetworkIndexes(sourceWithCombos, destination, 'source', [{ source: '备注', target: 'label', key: true }], 'postgresql');
+  expect(outbound.flatMap(row => row.networkChange?.kind === 'drop' ? [row.networkChange] : []))
+    .toEqual([{ kind: 'drop', name: 'extra_remote' }]);
+  expect(outbound.find(row => row.network?.name === 'PK_Local')).toMatchObject({ status: 'review' });
 });

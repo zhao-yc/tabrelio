@@ -539,15 +539,20 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await query('CREATE UNIQUE INDEX compare_unique_replace ON draft_target(label, amount DESC)');
     await query(pg ? 'CREATE UNIQUE INDEX compare_unique_special ON draft_target(ref,label) NULLS NOT DISTINCT'
       : 'CREATE UNIQUE INDEX compare_unique_special ON draft_target(ref,label(4))');
+    const primaryIndexName = pg ? 'draft_target_pkey' : 'PRIMARY';
     writeLocal(`CREATE INDEX compare_replace ON reverse_target(amount);
       CREATE UNIQUE INDEX compare_protected ON reverse_target(id);
-      CREATE UNIQUE INDEX compare_unique_replace ON reverse_target(id, amount)`);
+      CREATE UNIQUE INDEX compare_unique_replace ON reverse_target(id, amount);
+      CREATE UNIQUE INDEX reverse_target_unique ON reverse_target(id DESC);
+      CREATE INDEX reverse_target_keep ON reverse_target("备注", id);
+      CREATE INDEX "${primaryIndexName}" ON reverse_target(amount DESC)`);
     const originalIndexes = keptIndexes();
     await structure.getByRole('button', { name: indexCompareText.open, exact: true }).click();
     const indexCompare = page.getByRole('dialog', { name: indexCompareText.title, exact: true });
     const indexDraft = page.getByRole('dialog', { name: indexText.title, exact: true });
     const indexApply = indexDraft.getByRole('button', { name: indexText.apply, exact: true });
     const chooseIndex = (name: string) => indexCompare.getByRole('checkbox', { name: indexCompareText.selected(name), exact: true });
+    const removeIndex = (name: string) => indexCompare.getByRole('checkbox', { name: indexCompareText.removal(name), exact: true });
     const indexReport = await setDataCompareReportPath(application, info, '跨库索引报告.json', structureReport.defaultName, structureReport.save);
     await indexCompare.getByRole('button', { name: structureReport.save, exact: true }).click();
     await expect.poll(() => {
@@ -558,24 +563,31 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     async function previewIndexes() {
       await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_special' })).toContainText(indexCompareText.manual);
       await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_protected' })).toContainText(indexCompareText.manual);
-      for (const name of ['compare_special', 'compare_unique_special', 'compare_protected', 'reverse_target_amount']) await expect(chooseIndex(name)).toHaveCount(0);
+      for (const name of ['compare_special', 'compare_unique_special', 'compare_protected']) await expect(chooseIndex(name)).toHaveCount(0);
+      for (const name of [primaryIndexName, 'reverse_target_unique']) await expect(removeIndex(name)).toHaveCount(0);
       for (const name of ['compare_order', 'compare_replace', 'compare_unique_add', 'compare_unique_replace']) await chooseIndex(name).check();
+      await removeIndex('reverse_target_amount').check();
       await indexCompare.getByRole('button', { name: indexCompareText.preview, exact: true }).click();
       await indexDraft.getByRole('button', { name: indexText.preview, exact: true }).click();
       const sql = indexDraft.getByLabel(indexText.previewTitle, { exact: true });
       await expect(sql).toContainText('DROP INDEX main."compare_replace"');
+      await expect(sql).toContainText('DROP INDEX main."reverse_target_amount"');
+      await expect(sql).not.toContainText('reverse_target_keep');
       await expect(sql).toContainText(/"备注"(?: ASC)?, "amount" DESC/);
       await expect(sql).toContainText('CREATE UNIQUE INDEX main."compare_unique_add"');
       await indexDraft.getByLabel(indexText.confirmation, { exact: true }).fill('main.reverse_target');
       await expect(indexApply).toBeDisabled();
       await indexDraft.getByRole('checkbox', { name: indexCompareText.confirmUnique, exact: true }).check();
+      await expect(indexApply).toBeDisabled();
+      await indexDraft.getByRole('checkbox', { name: indexCompareText.confirmRemoval, exact: true }).check();
       expect(keptIndexes()).toEqual(originalIndexes);
     }
     await previewIndexes();
-    await query('CREATE INDEX compare_late ON draft_target(spare)');
+    await query('CREATE INDEX reverse_target_amount ON draft_target(amount)');
     await indexApply.click();
     await expect(indexDraft.getByRole('alert')).toContainText(indexCompareText.sourceChanged);
     expect(keptIndexes()).toEqual(originalIndexes);
+    await query(pg ? 'DROP INDEX reverse_target_amount' : 'DROP INDEX reverse_target_amount ON draft_target');
     await indexDraft.getByRole('button', { name: indexText.close, exact: true }).click();
     await indexDraft.getByRole('button', { name: indexText.discardClose, exact: true }).click();
     writeLocal(`INSERT INTO reverse_target(id,"备注") VALUES (77,'来源 1')`);
@@ -599,7 +611,7 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     expect(read("SELECT name FROM pragma_index_xinfo('compare_unique_replace') WHERE [key] = 1 ORDER BY seqno"))
       .toEqual([{ name: '备注' }, { name: 'amount' }]);
     expect(keptIndexes().filter(row => !['compare_replace', 'compare_order', 'compare_unique_add', 'compare_unique_replace'].includes(String(row.name))))
-      .toEqual(originalIndexes.filter(row => row.name !== 'compare_replace' && row.name !== 'compare_unique_replace'));
+      .toEqual(originalIndexes.filter(row => !['compare_replace', 'compare_unique_replace', 'reverse_target_amount'].includes(String(row.name))));
     expect(imported()).toEqual(prior);
     await indexDraft.getByRole('button', { name: indexText.close, exact: true }).click();
     await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_order' })).toContainText(indexCompareText.same);
@@ -1013,6 +1025,8 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await query('CREATE INDEX compare_direction ON existing_target(remote_label DESC)');
     await query('CREATE INDEX compare_out_replace ON existing_target(qty)' + (pg ? '' : " COMMENT '保留说明'"));
     await query('CREATE INDEX compare_out_keep ON existing_target(qty DESC)');
+    await query('CREATE INDEX compare_out_unselected ON existing_target(qty,ref)');
+    await query('CREATE UNIQUE INDEX compare_out_unique_keep ON existing_target(ref,qty)');
     await query('CREATE UNIQUE INDEX compare_out_unique_replace ON existing_target(remote_label)' + (pg ? '' : " COMMENT '唯一索引原注释'"));
     await query(pg ? 'CREATE INDEX compare_out_protected ON existing_target(qty)' : 'CREATE UNIQUE INDEX compare_out_protected ON existing_target(ref)');
     if (pg) {
@@ -1020,6 +1034,11 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       await query('CREATE UNIQUE INDEX compare_out_unique_fk ON existing_target(remote_label, qty)');
       await query('CREATE TABLE existing_child(label VARCHAR(40), qty INTEGER, FOREIGN KEY(label, qty) REFERENCES existing_target(remote_label, qty))');
       writeLocal('CREATE UNIQUE INDEX compare_out_unique_fk ON existing_source("本地标签" DESC, qty)');
+    } else {
+      // 子表普通索引可支撑外键，删除候选必须由原生依赖计划拦截。
+      await query('CREATE TABLE index_parent(code INT PRIMARY KEY) ENGINE=InnoDB');
+      await query('CREATE INDEX compare_out_required ON existing_target(too_wide)');
+      await query('ALTER TABLE existing_target ADD CONSTRAINT compare_out_parent FOREIGN KEY(too_wide) REFERENCES index_parent(code)');
     }
     const readOutboundIndexes = async () => pg ? (await postgres!.query(`SELECT i.relname AS name, a.attname AS field,
       CASE WHEN (x.indoption[(k.pos - 1)::int] & 1) = 1 THEN 'D' ELSE 'A' END AS direction,
@@ -1038,14 +1057,23 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_direction' })).toContainText(indexCompareText.same);
     const networkIndexDraft = page.getByRole('dialog', { name: indexCompareText.networkPreviewTitle, exact: true });
     const networkIndexApply = networkIndexDraft.getByRole('button', { name: indexCompareText.networkApply, exact: true });
+    if (!pg) {
+      await removeIndex('compare_out_required').check();
+      await indexCompare.getByRole('button', { name: indexCompareText.preview, exact: true }).click();
+      await expect(networkIndexDraft.getByRole('alert')).toContainText(/外键|foreign key/i);
+      expect(await readOutboundIndexes()).toEqual(originalOutbound);
+      await networkIndexDraft.getByRole('button', { name: structureText.networkBack, exact: true }).click();
+    }
     async function previewNetworkIndexes() {
       await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_out_protected' })).toContainText(indexCompareText.manual);
       if (pg) {
         await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_out_unique_fk' })).toContainText(indexCompareText.manual);
         await expect(chooseIndex('compare_out_unique_fk')).toHaveCount(0);
       }
-      for (const name of ['compare_out_partial', 'compare_out_protected', 'compare_out_keep']) await expect(chooseIndex(name)).toHaveCount(0);
+      for (const name of ['compare_out_partial', 'compare_out_protected']) await expect(chooseIndex(name)).toHaveCount(0);
+      await expect(removeIndex('compare_out_unique_keep')).toHaveCount(0);
       for (const name of ['compare_out_order', 'compare_out_replace', 'compare_out_unique_add', 'compare_out_unique_replace']) await chooseIndex(name).check();
+      await removeIndex('compare_out_keep').check();
       await indexCompare.getByRole('button', { name: indexCompareText.preview, exact: true }).click();
       const sql = networkIndexDraft.getByLabel(indexCompareText.networkSql, { exact: true });
       const previewError = networkIndexDraft.getByRole('alert');
@@ -1054,16 +1082,23 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       await expect(sql).toContainText(/remote_label["`](?: ASC)?, ["`]qty["`] DESC/);
       await expect(sql).toContainText('DROP INDEX');
       await expect(sql).toContainText(/UNIQUE INDEX ["`]compare_out_unique_add/);
+      await expect(sql).toContainText('compare_out_keep');
       await expect(sql).not.toContainText('compare_out_protected');
+      await expect(sql).not.toContainText('compare_out_unselected');
+      const confirmation = networkIndexDraft.getByRole('checkbox', { name: indexCompareText.confirmRemoval, exact: true });
       for (const ack of await networkIndexDraft.getByRole('checkbox').all()) await ack.check();
+      await confirmation.uncheck();
       await networkIndexDraft.getByLabel(indexCompareText.networkConfirm, { exact: true })
         .fill(database + (pg ? '."public"."existing_target"' : '.existing_target'));
+      await expect(networkIndexApply).toBeDisabled();
+      await confirmation.check();
     }
     await previewNetworkIndexes();
-    writeLocal('CREATE INDEX compare_out_late ON existing_source(qty)');
+    writeLocal('CREATE INDEX compare_out_keep ON existing_source(qty DESC)');
     await networkIndexApply.click();
     await expect(networkIndexDraft.getByRole('alert')).toContainText(indexCompareText.sqliteSourceChanged);
     expect(await readOutboundIndexes()).toEqual(originalOutbound);
+    writeLocal('DROP INDEX compare_out_keep');
     await networkIndexDraft.getByRole('button', { name: structureText.networkBack, exact: true }).click();
     await previewNetworkIndexes();
     await query('CREATE INDEX compare_out_target_edit ON existing_target(ref, remote_label)');
@@ -1101,7 +1136,7 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       { name: 'compare_out_unique_replace', field: 'remote_label', direction: 'A', comment: pg ? '' : '唯一索引原注释', unique_index: 1 },
     ]);
     expect(appliedIndexes.filter(row => !['compare_out_order', 'compare_out_replace', 'compare_out_unique_add', 'compare_out_unique_replace', 'compare_out_target_edit'].includes(row.name)))
-      .toEqual(originalOutbound.filter(row => !['compare_out_replace', 'compare_out_unique_replace'].includes(row.name)));
+      .toEqual(originalOutbound.filter(row => !['compare_out_replace', 'compare_out_unique_replace', 'compare_out_keep'].includes(row.name)));
     expect(await readExisting()).toEqual(originalRows);
     await networkIndexDraft.getByRole('button', { name: structureText.networkBack, exact: true }).click();
     await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_out_order' })).toContainText(indexCompareText.same);

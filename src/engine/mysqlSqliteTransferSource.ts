@@ -45,7 +45,8 @@ async function readMysqlSqliteIndexes(context: TransferContext, target: MysqlSql
   const { tail, reasons } = readTableDefaultEncodingTail(document.tail.raw, document.context);
   const innodb = !reasons.length && tail.some((token, index) => token.kind === 'word' && token.value.toUpperCase() === 'ENGINE' &&
     tail[index + 1]?.value === '=' && tail[index + 2]?.value.toUpperCase() === 'INNODB');
-  const indexes: SqliteNetworkIndex[] = readSchemaCompareIndexes(document).indexes.filter(index => index.kind !== 'primary').map(index => ({
+  const declaredIndexes = readSchemaCompareIndexes(document).indexes;
+  const indexes: SqliteNetworkIndex[] = declaredIndexes.filter(index => index.kind !== 'primary').map(index => ({
     name: index.name, unique: index.kind === 'unique', method: index.method ?? '—', definition: index.rawSql,
     plain: innodb && (index.kind === 'ordinary' || index.kind === 'unique') && index.method === 'BTREE' && !index.opaqueReasons.length &&
       index.attributes.every(attribute => attribute.kind === 'method' || attribute.kind === 'comment') &&
@@ -55,6 +56,7 @@ async function readMysqlSqliteIndexes(context: TransferContext, target: MysqlSql
   await structureTaskQuery(context, 'ROLLBACK');
   context.checkCancelled();
   return { ...emptySqliteTransferRows, sourceColumns: document.columns.map(column => column.name), kinds: [], indexes,
+    primaryIndexNames: declaredIndexes.filter(index => index.kind === 'primary').map(index => index.name),
     ...(innodb ? { indexEditStamp: createHash('sha256').update(read.source).digest('hex') } : {}),
     schema: JSON.stringify([read.identity, read.source, read.encodings, read.normalizedMode, read.serverVersion]) };
 }

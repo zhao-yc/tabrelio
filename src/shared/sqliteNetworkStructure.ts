@@ -33,9 +33,11 @@ export type SqliteNetworkIndex = z.infer<typeof networkIndex>;
 export const sqliteNetworkIndexCatalogueSchema = z.object({
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/), editStamp: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   columns: z.array(indexName).min(1).max(1024),
+  primaryIndexNames: z.array(indexName).max(1),
   indexes: z.array(networkIndex).max(512),
 }).strict().refine(value => new Set(value.columns).size === value.columns.length &&
   new Set(value.indexes.map(index => index.name)).size === value.indexes.length &&
+  !value.indexes.some(index => value.primaryIndexNames.includes(index.name)) &&
   value.indexes.every(index => !index.plain || index.parts.every(part => value.columns.includes(part.name!))),
 '网络库索引目录含重复名称或键字段缺失');
 export type SqliteNetworkIndexCatalogue = z.infer<typeof sqliteNetworkIndexCatalogueSchema>;
