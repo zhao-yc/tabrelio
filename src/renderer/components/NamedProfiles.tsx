@@ -13,6 +13,7 @@ export interface NamedProfilesProps<Options, Entry extends Selection> {
   options?: Options;
   disabled: boolean;
   allowApply?: boolean;
+  allowManage?: boolean;
   limits: { count: number; name: number };
   text: Omit<typeof fullQueryExportProfilesZh, 'tableHint' | 'unavailableFields' | 'unavailableFormat' | 'fieldOrder'>;
   list(): Promise<Entry[]>;
@@ -21,7 +22,7 @@ export interface NamedProfilesProps<Options, Entry extends Selection> {
   tools?(context: { selected?: Entry; disabled: boolean; begin(): boolean; finish(): void; onImported(name: string, profiles: Entry[]): void }): ReactNode;
 }
 
-export function NamedProfiles<Options, Entry extends Selection>({ options, disabled, allowApply = true, limits, text, list, mutate, onApply, tools }: NamedProfilesProps<Options, Entry>) {
+export function NamedProfiles<Options, Entry extends Selection>({ options, disabled, allowApply = true, allowManage = true, limits, text, list, mutate, onApply, tools }: NamedProfilesProps<Options, Entry>) {
   const [profiles, setProfiles] = useState<Entry[]>();
   const [selection, setSelection] = useState('');
   const [name, setName] = useState('');
@@ -58,7 +59,7 @@ export function NamedProfiles<Options, Entry extends Selection>({ options, disab
 
   /** 只在主进程完成写盘后更新列表和回执，失败时保留方案及当前配置。 */
   async function change(kind: NamedProfileChange<Options>['kind']) {
-    if (blocked || writing.current) return;
+    if (blocked || writing.current || !allowManage && kind !== 'add') return;
     const target = selected && { name: selected.name, revision: selected.revision };
     const profile = options && { name: name.trim(), options };
     let input: NamedProfileChange<Options>;
@@ -99,13 +100,13 @@ export function NamedProfiles<Options, Entry extends Selection>({ options, disab
     </select></Field>
     <div className="inline-field">
       {allowApply && <button disabled={blocked || !selected} onClick={() => void apply()}>{text.apply}</button>}
-      <button disabled={blocked || !selected} onClick={() => void change('delete')}>{text.delete}</button>
+      {allowManage && <button disabled={blocked || !selected} onClick={() => void change('delete')}>{text.delete}</button>}
     </div>
     <Field label={text.name}><input value={name} maxLength={limits.name} disabled={blocked}
       onChange={event => setName(event.target.value)}/></Field>
     <div className="inline-field">
       <button disabled={!canSave || (profiles?.length ?? 0) >= limits.count} onClick={() => void change('add')}>{text.add}</button>
-      <button disabled={!canSave || !selected} onClick={() => void change('update')}>{text.update}</button>
+      {allowManage && <button disabled={!canSave || !selected} onClick={() => void change('update')}>{text.update}</button>}
     </div>
     <p className="muted small" aria-live="polite">{notice}</p>
     <ErrorBox message={error}/>

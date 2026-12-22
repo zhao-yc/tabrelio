@@ -58,7 +58,8 @@ import { historySaveBatchLimits, type HistoryPagePosition, type HistoryPageInput
 import { emptyWorkbench, workbenchDocumentSchema, workbenchSaveSchema, type WorkbenchSnapshot } from '../shared/workbench';
 import { queryCreateSchema, queryUpdateSourceSchema, sameSavedQueryContext, savedQueryOriginContext, type QuerySaveContent, type QuerySaveResult } from '../shared/queryBinding';
 import { bindSavedQuery, queryConnectionDigest } from './queryBinding';
-import { dataCompareProfileDialects, dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope, readDataCompareProfiles,
+import { matchesSqliteNetworkPair, sqliteNetworkReviewProfile, type SqliteNetworkCompareScope } from '../shared/sqliteNetworkCompare';
+import { dataCompareProfileDialects, dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileListSchema, readDataCompareProfiles,
   type DataCompareProfileConfiguration, type DataCompareProfileScope, type DataCompareProfileSummary, type StoredDataCompareProfile } from '../shared/dataCompareProfiles';
 import type { MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileMutationSchema, readMysqlDataTransferProfiles } from '../shared/mysqlDataTransferProfiles';
@@ -1640,8 +1641,22 @@ export class LocalStore {
     return data === undefined ? [] : readDataCompareProfiles(scope, String(data));
   }
   listDataCompareProfiles(raw: unknown): DataCompareProfileSummary[] {
-    const scope = dataCompareProfileScope.parse(raw);
-    return this.savedDataCompareProfiles(scope).map(({ name, revision }) => ({ name, revision }));
+    const { reviewPair, ...scope } = dataCompareProfileListSchema.parse(raw);
+    return this.dataCompareProfileSummaries(this.savedDataCompareProfiles(scope), reviewPair);
+  }
+  private dataCompareProfileSummaries(profiles: StoredDataCompareProfile[], reviewPair?: SqliteNetworkCompareScope): DataCompareProfileSummary[] {
+    // 同一表对只解析一次当前连接。方案摘要不向渲染进程传递筛选原文或路由摘要。
+    let current: { sqlite: string; network: string } | undefined;
+    return profiles.filter(({ configuration, bindings }) => {
+      if (!reviewPair) return true;
+      if (configuration.family !== 'sqlite-network' || !matchesSqliteNetworkPair(configuration, reviewPair)) return false;
+      const local = configuration.sqliteSide === 'source' ? 0 : 1;
+      if (!current) {
+        const route = this.dataCompareBindings(configuration);
+        current = { sqlite: route[local], network: route[1 - local] };
+      }
+      return current.sqlite === bindings[local] && current.network === bindings[1 - local];
+    }).map(({ name, revision }) => ({ name, revision }));
   }
   /** 复用实际连接的公开路由摘要。连接改名可继续使用，改目标或替换文件配置必须重新确认。 */
   private dataCompareBindings(configuration: DataCompareProfileConfiguration): [string, string] {
@@ -1658,11 +1673,15 @@ export class LocalStore {
     return [bind(configuration.source, sourceDialect), bind(configuration.target, targetDialect)];
   }
   readDataCompareProfile(raw: unknown): DataCompareProfileConfiguration {
-    const { selected, ...scope } = dataCompareProfileReadSchema.parse(raw);
+    const { selected, reviewPair, ...scope } = dataCompareProfileReadSchema.parse(raw);
     const profile = this.savedDataCompareProfiles(scope).find(item => item.name === selected.name && item.revision === selected.revision);
     if (!profile) throw Error('比较方案已变化，请重新读取后再操作');
     if (this.dataCompareBindings(profile.configuration).some((value, index) => value !== profile.bindings[index]))
       throw Error('比较方案的连接配置已变化，请核对目标后重新保存');
+    if (reviewPair) {
+      if (profile.configuration.family !== 'sqlite-network') throw Error('回执核对需要 SQLite 跨库比较方案');
+      return sqliteNetworkReviewProfile(profile.configuration, reviewPair);
+    }
     return profile.configuration;
   }
   /** 原子更新命名方案，旧修订不能覆盖或删除另一个窗口已保存的配置。 */
@@ -1680,11 +1699,12 @@ export class LocalStore {
     }
     const data = JSON.stringify({ version: 1, profiles: current });
     readDataCompareProfiles(input, data);
+    const summaries = this.dataCompareProfileSummaries(current, input.kind === 'add' ? input.reviewPair : undefined);
     this.mutate(() => {
       this.db.run('CREATE TABLE IF NOT EXISTS data_compare_profiles (family TEXT PRIMARY KEY, data TEXT NOT NULL)');
       this.db.run('INSERT INTO data_compare_profiles VALUES (?,?) ON CONFLICT(family) DO UPDATE SET data=excluded.data', [this.dataCompareProfileKey(input), data]);
     });
-    return current.map(({ name, revision }) => ({ name, revision }));
+    return summaries;
   }
   private savedDataTransferProfiles<Configuration>(family: DataTransferProfileStore, read: (data: string) => StoredDataTransferProfile<Configuration>[]) {
     const table = dataTransferProfileTables[family];

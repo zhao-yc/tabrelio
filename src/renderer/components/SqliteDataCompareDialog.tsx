@@ -320,7 +320,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
       {!fixedReview && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyConfiguration}/>}
       {onApplyNetworkProfile && ready && hasNetworkRules && !profileOptions && <p>{batchText.invalidNetworkProfile}</p>}
-      {onApplyNetworkProfile && <SqliteNetworkCompareProfiles options={profileOptions} disabled={locked}
+      {onApplyNetworkProfile && <SqliteNetworkCompareProfiles options={profileOptions} disabled={locked} reviewPair={selectedNetworkTables ? undefined : networkReview}
         current={() => mounted.current && canConfigure()} onApply={onApplyNetworkProfile}/>}
       <ErrorBox message={error}/>
       <ErrorBox message={reportSave.error}/>

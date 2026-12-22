@@ -7,7 +7,7 @@ import { sqlitePostgresCreateZh as text } from '../../src/renderer/locales/sqlit
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { clickSidebarAction } from './sidebar-menu';
-import { compareSqliteNetworkReceipt } from './sqlite-network-receipt-review-fixture';
+import { compareSqliteNetworkReceipt, reopenSqliteSourceReceiptProfile } from './sqlite-network-receipt-review-fixture';
 
 type Runtime = typeof import('./desktop-fixture');
 const enabled = !process.argv.includes('--list') && process.env.DBARK_SQLITE_POSTGRES_CREATE_NATIVE === '1';
@@ -204,5 +204,6 @@ test('SQLite 到 PostgreSQL 新表传输核对全量类型、筛选、仅结构�
     expect(await exists('manual_rows')).toBe(true);
     const history = await compareSqliteNetworkReceipt(page, '"public"."selected_rows"', [['id', 'source_id'], ['payload', 'payload'], ['reading', 'reading']], 'id');
     await expect(history.getByRole('status').filter({ hasText: '匹配键' })).toContainText('相同 133 · 仅左侧 1 · 仅右侧 0 · 字段值不同 0');
+    await reopenSqliteSourceReceiptProfile(page, '"public"."selected_rows"', '"public"."empty_rows"');
   } finally { await observer.end(); }
 });

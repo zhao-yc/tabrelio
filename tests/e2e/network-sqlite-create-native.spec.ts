@@ -1,6 +1,6 @@
 import { test as base, expect, type TestInfo } from '@playwright/test';
 import { readFileSync } from 'node:fs';
-import { compareSqliteNetworkReceipt } from './sqlite-network-receipt-review-fixture';
+import { compareSqliteNetworkReceipt, openSqliteNetworkReceipt } from './sqlite-network-receipt-review-fixture';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 import { dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { structureCompareReportSchema, structureCompareReportZh as structureReport } from '../../src/shared/structureCompareReport';
@@ -416,6 +416,14 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await expect(comparison.getByText(compareText.matchedScope, { exact: true })).toBeVisible();
     await expect(comparison.getByRole('checkbox', { name: reportText.selection + ' INTEGER 9007199254740993', exact: true })).toBeVisible();
     await expect(comparison.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true })).toHaveCount(0);
+    await comparison.getByText(profileText.title, { exact: true }).click();
+    await expect(comparison.getByText(profileText.receiptHint, { exact: true })).toBeVisible();
+    await comparison.getByLabel(profileText.name, { exact: true }).fill('回执按键抽查');
+    await comparison.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(comparison.getByText(profileText.saved, { exact: true })).toBeVisible();
+    for (const name of [profileText.delete, profileText.update, profileText.swap, batch.openTransferDraft]) {
+      await expect(comparison.getByRole('button', { name, exact: true })).toHaveCount(0);
+    }
 
     await page.reload();
     await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: batch.sqliteNetworkTitle, exact: true })).click();
@@ -477,6 +485,47 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await direct.getByRole('button', { name: profileText.add, exact: true }).click();
     await expect(direct.getByText(profileText.saved, { exact: true })).toBeVisible();
     await direct.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+
+    // 同一回执依次载入同向和反向方案，反向方案须翻转异名映射，原回执方向不可变。
+    const history = await openSqliteNetworkReceipt(page, 'complete_copy');
+    const historyStatus = history.getByRole('status').filter({ hasText: mapping.keyLabel });
+    const historyRun = history.getByRole('button', { name: compareText.run, exact: true });
+    async function applyReview(name: string) {
+      await history.getByText(profileText.title, { exact: true }).click();
+      await history.getByLabel(profileText.select, { exact: true }).selectOption(name);
+      await history.getByRole('button', { name: profileText.apply, exact: true }).click();
+    }
+    await applyReview('回执按键抽查');
+    await expect(history.getByRole('checkbox', { name: batch.matchNetworkFilteredKeysReadOnly, exact: true })).toBeChecked();
+    await historyRun.click();
+    await expect(historyStatus).toContainText('左侧行数 1 · 右侧行数 1');
+    await history.getByRole('checkbox', { name: reportText.selection + ' INTEGER 9007199254740993', exact: true }).check();
+    await query('ALTER TABLE payloads RENAME COLUMN picked TO receipt_pick');
+    await applyReview('大整数记录抽查');
+    await expect(history.getByRole('alert')).toContainText(profileText.staleFilter('网络库侧', 'picked'));
+    await expect(historyStatus).toContainText('左侧行数 1 · 右侧行数 1');
+    await history.getByLabel(profileText.replacement('网络库侧', 'picked'), { exact: true }).selectOption('receipt_pick');
+    await history.getByRole('button', { name: profileText.applyRepair, exact: true }).click();
+    await expect(historyStatus).toHaveCount(0);
+    await expect(history.getByRole('checkbox', { name: batch.matchNetworkFilteredKeysReadOnly, exact: true })).not.toBeChecked();
+    await historyRun.click();
+    await expect(historyStatus).toContainText('左侧行数 2 · 右侧行数 1 · 相同 0 · 仅左侧 1 · 仅右侧 0 · 字段值不同 1');
+    await expect(history.getByRole('checkbox', { name: reportText.selection + ' INTEGER 9007199254740993', exact: true })).not.toBeChecked();
+    for (const name of [sqliteDataSyncZh.preview, profileText.swap, batch.openTransferDraft]) {
+      await expect(history.getByRole('button', { name, exact: true })).toHaveCount(0);
+    }
+    const historyReport = await setDataCompareReportPath(application, info, '回执反向方案.json', reportText.defaultName);
+    await history.getByRole('button', { name: reportText.save, exact: true }).click();
+    await expect(history.getByRole('status').filter({ hasText: reportText.saved(2) })).toBeVisible();
+    expect(dataCompareReportSchema.parse(JSON.parse(readFileSync(historyReport, 'utf8')))).toMatchObject({
+      source: { database }, target: { database: 'main', table: 'complete_copy' },
+      columns: [{ source: 'id', target: 'id' }, { source: 'memo', target: '备注' }],
+      filterScope: 'independent', sqliteNetworkFilters: { sqliteSide: 'target',
+        network: { rules: [{ column: 'receipt_pick' }, { column: 'id' }] } },
+    });
+    await query('ALTER TABLE payloads RENAME COLUMN receipt_pick TO picked');
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: batch.sqliteNetworkTitle, exact: true })).click();
     await direct.getByLabel(batch.sqliteNetworkDirection, { exact: true }).selectOption('target');
     await direct.getByText(profileText.title, { exact: true }).click();
     await direct.getByLabel(profileText.select, { exact: true }).selectOption('大整数记录抽查');

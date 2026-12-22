@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { dataCompareMappingLimit, dataCompareMappingSchema } from './dataCompareMapping';
+import { dataCompareMappingLimit, dataCompareMappingSchema, reverseDataCompareMapping } from './dataCompareMapping';
+import { postgresRelationName } from './postgresSql';
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferEndpointSchema } from './mysqlDataTransfer';
 import { isPostgresTableFiltered, postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
@@ -101,4 +102,25 @@ export type SqliteNetworkCompareProfile = z.infer<typeof sqliteNetworkComparePro
 export function sqliteNetworkCompareProfileScope(profile: SqliteNetworkCompareProfile): SqliteNetworkCompareScope {
   return profile.sqliteSide === 'source' ? { sqliteSide: 'source', sqlite: profile.source, network: profile.target }
     : { sqliteSide: 'target', sqlite: profile.target, network: profile.source };
+}
+
+/** 回执的两张表已经固定。按引擎核对连接、库和表，允许同一表对以相反方向保存。 */
+export function matchesSqliteNetworkPair(profile: SqliteNetworkCompareProfile, pair: SqliteNetworkCompareScope): boolean {
+  const { sqlite, network } = sqliteNetworkCompareProfileScope(profile);
+  if (sqlite.connectionId !== pair.sqlite.connectionId || sqlite.database !== pair.sqlite.database || sqlite.table !== pair.sqlite.table ||
+      network.connectionId !== pair.network.connectionId || network.database !== pair.network.database) return false;
+  if ('family' in network || 'family' in pair.network)
+    return 'family' in network && 'family' in pair.network && network.table === pair.network.table;
+  // PostgreSQL 旧方案的单个名称属于 public。带点号的标识符不能直接按点号拆分。
+  const saved = postgresRelationName(network.table), current = postgresRelationName(pair.network.table);
+  return saved.schema === current.schema && saved.name === current.name;
+}
+
+/** 只调整当前副本的字段方向，筛选仍跟随各自引擎，端点一律取自已绑定的回执。 */
+export function sqliteNetworkReviewProfile(profile: SqliteNetworkCompareProfile, pair: SqliteNetworkCompareScope): SqliteNetworkCompareProfile {
+  if (!matchesSqliteNetworkPair(profile, pair)) throw Error('比较方案与当前回执中的连接或表对不一致');
+  const mapping = profile.sqliteSide === pair.sqliteSide ? profile.mapping : reverseDataCompareMapping(profile.mapping);
+  return pair.sqliteSide === 'source'
+    ? { ...profile, sqliteSide: 'source', source: pair.sqlite, target: pair.network, mapping }
+    : { ...profile, sqliteSide: 'target', source: pair.network, target: pair.sqlite, mapping };
 }

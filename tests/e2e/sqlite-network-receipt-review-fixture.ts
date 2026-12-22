@@ -7,8 +7,8 @@ import { dataCompareProfilesZh } from '../../src/renderer/locales/dataComparePro
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
 
-/** 从任务中心重建比较，并用当前目录配置回执未保存的异名字段及匹配键。 */
-export async function compareSqliteNetworkReceipt(page: Page, table: string, fields: readonly [string, string][], key: string) {
+/** 重新加载后从任务中心绑定两端，历史记录本身不应预选匹配键或打开同步。 */
+export async function openSqliteNetworkReceipt(page: Page, table: string) {
   await page.reload();
   await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
   const center = page.getByRole('dialog', { name: zh.common.taskCenter, exact: true });
@@ -23,6 +23,13 @@ export async function compareSqliteNetworkReceipt(page: Page, table: string, fie
   const run = dialog.getByRole('button', { name: compare.run, exact: true });
   await expect(dialog.getByRole('button', { name: dataCompareProfilesZh.swap, exact: true })).toHaveCount(0);
   await expect(run).toBeDisabled();
+  return dialog;
+}
+
+/** 用当前目录配置回执未保存的异名字段及匹配键。 */
+export async function compareSqliteNetworkReceipt(page: Page, table: string, fields: readonly [string, string][], key: string) {
+  const dialog = await openSqliteNetworkReceipt(page, table);
+  const run = dialog.getByRole('button', { name: compare.run, exact: true });
   for (const [source, target] of fields) {
     await dialog.getByLabel(mapping.source, { exact: true }).selectOption(source);
     await dialog.getByLabel(mapping.target, { exact: true }).selectOption(target);
@@ -34,4 +41,30 @@ export async function compareSqliteNetworkReceipt(page: Page, table: string, fie
   await expect(dialog.getByRole('alert')).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true })).toHaveCount(0);
   return dialog;
+}
+
+/** 在 SQLite 来源回执里保存异名配对，重开后先验证其他目标表看不到方案，再核对原目标。 */
+export async function reopenSqliteSourceReceiptProfile(page: Page, table: string, otherTable: string) {
+  const dialog = page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true });
+  const text = dataCompareProfilesZh, name = 'SQLite 来源复核';
+  const choices = dialog.getByLabel(text.select, { exact: true });
+  await dialog.getByText(text.title, { exact: true }).click();
+  await dialog.getByLabel(text.name, { exact: true }).fill(name);
+  await dialog.getByRole('button', { name: text.add, exact: true }).click();
+  await expect(dialog.getByText(text.saved, { exact: true })).toBeVisible();
+  await openSqliteNetworkReceipt(page, otherTable);
+  await dialog.getByText(text.title, { exact: true }).click();
+  await expect(choices).toBeEnabled();
+  await expect(choices.locator('option')).toHaveText([text.placeholder]);
+  await openSqliteNetworkReceipt(page, table);
+  await dialog.getByText(text.title, { exact: true }).click();
+  await choices.selectOption(name);
+  await dialog.getByRole('button', { name: text.apply, exact: true }).click();
+  await expect(dialog.getByRole('checkbox', { name: mapping.key + ' id', exact: true })).toBeChecked();
+  await expect(dialog.getByRole('row').filter({ hasText: 'source_id' })).toContainText('id');
+  await dialog.getByRole('button', { name: compare.run, exact: true }).click();
+  await expect(dialog.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 133 · 仅左侧 1 · 仅右侧 0 · 字段值不同 0');
+  for (const action of [text.swap, batch.openTransferDraft, sqliteDataSyncZh.preview]) {
+    await expect(dialog.getByRole('button', { name: action, exact: true })).toHaveCount(0);
+  }
 }

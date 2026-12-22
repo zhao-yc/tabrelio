@@ -17,6 +17,8 @@ export const dataCompareBatchProfilesZh = {
 
 export const sqliteNetworkCompareProfilesZh = {
   ...dataCompareProfilesZh,
+  receiptHint: '仅列出当前连接和表对的方案。反向方案会按回执方向配对字段。可另存为新方案，包含停用的筛选值。应用后请重新比较。',
+  receiptRepairHint: '为缺失字段选择当前列。修复只用于本次核对，需要保留时请另存为新方案。',
   hint: '保存比较方向、左右表、字段配对、匹配键和筛选核对方式。本机方案和导出的 JSON 均包含已停用的筛选值，分享前请检查敏感信息。',
   staleFilter: (side: string, column: string) => side + '筛选字段已不存在：' + column,
   staleMapping: (side: string, column: string) => side + '映射字段不存在：' + column,

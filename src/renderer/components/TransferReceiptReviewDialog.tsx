@@ -1,11 +1,21 @@
 import { useState } from 'react';
 import { dataTransferReceiptZh as text } from '../../shared/dataTransferReceipt';
+import type { SqliteNetworkCompareProfile, SqliteNetworkCompareScope } from '../../shared/sqliteNetworkCompare';
 import { useWorkspace } from '../store';
 import { bindTransferReceiptReview, transferReceiptConnectionMatches, type TransferReceiptReview } from '../transferReceiptReview';
 import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 import { PostgresMysqlTransferDialog } from './PostgresMysqlTransferDialog';
 import { SqliteDataCompareDialog } from './SqliteDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
+
+/** 应用方案重建只读视图，丢弃旧差异。回执绑定独立于方案，不允许借载入切换表或开启同步。 */
+function SqliteNetworkReceiptReview({ pair, back }: { pair: SqliteNetworkCompareScope; back(): void }) {
+  const connections = useWorkspace(state => state.connections);
+  const [view, setView] = useState<{ version: number; profile?: SqliteNetworkCompareProfile }>({ version: 0 });
+  return <SqliteDataCompareDialog key={view.version} connections={connections} readOnly networkReview={pair}
+    initialNetworkProfile={view.profile} onApplyNetworkProfile={profile => setView(previous => ({ version: previous.version + 1, profile }))}
+    onClose={back}/>;
+}
 
 export function TransferReceiptReviewDialog({ review, onClose }: { review: TransferReceiptReview; onClose(): void }) {
   const connections = useWorkspace(state => state.connections);
@@ -18,14 +28,14 @@ export function TransferReceiptReviewDialog({ review, onClose }: { review: Trans
     const back = () => setConfiguration(undefined);
     if ('family' in configuration) return <PairedDataCompareDialog configuration={configuration} connections={connections} readOnly onClose={back}/>;
     if ('sqliteSide' in configuration) {
-      return <SqliteDataCompareDialog connections={connections} networkReview={configuration} onClose={back}/>;
+      return <SqliteNetworkReceiptReview pair={configuration} back={back}/>;
     }
     return <PostgresMysqlTransferDialog receiptReview={configuration} onClose={back}
       postgres={connections.filter(item => item.dialect === 'postgresql')} mysql={connections.filter(item => item.dialect === 'mysql' || item.dialect === 'mariadb')}/>;
   }
   return <Modal title={text.review} onClose={onClose}>
     <div className="modal-content">
-      <p>{text.reviewIntro}</p>
+      <p>{review.family === 'sqlite-network' ? text.networkReviewIntro : text.reviewIntro}</p>
       <div className="sqlite-data-compare-pair">
         {(['source', 'target'] as const).map(side => {
           const endpoint = review[side];

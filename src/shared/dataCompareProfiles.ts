@@ -14,7 +14,7 @@ import { sqliteNewTableCopyDataSchema, sqliteTableCopyBatchLimit, sqliteTableCop
 import { sqliteColumnsLimits, sqliteColumnsTargetSchema, sqlitePairedColumnAttributeSchema } from './sqliteColumns';
 import { sqliteObjectsTargetSchema, sqliteViewBatchLimit } from './sqliteObjects';
 import { crossEngineDataCompareProfileConfigurationSchema, crossEngineStructureProfileConfigurationSchema } from './postgresMysqlTransfer';
-import { sqliteNetworkCompareProfileSchema, sqliteNetworkCompareProfileScope } from './sqliteNetworkCompare';
+import { matchesSqliteNetworkPair, sqliteNetworkCompareProfileSchema, sqliteNetworkCompareProfileScope, sqliteNetworkCompareScopeSchema } from './sqliteNetworkCompare';
 
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
 const family = z.enum(['mysql', 'postgresql', 'sqlite']);
@@ -181,12 +181,24 @@ export function matchesDataCompareProfileScope(scope: DataCompareProfileScope, c
 const selection = z.object({ name, revision: z.uuid() }).strict();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const stored = dataCompareProfileSchema.extend({ revision: z.uuid(), bindings: z.tuple([digest, digest]) });
-export const dataCompareProfileReadSchema = dataCompareProfileScope.safeExtend({ selected: selection });
+// 回执只限定列表、读取与另存，不改变方案文件及更新、删除所依赖的原始修订合同。
+export const dataCompareProfileListSchema = dataCompareProfileScope.safeExtend({ reviewPair: sqliteNetworkCompareScopeSchema.optional() })
+  .refine(({ family, reviewPair }) => !reviewPair || family === 'sqlite-network' &&
+    reviewPair.sqlite.connectionId !== reviewPair.network.connectionId, '回执核对须绑定 SQLite 和网络库的不同连接');
+export type DataCompareProfileList = z.infer<typeof dataCompareProfileListSchema>;
+export const dataCompareProfileReadSchema = dataCompareProfileListSchema.safeExtend({ selected: selection });
+const selectedProfile = dataCompareProfileScope.safeExtend({ selected: selection });
 export const dataCompareProfileMutationSchema = z.discriminatedUnion('kind', [
-  dataCompareProfileScope.safeExtend({ kind: z.literal('add'), profile: dataCompareProfileSchema }),
-  dataCompareProfileReadSchema.safeExtend({ kind: z.literal('update'), profile: dataCompareProfileSchema }),
-  dataCompareProfileReadSchema.safeExtend({ kind: z.literal('delete') }),
-]).refine(input => input.kind === 'delete' || matchesDataCompareProfileScope(input, input.profile.configuration), '比较方案与当前入口或数据库类型不一致');
+  dataCompareProfileListSchema.safeExtend({ kind: z.literal('add'), profile: dataCompareProfileSchema }),
+  selectedProfile.safeExtend({ kind: z.literal('update'), profile: dataCompareProfileSchema }),
+  selectedProfile.safeExtend({ kind: z.literal('delete') }),
+]).refine(input => input.kind === 'delete' || matchesDataCompareProfileScope(input, input.profile.configuration), '比较方案与当前入口或数据库类型不一致')
+  .refine(input => {
+    if (input.kind !== 'add' || !input.reviewPair) return true;
+    const { configuration } = input.profile;
+    return configuration.family === 'sqlite-network' && configuration.sqliteSide === input.reviewPair.sqliteSide &&
+      matchesSqliteNetworkPair(configuration, input.reviewPair);
+  }, '从回执另存方案须使用原表对及方向');
 export type DataCompareProfileSummary = z.infer<typeof selection>;
 export type DataCompareProfileMutation = z.infer<typeof dataCompareProfileMutationSchema>;
 export type StoredDataCompareProfile = z.infer<typeof stored>;

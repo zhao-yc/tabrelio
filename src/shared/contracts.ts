@@ -259,8 +259,8 @@ export interface CommandMap {
   'workbench.get': { input: Record<string, never>; output: WorkbenchSnapshot };
   'queryExportProfiles.list': { input: import('./fullQueryExportProfiles').FullQueryExportProfileScope; output: import('./fullQueryExportProfiles').FullQueryExportProfile[] };
   'queryExportProfiles.mutate': { input: import('./fullQueryExportProfiles').FullQueryExportProfileMutation; output: import('./fullQueryExportProfiles').FullQueryExportProfile[] };
-  'dataCompareProfiles.list': { input: import('./dataCompareProfiles').DataCompareProfileScope; output: import('./dataCompareProfiles').DataCompareProfileSummary[] };
-  'dataCompareProfiles.read': { input: import('./dataCompareProfiles').DataCompareProfileScope & { selected: import('./dataCompareProfiles').DataCompareProfileSummary }; output: import('./dataCompareProfiles').DataCompareProfileConfiguration };
+  'dataCompareProfiles.list': { input: import('./dataCompareProfiles').DataCompareProfileList; output: import('./dataCompareProfiles').DataCompareProfileSummary[] };
+  'dataCompareProfiles.read': { input: import('./dataCompareProfiles').DataCompareProfileList & { selected: import('./dataCompareProfiles').DataCompareProfileSummary }; output: import('./dataCompareProfiles').DataCompareProfileConfiguration };
   'dataCompareProfiles.mutate': { input: import('./dataCompareProfiles').DataCompareProfileMutation; output: import('./dataCompareProfiles').DataCompareProfileSummary[] };
   'dataCompareProfileFiles.export': { input: { scope: import('./dataCompareProfiles').DataCompareProfileScope; selected: import('./profileFile').ProfileFileSelection }; output: { name: string } | null };
   'dataCompareProfileFiles.inspect': { input: { scope: import('./dataCompareProfiles').DataCompareProfileScope }; output: import('./profileFile').ProfileFilePreview | null };

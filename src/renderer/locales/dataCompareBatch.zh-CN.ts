@@ -13,7 +13,7 @@ export const dataCompareBatchZh = {
   fromTransferReceipt: '按历史回执中的表对只读核对当前整表。可重新设置比较字段和匹配键。',
   sqliteNetworkTitle: sqliteNetworkCompareTitle,
   sqliteNetworkScope: '两侧分别读取快照。网络库的值按迁移到 SQLite 的类型表示，与 SQLite 实际存储的值比较。',
-  sqliteNetworkReceipt: '已带入历史回执中的库名和表对。',
+  sqliteNetworkReceipt: '按回执方向只读核对当前数据。可在「比较方案」载入此表对的字段配对和筛选。',
   sqliteNetworkDirection: '比较方向',
   swappedNetwork: '已交换两侧，筛选仍跟随原表。请核对新的右侧目标并重新比较。',
   sqliteOnLeft: 'SQLite → 网络库',

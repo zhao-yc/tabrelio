@@ -170,6 +170,76 @@ it('只读按键回查须有生效条件，不能携带同步选择或把全停�
   expect(validate({ ...input, sync: true, previousSelection })).toMatchObject({ sync: true, previousSelection });
 });
 
+it('回执按实际表对筛选方案并反转联合键，只能按回执方向另存，原方案的方向和修订保持不变', () => {
+  const reviewPair = { sqlite: sqliteEnd, network: sqliteNetworkProfile.target, sqliteSide: 'target' };
+  const scope = { ...sqliteNetworkScope, reviewPair };
+  const saved = { ...sqliteNetworkProfile, matchFilteredKeys: true, mapping: mapping.map(pair => ({ ...pair, key: true })),
+    filters: { sqlite: pausedSqlite, network: pgFilter }, target: { ...sqliteNetworkProfile.target, table: 'stock' } };
+  const add = (name: string, configuration: unknown) =>
+    store.mutateDataCompareProfiles({ ...sqliteNetworkScope, kind: 'add', profile: { name, configuration } });
+  const [selected] = add('反向旧方案', saved);
+  const [, another] = add('其他 schema', { ...saved, target: { ...saved.target, table: '"audit"."stock"' } });
+  add('其他库', { ...saved, target: { ...saved.target, database: 'archive' } });
+  add('其他 SQLite 表', { ...saved, source: { ...sqliteEnd, table: 'Stock' } });
+  add('同名连接', { ...saved, source: { ...sqliteEnd, connectionId: 'replacement-sqlite-origin' } });
+  const filtered = () => store.listDataCompareProfiles(validateCommand('dataCompareProfiles.list', scope));
+  expect(filtered()).toEqual([selected]);
+  expect(() => store.readDataCompareProfile({ ...scope, selected: another })).toThrow('表对不一致');
+  const copy = store.readDataCompareProfile(validateCommand('dataCompareProfiles.read', { ...scope, selected }));
+  expect(copy).toEqual({ ...saved, source: reviewPair.network, target: sqliteEnd, sqliteSide: 'target',
+    mapping: [{ source: 'old_code', target: 'code', key: true }, { source: 'old_qty', target: 'qty', key: true }] });
+  const profile = { name: '本次核对', configuration: copy };
+  for (const change of [{ kind: 'delete', selected }, { kind: 'update', selected, profile },
+    { kind: 'add', profile: { ...profile, configuration: saved } },
+    { kind: 'add', profile: { ...profile, configuration: { ...copy, target: { ...sqliteEnd, table: 'other' } } } }]) {
+    expect(() => validateCommand('dataCompareProfiles.mutate', { ...scope, ...change })).toThrow();
+  }
+  const result = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', { ...scope, kind: 'add', profile }));
+  expect(result).toEqual([selected, { name: profile.name, revision: expect.any(String) }]);
+  expect(filtered()).toEqual(result);
+  expect(store.readDataCompareProfile({ ...scope, selected: result[1] })).toEqual(copy);
+  expect(store.readDataCompareProfile({ ...sqliteNetworkScope, selected })).toEqual(saved);
+  expect(store.listDataCompareProfiles(sqliteNetworkScope)).toHaveLength(6);
+  store.saveConnection({ id: sqliteEnd.connectionId, name: '业务库', group: '', color: '', dialect: 'sqlite',
+    sqlite: { filePath: join(root, '路由已变.sqlite'), readOnly: true, busyTimeoutMs: 1000 } });
+  expect(filtered()).toEqual([]);
+  expect(() => store.readDataCompareProfile({ ...scope, selected })).toThrow('连接配置已变化');
+});
+
+it('网络库作为来源的方案可用于 SQLite 来源回执，拒绝错配引擎、同名异表和失效修订', () => {
+  const network = { ...mysqlEnd, table: 'sales_库存', family: 'mysql' };
+  const reviewPair = { sqliteSide: 'source', sqlite: sqliteEnd, network };
+  const scope = { ...sqliteNetworkScope, reviewPair };
+  const configuration = { ...sqliteNetworkProfile, sqliteSide: 'target', source: network, target: sqliteEnd };
+  const profile = { name: '库存抽查', configuration };
+  const [selected] = store.mutateDataCompareProfiles({ ...sqliteNetworkScope, kind: 'add', profile });
+  expect(store.readDataCompareProfile({ ...scope, selected })).toMatchObject({
+    sqliteSide: 'source', source: sqliteEnd, target: network, mapping: mapping.map(pair => ({ ...pair, source: pair.target, target: pair.source })),
+  });
+  for (const other of [{ ...network, table: '库存' }, { ...network, table: 'SALES_库存' }, { ...network, database: 'other' },
+    { ...mysqlEnd, table: 'sales_库存' }, { ...network, connectionId: 'replacement-mysql-destination' }]) {
+    const different = { ...scope, reviewPair: { ...reviewPair, network: other } };
+    expect(store.listDataCompareProfiles(different)).toEqual([]);
+    expect(() => store.readDataCompareProfile({ ...different, selected })).toThrow('表对不一致');
+  }
+  for (const request of [{ ...scope, family: 'mysql' }, { ...scope, reviewPair: { ...reviewPair, sync: true } },
+    { ...scope, reviewPair: { ...reviewPair, network: { ...network, connectionId: sqliteEnd.connectionId } } }]) {
+    expect(() => validateCommand('dataCompareProfiles.list', request)).toThrow();
+    expect(() => validateCommand('dataCompareProfiles.read', { ...request, selected })).toThrow();
+  }
+  store.mutateDataCompareProfiles({ ...sqliteNetworkScope, kind: 'update', selected, profile });
+  expect(() => store.readDataCompareProfile({ ...scope, selected })).toThrow('方案已变化');
+});
+
+it('PostgreSQL 旧式表名内的点号属于名称，不能命中同名 schema 下的另一张表', () => {
+  const configuration = { ...sqliteNetworkProfile, target: { ...pgEnd, table: 'sales.stock' } };
+  const [selected] = store.mutateDataCompareProfiles({ ...sqliteNetworkScope, kind: 'add', profile: { name: '限定名', configuration } });
+  const list = (table: string) => store.listDataCompareProfiles({ ...sqliteNetworkScope,
+    reviewPair: { sqliteSide: 'source', sqlite: sqliteEnd, network: { ...pgEnd, table } } });
+  expect(list('"public"."sales.stock"')).toEqual([selected]);
+  expect(list('"sales"."stock"')).toEqual([]);
+});
+
 it('跨库结构方案拒绝写入参数、旧计划和来源类型错误的连接', () => {
   const add = (configuration: unknown) => store.mutateDataCompareProfiles({
     ...crossScope, kind: 'add', profile: { name: '结构核对', configuration },

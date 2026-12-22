@@ -40,7 +40,7 @@ import { postgresMembershipApplySchema, postgresMembershipPreviewSchema, postgre
 import { postgresQueryExportSchema } from './postgresQueryExport';
 import { dataFileFormats, dataMarkupText } from './dataMarkupExport';
 import { fullQueryExportProfileMutation, fullQueryExportProfileScope } from './fullQueryExportProfiles';
-import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope } from './dataCompareProfiles';
+import { dataCompareProfileListSchema, dataCompareProfileMutationSchema, dataCompareProfileReadSchema } from './dataCompareProfiles';
 import { mysqlDataTransferProfileMutationSchema, mysqlDataTransferProfileReadSchema } from './mysqlDataTransferProfiles';
 import { dataTransferProfileReadSchema } from './dataTransferProfiles';
 import { transferProfileFileExportSchema, transferProfileFileInspectSchema } from './dataTransferProfileFile';
@@ -654,7 +654,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'table.copyInsertSql': copyInsertSqlInputSchema,
   'workbench.get': empty, 'workbench.save': workbenchSaveSchema, 'workbench.resolve': workbenchTargetSchema, 'workbench.copyUri': workbenchTargetSchema,
   'queryExportProfiles.list': fullQueryExportProfileScope, 'queryExportProfiles.mutate': fullQueryExportProfileMutation,
-  'dataCompareProfiles.list': dataCompareProfileScope, 'dataCompareProfiles.read': dataCompareProfileReadSchema,
+  'dataCompareProfiles.list': dataCompareProfileListSchema, 'dataCompareProfiles.read': dataCompareProfileReadSchema,
   'dataCompareProfiles.mutate': dataCompareProfileMutationSchema,
   'dataCompareProfileFiles.export': compareProfileFileExportSchema,
   'dataCompareProfileFiles.inspect': compareProfileFileInspectSchema,

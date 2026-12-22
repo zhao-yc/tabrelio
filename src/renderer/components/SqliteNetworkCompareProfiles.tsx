@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { dataCompareProfileLimits } from '../../shared/dataCompareProfiles';
 import type { ProfileFileSelection } from '../../shared/profileFile';
-import { sqliteNetworkCompareProfileScope, type SqliteNetworkCompareProfile as Profile } from '../../shared/sqliteNetworkCompare';
+import { sqliteNetworkCompareProfileScope, type SqliteNetworkCompareProfile as Profile, type SqliteNetworkCompareScope as Scope } from '../../shared/sqliteNetworkCompare';
 import { readDataCompareFields } from '../dataCompareFields';
 import { errorMessage, invoke } from '../lib';
 import { dataCompareMappingZh } from '../locales/dataCompareMapping.zh-CN';
@@ -8,6 +9,7 @@ import { sqliteNetworkCompareProfilesZh as text } from '../locales/dataComparePr
 import { missingProfileFields, repairNetworkProfile, type MissingProfileField, type ProfileColumns } from '../sqliteNetworkProfileFields';
 import { useWorkspace } from '../store';
 import { DataCompareProfiles } from './DataCompareProfiles';
+import { NamedProfiles } from './NamedProfiles';
 import { ErrorBox, Field } from './ui';
 
 type Draft = {
@@ -24,9 +26,25 @@ async function readColumns(profile: Profile): Promise<ProfileColumns> {
   return sqliteSide === 'source' ? { source: local, target: server } : { source: server, target: local };
 }
 
-/** 两个入口共用同一套目录检查。修复草稿独立于比较结果，只有核对通过才让父窗口切换表对。 */
-export function SqliteNetworkCompareProfiles({ options, disabled, current, onApply }: {
-  options?: Profile; disabled: boolean; current(): boolean; onApply(profile: Profile): void;
+/** 回执只能沿用固定表对或另存副本，避免反向载入后误改原方案。 */
+function ReceiptProfiles({ reviewPair, options, disabled, apply }: {
+  reviewPair: Scope; options?: Profile; disabled: boolean; apply(profile: Profile, selected: ProfileFileSelection): Promise<boolean>;
+}) {
+  const list = useCallback(() => invoke('dataCompareProfiles.list', { family: 'sqlite-network', reviewPair }), [reviewPair]);
+  return <NamedProfiles options={options} limits={dataCompareProfileLimits} text={{ ...text, hint: text.receiptHint }}
+    disabled={disabled} allowManage={false} list={list} mutate={async input => {
+      if (input.kind !== 'add') throw Error(text.receiptHint);
+      const { name, options: configuration } = input.profile;
+      return invoke('dataCompareProfiles.mutate', { family: 'sqlite-network', kind: 'add', reviewPair, profile: { name, configuration } });
+    }} onApply={async selected => {
+      const profile = await invoke('dataCompareProfiles.read', { family: 'sqlite-network', selected, reviewPair });
+      return profile.family === 'sqlite-network' && apply(profile, selected);
+    }}/>;
+}
+
+/** 共用目录检查和缺列修复。回执的表对及方向在读取方案时已经固定。 */
+export function SqliteNetworkCompareProfiles({ options, disabled, current, onApply, reviewPair }: {
+  options?: Profile; disabled: boolean; current(): boolean; onApply(profile: Profile): void; reviewPair?: Scope;
 }) {
   const [draft, setDraft] = useState<Draft>();
   const [checking, setChecking] = useState(false);
@@ -47,7 +65,13 @@ export function SqliteNetworkCompareProfiles({ options, disabled, current, onApp
     const columns = await readColumns(profile);
     if (!valid()) return false;
     const fields = missingProfileFields(profile, columns);
-    if (!fields.length) { onApply(profile); return true; }
+    if (!fields.length) {
+      // 读取两端目录期间，原方案或连接可能已被另一窗口更换。
+      await invoke('dataCompareProfiles.read', { family: 'sqlite-network', selected, reviewPair });
+      if (!valid()) return false;
+      onApply(profile);
+      return true;
+    }
     setError('');
     setDraft({ profile, selected, fields, choices: fields.map(() => ''), current: valid });
     return false;
@@ -61,7 +85,7 @@ export function SqliteNetworkCompareProfiles({ options, disabled, current, onApp
       const columns = await readColumns(profile);
       if (!draft.current()) return;
       // 主进程按原修订和连接绑定复核，拒绝其他窗口已经更新或删除的方案。
-      await invoke('dataCompareProfiles.read', { family: 'sqlite-network', selected });
+      await invoke('dataCompareProfiles.read', { family: 'sqlite-network', selected, reviewPair });
       if (!draft.current()) return;
       const repaired = repairNetworkProfile(profile, columns, fields.map(({ side, column }, index) =>
         ({ side, column, replacement: choices[index] })));
@@ -73,13 +97,14 @@ export function SqliteNetworkCompareProfiles({ options, disabled, current, onApp
   const first = draft?.fields[0];
   const stale = draft && !draft.current();
   return <>
-    <DataCompareProfiles family="sqlite-network" options={options} disabled={disabled || !!draft} onApply={apply}/>
+    {reviewPair ? <ReceiptProfiles reviewPair={reviewPair} options={options} disabled={disabled || !!draft} apply={apply}/>
+      : <DataCompareProfiles family="sqlite-network" options={options} disabled={disabled || !!draft} onApply={apply}/>}
     {draft && first && <fieldset className="sqlite-data-compare-endpoint">
       <legend>{text.repairTitle(draft.selected.name)}</legend>
       <ErrorBox message={stale ? text.configurationChanged : error || (first.pairedWith
         ? text.staleMapping(first.side === 'source' ? text.left : text.right, first.column)
         : text.staleFilter(text.side(first.side === draft.profile.sqliteSide), first.column))}/>
-      <p className="muted small">{text.repairHint}</p>
+      <p className="muted small">{reviewPair ? text.receiptRepairHint : text.repairHint}</p>
       {draft.fields.map(({ side, column, key, filter, pairedWith, candidates }, index) => {
         const endpoint = draft.profile[side];
         const label = text.replacement(text.side(side === draft.profile.sqliteSide), column);

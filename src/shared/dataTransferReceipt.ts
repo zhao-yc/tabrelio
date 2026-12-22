@@ -88,6 +88,7 @@ export const dataTransferReceiptZh = {
   none: '—', view: '视图', source: '来源', target: '目标',
   review: '重新核对传输表', reviewSource: '选择当前来源连接', reviewTarget: '选择当前目标连接',
   reviewIntro: '选择当前连接。将按回执中的库名和表对重新读取整表。历史回执只保存表对和计数，请按当前字段设置匹配键。',
+  networkReviewIntro: '请绑定本次核对使用的连接。打开后可为回执中的两张表设置匹配键和筛选，或载入同一表对的比较方案。',
   chooseConnection: '请选择连接', noConnections: '请先添加或修复与回执引擎相同的连接。',
   invalidReview: '无法使用当前连接比较这些表对，请核对连接、重复映射或表与自身的配对。',
   openReview: '打开只读比较', returnToTasks: '返回任务中心',
