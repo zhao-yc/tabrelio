@@ -82,6 +82,7 @@ import { crossEngineStructureReportZh } from '../shared/crossEngineStructureRepo
 import { CrossEngineStructureReports } from './crossEngineStructureReports';
 import { CrossEngineSyncPreviews } from './crossEngineSyncPreviews';
 import { structureCompareBatchReportFormat, structureCompareExtractFormat, structureCompareReportBytes, structureCompareReportZh } from '../shared/structureCompareReport';
+import { readStructureReportFile } from './structureReportFiles';
 import { TableFilteredUpdateOwners } from './tableFilteredUpdateOwners';
 import { mergeTableFilteredUpdateProgress } from './tableFilteredUpdateProgress';
 import type { TableFilteredUpdatePreviewInput, TableFilteredUpdateApplyInput, TableFilteredUpdateProgress } from '../shared/tableFilteredUpdate';
@@ -2841,23 +2842,33 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'query.cancel' && filteredUpdates.has(input.taskId)) return filteredUpdates.cancel(input.taskId, columns!);
   // 选择与写盘绑定原主文档。只用本机连接概要保护 SQLite 文件，不连接数据库。
   if (command === 'binaryCellFiles.open' || command === 'binaryCellFiles.save' || command === 'cellFiles.saveText' || command === 'dataCompare.report.save' ||
-      command === 'dataCompare.crossEngineReport.save' || command === 'structureCompare.report.save' || command === 'structureCompare.crossEngineReport.save' ||
+      command === 'dataCompare.crossEngineReport.save' || command === 'structureCompare.report.save' || command === 'structureCompare.report.open' || command === 'structureCompare.crossEngineReport.save' ||
       command === 'relationshipDiagram.savePng' || command === 'gridRange.savePng' || command === 'gridRange.choosePng') {
     const crossStructureReport = command === 'structureCompare.crossEngineReport.save';
+    const openStructure = command === 'structureCompare.report.open';
     const crossReportRevision = crossStructureReport || command === 'dataCompare.crossEngineReport.save' ? store.connectionRevision() : undefined;
     const assertCurrent = () => {
       columnsMain.assertCapturedOwner(columns);
-      if (shuttingDown) throw Error(binaryCellFileText.shuttingDown);
+      if (shuttingDown) throw Error(openStructure ? structureCompareReportZh.shutdown : binaryCellFileText.shuttingDown);
       if (crossReportRevision !== undefined && crossReportRevision !== store.connectionRevision())
         throw Error('导出期间连接已变化，请重新核对');
       if (crossStructureReport) crossEngineStructureReports.current(columns!.owner.document, crossReportRevision!, input.snapshotId);
     };
     assertCurrent();
-    if (binaryCellFileActive) throw Error(binaryCellFileText.busy);
+    if (binaryCellFileActive) throw Error(openStructure ? structureCompareReportZh.busy : binaryCellFileText.busy);
     binaryCellFileActive = true;
     try {
       return await queryFileOperation(async () => {
         assertCurrent();
+        // 只接受当前主窗口明确选择的单个文件，不接受渲染进程传入的路径或同步指令。
+        if (openStructure) {
+          const chosen = await dialog.showOpenDialog(columns!.owner.window, { title: structureCompareReportZh.open,
+            properties: ['openFile'], filters: [{ name: structureCompareReportZh.fileType, extensions: ['json'] }] });
+          assertCurrent();
+          if (chosen.canceled) return null;
+          if (chosen.filePaths.length !== 1) throw Error(structureCompareReportZh.invalid);
+          return readStructureReportFile(chosen.filePaths[0], assertCurrent);
+        }
         // 跨库报告从引擎快照冻结内容，文件授权只覆盖本次保存。
         const crossReport: { json: string; tableCount: number } | undefined = crossReportRevision === undefined ? undefined :
           crossStructureReport ? crossEngineStructureReports.encode(columns!.owner.document, crossReportRevision, input) :
@@ -5236,7 +5247,7 @@ else {
         const profileFileRequest = payload.command.startsWith('dataTransferProfileFiles.') || payload.command.startsWith('dataCompareProfileFiles.');
         if (payload.command.startsWith('externalSqlEditor.') || profileFileRequest) columns = columnsMain.capture(event);
         if (payload.command === 'dataCompare.report.save' || payload.command === 'dataCompare.crossEngineReport.save' || payload.command === 'structureCompare.report.save' ||
-            payload.command === 'structureCompare.crossEngineReport.save' || payload.command === 'dataSync.exportSqlReview') columns = columnsMain.capture(event);
+            payload.command === 'structureCompare.report.open' || payload.command === 'structureCompare.crossEngineReport.save' || payload.command === 'dataSync.exportSqlReview') columns = columnsMain.capture(event);
         if (payload.command.startsWith('queries.external')) columns = columnsMain.capture(event);
         const sqliteImportRequest = payload.command.startsWith('sqlite.tableImport.') || payload.command.startsWith('sqlite.importSource.') || payload.command === 'query.cancel' && !!payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && (!!tasks.get(payload.input.taskId)?.kind.startsWith('sqlite.tableImport.') || tasks.get(payload.input.taskId)?.kind === 'sqlite.importSource.inspect') && sqliteTableImports.owns(payload.input.taskId);
         if (sqliteImportRequest) columns = columnsMain.capture(event);

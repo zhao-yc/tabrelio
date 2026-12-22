@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 import { runInContext } from 'node:vm';
@@ -12,6 +12,8 @@ import { binaryCellFileText, textCellFileTitle } from '../../src/shared/binaryCe
 import { gridRangePngText } from '../../src/shared/gridRangePng';
 import { ExportReservations } from '../../src/main/exportReservations';
 import { assertSqliteExportDestination } from '../../src/main/sqliteExportDestination';
+import { readStructureReportFile } from '../../src/main/structureReportFiles';
+import { structureCompareBatchReportFormat, structureCompareReportBytes, structureCompareReportZh } from '../../src/shared/structureCompareReport';
 
 let main: ReturnType<typeof mainColumnsHarness>, directory: string;
 const bytes = Buffer.from('EFBBBF00FF22275C0D0AE4B8AD', 'hex');
@@ -25,6 +27,7 @@ beforeEach(async () => {
   const declaration = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'queryFileOperation');
   if (!declaration) throw Error('未找到真实退出文件等待函数');
   Object.assign(main.context.store, { connections: () => [] });
+  Object.assign(main.context, { readStructureReportFile, structureCompareReportZh });
   Object.assign(main.context, { queryFileOperations: new Set(), binaryCellFileActive: false, binaryCellFileText, textCellFileTitle, gridRangePngText, basename, extname, randomUUID, readBinaryCellFile, writeBinaryCellFile, writeTextCellFile, assertSqliteExportDestination, exportReservations: new ExportReservations(), dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() } });
   runInContext(ts.transpileModule(declaration.getText(tree), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, main.context);
   main.request.mockImplementation(async () => { throw Error('二进制文件禁止调用Engine'); });
@@ -33,6 +36,51 @@ beforeEach(async () => {
 afterEach(async () => { await rm(directory, { recursive: true }); vi.restoreAllMocks(); });
 const openDialog = () => main.context.dialog.showOpenDialog as ReturnType<typeof vi.fn>;
 const saveDialog = () => main.context.dialog.showSaveDialog as ReturnType<typeof vi.fn>;
+
+describe('主窗口读取结构差异文件', () => {
+  const command = 'structureCompare.report.open';
+  it('只接受原生选择的一个有效文件，拒绝路径、越权字段和多选，取消与读取均不调用引擎', async () => {
+    const path = join(directory, '复核.json');
+    const source = { connection: '来源', database: 'main', table: 'a' };
+    const report = { format: structureCompareBatchReportFormat, version: 1, engine: 'sqlite',
+      comparisons: [{ status: 'failed', object: 'table', source, target: { ...source, connection: '目标' } }] };
+    await writeFile(path, '\uFEFF' + JSON.stringify(report));
+    for (const input of [{ path }, { fileToken: 'x' }, { report }]) expect((await main.invoke(command, input)).ok).toBe(false);
+    expect(openDialog()).not.toHaveBeenCalled();
+    openDialog().mockResolvedValueOnce({ canceled: true, filePaths: [path] })
+      .mockResolvedValueOnce({ canceled: false, filePaths: [path, path] }).mockResolvedValue({ canceled: false, filePaths: [path] });
+    expect(await main.run(command, {})).toBeNull();
+    expect((await main.invoke(command, {})).ok).toBe(false);
+    expect(await main.run(command, {})).toEqual({ name: '复核.json', report });
+    expect(openDialog().mock.calls[0][1]).toEqual({ title: structureCompareReportZh.open, properties: ['openFile'],
+      filters: [{ name: structureCompareReportZh.fileType, extensions: ['json'] }] });
+    for (const raw of [Buffer.from([255, 254]), '无效 JSON', JSON.stringify({ ...report, token: '内部信息' }),
+      JSON.stringify({ ...report, version: 2 }), JSON.stringify({ ...report, comparisons: Array(49).fill(report.comparisons[0]) })]) {
+      await writeFile(path, raw);
+      const response = await main.invoke(command, {});
+      expect(response.ok).toBe(false);
+      expect(JSON.stringify(response)).not.toContain(directory);
+      expect(JSON.stringify(response)).not.toContain('内部信息');
+    }
+    await truncate(path, structureCompareReportBytes + 1);
+    await expect(readStructureReportFile(path, () => {})).rejects.toThrow(structureCompareReportZh.openLimit);
+    expect(main.request).not.toHaveBeenCalled(); expect(main.context.files.size).toBe(0);
+  });
+
+  it('文件选择期间导航失效，拒绝读取并解除文件互斥和退出等待', async () => {
+    const wait = deferred();
+    openDialog().mockReturnValue(wait.promise);
+    const operation = main.invoke(command, {});
+    expect(main.context.queryFileOperations.size).toBe(1);
+    expect((await main.invoke(command, {})).ok).toBe(false);
+    main.windows[0].webContents.mainFrame.url = 'app://新文档';
+    wait.resolve({ canceled: false, filePaths: [join(directory, '未授权.json')] });
+    expect((await operation).ok).toBe(false);
+    expect(main.context.binaryCellFileActive).toBe(false);
+    expect(main.context.queryFileOperations.size).toBe(0);
+    expect(main.request).not.toHaveBeenCalled();
+  });
+});
 
 describe('二进制单元格真实Main入口', () => {
   it('选区 PNG 拒绝非图片和非 PNG 路径，确认后沿原字节写入', async () => {

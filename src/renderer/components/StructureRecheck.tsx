@@ -3,7 +3,8 @@ import type { StructureCompareBatchReport } from '../../shared/structureCompareR
 import { compareAfterSync, currentRecheckDocument, selectableRecheckRows, type RecheckState } from '../structureAfterSync';
 import { extractStructureRows, type StructureDetail } from '../structureReportBrowser';
 import { structureBrowserZh as common, structureRecheckZh as text } from '../locales/structureReportBrowser.zh-CN';
-import { categoryName, Definitions, itemName, ObjectScope, pairName, sameStructureScope, SyncReview,
+import { categoryName, Definitions, itemName, pairName } from './StructureReportDefinitions';
+import { ObjectScope, sameStructureScope, SyncReview,
   type useStructureBrowser } from './StructureReportBrowser';
 import { useStructureReportSave } from './StructureCompareReportExport';
 import { ErrorBox, Field, Modal } from './ui';

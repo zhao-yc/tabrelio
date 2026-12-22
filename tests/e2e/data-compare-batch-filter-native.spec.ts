@@ -46,8 +46,9 @@ import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageEr
 import { navigationMenuItem } from './navigation-menu';
 import { roundTripCompareProfile } from './compare-profile-file-fixture';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
-import { saveStructureBatchReport, saveStructureExtract } from './structure-report-fixture';
-import { structureBrowserZh as browser, structureRecheckZh as recheck } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
+import { loadStructureFile, saveStructureBatchReport, saveStructureExtract } from './structure-report-fixture';
+import { structureCompareReportZh as reportFiles } from '../../src/shared/structureCompareReport';
+import { structureBrowserZh as browser, structureFileZh as saved, structureRecheckZh as recheck } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
 
 const dialect = process.env.DBARK_BATCH_FILTER_DIALECT;
 test.skip(!dialect, '需要显式启用隔离的多表筛选实库专项');
@@ -1238,6 +1239,23 @@ test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字�
     await expect(dialog).toBeHidden();
     await expect(structure).toBeVisible();
     await expect(structure.getByRole('button', { name: browser.open, exact: true })).toBeFocused();
+    // 跨页选择后按当前顺序补入核对页。退出核对页不改变原同步清单。
+    await structure.getByRole('button', { name: browser.open, exact: true }).click();
+    await loadStructureFile(dialog, info, reportFiles.batchName);
+    const fileReview = page.getByRole('dialog', { name: saved.title, exact: true });
+    const fileButton = (name: string) => fileReview.getByRole('button', { name, exact: true });
+    const matches = fileReview.getByRole('table', { name: saved.rows }).locator('tbody tr');
+    await expect(matches).toHaveCount(25);
+    await matches.filter({ hasText: 'field_' }).first().getByRole('checkbox').check();
+    await fileButton(browser.nextPage).click();
+    await matches.filter({ hasText: 'report_b' }).filter({ hasText: 'shared_added' }).getByRole('checkbox').check();
+    await fileButton(browser.previousPage).click();
+    await expect(matches.getByRole('checkbox', { checked: true })).toHaveCount(1);
+    await fileButton(saved.picked(2)).click();
+    await expect(rows).toHaveCount(2);
+    await expect(rows.first()).toContainText('field_');
+    await expect(rows.last()).toContainText('report_b');
+    await button(browser.back).click();
     if (sqlite) {
       await expect(syncChoice).toBeVisible();
       await expect(syncChoice).toBeChecked();
@@ -1247,6 +1265,10 @@ test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字�
       await parent(sqliteStructureCompareZh.swap).click();
       await parent(sqliteStructure.compare).click();
       await parent(browser.open).click();
+      await loadStructureFile(dialog, info, reportFiles.batchName);
+      await expect(fileButton(saved.choose)).toBeDisabled();
+      await expect(fileButton(saved.picked(0))).toBeDisabled();
+      await fileButton(saved.back).click();
       await field(browser.search).fill('shared_added');
       await expect(rows).toHaveCount(2);
       await rows.first().getByRole('button').click();
@@ -1284,6 +1306,105 @@ test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字�
       await left.exec('DROP TABLE report_a, report_b');
       await right.exec('DROP TABLE report_a, report_b');
     }
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
+
+test('载入结构差异文件后只补选未变字段，重新预览并执行两张表，保留本地列与原值', async ({}, info) => {
+  const fixture = await comparisonFixture(info);
+  const { sqlite, postgres, mysqlFamily, targetDb, page, open } = fixture;
+  const tables = ['resume_a', 'resume_b'];
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const table of tables) {
+      const prefix = 'CREATE TABLE ' + table + ' (id INTEGER PRIMARY KEY, ';
+      const suffix = ')' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec(prefix + 'shared_added INTEGER' + (table === 'resume_a' ? ', prior_col INTEGER' : '') + suffix);
+      await right.exec(prefix + 'local_only INTEGER' + suffix);
+      await right.exec('INSERT INTO ' + table + ' VALUES (1,42)');
+    }
+    const first = postgres ? '"public"."resume_a"' : 'resume_a';
+    const structure = await compareStructurePairs(fixture, first);
+    const parent = (name: string) => structure.getByRole('button', { name, exact: true });
+    const dialog = page.getByRole('dialog', { name: browser.title, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const rows = dialog.getByRole('table', { name: browser.rows }).locator('tbody tr');
+    await parent(browser.open).click();
+    await button(browser.selectAll).click();
+    await saveStructureExtract(dialog, info, browser.exportChecked);
+    await saveStructureBatchReport(dialog, info);
+    await button(browser.back).click();
+    // 外部处理掉一项差异、改变一项定义，再增加一项。重载页面丢弃全部浏览及同步勾选。
+    // MySQL 系列还核对共有列的相对顺序。让 prior_col 和来源一样排在 local_only 之前。
+    await right.exec('ALTER TABLE resume_a ADD COLUMN prior_col INTEGER' + (mysqlFamily ? ' AFTER id' : ''));
+    await left.exec('ALTER TABLE resume_a ADD COLUMN local_only TEXT');
+    await left.exec('ALTER TABLE resume_b ADD COLUMN new_only INTEGER');
+    await compareStructurePairs({ ...fixture, connect: async () => { await page.reload(); } }, first);
+    await parent(browser.open).click();
+    await rows.filter({ hasText: 'resume_a' }).filter({ hasText: 'shared_added' }).getByRole('checkbox').check();
+    await loadStructureFile(dialog, info);
+    await expect(rows.getByRole('checkbox', { checked: true })).toHaveCount(1);
+    const check = page.getByRole('dialog', { name: saved.title, exact: true });
+    const action = (name: string) => check.getByRole('button', { name, exact: true });
+    const results = check.getByRole('table', { name: saved.rows }).locator('tbody tr');
+    const changed = results.filter({ hasText: 'resume_a' }).filter({ hasText: 'local_only' });
+    const added = results.filter({ hasText: 'shared_added' });
+    await loadStructureFile(dialog, info, reportFiles.batchName);
+    await expect(results.filter({ hasText: 'new_only' })).toContainText(recheck.states.fresh);
+    await expect(results.filter({ hasText: 'new_only' }).getByRole('checkbox')).toBeDisabled();
+    await expect(results.filter({ hasText: 'prior_col' })).toContainText(recheck.states.gone);
+    await expect(changed).toContainText(recheck.states.changed);
+    await expect(changed.getByRole('checkbox')).toBeDisabled();
+    await expect(added.filter({ hasText: recheck.states.remaining })).toHaveCount(2);
+    await changed.getByRole('button').click();
+    await expect(check.locator('.structure-browse-panel')).toContainText(/text/i);
+    if (sqlite) await check.screenshot({ path: info.outputPath('核对结构差异文件.png') });
+    await action(saved.choose).click();
+    await action(saved.back).click();
+    await expect(rows.getByRole('checkbox', { checked: true })).toHaveCount(1);
+    await loadStructureFile(dialog, info, browser.exportChecked + '.json');
+    await expect(results.filter({ hasText: 'new_only' })).toHaveCount(0);
+    await expect(results.filter({ hasText: 'prior_col' })).toContainText(recheck.states.gone);
+    await expect(changed.getByRole('checkbox')).toBeDisabled();
+    await expect(added.filter({ hasText: 'resume_a' })).toContainText(saved.already);
+    await expect(added.filter({ hasText: 'resume_a' }).getByRole('checkbox')).toBeDisabled();
+    await check.getByLabel(recheck.filter, { exact: true }).selectOption('remaining');
+    await action(saved.choose).click();
+    await check.getByLabel(browser.search, { exact: true }).fill('shared_added');
+    await expect(action(saved.picked(2))).toBeDisabled();
+    await action(browser.reset).click();
+    await action(saved.picked(2)).click();
+    // 文件仅补入明细勾选。删除风险仍要另行确认，取消该项后预览中只能出现两个 ADD。
+    await expect(rows).toHaveCount(3);
+    await expect(dialog.getByLabel(browser.removalConfirm(1), { exact: true })).not.toBeChecked();
+    await expect(button(browser.addSync)).toBeDisabled();
+    await rows.filter({ hasText: 'local_only' }).getByRole('checkbox').click();
+    await expect(rows).toHaveCount(2);
+    await button(browser.addSync).click();
+    const network = postgres ? postgresStructure : mysqlStructure;
+    await parent(sqlite ? sqliteStructure.previewColumns : network.batchPlan).click();
+    const confirm = structure.getByLabel(sqlite ? sqliteStructure.columnConfirmation : network.batchConfirm, { exact: true });
+    await expect(confirm).toHaveValue('');
+    const sql = (await structure.locator(mysqlFamily ? '.schema-compare-preview pre' : '.pg-create-sql').allTextContents()).join('\n');
+    expect(sql.match(/shared_added/g)).toHaveLength(2);
+    expect(sql).not.toMatch(/DROP|local_only|prior_col|new_only/i);
+    const apply = parent(sqlite ? sqliteStructure.applyColumns : network.batchApply);
+    await expect(apply).toBeDisabled();
+    for (const table of tables) expect(await right.read('SELECT * FROM ' + table)).toEqual([
+      { id: 1, local_only: 42, ...table === 'resume_a' ? { prior_col: null } : {} },
+    ]);
+    await confirm.fill(sqlite ? 'main' : targetDb);
+    if (mysqlFamily) await structure.getByRole('checkbox', { name: mysqlStructure.batchRisk, exact: true }).check();
+    await apply.click();
+    await expect(parent(recheck.run)).toBeEnabled();
+    for (const table of tables) expect(await right.read('SELECT * FROM ' + table)).toEqual([
+      { id: 1, local_only: 42, ...table === 'resume_a' ? { prior_col: null } : {}, shared_added: null },
+    ]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    if (!sqlite) for (const side of [left, right]) await side.exec('DROP TABLE resume_a, resume_b');
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
   finally { await right?.close(); await left.close(); }
 });

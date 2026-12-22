@@ -43,3 +43,20 @@ export async function saveStructureExtract(review: Locator, info: TestInfo, butt
   return structureCompareExtractSchema.parse(await saveReport(review, info, text.extractSave, text.extractName,
     /^已保存结构差异选摘，包含 \d+ 对对象、\d+ 项差异$/, cancelFirst, buttonLabel));
 }
+
+/** 每次只授权本例原生保存产生的一个文件，取消后也要还原系统对话框。 */
+export async function loadStructureFile(review: Locator, info: TestInfo, name?: string) {
+  await ownedDesktopResources(info).application.evaluate(({ dialog, BrowserWindow }, input) => {
+    const original = dialog.showOpenDialog;
+    dialog.showOpenDialog = (async (...args: unknown[]) => {
+      dialog.showOpenDialog = original;
+      const options = args.at(-1) as Electron.OpenDialogOptions;
+      if (!(args[0] instanceof BrowserWindow) || options.title !== input.title || options.properties?.join() !== 'openFile' ||
+        options.filters?.[0].extensions.join() !== 'json') throw Error('非本例的单个结构差异文件选择');
+      return { canceled: !input.path, filePaths: input.path ? [input.path] : [] };
+    }) as typeof original;
+  }, { path: name ? info.outputPath(name) : '', title: text.open });
+  const open = review.getByRole('button', { name: text.open, exact: true });
+  await open.click();
+  if (!name) await expect(open).toBeEnabled();
+}

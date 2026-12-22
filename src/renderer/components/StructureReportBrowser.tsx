@@ -1,18 +1,18 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { structureCompareReportZh as files, type StructureCompareBatchReport } from '../../shared/structureCompareReport';
 import { extractStructureRows, filterStructureRows, indexStructureReport, initialStructureFilter,
-  needsReview, structureDefinition, type StructureDetail, type StructureFilter } from '../structureReportBrowser';
-import { structureBrowserZh as text } from '../locales/structureReportBrowser.zh-CN';
+  needsReview, type StructureDetail, type StructureFilter } from '../structureReportBrowser';
+import { structureBrowserZh as text, structureFileZh } from '../locales/structureReportBrowser.zh-CN';
+import { errorMessage, invoke } from '../lib';
+import { reviewStructureFile } from '../structureFileReview';
 import type { StructureSync } from '../structureReportSelection';
 import { useStructureReportSave } from './StructureCompareReportExport';
 import { ErrorBox, Field, Modal } from './ui';
+import { categoryName, Definitions, itemName, pairName } from './StructureReportDefinitions';
+import { fileMode, StructureFileReview, type FileReview } from './StructureFileReview';
 import '../structureReportBrowser.css';
 
 const pageSize = 25;
-const lookup = (labels: Record<string, string>, key: string) => Object.hasOwn(labels, key) ? labels[key] : key;
-export const itemName = ({ row }: StructureDetail) => row.category === 'view' ? lookup(text.views, row.name) : row.name;
-export const pairName = ({ source, target }: { source: { table: string }; target: { table: string } }) => source.table + ' → ' + target.table;
-export const categoryName = (category: string) => lookup(text.categories, category);
 type ObjectPair = ReturnType<typeof indexStructureReport>['objects'][number];
 
 export function ObjectScope({ pair: { entry, source, target, view } }: { pair: ObjectPair }) {
@@ -31,40 +31,6 @@ export function ObjectScope({ pair: { entry, source, target, view } }: { pair: O
       <pre>{target.table}　{report.columnOrder.target.join(' → ')}</pre>
     </details>}
   </li>;
-}
-
-/** 两侧原文按纯文本展示。区分没有该侧、无定义值与空字符串，避免把 NULL 误判为删除操作。 */
-export function Definitions({ item }: { item: StructureDetail }) {
-  const { report, row } = item;
-  return <>
-    <strong>{pairName(report)}　{categoryName(row.category)} · {itemName(item)}</strong>
-    <div className="structure-definition-sides">
-      {(['source', 'target'] as const).map(side => {
-        const endpoint = report[side], value = structureDefinition(item, side);
-        const context = row[side]?.triggerContext, ordinal = row[side]?.ordinal;
-        return <section key={side} aria-label={text[side]}>
-          <strong>{text[side]}</strong> · {endpoint.connection} / {endpoint.database} / {endpoint.table}
-          {row.category === 'columns' && ordinal !== undefined && ' · ' + text.columnPosition(ordinal + 1)}
-          <pre>{value === undefined ? text.absent : value === null ? 'NULL' : value || text.empty}</pre>
-          {context && <details><summary>{text.trigger}</summary><pre>{JSON.stringify(context, null, 2)}</pre></details>}
-        </section>;
-      })}
-    </div>
-    {!!row.changedProperties?.length && <p>{text.changed} · {row.changedProperties.map(key => lookup(text.properties, key)).join('、')}</p>}
-    {row.summary && <p>{row.summary}</p>}
-    {row.blocked && <p className="warning-text">{row.blocked}</p>}
-    {!!row.reasons?.length && <p className="warning-text">{row.reasons.join(' · ')}</p>}
-    {report.coverage?.comparable === false && <p className="warning-text">{text.incomplete}</p>}
-    {row.removal && <>
-      {!!row.removal.required.length && <p>{text.required} · {row.removal.required.join('、')}</p>}
-      {!!row.removal.implicit.length && <p>{text.implicit} · {row.removal.implicit.join('、')}</p>}
-    </>}
-    {row.foreignBinding && <p>{text.foreign} · {row.foreignBinding.source} → {row.foreignBinding.target}
-      {row.foreignBinding.requiresPartition && ' · ' + text.partitionParent}</p>}
-    {row.requiresTriggerParent && <p>{text.triggerParent}</p>}
-    {!!row.partitionFields?.length && <p>{text.partitionFields} · {row.partitionFields.map(field => field.name).join('、')}</p>}
-    {row.copyPartition && <p>{text.copyPartition}</p>}
-  </>;
 }
 
 /** 删除确认只对当前核对清单有效。离开核对或取消任何一项后，都必须重新确认。 */
@@ -108,6 +74,9 @@ export function SyncReview({ items, sync, exclude, change }: {
 function StructureReportBrowser({ document, sync, close }: { document: StructureCompareBatchReport; sync?: StructureSync; close(): void }) {
   const index = useMemo(() => indexStructureReport(document), [document]);
   const save = useStructureReportSave();
+  const [loading, setLoading] = useState(false);
+  const [file, setFile] = useState<FileReview>();
+  const busy = loading || save.saving;
   const [filter, setFilter] = useState(initialStructureFilter);
   const [syncState, setSyncState] = useState('');
   const [checked, setChecked] = useState<ReadonlySet<number>>(new Set());
@@ -149,14 +118,27 @@ function StructureReportBrowser({ document, sync, close }: { document: Structure
     if (position >= 0 && position < rows.length) navigate(Math.floor(position / pageSize), position);
   }
   function back() { if (!save.active.current) close(); }
+  async function openFile() {
+    if (save.active.current || !sync || review) return;
+    save.active.current = true; setLoading(true); save.clear();
+    try {
+      const opened = await invoke('structureCompare.report.open', {});
+      if (opened) setFile({ name: opened.name, mode: fileMode(opened), ...reviewStructureFile(opened.report, index) });
+    } catch (reason) { save.setError(errorMessage(reason)); }
+    finally { save.active.current = false; setLoading(false); }
+  }
   function adjustSync(include: boolean, allowRemoval: boolean) {
     if (!sync || !review || save.active.current) return;
     save.clear();
     const issue = sync.change(selected, include, allowRemoval);
     if (issue) save.setError(issue); else close();
   }
-  return <Modal wide title={text.title} onClose={back} initialFocus={search}>
-    <div className="modal-content structure-browser" inert={save.saving}>
+  return <Modal wide title={text.title} onClose={back} initialFocus={search} subdialog={file &&
+    <StructureFileReview file={file} scope={index.objects[0]} checked={checked} sync={sync} close={() => setFile(undefined)} accept={items => {
+      if (!sync || save.active.current || items.some(item => index.rows[item.ordinal] !== item)) return;
+      mark(items, true); navigate(); setFile(undefined); setReview(true);
+    }}/>}>
+    <div className="modal-content structure-browser" inert={busy}>
       <div className="structure-browse-tools">
         <strong>{text.summary(index.objects.length, index.detailPairs, index.rows.length)}</strong>
         {sync ? <small className="muted">{text.hint}</small> : <span className="warning-text">{text.staleSelection}</span>}
@@ -174,7 +156,7 @@ function StructureReportBrowser({ document, sync, close }: { document: Structure
         </select></Field>
         <Field label={text.category}><select aria-label={text.category} value={filter.category} onChange={event => change({ category: event.target.value })}>
           <option value="">{text.allCategories}</option>
-          {index.categories.map(key => <option key={key} value={key}>{lookup(text.categories, key)}</option>)}
+          {index.categories.map(key => <option key={key} value={key}>{categoryName(key)}</option>)}
         </select></Field>
         <Field label={text.status}><select aria-label={text.status} value={filter.status} onChange={event => change({ status: event.target.value as StructureFilter['status'] })}>
           <option value="">{text.allStatuses}</option>
@@ -249,12 +231,13 @@ function StructureReportBrowser({ document, sync, close }: { document: Structure
     {save.status && <p className="structure-browse-saved" role="status">{save.status}</p>}
     <ErrorBox message={save.error}/>
     <footer className="modal-footer structure-browse-actions">
-      <button disabled={save.saving} onClick={() => void save.save(() => document)}>{files.batchSave}</button>
-      {!review && <button disabled={save.saving || !matches.length}
+      {!review && <button disabled={busy || !sync} onClick={openFile}>{loading ? structureFileZh.loading : files.open}</button>}
+      <button disabled={busy} onClick={() => void save.save(() => document)}>{files.batchSave}</button>
+      {!review && <button disabled={busy || !matches.length}
         onClick={() => void save.save(() => extractStructureRows(index, matches, 'filtered'))}>{text.exportMatches}</button>}
-      <button className="primary" disabled={save.saving || !selected.length || (!review && hidden > 0)}
+      <button className="primary" disabled={busy || !selected.length || (!review && hidden > 0)}
         onClick={() => void save.save(() => extractStructureRows(index, selected, 'selected'))}>{text.exportChecked}</button>
-      <span className="grow"/><button disabled={save.saving} onClick={back}>{text.back}</button>
+      <span className="grow"/><button disabled={busy} onClick={back}>{text.back}</button>
     </footer>
   </Modal>;
 }

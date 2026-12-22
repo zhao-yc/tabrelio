@@ -210,6 +210,7 @@ export interface CommandMap {
   'dataCompare.crossEngineReport.save': { input: import('./crossEngineCompareReport').CrossEngineCompareReportInput; output: { name: string; tableCount: number } | null };
   'structureCompare.crossEngineReport.save': { input: import('./crossEngineStructureReport').CrossEngineStructureReportInput; output: { name: string; tableCount: number } | null };
   'structureCompare.report.save': { input: { report: import('./structureCompareReport').StructureCompareReportDocument }; output: { name: string } | null };
+  'structureCompare.report.open': { input: Record<string, never>; output: import('./structureCompareReport').SavedStructureFile | null };
   'files.importPresets.list': { input: Record<string, never>; output: import('./importPresets').ImportPresetSnapshot };
   'files.importPresets.save': { input: import('./importPresets').ImportPresetSaveInput; output: import('./importPresets').ImportPresetSnapshot };
   'files.importPresets.delete': { input: import('./importPresets').ImportPresetDeleteInput; output: import('./importPresets').ImportPresetSnapshot };

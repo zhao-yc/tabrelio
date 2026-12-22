@@ -981,6 +981,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'dataCompare.crossEngineReport.save': crossEngineCompareReportInputSchema,
   'structureCompare.crossEngineReport.save': crossEngineStructureReportInputSchema,
   'structureCompare.report.save': z.object({ report: structureCompareReportDocumentSchema }).strict(),
+  'structureCompare.report.open': empty,
   'schema.databaseDrop.get': z.object({ connectionId: id, database: databaseDropName, taskId: id }).strict(),
   'schema.databaseDrop.preview': z.object({ snapshotId: id, taskId: id }).strict(),
   'schema.databaseDrop.apply': z.object({ previewToken: id, confirmation: databaseDropName, acknowledgements: z.array(z.enum(databaseDropAcknowledgements)).length(databaseDropAcknowledgements.length).refine(values => new Set(values).size === values.length), taskId: id }).strict(),

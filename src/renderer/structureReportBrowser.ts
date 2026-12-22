@@ -6,6 +6,7 @@ type Difference = StructureCompareReport['differences'][number];
 export type StructureDetail = {
   ordinal: number; pair: number; position: number; report: StructureCompareReport; row: Difference;
 };
+export type StructureDisplay = { row: Difference; report: Pick<StructureCompareReport, 'source' | 'target' | 'coverage' | 'viewDefinitions'> };
 export type StructureFilter = {
   pair: string; category: string; status: '' | Difference['status'] | 'attention';
   name: string; definition: string; side: 'either' | 'source' | 'target';
@@ -39,7 +40,7 @@ export function needsReview({ row, report }: StructureDetail) {
 }
 
 /** 视图定义保存在对象层。同一视图的选项、注释、定义按实际差异类别查找。 */
-export function structureDefinition({ report, row }: StructureDetail, side: 'source' | 'target') {
+export function structureDefinition({ report, row }: StructureDisplay, side: 'source' | 'target') {
   const view = report.viewDefinitions?.[side];
   if (!view) return row[side]?.definition;
   if (row.name === 'comment') return view.comment;
@@ -60,13 +61,23 @@ export function filterStructureRows(rows: StructureDetail[], filter: StructureFi
   });
 }
 
+/** 选摘只保留对应视图属性。对照时使用完全相同的投影，区分未提供、空文本和 NULL。 */
+export function structureExtractRow(item: StructureDetail): Difference {
+  if (!item.report.viewDefinitions) return item.row;
+  const part = (side: 'source' | 'target') => {
+    const definition = structureDefinition(item, side);
+    return definition === undefined ? undefined : { definition };
+  };
+  return { ...item.row, source: part('source'), target: part('target') };
+}
+
 /** 仅导出选中行及对应对象身份。省略无关表定义、忽略片段、检索词和任何同步依据。 */
 export function extractStructureRows(index: ReturnType<typeof indexStructureReport>, rows: StructureDetail[],
   mode: StructureCompareExtract['mode']): StructureCompareExtract {
   const objects: StructureCompareExtract['objects'] = [];
   let last = -1;
   for (const item of rows) {
-    const { ordinal, pair, position, report, row } = item;
+    const { ordinal, pair, position, report } = item;
     if (index.rows[ordinal] !== item || ordinal <= last) throw Error('结构差异选摘必须使用同一报告中的原顺序');
     last = ordinal;
     if (objects.at(-1)?.position !== pair) {
@@ -74,13 +85,7 @@ export function extractStructureRows(index: ReturnType<typeof indexStructureRepo
         ...(report.coverage?.comparable === false ? { incomplete: true } : {}),
         position: pair, total: report.differences.length, differences: [] });
     }
-    // 只选视图注释或选项时，不把未勾选的查询定义夹带到文件中。
-    const part = (side: 'source' | 'target') => {
-      const definition = structureDefinition(item, side);
-      return definition === undefined ? undefined : { definition };
-    };
-    objects[objects.length - 1].differences.push({ ...row, position,
-      ...(report.viewDefinitions ? { source: part('source'), target: part('target') } : {}) });
+    objects[objects.length - 1].differences.push({ ...structureExtractRow(item), position });
   }
   if (!objects.length) throw Error('请选择要导出的结构差异');
   return { format: structureCompareExtractFormat, version: 1, mode, engine: index.document.engine,

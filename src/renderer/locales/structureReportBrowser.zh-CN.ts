@@ -19,6 +19,24 @@ export const structureRecheckZh = {
   matches: (n: number) => `匹配 ${n} 项`,
 } as const;
 
+export const structureFileZh = {
+  title: '核对结构差异文件', loading: '正在读取结构差异文件…', back: '返回差异明细',
+  engine: '文件与当前比较使用的数据库类型不同，请在对应的结构比较窗口打开。',
+  modes: { batch: '多对象报告', selected: '勾选选摘', filtered: '筛选选摘' },
+  hint: '请核对当前连接。文件按连接名称匹配，只有能唯一匹配且定义未变的项目可补选。',
+  route: '本次比较', filtered: (n: number) => `符合筛选的差异有 ${n} 项`,
+  partial: '选摘只核对文件中列出的差异。视图新建和定义变更请用完整报告核对。',
+  hidden: (n: number) => `筛选隐藏了 ${n} 项新勾选，请重置筛选后核对。`,
+  uncertainty: '连接名、库名、对象方向或版本不符，名称重复、状态未知或缺少明细时无法复核。',
+  old: '文件中的差异', current: '当前差异', rows: '文件差异核对结果', choose: '勾选匹配的未变项', clear: '取消本次勾选',
+  inspect: (n: number) => `对照第 ${n} 项定义`,
+  already: '已在明细勾选', checked: (n: number) => `补选第 ${n} 项差异`,
+  total: (n: number, available: number) => `共 ${n} 项 · 可补选 ${available} 项`,
+  picked: (n: number) => `补选 ${n} 项并核对`, location: (pair: number, row: number) => `对象 ${pair} · 第 ${row} 项`,
+  preserve: (n: number) => `已保留明细中的 ${n} 项勾选。补选后会一起列出，原同步清单暂不改变。`,
+  missing: '没有可对照的差异。请核对对象范围和比较状态。',
+} as const;
+
 export const structureBrowserZh = {
   open: '浏览多对象结构差异', title: '多对象结构差异', back: '返回结构比较',
   hint: '勾选后可导出，或点「核对全部勾选」调整同步范围。',

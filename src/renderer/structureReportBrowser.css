@@ -12,6 +12,8 @@
 .structure-browse-tools, .structure-browse-tools form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .structure-browse-tools > :first-child { margin-right: auto; }
 .structure-browse-tools input[type=number] { width: 72px; }
+.structure-file-search input { flex: 1 1 190px; min-width: 0; }
+.structure-file-search select { width: auto; }
 .structure-browse-tools button, .structure-browse-list button { padding: 4px 10px; font-size: 11px; }
 .structure-browse-filters { display: grid; grid-template-columns: 2fr 1fr 1.4fr; gap: 10px 14px; }
 .structure-browse-list { max-height: 30vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); }
@@ -34,6 +36,9 @@
 .structure-browse-list label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 .structure-browse-list input { flex-shrink: 0; }
 .structure-browse-panel { display: grid; gap: 10px; padding: 12px; background: var(--surface-2); border-radius: var(--radius); }
+.structure-file-heading > span { margin-right: auto; }
+.structure-file-details { gap: 6px; }
+.structure-file-details .structure-definition-sides pre { margin-bottom: 0; }
 .structure-definition-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 12px; }
 .structure-definition-sides strong { color: var(--accent); }
 .structure-browser pre { white-space: pre-wrap; max-height: 24vh; overflow: auto; padding: 10px; margin: 6px 0 0; background: var(--bg); line-height: 1.6; user-select: text; }

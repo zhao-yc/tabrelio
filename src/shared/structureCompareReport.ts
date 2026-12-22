@@ -10,6 +10,9 @@ export const structureCompareReportZh = {
   save: '导出结构差异报告', saving: '正在保存结构差异报告…', defaultName: '表结构差异.json',
   batchSave: '导出多对象结构差异报告', batchName: '多对象结构差异.json', batchBudget: '多对象结构差异报告超过 20 MiB，请缩小比较范围后分批导出',
   extractSave: '导出结构差异选摘', extractName: '结构差异选摘.json',
+  open: '载入结构报告或选摘', invalid: '请选择有效的 Tabrelio 多对象结构差异报告或选摘（UTF-8 JSON）。',
+  readFailed: '无法读取结构差异文件，请检查文件和权限。', openLimit: '结构差异文件不能超过 20 MiB。',
+  busy: '正在处理其他文件，请稍后重试。', shutdown: '客户端正在退出，无法载入结构差异文件。',
   extractSaved: (pairs: number, rows: number) => `已保存结构差异选摘，包含 ${pairs} 对对象、${rows} 项差异`,
   fileType: 'JSON 结构差异报告', budget: '结构差异报告超过 20 MiB', failed: '保存结构差异报告失败',
   saved: (count: number) => `已保存结构差异报告，包含 ${count} 项差异`,
@@ -105,4 +108,5 @@ export const structureCompareExtractSchema = z.object({
 export type StructureCompareExtract = z.infer<typeof structureCompareExtractSchema>;
 export const structureCompareReportDocumentSchema = z.union([structureCompareReportSchema, structureCompareBatchReportSchema, structureCompareExtractSchema]);
 export type StructureCompareBatchReport = z.infer<typeof structureCompareBatchReportSchema>;
+export type SavedStructureFile = { name: string; report: StructureCompareBatchReport | StructureCompareExtract };
 export type StructureCompareReportDocument = z.infer<typeof structureCompareReportDocumentSchema>;

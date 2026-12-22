@@ -30,20 +30,30 @@ function safeFailure(error: unknown, fallback: string): unknown { return error i
 
 /** 仅载入原生对话框授权的普通文件；有界读取并重核路径/句柄，所有字节保持原样。 */
 export async function readBinaryCellFile(path: string, guard: () => void, io: BinaryCellFileReadIO = nativeBinaryCellFileReadIO): Promise<NonNullable<BinaryCellFileOpenOutput>> {
-  let handle: BinaryCellFileReader | undefined, result: NonNullable<BinaryCellFileOpenOutput> | undefined, failure: unknown;
+  const data = await readOwnedLocalFile(path, guard, limits.openBytes, text, io);
+  guard();
+  const result = { base64: data.toString('base64'), bytes: data.length, name: basename(path) };
+  binaryCellFileOpenOutputSchema.parse(result);
+  return result;
+}
+
+/** 文件上限由各命令独立指定。读取时多探测一个字节，避免把增长中的文件当成合法前缀。 */
+export async function readOwnedLocalFile(path: string, guard: () => void, maxBytes: number,
+  messages: { openLimit: string; readFailed: string }, io: BinaryCellFileReadIO = nativeBinaryCellFileReadIO): Promise<Buffer> {
+  let handle: BinaryCellFileReader | undefined, result: Buffer | undefined, failure: unknown;
   try {
     guard(); const before = await io.lstat(path); guard(); const first = identity(before);
-    if (before.size > BigInt(limits.openBytes)) throw Error(text.openLimit);
+    if (before.size > BigInt(maxBytes)) throw Error(messages.openLimit);
     guard(); const canonical = await io.realpath(path); guard();
     guard(); handle = await io.open(canonical);
     guard(); const start = await handle.stat(); guard(); if (identity(start) !== first) throw Error(text.changed);
     const chunks: Buffer[] = []; let length = 0;
     for (;;) {
-      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, limits.openBytes + 1 - length));
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1 - length));
       guard(); const { bytesRead } = await handle.read(chunk, 0, chunk.length, null); guard();
-      if (!Number.isSafeInteger(bytesRead) || bytesRead < 0 || bytesRead > chunk.length) throw Error(text.readFailed);
+      if (!Number.isSafeInteger(bytesRead) || bytesRead < 0 || bytesRead > chunk.length) throw Error(messages.readFailed);
       if (!bytesRead) break; length += bytesRead;
-      if (length > limits.openBytes) throw Error(text.openLimit);
+      if (length > maxBytes) throw Error(messages.openLimit);
       chunks.push(chunk.subarray(0, bytesRead));
     }
     guard(); const end = await handle.stat(); guard();
@@ -51,13 +61,12 @@ export async function readBinaryCellFile(path: string, guard: () => void, io: Bi
     guard(); const original = await io.lstat(path); guard();
     guard(); const resolved = await io.realpath(path); guard();
     if (canonicalKey(canonical) !== canonicalKey(resolved) || identity(end) !== first || identity(named) !== first || identity(original) !== first || BigInt(length) !== before.size) throw Error(text.changed);
-    result = { base64: Buffer.concat(chunks, length).toString('base64'), bytes: length, name: basename(path) };
-    binaryCellFileOpenOutputSchema.parse(result);
-  } catch (error) { failure = safeFailure(error, text.readFailed); }
+    result = Buffer.concat(chunks, length);
+  } catch (error) { failure = safeFailure(error, messages.readFailed); }
   finally {
     // 归属失效也必须关闭原handle；guard错误不能跳过实际close，close失败也不能发布字节。
     try { guard(); } catch (error) { failure ??= error; }
-    try { await handle?.close(); } catch (error) { failure ??= safeFailure(error, text.readFailed); }
+    try { await handle?.close(); } catch (error) { failure ??= safeFailure(error, messages.readFailed); }
     try { guard(); } catch (error) { failure ??= error; }
   }
   if (failure) throw failure; guard(); return result!;
