@@ -11,6 +11,7 @@ import { batchDifferencesZh as differenceText } from '../locales/dataCompareBatc
 import { DataCompareBatchDifferences } from './DataCompareBatchDifferences';
 import { assertDifferencePreview, differenceSelectionZh, type DifferenceIds } from '../../shared/batchDifferenceSelection';
 import { indexBatchDifferences, selectedBatchDifferences } from '../dataCompareBatchDifferences';
+import { reconcileDifferences, submittedDifferences, type DifferenceChanges } from '../batchDifferenceRefresh';
 import { differenceSyncPlan, identifyBatchDifferences, remainingDifferences } from '../batchDifferenceSync';
 import { sqliteBatchSyncZh, postgresBatchSyncZh, mysqlBatchSyncZh } from '../locales/sqliteBatchSync.zh-CN';
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
@@ -62,7 +63,10 @@ type Active = { stopped: boolean; taskId?: string };
 type PairEditor = { table: string; kind: 'mapping' | 'filter' };
 type BatchSetting = PairEditor['kind'] | 'columns';
 type CandidateNavigation = { offset: number; previous: number[] };
-type TemporarySync = Scopes & { checked: ReadonlySet<ComparePair>; versions: string; differenceIds?: DifferenceIds };
+type Snapshot = Scopes & { document: DataCompareBatchReport; pairs: ComparePair[]; versions: string };
+type Refresh = Snapshot & { checked: ReadonlySet<number>; submitted?: ReadonlySet<number> };
+type TemporarySync = Scopes & { checked: ReadonlySet<ComparePair>; versions: string; differenceIds?: DifferenceIds;
+  baseline?: Snapshot & { ordinals: ReadonlyMap<string, number> } };
 type PreviewFilters = { filter: BatchPreviewFilter; search?: BatchPreviewFilter; temporary?: TemporarySync };
 type SyncPreview = BatchSyncPreview<DataCompareDifferenceValue> & { temporary?: TemporarySync };
 type PreviewRowFilter = Omit<BatchPreviewFilter, 'valueSearch'>;
@@ -164,7 +168,11 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const filterTrigger = useRef<HTMLButtonElement>(null);
   const subsetTrigger = useRef<HTMLButtonElement>(null);
   const [review, setReview] = useState<ComparePair>();
-  const [differences, setDifferences] = useState<{ document: DataCompareBatchReport; versions: string; direction: string; checked?: ReadonlySet<number> }>();
+  const [differences, setDifferences] = useState<Snapshot & {
+    direction: string; checked?: ReadonlySet<number>; changes?: DifferenceChanges;
+  }>();
+  const [afterSync, setAfterSync] = useState<Refresh>();
+  const [refreshCount, setRefreshCount] = useState<number>();
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
   const keyedTransfer = useComparedTransferKeys(setTransferDraft);
@@ -181,9 +189,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const connectionVersion = (versions: Record<string, number>) =>
     [versions[source.connectionId] ?? 0, versions[target.connectionId] ?? 0].join('/');
   const versions = useWorkspace(state => connectionVersion(state.connectionVersions));
-  function temporaryCurrent(scope: TemporarySync) {
+  function temporaryCurrent(scope: Scopes & { versions: string }) {
     return scope.source === source && scope.target === target && scope.versions === connectionVersion(useWorkspace.getState().connectionVersions);
   }
+  useEffect(() => {
+    if (afterSync && (afterSync.source !== source || afterSync.target !== target || afterSync.versions !== versions ||
+      afterSync.pairs.some(pair => !pairs.includes(pair)))) setAfterSync(undefined);
+  }, [afterSync, source, target, versions, pairs]);
   const stalePreview = !!syncPreview?.temporary && (syncPreview.temporary.versions !== versions ||
     syncPreview.temporary.source !== source || syncPreview.temporary.target !== target);
   const [omitted, setOmitted] = useState<ReadonlySet<number>>(new Set());
@@ -429,10 +441,12 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     finally { applying.current = false; if (mounted.current) setLoadingProfile(false); }
   }
 
-  /** 每对复用既有只读任务。单对失败保留错误并继续，停止只取消当前任务并阻止后续派发。 */
-  /** 明细浏览与整批报告共用只读比较和大小限制。中断、连接变化或超额时均不展示拼接的部分明细。 */
-  async function run(mode: 'compare' | 'export' | 'browse' = 'compare', selected = pairs) {
+  /** 明细刷新只重读原表对。暂存新统计，避免中途停止或报告超限时把两轮结果拼在一起。 */
+  async function run(mode: 'compare' | 'export' | 'browse' = 'compare', selected = pairs, refresh?: Refresh) {
     if (hasOperation() || syncPreview || !dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs: selected }).success) return;
+    if (refresh && (mode !== 'browse' || !temporaryCurrent(refresh) ||
+      refresh.pairs !== selected || selected.some(pair => !pairs.includes(pair)))) { setError(differenceText.changed); return; }
+    const staged = refresh ? new Map<ComparePair, Result>() : undefined;
     generation.current++;
     const details = mode !== 'compare';
     const work: Active = { stopped: false };
@@ -446,7 +460,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     active.current = work;
     setRunning(selected); setNotice(''); setError(''); reportSave.clear();
     // 结果以原表对对象为键。校验后的副本仅用于传输，比较必须使用清单中原对象。
-    setResults(previous => resetSubsetResults(previous, selected));
+    if (staged) setRefreshCount(0);
+    else setResults(previous => resetSubsetResults(previous, selected));
     try {
       for (const pair of selected) {
         if (work.stopped || !mounted.current) break;
@@ -462,7 +477,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         const result: Result = 'error' in compared ? compared : {
           counts: compared.output.counts, equal: compared.output.equal, filterScope: compared.output.filterScope,
         };
-        setResults(previous => new Map(previous).set(pair, result));
+        if (staged) { staged.set(pair, result); setRefreshCount(staged.size); }
+        else setResults(previous => new Map(previous).set(pair, result));
         if (!report) continue;
         const describe = (endpoint: ComparePairEndpoints['source']) => ({
           connection: connections.find(item => item.id === endpoint.connectionId)?.name ?? '', database: endpoint.database, table: endpoint.table,
@@ -484,11 +500,18 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     } finally {
       if (work.stopped) setNotice(text.cancelled);
       active.current = undefined;
+      setRefreshCount(undefined);
       setRunning(undefined);
     }
     if (!work.stopped && mounted.current) {
       if (selected.length < pairs.length) setNotice(subsetZh.refreshed(selected.length, pairs.length - selected.length));
-      if (mode === 'browse' && report) setDifferences({ document: report.document, versions, direction: label(source) + ' → ' + label(target) });
+      if (mode === 'browse' && report) {
+        const changes = refresh && reconcileDifferences(indexBatchDifferences(refresh.document),
+          indexBatchDifferences(report.document), refresh.checked, refresh.submitted);
+        if (staged) setResults(previous => new Map([...previous, ...staged]));
+        setDifferences({ document: report.document, source, target, versions, direction: label(source) + ' → ' + label(target),
+          pairs: selected, changes });
+      }
       else if (report) await reportSave.save(report.document);
     }
   }
@@ -680,7 +703,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   async function prepareSync(resume?: PreviewFilters, navigation?: CandidateNavigation,
     temporary = navigation ? syncPreview?.temporary : resume?.temporary, details?: ReturnType<typeof selectedBatchDifferences>) {
     if (fixedReview || hasOperation() || (syncPreview && !navigation)) return;
-    if ((details && !temporary) || (navigation && temporary?.differenceIds)) return;
+    if ((details && (!temporary || !differences)) || (navigation && temporary?.differenceIds)) return;
     if (navigation && (navigationBlocked || !syncPreview)) return;
     const configuration = temporary ? dataCompareBatchConfigurationSchema.safeParse({ family, source, target,
       pairs: temporarySyncPairs(pairs, excludedSyncSources, temporary.checked, actions) }) : syncConfiguration;
@@ -698,11 +721,15 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     setError(''); setNotice(''); setConfirmation(''); reportSave.clear();
     try {
       const stopped = () => !mounted.current || syncWork.current?.taskId !== taskId || !!syncWork.current.stopped;
-      if (details && temporary) {
+      if (details && temporary && differences) {
         const differenceIds = await identifyBatchDifferences(details, stopped);
         if (!differenceIds || stopped()) { setError(text.cancelled); return; }
         if (!temporaryCurrent(temporary)) { setError(policy.stale); return; }
-        temporary = { ...temporary, differenceIds };
+        // 仅保留本轮明细作为写后复查依据，不能递归保存先前各轮的对照结果。
+        const ordinals = new Map<string, number>();
+        details.forEach((group, i) => group.rows.forEach((item, j) => ordinals.set(differenceIds[i][j], item.ordinal)));
+        temporary = { ...temporary, differenceIds, baseline: { source, target, versions,
+          document: differences.document, pairs: differences.pairs, ordinals } };
       }
       const selected = configuration.data;
       const request = { taskId, actions, ...(navigation ? { windowOffset: navigation.offset } : {}),
@@ -743,6 +770,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (syncPreview.temporary && !temporaryCurrent(syncPreview.temporary)) { setError(policy.stale); return; }
     const taskId = uid();
     setReceiptTaskId(taskId);
+    setAfterSync(undefined);
     syncWork.current = { taskId, phase: 'apply' }; setSyncPhase('apply'); setError(''); setNotice('');
     try {
       const request = { previewId: syncPreview.previewId, confirmation, taskId, ...selectionRequest };
@@ -753,6 +781,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         if (exact && syncPreview.temporary) {
           const remaining = remainingDifferences(syncPreview.temporary, syncPreview.tables, omitted);
           setRemainingPreview(remaining ? { filter: emptyPreviewFilter, temporary: remaining } : undefined);
+          const baseline = syncPreview.temporary.baseline;
+          const scope = baseline && submittedDifferences(baseline.ordinals, syncPreview.tables, omitted);
+          if (baseline && scope) setAfterSync({ ...baseline, ...scope });
         } else setRemainingPreview(omitted.size || updateFields.length || (window && window.total > selected.length - outsideSelected)
           ? { filter: previewFilter, search: candidateFilter, temporary: syncPreview.temporary } : undefined);
       } else { setRemainingPreview(undefined); setError(result.message); }
@@ -771,9 +802,12 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   }
 
   if (differences && !syncPreview) return <DataCompareBatchDifferences document={differences.document} display={displayValue}
+    changes={differences.changes} refresh={checked => void run('browse', differences.pairs, { ...differences, checked })}
+    progress={running && text.progress(refreshCount ?? 0, running.length)} stop={stop} cancelled={notice === text.cancelled}
+    error={error} clearError={() => setError('')}
     initialChecked={differences.checked} sync={fixedReview ? undefined : {
-      pairs, excluded: excludedSyncSources, actions, pending: !!syncPhase, error, prepare: batchSyncText.prepare,
-      cancel: stopSyncPreview, preview: previewDifferences, clearError: () => setError(''),
+      pairs, excluded: excludedSyncSources, actions, pending: !!syncPhase, prepare: batchSyncText.prepare,
+      cancel: stopSyncPreview, preview: previewDifferences,
     }}
     direction={differences.direction} stale={versions !== differences.versions} close={() => {
       if (hasOperation()) return;
@@ -1075,8 +1109,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       </fieldset>}
       {syncPhase && <p role="status">{syncPhase === 'preview' ? batchSyncText.prepare : batchSyncText.working}</p>}
       {catalogues && !pairs.length && <p>{text.noPairs}</p>}
-      {running && <p role="status">{text.progress(running.filter(pair => results.has(pair)).length, running.length)}</p>}
+      {running && <p role="status">{text.progress(refreshCount ?? running.filter(pair => results.has(pair)).length, running.length)}</p>}
       {notice && <p role="status">{notice}</p>}
+      {!syncPreview && afterSync?.submitted && <div className="batch-key-tools">
+        <button type="button" disabled={locked} onClick={() => void run('browse', afterSync.pairs, afterSync)}>
+          {differenceText.verify(afterSync.submitted.size)}</button>
+        <small className="muted">{differenceText.verifyHint(afterSync.pairs.length)}</small>
+      </div>}
       {!syncPreview && <DataSyncReceiptSummary receipt={receipt}/>}
       {reportSave.status && <p role="status">{reportSave.status}</p>}
       <ErrorBox message={catalogueError || error}/>

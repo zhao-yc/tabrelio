@@ -197,6 +197,11 @@ test('从跨表明细同步勾选记录，拒绝原值漂移并分批提交同�
     await expect(rows.getByRole('checkbox', { checked: true })).toHaveCount(2);
     expect(await right.read('SELECT id FROM picked_b')).toEqual([]);
     await right.exec("UPDATE picked_a SET note='原值' WHERE id=4242");
+    await choose(browse.refresh).click();
+    await expect(detail).toContainText(browse.retained(2, 2));
+    await expect(detail.getByRole('alert')).toHaveCount(0);
+    await choose(resultText.review).click();
+    await expect(rows).toHaveCount(2);
     await choose(browse.preview).click();
     await expect(preview).toContainText(browse.previewScope(2));
     await expect(preview).toContainText(sync.selectionCount(2, 2));
@@ -212,6 +217,18 @@ test('从跨表明细同步勾选记录，拒绝原值漂移并分批提交同�
       { id: 4242, note: '仅更新这一条' }, { id: 8888, note: '不允许删除' }, { id: 42420, note: '未选原值' },
     ]);
     expect(await right.read('SELECT id FROM picked_b')).toEqual([]);
+    await button(browse.verify(1)).click();
+    await expect(detail).toContainText(browse.verified(1, 1, 0));
+    await expect(detail).toContainText(browse.retained(1, 1));
+    await choose(resultText.review).click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText('picked_b');
+    await choose(resultText.returnToMatches).click();
+    await detail.getByLabel(browse.group, { exact: true }).selectOption('gone');
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText('picked_a');
+    await expect(rows).toContainText(browse.submitted);
+    await choose(browse.back).click();
     // 分批继续时只允许原来尚未提交的差异，源值变化不能改走普通全表预览。
     await left.exec("UPDATE picked_b SET note='源值变化' WHERE id=4242");
     await button(browse.resume(1)).click();
@@ -226,10 +243,28 @@ test('从跨表明细同步勾选记录，拒绝原值漂移并分批提交同�
     await apply('b');
     await expect(button(browse.resume(1))).toHaveCount(0);
     expect(await right.read('SELECT id,note FROM picked_b')).toEqual([{ id: 4242, note: '另一张表同键' }]);
+    // 重读前再次改动刚提交的目标行，只将最后一批列为仍有差异，绝不能自动选中。
+    await right.exec("UPDATE picked_b SET note='提交后另改' WHERE id=4242");
+    await button(browse.verify(1)).click();
+    await expect(detail).toContainText(browse.verified(1, 0, 1));
+    await choose(browse.views.submitted).click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText('picked_b');
+    await expect(rows.getByRole('checkbox')).not.toBeChecked();
+    await expect(choose(browse.preview)).toBeDisabled();
+    await rows.getByRole('button').click();
+    await expect(detail.getByRole('table', { name: browse.currentValues })).toContainText('提交后另改');
+    await choose(browse.back).click();
+    expect(await right.read('SELECT id,note FROM picked_b')).toEqual([{ id: 4242, note: '提交后另改' }]);
     await expect(overview.getByLabel(batch.syncActionsForPair(table('a'), table('a')), { exact: true })).toHaveValue('update,delete');
     await expect(overview.getByRole('checkbox', { name: sqliteDataSyncZh.delete, exact: true })).not.toBeChecked();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
+    // 同一临时网络库的后续场景会自动配对所有同名表。仅在本例建表、验收和退出均成功后清理本例的表。
+    if (!sqlite) {
+      await left.exec('DROP TABLE picked_a, picked_b');
+      await right.exec('DROP TABLE picked_a, picked_b');
+    }
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
   finally { await right?.close(); await left.close(); }
 });
@@ -331,6 +366,67 @@ test('跨表差异明细按同键、原值和表对筛选，分页勾选后导�
     await expect(rows).toHaveCount(0);
     await field(resultText.valueSide).selectOption('target');
     await expect(row('a')).toHaveCount(1);
+    await view.locator('summary').filter({ hasText: resultText.valueFilter }).click();
+    // 选中一条将不再有差异的行。刷新后保留 A 的原勾选，B 的同键新值须单独确认。
+    await button(resultText.clearFilter).click();
+    await field(resultText.key).fill('88888');
+    await row('b').getByRole('checkbox').check();
+    await field(resultText.key).fill('424242');
+    await left.exec("INSERT INTO browse_b VALUES (88888,'仅在目标'),(90001,'新差异')");
+    const waiters = async () => {
+      await left.exec('SELECT pg_stat_clear_snapshot()');
+      return (await left.read("SELECT count(*)::integer AS total FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'") as { total: number }[])[0].total;
+    };
+    if (postgres) {
+      // 第一对完成后停止，原快照、筛选和隐藏勾选仍可核对，且第二对不能继续占锁。
+      await left.exec('BEGIN; LOCK TABLE browse_b IN ACCESS EXCLUSIVE MODE');
+      try {
+        await button(browse.refresh).click();
+        await expect(view).toContainText(batch.progress(1, 3));
+        await expect.poll(waiters).toBe(1);
+        await button(batch.cancel).click();
+        await expect(view).toContainText(browse.cancelled);
+        await expect.poll(waiters).toBe(0);
+        await expect(view).toContainText(browse.checked(3));
+        await expect(field(resultText.key)).toHaveValue('424242');
+        await row('b').getByRole('button').click();
+        await expect(values).toContainText('正在备货');
+      } finally { await left.exec('ROLLBACK'); }
+    }
+    await button(browse.refresh).click();
+    await expect(view).toContainText(browse.changeSummary(1, 1, 1));
+    await expect(view).toContainText(browse.retained(1, 3));
+    await expect(field(resultText.key)).toHaveValue('424242');
+    await expect(rows).toHaveCount(2);
+    await expect(row('a').getByRole('checkbox')).toBeChecked();
+    await expect(row('b').getByRole('checkbox')).not.toBeChecked();
+    await button(browse.recheck(1)).click();
+    await expect(rows).toHaveCount(1);
+    await row('b').getByRole('button').click();
+    await expect(view.getByRole('table', { name: browse.previousValues })).toContainText('正在备货');
+    await expect(view.getByRole('table', { name: browse.currentValues })).toContainText('已变更');
+    if (sqlite) await view.screenshot({ path: info.outputPath('刷新跨表差异.png') });
+    const refreshed = dataCompareExtractSchema.parse(await save(browse.exportGroup, 'changed-batch.json', reportText.extractSaved(1, 1)));
+    expect(refreshed).toMatchObject({ mode: 'selected', failedPairs: 1,
+      reports: [{ source: { table: table('b') }, differences: [{ cells: [{ target: '已变更' }] }] }] });
+    await row('b').getByRole('checkbox').check();
+    await expect(button(browse.preview)).toBeDisabled();
+    await button(resultText.review).click();
+    await expect(rows.getByRole('checkbox', { checked: true })).toHaveCount(2);
+    await button(resultText.returnToMatches).click();
+    await field(browse.group).selectOption('added');
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText('90001');
+    await expect(row('b').getByRole('checkbox')).not.toBeChecked();
+    await field(browse.group).selectOption('gone');
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText('88888');
+    await expect(rows).toContainText(browse.previouslyChecked);
+    await expect(rows.getByRole('checkbox')).toHaveCount(0);
+    for (const action of [browse.exportAll, browse.exportGroup, browse.exportSelected, browse.preview]) await expect(button(action)).toHaveCount(0);
+    await button(browse.views.all).click();
+    await button(resultText.review).click();
+    await expect(rows.getByRole('checkbox', { checked: true })).toHaveCount(2);
     await button(browse.back).click();
     const browseSecond = async () => {
       await start(subset.open).click();
@@ -341,10 +437,6 @@ test('跨表差异明细按同键、原值和表对筛选，分页勾选后导�
       // 明确等到本例独占库内的读取被锁阻塞。停止后须释放等待者，且不得打开空明细。
       await left.exec('BEGIN; LOCK TABLE browse_b IN ACCESS EXCLUSIVE MODE');
       try {
-        const waiters = async () => {
-          await left.exec('SELECT pg_stat_clear_snapshot()');
-          return (await left.read("SELECT count(*)::integer AS total FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'") as { total: number }[])[0].total;
-        };
         await browseSecond();
         await expect(overview.getByText(batch.progress(0, 1), { exact: true })).toBeVisible();
         await expect.poll(waiters).toBe(1);
@@ -359,6 +451,12 @@ test('跨表差异明细按同键、原值和表对筛选，分页勾选后导�
     await expect(row('a')).toHaveCount(0);
     await row('b').filter({ hasText: '424242' }).getByRole('button').click();
     await expect(values).toContainText('已变更');
+    await left.exec("INSERT INTO browse_a VALUES (70000,'选区外'),(70001,'选区外')");
+    await left.exec("INSERT INTO browse_b VALUES (70000,'仅选中表刷新')");
+    await button(browse.refresh).click();
+    await expect(view).toContainText(browse.summary(1, 3));
+    await expect(view).toContainText(browse.changeSummary(1, 0, 0));
+    await expect(row('a')).toHaveCount(0);
     await button(browse.back).click();
     const list = overview.getByRole('table', { name: batch.result, exact: true });
     await expect(list.getByRole('row').filter({ hasText: 'browse_a' })).toContainText(batch.leftOnly + ' 25');
@@ -366,6 +464,11 @@ test('跨表差异明细按同键、原值和表对筛选，分页勾选后导�
     expect(await right.read('SELECT note FROM browse_b WHERE id=424242')).toEqual([{ note: '已变更' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
+    // 目标端的 browse_c 已在测试中移除，保留建表及读取失败时的原始现场。
+    if (!sqlite) {
+      await left.exec('DROP TABLE browse_a, browse_b, browse_c');
+      await right.exec('DROP TABLE browse_a, browse_b');
+    }
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
   finally { await right?.close(); await left.close(); }
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { locateBatchDifferences } from '../../src/engine/batchDifferenceSelection';
 import { batchSyncRequestStamp } from '../../src/engine/batchSyncRetainedSelection';
 import { differenceSyncPlan, identifyBatchDifferences, remainingDifferences } from '../../src/renderer/batchDifferenceSync';
+import { differenceGroups, reconcileDifferences, submittedDifferences } from '../../src/renderer/batchDifferenceRefresh';
 import { indexBatchDifferences, selectedBatchDifferences } from '../../src/renderer/dataCompareBatchDifferences';
 import { captureDataCompareReport, collectDataCompareBatchReport } from '../../src/renderer/dataCompareReport';
 import { assertDifferencePreview, differenceMaterial } from '../../src/shared/batchDifferenceSelection';
@@ -25,7 +26,7 @@ const raw: SqliteDataCompareOutput = {
     { kind: 'target-only', key: ['缺', '行'], cells: [{ column: 2, target: '' }] },
   ],
 };
-function groups() {
+function reading() {
   const batch = collectDataCompareBatchReport();
   for (const { source, target, mapping } of [pair, second]) {
     const report = captureDataCompareReport(raw, mapping!, raw.differences, {
@@ -34,8 +35,78 @@ function groups() {
     });
     batch.append({ status: 'compared', report });
   }
-  return indexBatchDifferences(batch.document).groups;
+  return batch.document;
 }
+
+const groups = () => indexBatchDifferences(reading()).groups;
+
+describe('刷新跨表差异', () => {
+  it('重排表对和行后只保留同键同值的勾选，区分变动、原键消失和新增', () => {
+    const previous = indexBatchDifferences(reading()), next = reading();
+    const [second, first] = next.comparisons.reverse();
+    if (first.status !== 'compared' || second.status !== 'compared') throw Error('缺少比较报告');
+    second.report.differences.reverse();
+    first.report.differences = [
+      { ...raw.differences[0], cells: [{ column: 2, source: { type: 'binary', base64: 'AAE=' }, target: '' }] },
+      { ...raw.differences[1], key: ['缺 / 行', ''] },
+    ];
+    const current = indexBatchDifferences(next);
+    const delta = reconcileDifferences(previous, current, new Set([0, 1, 2]));
+    expect(delta.counts).toEqual({ added: 1, changed: 1, unchanged: 2, gone: 1, unknown: 0, unavailable: 0 });
+    expect(delta.retained).toEqual(new Set([1]));
+    expect(delta.recheck).toEqual(new Set([2]));
+    expect(delta.before.get(2)).toBe(previous.groups[0].rows[0]);
+    expect(differenceGroups(current, delta, 'gone')[0].rows).toEqual([previous.groups[0].rows[1]]);
+    expect(differenceGroups(current, delta, 'recheck')[0].rows).toEqual([current.groups[1].rows[0]]);
+    expect(differenceGroups(current, delta, 'added')[0].rows).toEqual([current.groups[1].rows[1]]);
+    expect(differenceGroups(current, delta, 'unchanged')[0].rows).toEqual(current.groups[0].rows);
+  });
+
+  it('失败、恢复、字段换序和筛选范围变化不能报告为已解决或沿用旧勾选', () => {
+    const old = indexBatchDifferences(reading()), next = reading();
+    const [first, second] = next.comparisons;
+    if (first.status !== 'compared' || second.status !== 'compared') throw Error('缺少比较报告');
+    next.comparisons[1] = { status: 'failed', source: second.report.source, target: second.report.target };
+    first.report.columns.reverse();
+    const after = indexBatchDifferences(next), all = new Set([0, 1, 2, 3]);
+    const delta = reconcileDifferences(old, after, all);
+    expect(delta.retained.size).toBe(0);
+    expect(delta.counts).toMatchObject({ unavailable: 4, gone: 0, added: 0, unknown: 2 });
+    expect(differenceGroups(after, delta, 'unavailable')).toHaveLength(2);
+    first.report.columns.reverse();
+    first.report.filterScope = 'independent';
+    expect(reconcileDifferences(after, old, all).counts).toMatchObject({ unknown: 4, added: 0, unavailable: 2 });
+  });
+
+  it('重复键、整型与同文字符串键、联合键分隔符均不误认同一行', () => {
+    const previous = reading(), current = reading();
+    const [a, b] = previous.comparisons, [c, d] = current.comparisons;
+    if (a.status !== 'compared' || b.status !== 'compared' || c.status !== 'compared' || d.status !== 'compared') throw Error('缺少表对');
+    a.report.differences[1] = { ...raw.differences[1], key: ['缺 / 一', '行'] };
+    c.report.differences[0] = { ...raw.differences[0], key: ['9007199254740993', '分 / 区'] };
+    c.report.differences[1] = { ...raw.differences[1], key: ['缺', '一 / 行'] };
+    d.report.differences.push(raw.differences[0]);
+    b.report.differences.push(raw.differences[1]);
+    const delta = reconcileDifferences(indexBatchDifferences(previous), indexBatchDifferences(current), new Set([0, 1, 2, 3, 4]));
+    expect(delta.retained.size).toBe(0);
+    expect(delta.counts).toEqual({ added: 2, gone: 2, unknown: 3, unavailable: 3, changed: 0, unchanged: 0 });
+  });
+
+  it('按提交前读取的表对与原键复查，只恢复未提交的勾选，无法复核的行与不再出现的行分别计数', () => {
+    const previous = indexBatchDifferences(reading()), next = reading();
+    const [first, second] = next.comparisons;
+    if (first.status !== 'compared' || second.status !== 'compared') throw Error('缺少表对');
+    first.report.differences.shift();
+    next.comparisons[1] = { status: 'failed', source: second.report.source, target: second.report.target };
+    const current = indexBatchDifferences(next);
+    const delta = reconcileDifferences(previous, current, new Set([1]), new Set([0, 1, 3]));
+    expect(delta.cleared).toBe(1);
+    expect(delta.history[3]).toBe('unavailable');
+    expect(delta.outstanding).toEqual(new Set([0]));
+    expect(delta.retained.size).toBe(0);
+    expect(differenceGroups(current, delta, 'submitted')[0].rows).toEqual(current.groups[0].rows);
+  });
+});
 
 describe('跨表明细的同步范围', () => {
   it('浏览和引擎以有序原值核对联合键，重新排序后仅选择正确目标，拒绝映射或任一侧变化', async () => {
@@ -103,6 +174,11 @@ describe('跨表明细的同步范围', () => {
       rows: items.map(differenceId => ({ differenceId, cells: [], action: 'update', key: ['k'], writeBytes: 1 })),
     });
     const tables = [table('乙', '甲'), table('丙')];
+    const ordinals = new Map([['甲', 0], ['乙', 2], ['丙', 5]]);
+    expect(submittedDifferences(ordinals, tables, new Set([0]))).toEqual({ submitted: new Set([0, 5]), checked: new Set([2]) });
+    expect(submittedDifferences(ordinals, [table('丙')], new Set())).toEqual({ submitted: new Set([5]), checked: new Set() });
+    expect(submittedDifferences(ordinals, [table('甲', '甲')], new Set())).toBeUndefined();
+    expect(submittedDifferences(ordinals, [table('未知')], new Set())).toBeUndefined();
     assertDifferencePreview(ids, tables);
     for (const wrong of [[], [table('甲'), table('丙')], [table('甲', '甲'), table('丙')], tables.slice().reverse(),
       [table('甲', '乙', '丙'), table('丙')]]) expect(() => assertDifferencePreview(ids, wrong)).toThrow();

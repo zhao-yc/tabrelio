@@ -5,7 +5,7 @@ import { batchSyncLimits, type BatchSyncPreview } from './dataCompareBatchSync';
 
 export const differenceSelectionZh = {
   invalid: '明细选择须与表对逐一对应，不能与换段、搜索或旧勾选合用。',
-  stale: '勾选的差异、匹配键或字段已变化，请返回清单重新比较。',
+  stale: '勾选的差异、匹配键或字段已变化，请重新比较并核对变动。',
   overflow: '勾选的明细超过预览容量，请减少勾选后重试。',
 };
 
@@ -30,11 +30,18 @@ export function differenceLayout(source: string, target: string, columns: Column
     keys.map(item => [item.source, item.target]), filterScope]);
 }
 
-/** 区分缺行、SQL NULL、负零、二进制和 SQLite 原生数值。摘要不使用显示值或拼接后的联合键。 */
+/** 区分缺行、SQL NULL、负零、二进制和 SQLite 原生数值。 */
+function value(item: DataCompareResultRow['key'][number] | undefined) {
+  return item === undefined ? ['absent'] : item !== null && typeof item === 'object'
+    ? [item.type, item.type === 'binary' ? item.base64 : item.value] : Object.is(item, -0) ? ['-0'] : item;
+}
+
+/** 同键只用于定位新旧记录，恢复勾选还须核对完整差异。 */
+export function differenceKey(row: DataCompareResultRow) {
+  return JSON.stringify(row.key.map(value));
+}
+
 export function differenceMaterial(layoutId: string, row: DataCompareResultRow) {
-  const value = (item: DataCompareResultRow['key'][number] | undefined) =>
-    item === undefined ? ['absent'] : item !== null && typeof item === 'object'
-      ? [item.type, item.type === 'binary' ? item.base64 : item.value] : Object.is(item, -0) ? ['-0'] : item;
   return JSON.stringify([layoutId, row.kind, row.key.map(value), row.cells.map(cell => [cell.column, value(cell.source), value(cell.target)])]);
 }
 

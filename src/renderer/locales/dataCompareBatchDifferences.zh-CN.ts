@@ -1,4 +1,23 @@
 export const batchDifferencesZh = {
+  refresh: '重新比较并核对变动', refreshed: '与上次比较相比', group: '变动分组',
+  views: {
+    all: '本次全部差异', recheck: '原勾选已变化', submitted: '提交后仍有差异', added: '新增差异', changed: '差异已变化', unchanged: '差异未变',
+    unknown: '本次无法对照', gone: '上次有差异，本次未出现', unavailable: '上次差异无法复核',
+  },
+  changeSummary: (added: number, changed: number, gone: number) => `新增 ${added} · 变化 ${changed} · 不再出现 ${gone}`,
+  verify: (count: number) => `复查刚提交的 ${count} 条差异`,
+  verifyHint: (count: number) => `只读重查原明细中的 ${count} 对表，按原键核对本次提交。`,
+  verified: (total: number, gone: number, remaining: number) =>
+    `刚提交 ${total} 条 · 差异不再出现 ${gone} · 仍有差异 ${remaining} · 无法复核 ${total - gone - remaining}`,
+  verifyScope: '仅核对原比较范围。记录移出筛选范围后，差异也会消失。',
+  submitted: '本次已提交',
+  retained: (kept: number, total: number) => `原勾选 ${total} 条，保留 ${kept} 条`,
+  recheck: (n: number) => `核对已变化的 ${n} 条原勾选`,
+  unmatched: '部分表读取失败、比较范围或字段已变化，或记录键不唯一。未能对照的记录不会保留勾选。',
+  historical: '这里只显示上次读取的原值，不能勾选、导出或同步。差异不再出现也可能是记录已移出筛选范围。',
+  cancelled: '已停止重新比较，仍显示刷新前的结果和勾选。',
+  previousValues: '上次差异原值', currentValues: '本次差异原值', previouslyChecked: '上次已选',
+  exportGroup: '导出本组匹配项', groupHint: '分组导出将匹配记录保存为选摘。完整报告始终包含本次读取的全部表对。',
   preview: '预览勾选明细同步', backToDetails: '放弃预览并返回明细',
   hint: '勾选后可导出或重新核对并预览同步。预览不会写入数据。',
   hidden: '请先核对全部勾选，避免将隐藏的差异带入同步。',

@@ -49,6 +49,12 @@
 .batch-differences .batch-key-list td button{font-size:11px;min-height:24px;padding:2px 7px}
 .batch-differences tr:has(input:checked){background:color-mix(in srgb,var(--accent) 8%,transparent)}
 .batch-differences .batch-key-list tr[data-active=true]{background:color-mix(in srgb,var(--accent) 18%,transparent);box-shadow:inset 3px 0 var(--accent)}
+.batch-change-summary{padding:7px 10px;border-radius:6px;background:var(--surface-2)}
+.batch-differences:has(.batch-change-summary){gap:8px}
+.batch-change-summary select{width:auto;min-width:155px}
+.batch-change-label{color:var(--accent);font-size:11px}
+.batch-change-values{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(350px,100%),1fr));gap:12px}
+.batch-change-values .batch-original-values{min-width:0;border-top:1px solid var(--line-soft);padding-top:8px}
 .batch-original-values{margin-top:8px;max-height:25vh;overflow:auto;overscroll-behavior:contain}
 .batch-original-values>pre{margin:6px 0}
 .batch-original-values td{vertical-align:top}

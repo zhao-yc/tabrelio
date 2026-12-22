@@ -259,6 +259,10 @@ test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交
     await expect(differences).toContainText(browse.summary(1, 1));
     await expect(differences.getByRole('button', { name: browse.preview, exact: true })).toHaveCount(0);
     await differences.getByRole('button', { name: resultText.selectMatches, exact: true }).click();
+    await differences.getByRole('button', { name: browse.refresh, exact: true }).click();
+    await expect(differences).toContainText(browse.retained(1, 1));
+    await expect(differences).toContainText(browse.summary(1, 1));
+    await expect(differences.getByRole('button', { name: browse.preview, exact: true })).toHaveCount(0);
     const extractPath = await setDataCompareReportPath(desktop, info, '按传输范围选摘.json', reportText.transferExtractName);
     await differences.getByRole('button', { name: browse.exportSelected, exact: true }).click();
     await expect(differences.getByText(reportText.extractSaved(1, 1), { exact: true })).toBeVisible();
@@ -266,10 +270,18 @@ test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交
       version: 2, mode: 'selected', reports: [{ version: 2, transferScope, target: { table: 'orders_archive' },
         totals: { sourceRows: 1, targetRows: 1 }, differences: [{ kind: 'different', cells: [{ source: '选中', target: '目标改动' }] }] }],
     });
-    await differences.getByRole('button', { name: browse.back, exact: true }).click();
-    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
+    // 回执核对期间目标表失效时，旧差异须标为无法复核，不能计作已消失或沿用旧勾选。
     const renamed = new DatabaseSync(alternatePath);
     try { renamed.exec('ALTER TABLE orders_archive RENAME TO orders_renamed'); } finally { renamed.close(); }
+    await differences.getByRole('button', { name: browse.refresh, exact: true }).click();
+    await expect(differences).toContainText(browse.retained(0, 1));
+    await expect(differences).toContainText(browse.changeSummary(0, 0, 0));
+    await expect(differences).toContainText(browse.failed(1));
+    await differences.getByLabel(browse.group, { exact: true }).selectOption('unavailable');
+    await expect(differences.getByRole('table', { name: browse.rows })).toContainText('orders_archive');
+    await expect(differences.getByRole('button', { name: browse.exportSelected, exact: true })).toHaveCount(0);
+    await differences.getByRole('button', { name: browse.back, exact: true }).click();
+    await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
     await dialog.getByRole('button', { name: comparison.openTransferScope, exact: true }).click();
     await expect(pair).toContainText('orders_archive');
     const failedPath = await setDataCompareReportPath(desktop, info, '失效表对核对.json', reportText.transferBatchName);
