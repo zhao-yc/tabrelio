@@ -8,6 +8,7 @@ import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../
 import { dataSyncReceiptZh as receiptText } from '../../src/shared/dataSyncReceipt';
 import { dataSyncSqlReviewZh as reviewText } from '../../src/shared/dataSyncSqlReview';
 import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
+import { batchFiltersZh as filters } from '../../src/renderer/locales/dataCompareBatchFilters.zh-CN';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
@@ -99,7 +100,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await left.exec('CREATE TABLE draft_aux (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
     await right.exec('CREATE TABLE draft_aux_target (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
     await left.exec("INSERT INTO draft_source VALUES (81,'选中'),(82,'范围外')");
-    await left.exec("INSERT INTO draft_aux VALUES (91,'第二对')");
+    await left.exec("INSERT INTO draft_aux VALUES (91,'第二对'),(92,'不得传输')");
     await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
     await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
     await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
@@ -254,6 +255,33 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await picker.getByRole('button', { name: keys.apply, exact: true }).click();
     await expect(draftBatch.getByRole('button', { name: batch.customFields(2), exact: true })).toHaveCount(2);
     await expect(draftBatch.getByRole('button', { name: keys.open, exact: true })).toBeDisabled();
+    const openFilters = (dialog: Locator) => dialog.getByRole('button', { name: filters.open, exact: true }).click();
+    const filterPanel = page.getByRole('region', { name: filters.open, exact: true });
+    const chooseFilter = (source: string, target = source) =>
+      filterPanel.getByLabel(filters.choosePair(relation(source), relation(target)), { exact: true });
+    const editFilters = (name: string) => filterPanel.getByRole('button', { name, exact: true }).click();
+    const filterMode = filterPanel.getByLabel(filters.mode, { exact: true });
+    const filterColumn = filterPanel.getByLabel(text.filterColumn, { exact: true });
+    const filterValue = filterPanel.getByLabel(text.filterValue, { exact: true });
+    // 目标 label 只在第一对存在。自动配对沿用第一对映射，第二对按同名列筛选后传输。
+    await openFilters(draftBatch);
+    await editFilters(filters.copyFrom(relation('draft_source')));
+    await expect(filterColumn).toHaveValue('note');
+    await expect(filterValue).toHaveValue('选中');
+    await expect(chooseFilter('draft_source', 'draft_target')).toBeDisabled();
+    await expect(chooseFilter('draft_aux', 'draft_aux_target')).toBeEnabled();
+    await filterValue.fill('第二对');
+    const filterTarget = filterPanel.getByLabel(text.filterTargetColumn, { exact: true });
+    await filterTarget.selectOption('label');
+    await expect(chooseFilter('draft_aux', 'draft_aux_target')).toBeDisabled();
+    await expect(filterPanel).toContainText(filters.missingRight);
+    await filterTarget.selectOption('');
+    await expect(chooseFilter('draft_source', 'draft_target')).toBeEnabled();
+    await editFilters(filters.selectNew);
+    await expect(chooseFilter('draft_source', 'draft_target')).not.toBeChecked();
+    await expect(chooseFilter('draft_aux', 'draft_aux_target')).toBeChecked();
+    await editFilters(filters.apply);
+    await expect(draftBatch.getByText(filters.applied(1), { exact: true })).toBeVisible();
     await draftBatch.getByRole('button', { name: batch.run, exact: true }).click();
     await expect(draftBatch.getByRole('row').filter({ hasText: 'draft_aux_target' })).toContainText('仅左侧 1 · 仅右侧 0 · 字段值不同 0');
     expect(await right.read('SELECT id FROM draft_aux_target')).toEqual([]);
@@ -318,14 +346,34 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     const includeAll = overview.getByRole('button', { name: sync.includeAllTables, exact: true });
     const excludeAll = overview.getByRole('button', { name: sync.excludeAllTables, exact: true });
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region', 'district'), exact: true })).toBeVisible();
-    for (const [table, value] of [['beta', '73'], ['gamma', '99'], ['delta', '99']]) {
-      await pair(table).getByRole('button', { name: batch.editFilter, exact: true }).click();
-      const editor = overview.getByRole('region', { name: batch.filterEditor(relation(table), relation(table)), exact: true });
+    {
+      await pair('beta').getByRole('button', { name: batch.editFilter, exact: true }).click();
+      const editor = overview.getByRole('region', { name: batch.filterEditor(relation('beta'), relation('beta')), exact: true });
       await editor.getByLabel(text.filterColumn, { exact: true }).fill('region');
       if (sqlite) await editor.getByLabel(sqliteDataCompareZh.filterType, { exact: true }).selectOption('integer');
-      await editor.getByLabel(text.filterValue, { exact: true }).fill(value);
+      await editor.getByLabel(text.filterValue, { exact: true }).fill('73');
       await editor.getByRole('button', { name: batch.applyPairFilter, exact: true }).click();
     }
+    await openFilters(overview);
+    await filterColumn.selectOption('region');
+    if (sqlite) await filterPanel.getByLabel(sqliteDataCompareZh.filterType, { exact: true }).selectOption('integer');
+    await filterValue.fill('97');
+    await editFilters(filters.selectNew);
+    await expect(filterPanel.getByRole('status')).toHaveText(filters.summary(2, 4, 4));
+    await expect(chooseFilter('gamma')).toBeChecked();
+    await expect(chooseFilter('delta')).toBeChecked();
+    await expect(chooseFilter('alpha')).not.toBeChecked();
+    if (sqlite) await filterPanel.screenshot({ path: info.outputPath('多表筛选预览.png') });
+    await editFilters(filters.apply);
+    await openFilters(overview);
+    await filterMode.selectOption('replace');
+    await filterValue.fill('98');
+    await editFilters(filters.selectAll);
+    await filterValue.fill('99');
+    await expect(filterPanel.getByRole('status')).toHaveText(filters.summary(0, 4, 4));
+    await chooseFilter('gamma').check();
+    await chooseFilter('delta').check();
+    await editFilters(filters.apply);
     const run = overview.getByRole('button', { name: batch.run, exact: true });
     const prepare = overview.getByRole('button', { name: sync.preview, exact: true });
     await run.click();
@@ -338,6 +386,27 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(pair('beta')).toContainText('相同 130');
     await expect(pair('delta')).toContainText(text.matchedScope);
     await expect(pair('delta')).toContainText('仅左侧 0 · 仅右侧 0 · 字段值不同 0');
+    // 取消不能修改旧结果，清除只撤销选中表对。随后补回原条件，沿用后续真实同步和报告校验。
+    await openFilters(overview);
+    await filterMode.selectOption('clear');
+    await editFilters(filters.selectAll);
+    await editFilters(filters.cancel);
+    await expect(pair('delta')).toContainText(text.matchedScope);
+    await openFilters(overview);
+    await filterMode.selectOption('clear');
+    await chooseFilter('delta').check();
+    await editFilters(filters.remove);
+    await expect(pair('delta')).toContainText(batch.pending);
+    await expect(pair('delta').getByRole('button', { name: batch.editFilter, exact: true })).toBeVisible();
+    await expect(pair('beta')).toContainText('相同 130');
+    await expect(pair('gamma')).toContainText(text.independentScope);
+    await openFilters(overview);
+    await editFilters(filters.copyFrom(relation('gamma')));
+    await expect(filterValue).toHaveValue('99');
+    if (sqlite) await expect(filterPanel.getByLabel(sqliteDataCompareZh.filterType, { exact: true })).toHaveValue('integer');
+    await editFilters(filters.selectNew);
+    await expect(filterPanel.getByRole('status')).toHaveText(filters.summary(1, 3, 4));
+    await editFilters(filters.apply);
     await prepare.click();
     await expect(overview.getByRole('alert')).toContainText('筛选范围无法完整核对，不能生成批量同步预览');
     expect(await data(right)).toEqual(targetSnapshot);
