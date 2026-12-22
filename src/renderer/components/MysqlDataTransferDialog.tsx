@@ -20,6 +20,8 @@ import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
+import { useTransferBatchModes } from './TransferBatchModes';
+import type { ModeEdits } from '../transferBatchModes';
 import { mysqlTransferFields } from '../transferBatchColumns';
 import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
 import { TableFilterPanel } from './TableFilterPanel';
@@ -551,24 +553,27 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     clearCollationChoices();
     setSourceFilters([]); setTargetFilters([]); setFilterEditors({});
   }
-  /** 重新选择写入方式后，已经失效的替换条件不再沿用。 */
-  function changeTableContent(table: string, next: string) {
-    if (!tables.includes(table) || synchronizeViews || active.current) return;
-    const choice = createsMysqlDataTransferTable(next) || isMysqlDataTransferExistingTableMode(next) ? next : undefined;
-    if (initialStructure && choice && !createsMysqlDataTransferTable(choice)) return;
-    invalidate(); setFieldEditor(null); setExternalParents(null);
-    setTableContents(items => {
-      const kept = items.filter(item => item.table !== table);
-      return choice ? [...kept, { table, content: choice }] : kept;
-    });
-    if ((choice ?? content) !== contents.get(table)) {
-      setTargetFilters(items => items.filter(item => item.table !== table));
-      setFilterEditors(items => items.target?.table === table ? { ...items, target: undefined } : items);
+  /** 逐表和批量共用切换逻辑。只有实际方式改变的表需要丢弃原替换条件，不影响其他表的编辑器。 */
+  function changeTableContents(changes: ModeEdits<MysqlDataTransferTableContent['content']>) {
+    if (synchronizeViews || active.current || busy) return;
+    const reset = new Set<string>();
+    for (const [table, choice] of changes) {
+      if (!contents.has(table) || (initialStructure && choice && !createsMysqlDataTransferTable(choice))) return;
+      if ((choice ?? content) !== contents.get(table)) reset.add(table);
+    }
+    invalidate(); setExternalParents(null);
+    if (fieldEditor && changes.has(fieldEditor.table)) setFieldEditor(null);
+    setTableContents(items => [...items.filter(item => !changes.has(item.table)),
+      ...[...changes].flatMap(([table, choice]) => choice ? [{ table, content: choice }] : [])]);
+    if (reset.size) {
+      setTargetFilters(items => items.filter(item => !reset.has(item.table)));
+      setFilterEditors(items => items.target && reset.has(items.target.table) ? { ...items, target: undefined } : items);
     }
   }
   function tableModeField(table: string, modes: readonly MysqlDataTransferTableContent['content'][]) {
     return <Field label={text.tableMode}><select aria-label={text.tableModeFor(table)} disabled={busy}
-      value={currentContents.find(item => item.table === table)?.content ?? ''} onChange={event => changeTableContent(table, event.target.value)}>
+      value={currentContents.find(item => item.table === table)?.content ?? ''} onChange={event =>
+        changeTableContents(new Map([[table, modes.find(mode => mode === event.target.value)]]))}>
       <option value="">{text.inheritMode(content === 'syncViews' ? text.structure : modeLabel(content))}</option>
       {modes.map(mode => <option key={mode} value={mode}>{modeLabel(mode)}</option>)}
     </select></Field>;
@@ -618,6 +623,14 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     ...preview.replacement?.deletes ?? [], ...preview.merge?.flatMap(item => item.updateSql ? [{ sql: item.updateSql }] : []) ?? [],
     ...preview.tables.filter(item => item.kind !== 'view' && (mixedCreation ? isMysqlDataTransferExistingTableMode(item.content) : existingTableMode)),
   ].filter(item => item.sql) : [];
+  const batchModes = useTransferBatchModes<MysqlDataTransferTableContent['content']>({
+    family: 'mysql', source, target, disabled: busy || synchronizeViews, batch: content === 'syncViews' ? 'schema' : content,
+    choices: initialStructure ? ['schema', 'all'] : mysqlDataTransferTableModes, label: modeLabel, apply: changeTableContents,
+    rows: tables.map(table => ({ source: table, target: targetTableOf(table), mode: currentContents.find(item => item.table === table)?.content,
+      key: mappings.find(item => item.table === table)?.matchKey?.columns, editing: fieldEditor?.table === table,
+      filtered: sourceFilters.some(item => item.table === table && item.filters.length > 0),
+      targetFiltered: selectedTargetFilters.some(item => item.table === table) })),
+  });
   const batchColumns = useTransferBatchColumns({
     family: 'mysql', source, target, disabled: busy, rows: dataTables.flatMap(table => {
       const action = contents.get(table);
@@ -653,7 +666,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={title} wide onClose={close} subdialog={batchFilters.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
+  return <Modal title={title} wide onClose={close} subdialog={batchModes.dialog || batchFilters.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
     {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.content === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -674,6 +687,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         <span>{targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</span>
         {!synchronizeViews && tableModeField(name, ['schema', 'all'])}</li>)}
         {views.map(name => <li key={name}>{text.view} {targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</li>)}</ul></fieldset>
+      {batchModes.button}
       {batchFilters.button}
       {filterOption && rowFilterFields('source')}
     </> : <>
@@ -810,6 +824,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         <button type="button" onClick={saveMapping}>{text.saveMapping}</button>
       </>}
     </fieldset>}
+    {batchModes.button}
     {batchColumns.button}
     {batchFilters.button}
     {filterOption && rowFilterFields('source')}

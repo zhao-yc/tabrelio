@@ -22,3 +22,10 @@
 .transfer-keys>label{display:flex;align-items:center;gap:6px;font-size:12px}
 .transfer-keys td details{max-height:22vh}
 .transfer-keys td .muted{margin-top:5px}
+.transfer-modes th:nth-child(2){width:19%}
+.transfer-modes th:nth-child(3){width:30%}
+.transfer-modes td select{width:100%}
+.transfer-modes td button{min-height:24px;margin-top:5px;font-size:11px}
+.transfer-modes .mode-changed td:first-child{box-shadow:inset 2px 0 var(--accent);color:var(--accent)}
+.transfer-modes .muted{margin-top:5px;font-size:11px}
+.transfer-modes>label{display:flex;align-items:center;gap:6px;font-size:12px}

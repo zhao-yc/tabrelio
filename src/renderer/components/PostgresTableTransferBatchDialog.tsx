@@ -21,6 +21,8 @@ import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
+import { useTransferBatchModes } from './TransferBatchModes';
+import type { ModeEdits } from '../transferBatchModes';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
 import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
@@ -321,9 +323,11 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     return { ...resetWriteOptions(entry, next), schema };
   }
 
-  function changeTableMode(table: string, override: Mode | undefined) {
+  /** 只在实际方式改变时重设替换范围。相同方式改为跟随默认时保留原有条件。 */
+  function changeTableModes(changes: ModeEdits<Mode>) {
     edit(() => setEntries(previous => previous.map(entry => {
-      if (entry.table !== table) return entry;
+      if (!changes.has(entry.table)) return entry;
+      const override = changes.get(entry.table);
       const next = override ?? mode;
       return { ...entry, mode: override, ...(next === (entry.mode ?? mode) ? {} : writeModeOptions(entry, next)) };
     })));
@@ -376,6 +380,15 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
 
   const close = () => { if (!active.current) onClose(); };
   const connectionName = (id: string) => connections.find(connection => connection.id === id)?.name ?? id;
+  const batchModes = useTransferBatchModes<Mode>({
+    family: 'postgresql', source: scope(source), target: scope(target), disabled: disabled || !directory, batch: mode,
+    choices: postgresTableTransferModes.filter(value => !fromComparison || postgresTableTransferCreatesTable(value)),
+    label: value => text.modes[value], apply: changeTableModes,
+    rows: entries.map(entry => ({ source: entry.table, target: qualifiedName(entry), mode: entry.mode,
+      key: entry.mapping.filter(field => field.key).map(field => field.target),
+      filtered: !!activeFilter(entry.filters, entry.filterMode),
+      targetFiltered: entry.targetScope ? entry.targetScope === 'filtered' : undefined })),
+  });
   const batchColumns = useTransferBatchColumns({
     family: 'postgresql', source: scope(source), target: scope(target), disabled: disabled || !directory,
     rows: entries.flatMap(entry => {
@@ -409,7 +422,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={batchFilters.dialog || batchColumns.dialog}>
+  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={batchModes.dialog || batchFilters.dialog || batchColumns.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
       {initialDraft && <p>{initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
@@ -457,6 +470,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
         {!creating && !directory.targets.length && <p>{text.noTargetTables}</p>}
       </>}
       {hasExisting && entries.length > 1 && <p>{replacing ? text.replaceOrder : text.writeOrder}</p>}
+      {batchModes.button}
       {batchColumns.button}
       {batchFilters.button}
       {entries.map((entry, index) => {
@@ -468,7 +482,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
         return <fieldset key={entry.table}>
           <legend>{entry.table}</legend>
           <Field label={text.tableMode}><select aria-label={text.modeFor(entry.table)} value={entry.mode ?? ''} disabled={disabled}
-            onChange={event => changeTableMode(entry.table, (event.target.value || undefined) as Entry['mode'])}>
+            onChange={event => changeTableModes(new Map([[entry.table, (event.target.value || undefined) as Entry['mode']]]))}>
             <option value="">{text.inheritMode(text.modes[mode])}</option>
             {postgresTableTransferModes.filter(value => !fromComparison || postgresTableTransferCreatesTable(value))
               .map(value => <option key={value} value={value}>{text.modes[value]}</option>)}
