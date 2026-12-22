@@ -13,6 +13,19 @@ const source: PostgresStructureResult = {
 const target = { connectionId: '连接', database: '库', table: '"甲"."带""引号"', editStamp: stamp };
 
 describe('PostgreSQL 已有表字段修改', () => {
+  it('跨库扩容核对真实旧类型，并以扩容后的类型验证同批默认值', () => {
+    const before = { ...source, columns: [{ ...source.columns[0], type: 'integer' }] };
+    const widen = { kind: 'type', from: 'old', dataType: { type: 'bigint' }, widenOnly: true } as const;
+    const plan = postgresColumnPlan(before, { ...target, changes: [widen,
+      { kind: 'default', from: 'old', value: '9007199254740993', verifyLiteral: true }] });
+    expect(plan.statements[0]).toContain('ALTER COLUMN "old" TYPE bigint');
+    expect(plan.verifiedDefaults).toEqual([{ name: 'old', value: '9007199254740993', type: 'bigint' }]);
+    expect(() => postgresColumnPlan(source, { ...target, changes: [widen] })).toThrow('扩容');
+    expect(() => postgresColumnPlan(before, { ...target, changes: [{ ...widen, dataType: { type: 'smallint' } }] })).toThrow('扩容');
+    expect(() => postgresColumnPlan({ ...before, columns: [{ ...before.columns[0], identity: 'a' }] },
+      { ...target, changes: [widen] })).toThrow('扩容');
+  });
+
   it('核对新增字段的实际常量、类型与非空性', () => {
     const draft = { name: 'id', type: 'bigint', nullable: false, primary: false, unique: false,
       identity: 'none', comment: '', default: { mode: 'literal', value: '-9223372036854775808' } } as const;

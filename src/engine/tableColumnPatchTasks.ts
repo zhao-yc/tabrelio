@@ -24,6 +24,7 @@ import { buildColumnEncodingPlan, checkColumnEncodingRoundtrip, columnEncodingAc
   verifyColumnEncodingChange, type ColumnEncodingPlan } from './tableColumnEncodingSql';
 import { columnEncodingMessages } from '../shared/tableColumnEncoding';
 import { identifier, qualified } from './sql';
+import { mysqlStorageTypes, sqliteNetworkWidening } from '../shared/sqliteNetworkColumnTypes';
 
 export const columnTaskLimits = structureCacheLimits;
 export interface ColumnTaskOptions { label: string; columnPatch: TableColumnApplyProgress; executionTarget?: { database: string; table: string }; }
@@ -111,7 +112,8 @@ async function verifyColumnTextDefaults(context: ColumnTaskContext, patches: rea
     if (value?.kind !== 'literal' || value.valueType !== 'text') continue;
     const name = added ? patch.name : refs.get(patch.columnRef);
     if (name === undefined) throw Error('默认值字段无法对应原目录');
-    const type = added ? ('type' in patch.type ? patch.type.type : undefined) : document?.columnsByName.get(name)?.type.raw;
+    const type = added ? ('type' in patch.type ? patch.type.type : undefined) :
+      patch.changes.type?.kind === 'large' ? patch.changes.type.type : document?.columnsByName.get(name)?.type.raw;
     if (!type || !/^(?:CHAR|VARCHAR|(?:TINY|MEDIUM|LONG)?TEXT)\b/i.test(type)) continue;
     const charset = added ? read.tableEncoding.charset : encodings.get(name);
     if (!charset || !/^[A-Za-z0-9_]{1,64}$/.test(charset)) throw Error('无法核对字段默认值的目标字符集：' + name);
@@ -135,15 +137,32 @@ async function verifyColumnTextDefaults(context: ColumnTaskContext, patches: rea
   if (mismatch) throw Error('字段默认值无法无损写入目标表字符集或超出列容量：' + mismatch.name);
 }
 
-/** 先检查旧 NULL，再启用严格模式抵御检查之后写入的 NULL，避免原 ALTER 由默认值填补旧行。 */
-async function prepareColumnNotNull(context: ColumnTaskContext, preview: LegacyPreview, mode: string): Promise<string> {
+/** 用原始快照的声明核对最终容量，不能让跨库入口传入任意类型转换或额外列操作。 */
+function assertNetworkColumnPatches(snapshot: Snapshot, patches: readonly ColumnPatch[]) {
+  const document = documentOf(snapshot);
+  for (const patch of patches) {
+    if (patch.kind === 'add') continue;
+    if (patch.kind !== 'alter' || Object.keys(patch.changes).some(key => !['type', 'nullable', 'default'].includes(key)))
+      throw Error('跨库字段核对只支持补列、扩容、默认值和可空性变更');
+    const next = patch.changes.type;
+    if (!next) continue;
+    const current = document.columnsByName.get(snapshot.refs.get(patch.columnRef) ?? '');
+    const storage = current && sqliteNetworkWidening(current.type.raw, 'mysql');
+    if (!storage || !('type' in next) || next.type !== mysqlStorageTypes[storage].type || 'unsigned' in next && next.unsigned)
+      throw Error('跨库字段同步只能在同类普通字段上扩容');
+  }
+}
+
+/** 检查旧 NULL，收紧非空或扩容时在独立会话启用严格模式，防止并发写入和隐式转换悄悄改值。 */
+async function prepareNetworkColumnChanges(context: ColumnTaskContext, preview: LegacyPreview, mode: string): Promise<string> {
   const names = preview.patches.flatMap(patch => patch.kind === 'alter' && patch.changes.nullable === false
     ? [preview.snapshot.refs.get(patch.columnRef)!] : []);
-  if (!names.length) return mode;
-  const target = preview.snapshot.target;
-  const existingNull = names.map(name => identifier(name) + ' IS NULL').join(' OR ');
-  const { rows } = await columnTaskQuery<unknown[]>(context, `SELECT 1 FROM ${qualified(target.database, target.table)} WHERE ${existingNull} LIMIT 1`);
-  if (rows.length) throw Error('目标字段仍有 NULL 记录，请先处理旧值再设为 NOT NULL');
+  if (names.length) {
+    const target = preview.snapshot.target;
+    const existingNull = names.map(name => identifier(name) + ' IS NULL').join(' OR ');
+    const { rows } = await columnTaskQuery<unknown[]>(context, `SELECT 1 FROM ${qualified(target.database, target.table)} WHERE ${existingNull} LIMIT 1`);
+    if (rows.length) throw Error('目标字段仍有 NULL 记录，请先处理旧值再设为 NOT NULL');
+  } else if (!preview.patches.some(patch => patch.kind === 'alter' && patch.changes.type)) return mode;
   const preserved = tableColumnAutoIncrementExecutionMode(mode);
   const executionMode = preserved.toUpperCase().split(',').includes('STRICT_ALL_TABLES') ? preserved : preserved + ',STRICT_ALL_TABLES';
   if (executionMode === mode) return mode;
@@ -394,8 +413,7 @@ export class TableColumnPatchTasks {
     if (!snapshot || snapshot.expires <= this.now()) throw new Error('字段快照已失效，请重新读取');
     if (snapshot.revision !== this.revision(revision)) throw new Error('连接配置已变化，请重新读取字段定义');
     const patches = validateColumnPatches(input.patches, snapshot.context.dialect === 'mariadb' ? 38 : 30), progress = initialProgress();
-    if (input.verifyExistingValues && patches.some(patch => patch.kind !== 'add' && (patch.kind !== 'alter' ||
-      Object.keys(patch.changes).some(key => !['nullable', 'default'].includes(key))))) throw Error('跨库字段核对只支持补列、默认值和可空性变更');
+    if (input.verifyExistingValues) assertNetworkColumnPatches(snapshot, patches);
     let value!: Preview; const token = randomUUID();
     const output = await this.host.run(snapshot.target.connectionId, input.taskId, async context => {
       progress.phase = 'rechecking'; context.report();
@@ -519,7 +537,7 @@ export class TableColumnPatchTasks {
       let legacyMode = current.normalizedMode;
       if (preview.kind === 'legacy') {
         await verifyColumnTextDefaults(context, preview.patches, current, snapshot.refs, preview.verifyExistingValues === true);
-        if (preview.verifyExistingValues) legacyMode = await prepareColumnNotNull(context, preview, legacyMode);
+        if (preview.verifyExistingValues) legacyMode = await prepareNetworkColumnChanges(context, preview, legacyMode);
       }
       if (preview.expires <= this.now()) throw new Error('预览在准备期间已过期，请重新预览；未发送 DDL');
       if (preview.kind === 'auto-increment') {

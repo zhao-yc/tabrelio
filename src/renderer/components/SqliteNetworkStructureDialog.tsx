@@ -15,8 +15,9 @@ import { sqliteNetworkIndexesZh, sqliteNetworkStructureZh as text } from '../loc
 import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
 import { assertSqliteTableRebuildTargetAvailable } from '../sqliteTableRebuildAvailability';
 import { sqliteColumnStructureKey } from '../sqliteStructureColumnsCompare';
-import { compareSqliteNetworkStructure, sqliteNetworkPrimary, sqliteNetworkStructureDifferences, type SqliteNetworkColumnAddition,
-  type SqliteNetworkColumnChange, type SqliteNetworkStructureRow } from '../sqliteNetworkStructure';
+import { compareSqliteNetworkStructure, postgresFieldActions, selectedSqliteNetworkChanges, sqliteNetworkFieldOptions, sqliteNetworkPrimary,
+  sqliteNetworkStructureDifferences, toggleSqliteNetworkField, type SqliteNetworkColumnAddition, type SqliteNetworkColumnChange,
+  type SqliteNetworkFieldSelection, type SqliteNetworkStructureRow } from '../sqliteNetworkStructure';
 import { useWorkspace } from '../store';
 import { structureReportEndpoint } from '../structureCompareReport';
 import { DataCompareMapping } from './DataCompareMapping';
@@ -45,7 +46,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
 }) {
   const [mapping, setMapping] = useState(initialMapping);
   const [result, setResult] = useState<CataloguePair>();
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useState<SqliteNetworkFieldSelection>(new Map());
   const [draft, setDraft] = useState<Draft>();
   const [networkDraft, setNetworkDraft] = useState<{ additions: SqliteNetworkColumnAddition[]; changes: SqliteNetworkColumnChange[] }>();
   const [showIndexes, setShowIndexes] = useState(false);
@@ -70,11 +71,11 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
   const canChangeNetwork = rows.some(row => row.networkAlter);
   const canChange = canChangeNetwork || rows.some(row => row.add || row.rebuild || row.networkAdd);
   const canRebuild = rows.some(row => row.rebuild);
-  const selectedChanges = rows.flatMap(row => row.rebuild && selected.includes(row.rebuild.column) ? [row.rebuild] : []);
-  const selectedNetworkChanges = rows.flatMap(row => row.networkAlter && selected.includes(row.networkAlter.name) ? [row.networkAlter] : []);
-  const postgresExtraChange = (change: SqliteNetworkColumnChange | undefined) => family === 'postgresql' &&
-    change?.nullable !== undefined && change.default !== undefined ? 1 : 0;
-  const selectedActions = selected.length + selectedNetworkChanges.reduce((count, change) => count + postgresExtraChange(change), 0);
+  // PostgreSQL 每个属性占用一个动作，另两类目标按列合并。
+  const perProperty = sqliteSide === 'source' && family === 'postgresql';
+  const selectedActions = perProperty ? rows.reduce((count, row) => count + postgresFieldActions(row,
+    selected.get((row.target ?? row.source)!.name)), 0) : selected.size;
+  const editing = rows.some(row => row.target && selected.has(row.target.name));
   const selectionLimit = sqliteSide === 'target' ? Math.min(sqliteColumnsLimits.actions, sqliteTableRebuildLimits.changes)
     : family === 'mysql' ? tableColumnPatchLimits.patches : 16;
 
@@ -82,7 +83,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
   async function read() {
     if (active.current) return;
     const job = { network: uid(), sqlite: uid(), cancelled: false }, at = currentVersions();
-    active.current = job; setBusy(true); setError(''); setResult(undefined); setSelected([]);
+    active.current = job; setBusy(true); setError(''); setResult(undefined); setSelected(new Map());
     try {
       const [local, remote] = await Promise.allSettled([
         invoke('sqlite.columns.inspect', { ...sqlite, taskId: job.sqlite }),
@@ -125,12 +126,11 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
 
   function prepareDraft() {
     if (!result || busy || stale) return;
+    const { additions, networkAdditions, rebuilds: selectedChanges, alterations } = selectedSqliteNetworkChanges(rows, selected, family);
     if (sqliteSide === 'source') {
-      const additions = rows.flatMap(row => row.networkAdd && selected.includes(row.networkAdd.name) ? [row.networkAdd] : []);
-      if (additions.length || selectedNetworkChanges.length) setNetworkDraft({ additions, changes: selectedNetworkChanges });
+      if (networkAdditions.length || alterations.length) setNetworkDraft({ additions: networkAdditions, changes: alterations });
       return;
     }
-    const additions = rows.flatMap(row => row.add && selected.includes(row.add.column.name) ? [row.add] : []);
     if (!additions.length && !selectedChanges.length) return;
     try {
       const baseline = sqliteColumnStructureKey(result.sqlite);
@@ -224,23 +224,32 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
       {result && !stale && <>
         <DataCompareMapping source={source} target={target} family={sqliteSide === 'source' ? 'sqlite' : family}
           targetFamily={sqliteSide === 'target' ? 'sqlite' : family} mapping={mapping} disabled={busy} showMatchKey={false}
-          change={next => { setMapping(next); setSelected([]); }}/>
+          change={next => { setMapping(next); setSelected(new Map()); }}/>
         {!!rows.length && <>
           <p>{text.primary} · {primary.source.join('，') || text.noPrimary} → {primary.target.join('，') || text.noPrimary}</p>
           <table aria-label={text.fields}>
             <thead><tr><th>{postgresDataCompareZh.source}</th><th>{postgresDataCompareZh.target}</th><th>{text.projection}</th><th>{text.fields}</th>
               {canChange && <th>{canRebuild || canChangeNetwork ? text.selectChanges : text.add}</th>}</tr></thead>
             <tbody>{rows.map(row => {
-              const field = row.rebuild?.column ?? row.add?.column.name ?? row.networkAdd?.name ?? row.networkAlter?.name;
+              const field = (row.target ?? row.source)!.name, chosen = selected.get(field);
               return <tr key={JSON.stringify([row.source?.name, row.target?.name])}>
               <td>{row.source ? `${row.source.name} · ${row.source.declaredType || '—'}` : '—'}</td>
               <td>{row.target ? `${row.target.name} · ${row.target.declaredType || '—'}` : '—'}</td>
               <td>{row.sqliteType ?? '—'}</td><td>{row.changes.join('、') || text.same}</td>
-              {canChange && <td>{field && <input type="checkbox" aria-label={row.rebuild || row.networkAlter ? text.changeField(field) : text.addField(field)}
-                disabled={!selected.includes(field) && selectedActions + 1 + postgresExtraChange(row.networkAlter) > selectionLimit}
-                checked={selected.includes(field)} onChange={event => {
-                  setSelected(event.target.checked ? [...selected, field] : selected.filter(value => value !== field));
-                }}/>}</td>}
+              {canChange && <td>{sqliteNetworkFieldOptions(row, family).map(({ kind, label }) => {
+                const checked = chosen?.has(kind) ?? false;
+                const needsType = kind === 'default' && row.defaultNeedsType && !chosen?.has('type');
+                const cost = perProperty ? postgresFieldActions(row, new Set(chosen).add(kind)) - postgresFieldActions(row, chosen)
+                  : chosen ? 0 : 1;
+                return <label key={kind} className="sqlite-network-field-option">
+                  <input type="checkbox" aria-label={kind === 'add' ? text.addField(field) : text.changeField(field, kind)}
+                    disabled={needsType || !checked && selectedActions + cost > selectionLimit}
+                    checked={checked} onChange={event => {
+                      const next = event.target.checked;
+                      setSelected(current => toggleSqliteNetworkField(current, row, kind, next));
+                    }}/>{label}
+                </label>;
+              })}</td>}
               </tr>;
             })}</tbody>
           </table>
@@ -252,9 +261,9 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
       <button disabled={busy} onClick={() => void read()}>{text.read}</button>
       <button disabled={busy} onClick={() => setShowIndexes(true)}>{sqliteNetworkIndexesZh.open}</button>
       {busy && <button onClick={cancel}>{text.cancel}</button>}
-      {canChange && <button className="primary" disabled={busy || !selected.length} onClick={prepareDraft}>
-        {sqliteSide === 'source' ? selectedNetworkChanges.length ? text.openNetworkSyncDraft : text.openNetworkDraft
-          : selectedChanges.length ? text.openRebuildDraft : text.openDraft}</button>}
+      {canChange && <button className="primary" disabled={busy || !selected.size} onClick={prepareDraft}>
+        {sqliteSide === 'source' ? editing ? text.openNetworkSyncDraft : text.openNetworkDraft
+          : editing ? text.openRebuildDraft : text.openDraft}</button>}
       <button disabled={busy} onClick={onClose}>{back}</button>
     </footer>
   </Modal>;

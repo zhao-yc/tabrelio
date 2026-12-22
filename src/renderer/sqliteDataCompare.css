@@ -3,6 +3,8 @@
 .sqlite-data-compare-endpoint,.sqlite-data-compare-filter{min-width:0;border:1px solid var(--line-soft);padding:8px}
 .sqlite-data-compare table{width:100%;table-layout:fixed;border-collapse:collapse}
 .sqlite-data-compare th,.sqlite-data-compare td{padding:6px;border-bottom:1px solid var(--line-soft);text-align:left;overflow-wrap:anywhere}
+.sqlite-network-field-option{display:flex;align-items:center;gap:6px;min-height:26px;cursor:pointer}
+.sqlite-network-field-option:has(input:disabled){opacity:.7;cursor:default}
 .sqlite-data-compare pre{max-height:170px;overflow:auto;margin:0;white-space:pre-wrap}
 .sqlite-data-compare-key{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sqlite-data-compare-pager{display:flex;align-items:center;gap:10px;justify-content:center}

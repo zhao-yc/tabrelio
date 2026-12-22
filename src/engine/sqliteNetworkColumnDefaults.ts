@@ -52,7 +52,12 @@ export function postgresSqliteColumnDefault(expression: string | null, oid: stri
     if (value.replaceAll('\\\\', '').includes('\\')) return;
     value = value.replaceAll('\\\\', '\\');
   }
-  if (postgresIntegerCasts[oid] && (!cast || cast === postgresIntegerCasts[oid])) return integerValue(value);
+  if (postgresIntegerCasts[oid]) {
+    if (!cast || cast === postgresIntegerCasts[oid]) return integerValue(value);
+    // PostgreSQL 扩容后可能保留旧常量的显式整数类型。仅识别能按原宽度精确表达的单个常量。
+    const bits = cast === 'smallint' && (oid === '20' || oid === '23') ? 16 : cast === 'integer' && oid === '20' ? 32 : 0;
+    if (bits && integer.test(value) && BigInt.asIntN(bits, BigInt(value)) === BigInt(value)) return integerValue(value);
+  }
   if ((oid === '700' || oid === '701') && (!cast || cast === (oid === '700' ? 'real' : 'double precision')))
     return realValue(value, oid === '700');
   if (['25', '1043'].includes(oid) && cast && ['text', 'character varying'].includes(cast)) return literal('text', value);

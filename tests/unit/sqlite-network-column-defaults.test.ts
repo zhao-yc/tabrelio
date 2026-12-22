@@ -5,6 +5,15 @@ import type { TableDefinitionContext } from '../../src/shared/tableColumnPatches
 const mysql: TableDefinitionContext = { dialect: 'mysql', mode: { ansiQuotes: false, noBackslashEscapes: false } };
 
 describe('网络库常量默认值的 SQLite 存储投影', () => {
+  it('扩大 PostgreSQL 整数列后仍识别原宽度常量，拒绝越界、反向缩窄和嵌套运算', () => {
+    expect(postgresSqliteColumnDefault("'-21'::integer", '20', 'bigint')).toEqual({ kind: 'integer', value: '-21' });
+    expect(postgresSqliteColumnDefault("'-32768'::smallint", '23', 'integer')).toEqual({ kind: 'integer', value: '-32768' });
+    expect(postgresSqliteColumnDefault("'32768'::smallint", '20', 'bigint')).toBeUndefined();
+    expect(postgresSqliteColumnDefault("'2147483648'::integer", '20', 'bigint')).toBeUndefined();
+    expect(postgresSqliteColumnDefault("'1'::bigint", '23', 'integer')).toBeUndefined();
+    expect(postgresSqliteColumnDefault("('1'::integer + 1)", '20', 'bigint')).toBeUndefined();
+  });
+
   it('使用实际浮点精度、定点数小数位和原始二进制字节', () => {
     expect(postgresSqliteColumnDefault("'0.1'::real", '700', 'real')).toEqual({ kind: 'real', value: Math.fround(0.1).toExponential() });
     expect(postgresSqliteColumnDefault('12.34', '1700', 'numeric(30,12)')).toEqual({ kind: 'text', value: '12.340000000000' });

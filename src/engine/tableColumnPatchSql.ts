@@ -237,7 +237,9 @@ export function buildTableColumnPatchSql(document: TableColumnDefinitionDocument
     if (changes.type && sameType(column.type.raw, typeSql(changes.type, document.context.mode.noBackslashEscapes), document)) delete changes.type;
     if (changes.nullable === column.nullable) delete changes.nullable;
     if (changes.comment === (column.comment ?? '')) delete changes.comment;
-    if (changes.default && defaultUnchanged(column, changes.default)) delete changes.default;
+    // MySQL 从 VARCHAR 改为大对象时，即使常量内容相同也要按目标语法补括号。
+    const needsLiteral = document.context.dialect === 'mysql' && changes.type?.kind === 'large' && changes.default?.kind === 'literal';
+    if (changes.default && !needsLiteral && defaultUnchanged(column, changes.default)) delete changes.default;
     for (const key of Object.keys(changes) as (keyof Alter['changes'])[]) {
       if (key === 'collation') throw new Error('列排序规则必须使用专用受控计划');
       if (key === 'generation') throw new Error('生成表达式必须使用专属独立计划');

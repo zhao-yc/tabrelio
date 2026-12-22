@@ -87,6 +87,22 @@ afterEach(async () => {
 });
 
 describe('字段结构短会话与一次性计划', () => {
+  it('跨库类型补丁拒绝缩容、无符号和跨族转换，同族扩容也启用严格模式并回读', async () => {
+    source = original.replace('varchar(20)', 'int');
+    const before = await get();
+    const prepare = (type: unknown) => engine.handle('schema.columns.preview', { snapshotId: before.snapshotId,
+      verifyExistingValues: true, patches: [{ kind: 'alter', columnRef: before.columns[1].columnRef, changes: { type } }],
+      taskId: 'cross-type-' + nextId, connectionRevision: 1 }) as Promise<TableColumnPreviewOutput>;
+    for (const type of [{ kind: 'integer', type: 'SMALLINT', unsigned: false }, { kind: 'integer', type: 'BIGINT', unsigned: true },
+      { kind: 'large', type: 'LONGTEXT' }]) await expect(prepare(type)).rejects.toThrow('只能在同类普通字段上扩容');
+    const plan = await prepare({ kind: 'integer', type: 'BIGINT', unsigned: false });
+    expect(plan.sql).toContain("BIGINT DEFAULT NULL COMMENT '旧'");
+    expect(sent.some(({ sql }) => sql.startsWith('ALTER TABLE'))).toBe(false);
+    ddlAfter = source.replace('`v` int', '`v` bigint');
+    expect(await apply(plan)).toMatchObject({ ddlCompleted: true, definitionVerified: true });
+    expect(sent.some(({ sql }) => sql.includes('SET SESSION sql_mode') && sql.includes('STRICT_ALL_TABLES'))).toBe(true);
+  });
+
   it('跨库收紧非空先拒绝旧 NULL，再以保留原选项的严格模式提交', async () => {
     originalMode = 'NO_BACKSLASH_ESCAPES';
     ddlAfter = original.replace('varchar(20) DEFAULT NULL', 'varchar(20) NOT NULL');

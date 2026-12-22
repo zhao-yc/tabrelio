@@ -6,13 +6,14 @@ import {
   postgresGenerationMinimum, postgresNewIdentifier, type PostgresDefaultPreset,
 } from './postgresCreateTable';
 import { postgresIdentifier } from './postgresSql';
+import { postgresStorageTypes, sqliteNetworkWidening } from './sqliteNetworkColumnTypes';
 import { postgresStructureInputSchema, type PostgresStructureResult } from './postgresStructure';
 
 const from = z.string().min(1).max(512).refine(value => !value.includes('\0'));
 const changes = z.array(z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('add'), field: postgresCreateColumnSchema.refine(field => !field.primary, '请在主键管理中修改主键') }).strict(),
   z.object({ kind: z.literal('rename'), from, name: postgresNewIdentifier }).strict(),
-  z.object({ kind: z.literal('type'), from, dataType: postgresColumnTypeSchema }).strict(),
+  z.object({ kind: z.literal('type'), from, dataType: postgresColumnTypeSchema, widenOnly: z.literal(true).optional() }).strict(),
   z.object({ kind: z.literal('nullable'), from, nullable: z.boolean() }).strict(),
   z.object({ kind: z.literal('default'), from, value: postgresDdlText.nullable(), verifyLiteral: z.literal(true).optional() }).strict(),
   z.object({ kind: z.literal('defaultPreset'), from, preset: postgresDefaultPresetSchema }).strict(),
@@ -123,6 +124,11 @@ export function postgresColumnPlan(source: PostgresStructureResult, input: Postg
     const expected = column.result.expected ??= {};
     if (change.kind === 'type') {
       const sql = postgresColumnTypeSql(change.dataType);
+      if (change.widenOnly) {
+        const storage = sqliteNetworkWidening(column.type, 'postgresql');
+        if (!storage || sql !== postgresStorageTypes[storage] || column.identity || column.generation)
+          throw Error('跨库字段同步只能在同类普通字段上扩容');
+      }
       if (expected.defaultPreset && !acceptsPostgresDefaultPreset(sql, expected.defaultPreset))
         throw Error('请先清除同批已设置的服务器默认值，再修改字段类型');
       const collation = ['text', 'varchar'].includes(change.dataType.type) ? column.collation : null;

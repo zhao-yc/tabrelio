@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ColumnDefaultPatch, ColumnPatch, ColumnTypePatch, TableColumnPatchTarget, TableColumnReleaseInput } from '../../shared/tableColumnPatches';
-import type { PostgresColumnType } from '../../shared/postgresCreateTable';
+import type { ColumnDefaultPatch, ColumnPatch, TableColumnPatchTarget, TableColumnReleaseInput } from '../../shared/tableColumnPatches';
+import { mysqlStorageTypes as mysqlTypes, postgresStorageTypes as postgresTypes } from '../../shared/sqliteNetworkColumnTypes';
 import type { PostgresColumnChange } from '../../shared/postgresColumnEdit';
 import type { SqliteNetworkColumnAddition, SqliteNetworkColumnChange } from '../sqliteNetworkStructure';
 import { postgresRelationName } from '../../shared/postgresSql';
@@ -12,13 +12,6 @@ import { sqliteNetworkStructureZh as text } from '../locales/sqliteNetworkStruct
 import { useWorkspace } from '../store';
 import { ErrorBox, Field, Modal } from './ui';
 
-const postgresTypes: Record<SqliteNetworkColumnAddition['storage'], PostgresColumnType['type']> = {
-  integer: 'bigint', real: 'double precision', text: 'text', blob: 'bytea',
-};
-const mysqlTypes: Record<SqliteNetworkColumnAddition['storage'], ColumnTypePatch> = {
-  integer: { kind: 'integer', type: 'BIGINT', unsigned: false }, real: { kind: 'float', type: 'DOUBLE', unsigned: false },
-  text: { kind: 'large', type: 'LONGTEXT' }, blob: { kind: 'large', type: 'LONGBLOB' },
-};
 const mysqlLiteralTypes = { integer: 'number', real: 'number', text: 'text', blob: 'binary' } as const;
 const mysqlDefault = (field?: Pick<SqliteNetworkColumnAddition, 'storage' | 'literal'> | null): ColumnDefaultPatch =>
   field?.literal === undefined ? { kind: 'none' } : { kind: 'literal', valueType: mysqlLiteralTypes[field.storage], value: field.literal };
@@ -82,6 +75,7 @@ export function SqliteNetworkColumnSyncDialog({ target, family, additions, chang
           const nullable = change.nullable ?? original.nullable;
           const value = change.default === null && nullable ? { kind: 'null' as const } : mysqlDefault(change.default);
           return { kind: 'alter', columnRef: original.columnRef, changes: {
+            ...(change.widen ? { type: mysqlTypes[change.widen] } : {}),
             ...(change.nullable !== undefined ? { nullable: change.nullable } : {}),
             ...(change.default !== undefined ? { default: value } : {}),
           } };
@@ -112,12 +106,15 @@ export function SqliteNetworkColumnSyncDialog({ target, family, additions, chang
           nullable, primary: false, unique: false, identity: 'none', comment: '', default: literal === undefined ? { mode: 'none' }
             : { mode: 'literal', value: postgresLiteral({ storage, literal }) } } }));
         for (const change of changes) {
+          // 默认值按最终容量校验，先扩容才能写入超过旧列上限的常量。
+          if (change.widen) patches.push({ kind: 'type', from: change.name, dataType: { type: postgresTypes[change.widen] }, widenOnly: true });
           if (change.default !== undefined) patches.push({ kind: 'default', from: change.name,
             value: change.default === null ? null : postgresLiteral(change.default), verifyLiteral: true });
           if (change.nullable !== undefined) patches.push({ kind: 'nullable', from: change.name, nullable: change.nullable });
         }
         const result = await invoke('postgres.columnEdit.preview', { ...target, editStamp: before.editStamp, changes: patches });
-        prepared = { token: result.token, sql: result.statements.join('\n'), warnings: [], acknowledgements: [] };
+        prepared = { token: result.token, sql: result.statements.join('\n'), warnings: [],
+          acknowledgements: changes.some(change => change.widen) ? [{ id: 'widen', label: text.confirmWiden }] : [] };
       }
       check();
       setPreview(prepared);
