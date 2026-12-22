@@ -75,6 +75,7 @@ export function SqliteNetworkColumnSyncDialog({ target, family, additions, chang
           const nullable = change.nullable ?? original.nullable;
           const value = change.default === null && nullable ? { kind: 'null' as const } : mysqlDefault(change.default);
           return { kind: 'alter', columnRef: original.columnRef, changes: {
+            ...(change.renameTo ? { name: change.renameTo } : {}),
             ...(change.widen ? { type: mysqlTypes[change.widen] } : {}),
             ...(change.nullable !== undefined ? { nullable: change.nullable } : {}),
             ...(change.default !== undefined ? { default: value } : {}),
@@ -111,10 +112,15 @@ export function SqliteNetworkColumnSyncDialog({ target, family, additions, chang
           if (change.default !== undefined) patches.push({ kind: 'default', from: change.name,
             value: change.default === null ? null : postgresLiteral(change.default), verifyLiteral: true });
           if (change.nullable !== undefined) patches.push({ kind: 'nullable', from: change.name, nullable: change.nullable });
+          // 同列其余动作仍引用旧名，改名必须放在它们之后。
+          if (change.renameTo) patches.push({ kind: 'rename', from: change.name, name: change.renameTo });
         }
         const result = await invoke('postgres.columnEdit.preview', { ...target, editStamp: before.editStamp, changes: patches });
         prepared = { token: result.token, sql: result.statements.join('\n'), warnings: [],
-          acknowledgements: changes.some(change => change.widen) ? [{ id: 'widen', label: text.confirmWiden }] : [] };
+          acknowledgements: [
+            ...(changes.some(change => change.widen) ? [{ id: 'widen', label: text.confirmWiden }] : []),
+            ...(changes.some(change => change.renameTo) ? [{ id: 'rename', label: text.confirmRename }] : []),
+          ] };
       }
       check();
       setPreview(prepared);

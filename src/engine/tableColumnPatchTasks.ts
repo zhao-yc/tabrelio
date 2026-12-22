@@ -140,10 +140,17 @@ async function verifyColumnTextDefaults(context: ColumnTaskContext, patches: rea
 /** 用原始快照的声明核对最终容量，不能让跨库入口传入任意类型转换或额外列操作。 */
 function assertNetworkColumnPatches(snapshot: Snapshot, patches: readonly ColumnPatch[]) {
   const document = documentOf(snapshot);
+  const occupied = new Set([...document.columnsByName.keys()].map(name => name.toLowerCase()));
   for (const patch of patches) {
     if (patch.kind === 'add') continue;
-    if (patch.kind !== 'alter' || Object.keys(patch.changes).some(key => !['type', 'nullable', 'default'].includes(key)))
-      throw Error('跨库字段核对只支持补列、扩容、默认值和可空性变更');
+    if (patch.kind !== 'alter' || Object.keys(patch.changes).some(key => !['name', 'type', 'nullable', 'default'].includes(key)))
+      throw Error('跨库字段核对只支持补列、改名、扩容、默认值和可空性变更');
+    // 不允许覆盖原列、互换列名或把多个字段合到同一名称。
+    if (patch.changes.name !== undefined) {
+      const key = patch.changes.name.toLowerCase();
+      if (occupied.has(key)) throw Error('跨库字段改名的目标名称已被占用');
+      occupied.add(key);
+    }
     const next = patch.changes.type;
     if (!next) continue;
     const current = document.columnsByName.get(snapshot.refs.get(patch.columnRef) ?? '');

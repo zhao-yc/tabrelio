@@ -9,8 +9,11 @@ export const sqliteNetworkStructureZh = {
   noPrimary: '无显式主键', add: '选中补建', addField: (name: string) => '补建字段 ' + name,
   openDraft: '预览选中的 SQLite 补列',
   addHint: '可向右侧 SQLite 补建选中的普通字段。受支持的常量默认值也用于读取目标旧行。',
-  selectChanges: '选择要同步的属性', changeField: (name: string, kind: 'type' | 'default' | 'nullable') =>
-    '同步字段' + ({ type: '类型', default: '默认值', nullable: '可空性' })[kind] + ' ' + name,
+  selectChanges: '选择要同步的属性', changeField: (name: string, kind: 'type' | 'default' | 'nullable' | 'rename') =>
+    '同步字段' + ({ type: '类型', default: '默认值', nullable: '可空性', rename: '名称' })[kind] + ' ' + name,
+  renameTo: (name: string) => '改名为 ' + name, selectedRenames: '选中的字段改名',
+  renameHint: '异名配对默认保留右侧名称。勾选改名并核验成功后，当前比较的目标字段映射和筛选会跟随新名称。',
+  confirmRename: '我已核对改名影响的查询和外部依赖，知道已保存的方案需要手动更新。',
   capacity: '目标容量较小', setType: (type: string) => '改为 ' + type, widen: (type: string) => '扩为 ' + type,
   allowNull: '允许 NULL', requireValue: '设为 NOT NULL', clearDefault: '移除默认值', setDefault: '同步默认值',
   defaultWithType: '同步默认值（需先勾选类型）',

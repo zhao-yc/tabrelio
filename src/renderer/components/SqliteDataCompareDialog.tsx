@@ -29,6 +29,7 @@ import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteNetworkCompareFilters } from './SqliteNetworkCompareFilters';
 import type { RenderSqliteNetworkStructure } from './SqliteNetworkStructureDialog';
+import { reboundNetworkFields } from '../sqliteNetworkStructure';
 import type { SqliteTransferFilterDraft } from './SqliteTransferFilter';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import '../sqliteDataCompare.css';
@@ -248,7 +249,13 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   const canSelect = fixedReview || !!output?.syncSnapshotId;
   const selectLabel = output?.syncSnapshotId ? syncText.select : reportText.selection;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
-  if (networkStructureOpen && networkReview && renderNetworkStructure) return renderNetworkStructure(networkReview, mapping, () => {
+  if (networkStructureOpen && networkReview && renderNetworkStructure) return renderNetworkStructure(networkReview, mapping, renames => {
+    if (renames?.length) {
+      const rebound = reboundNetworkFields(renames);
+      setMapping(rebound.mapping);
+      if (networkReview.sqliteSide === 'target') setSqliteRange(range => ({ ...range, filters: rebound.filters(range.filters) }));
+      else setServerRange(range => ({ ...range, rules: rebound.filters(range.rules) }));
+    }
     clear(); setNetworkStructureOpen(false); setSyncStatus(batchText.returnedFromStructure);
   }, true);
   if (structure && renderStructure) return renderStructure(structure, () => {

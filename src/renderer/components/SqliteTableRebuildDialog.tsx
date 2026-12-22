@@ -1,3 +1,5 @@
+import { sqliteNetworkStructureZh as networkText } from '../locales/sqliteNetworkStructure.zh-CN';
+import type { SqliteColumnRenameAction } from '../../shared/sqliteColumns';
 import { useDesignerFieldFind } from './DesignerFieldFind';
 import { SqliteForeignKeysEditor } from './SqliteForeignKeysEditor';
 import { SqlitePrimaryKeyEditor } from './SqlitePrimaryKeyEditor';
@@ -40,11 +42,11 @@ export interface SqliteTableRebuildServices {
 export const sqliteTableRebuildServices: SqliteTableRebuildServices = {
   inspect: input => invoke('sqlite.tableRebuild.inspect', input), preview: input => invoke('sqlite.tableRebuild.preview', input), apply: input => invoke('sqlite.tableRebuild.apply', input), release: input => invoke('sqlite.tableRebuild.release', input), cancel: taskId => invoke('query.cancel', { taskId }), subscribe: listener => window.dbark.onTask(listener),
 };
-export type SqliteTableRebuildSelection = { changes: SqliteTableRebuildChange[]; additions: SqliteTableCreateColumn[] };
+export type SqliteTableRebuildSelection = { changes: SqliteTableRebuildChange[]; additions: SqliteTableCreateColumn[]; columnRenames?: SqliteColumnRenameAction[] };
 interface Props { target: SqliteTableRebuildTarget; targetVersion: number; services?: SqliteTableRebuildServices;
   selection?: SqliteTableRebuildSelection; beforeWriteCheck?(taskId: string): Promise<void>;
   onClose(): void; onDirtyChange?(dirty: boolean): void; onApplied?(outcome: SqliteTableRebuildOutcome, version: number): void; onExecutionUncertain?(target: SqliteTableRebuildTarget): void; }
-type Risk = 'data' | 'dependencies' | 'space' | 'order' | 'foreign' | 'primary' | 'unique' | 'check' | 'notNull';
+type Risk = 'rename' | 'data' | 'dependencies' | 'space' | 'order' | 'foreign' | 'primary' | 'unique' | 'check' | 'notNull';
 type Draft = { checkEdits?: SqliteTableCheckEdit[]; checkForm?: SqliteCheckForm; uniqueEdits?: SqliteTableUniqueEdit[]; uniqueForm?: SqliteUniqueForm; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; primaryForm?: SqlitePrimaryKeyForm; foreignKeyEdits?: SqliteTableForeignKeyEdit[]; foreignForm?: SqliteForeignKeyForm; catalogue?: SqliteTableRebuildInspectOutput; selectedColumn: string; fieldEpoch: object; columnOrder: string[]; changes: SqliteTableRebuildChange[]; acknowledgements: Risk[]; preview?: SqliteTableRebuildPreviewOutput; confirmation: string; outcome?: SqliteTableRebuildOutcome; fact?: SqliteTableRebuildFact; locked: boolean };
 type Operation = { kind: 'inspect' | 'preview' | 'apply'; id: string; draft: Draft; lifetime: object; expectedStatements?: number; lease?: WorkspaceBusyLease; tableLeases: { id: string; lease: WorkspaceBusyLease }[]; acquiring: boolean; sent: boolean; cancelled: boolean; commitBoundary: boolean; resultReceived?: boolean; fact?: SqliteTableRebuildFact; promise?: Promise<void>; cancel?: Promise<void>; committed?: SqliteTableRebuildOutcome; uncertain?: boolean };
 /** 修改已有列类型、受限默认值与真实列顺序；COMMIT和全量后验均确认后才刷新。 */
@@ -77,8 +79,8 @@ export function SqliteTableRebuildDialog({ target, targetVersion, selection, bef
   function report(reason: unknown): void { if (lifetime.current) setError(errorMessage(reason)); else useWorkspace.getState().notify(errorMessage(reason), true); }
   /** 原顺序恢复后不发送冗余order；名称按真实目录逐项准确比较，包含生成字段。 */
   function orderChanged(value: Draft): boolean { return !!value.catalogue && (value.columnOrder.length !== value.catalogue.columns.length || value.columnOrder.some((name, index) => name !== value.catalogue!.columns[index]?.name)); }
-  function requiredRisks(value?: SqliteTableRebuildPreviewOutput): Risk[] { return ['data', 'dependencies', 'space', ...(value?.changedOrder ? ['order' as const] : []), ...(value?.changedForeignKeys ? ['foreign' as const] : []), ...(value?.changedPrimaryKey ? ['primary' as const] : []), ...(value?.changedUniques ? ['unique' as const] : []), ...(value?.changedChecks ? ['check' as const] : []), ...(value?.changedNotNull ? ['notNull' as const] : [])]; }
-  const riskLabel = (item: Risk) => item === 'notNull' ? text.notNullRisk : item === 'order' ? text.orderRisk : item === 'foreign' ? foreignText.risk : item === 'primary' ? primaryText.risk : item === 'unique' ? uniqueText.risk : item === 'check' ? checkText.risk : text.riskLabels[item];
+  function requiredRisks(value?: SqliteTableRebuildPreviewOutput): Risk[] { return ['data', 'dependencies', 'space', ...(value?.renamedColumns ? ['rename' as const] : []), ...(value?.changedOrder ? ['order' as const] : []), ...(value?.changedForeignKeys ? ['foreign' as const] : []), ...(value?.changedPrimaryKey ? ['primary' as const] : []), ...(value?.changedUniques ? ['unique' as const] : []), ...(value?.changedChecks ? ['check' as const] : []), ...(value?.changedNotNull ? ['notNull' as const] : [])]; }
+  const riskLabel = (item: Risk) => item === 'rename' ? networkText.confirmRename : item === 'notNull' ? text.notNullRisk : item === 'order' ? text.orderRisk : item === 'foreign' ? foreignText.risk : item === 'primary' ? primaryText.risk : item === 'unique' ? uniqueText.risk : item === 'check' ? checkText.risk : text.riskLabels[item];
   function replace(value: Draft): void { live.current = value; fixed.onDirtyChange?.(!value.outcome?.fact.commitAcknowledged && (!!value.preview || value.changes.length > 0 || !!value.foreignKeyEdits?.length || !!value.foreignForm || !!value.primaryKeyEdit || !!value.primaryForm || !!value.uniqueEdits?.length || !!value.uniqueForm || !!value.checkEdits?.length || !!value.checkForm || orderChanged(value) || !!value.acknowledgements.length || !!value.confirmation || value.locked)); setDraft(value); }
   /** 准确cap在release成功前保留责任；并发/迟到收尾共用同一Promise。 */
   async function releaseOne(kind: 'catalogueId' | 'previewId', id: string): Promise<void> { const key = kind + ':' + id; let pending = releasing.current.get(key); if (!pending) { pending = Promise.resolve().then(() => fixed.services.release({ [kind]: id })).then(() => { (kind === 'catalogueId' ? catalogues.current : previews.current).delete(id); }); releasing.current.set(key, pending); } try { await pending; } finally { if (releasing.current.get(key) === pending) releasing.current.delete(key); } }
@@ -228,6 +230,7 @@ export function SqliteTableRebuildDialog({ target, targetVersion, selection, bef
     if (!editable() || !draft.catalogue || !catalogueUsable() || draft.foreignForm || draft.primaryForm || draft.uniqueForm || draft.checkForm) return;
     const parsed = sqliteTableRebuildPreviewSchema.safeParse({
       catalogueId: draft.catalogue.catalogueId, changes: draft.changes, taskId: uid(),
+      ...(fixed.selection?.columnRenames?.length ? { columnRenames: fixed.selection.columnRenames } : {}),
       ...(fixed.selection?.additions.length ? { additions: fixed.selection.additions } : {}),
       ...(draft.checkEdits?.length ? { checkEdits: draft.checkEdits } : {}),
       ...(draft.primaryKeyEdit ? { primaryKeyEdit: draft.primaryKeyEdit } : {}),
@@ -257,6 +260,7 @@ export function SqliteTableRebuildDialog({ target, targetVersion, selection, bef
         if (!sameTarget(value.target) || value.catalogueId !== input.catalogueId || Date.parse(value.expiresAt) <= Date.now() ||
           (value.changedOrder === true) !== !!input.columnOrder || value.changedForeignKeys !== input.foreignKeyEdits?.length ||
           (value.changedPrimaryKey === true) !== !!input.primaryKeyEdit || value.changedUniques !== input.uniqueEdits?.length ||
+          value.renamedColumns !== input.columnRenames?.length ||
           value.changedChecks !== input.checkEdits?.length || value.addedColumns !== input.additions?.length ||
           value.changedNotNull !== (input.changes.filter(item => item.notNull !== undefined).length || undefined) ||
           value.changedTypes !== input.changes.filter(item => item.declaredType !== undefined).length ||
@@ -325,6 +329,9 @@ export function SqliteTableRebuildDialog({ target, targetVersion, selection, bef
           replace({ ...live.current, fieldEpoch: {} });
         }}><option value="keep">{text.keep}</option><option value="set">{text.notNullSet}</option><option value="remove">{text.notNullRemove}</option></select></Field><p>{text.notNullHint}</p>
       </section>}</>}
+      {!!fixed.selection?.columnRenames?.length && <section aria-label={networkText.selectedRenames}>
+        <p>{networkText.selectedRenames}</p><ul>{fixed.selection.columnRenames.map(column =>
+          <li key={column.name}>{column.name} → {column.newName}</li>)}</ul></section>}
       {!!fixed.selection?.additions.length && <section aria-label={text.selectedAdditions}><p>{text.selectedAdditions}</p><ul>{fixed.selection.additions.map(column => <li key={column.name}>{column.name} · {column.declaredType}</li>)}</ul></section>}
       <section aria-label={text.changes}>{!draft.changes.length && !reordered && <p>{text.noChanges}</p>}{draft.changes.map(change => <div key={change.column}><strong>{change.column}</strong><p>{text.newType}：{change.declaredType === undefined ? text.kept : change.declaredType || text.removedType} · {text.defaultKind}：{change.default ? text.defaultKinds[change.default.kind] : text.kept} · {text.notNullMode}：{change.notNull === undefined ? text.kept : change.notNull ? text.notNullSet : text.notNullRemove}</p>{change.default && 'value' in change.default && <pre>{change.default.value}</pre>}{!fixed.selection && <button type="button" disabled={draftDisabled} aria-label={text.removeChange(change.column)} onClick={() => removeColumnChange(change.column)}>{text.removeChange(change.column)}</button>}</div>)}</section></>}
     {catalogue && !fixed.selection && <SqlitePrimaryKeyEditor catalogue={catalogue} edit={draft.primaryKeyEdit} form={draft.primaryForm} disabled={draftDisabled || !!draft.foreignForm || !!draft.uniqueForm || !!draft.checkForm} onAction={primaryAction}/>}

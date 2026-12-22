@@ -87,6 +87,20 @@ afterEach(async () => {
 });
 
 describe('字段结构短会话与一次性计划', () => {
+  it('跨库改名禁止占用旧名称，改名要求核对外部依赖并读回新列', async () => {
+    const before = await get();
+    const prepare = (name: string) => engine.handle('schema.columns.preview', { snapshotId: before.snapshotId,
+      verifyExistingValues: true, patches: [{ kind: 'alter', columnRef: before.columns[1].columnRef, changes: { name } }],
+      taskId: 'cross-name-' + nextId, connectionRevision: 1 }) as Promise<TableColumnPreviewOutput>;
+    for (const name of ['ID', 'V']) await expect(prepare(name)).rejects.toThrow('目标名称已被占用');
+    const plan = await prepare('renamed');
+    expect(plan.sql).toContain('RENAME COLUMN `v` TO `renamed`');
+    expect(plan.requiredAcknowledgements).toContain('external-name-dependencies');
+    expect(sent.some(({ sql }) => sql.startsWith('ALTER TABLE'))).toBe(false);
+    ddlAfter = original.replace('`v`', '`renamed`');
+    expect(await apply(plan)).toMatchObject({ ddlCompleted: true, definitionVerified: true });
+  });
+
   it('跨库类型补丁拒绝缩容、无符号和跨族转换，同族扩容也启用严格模式并回读', async () => {
     source = original.replace('varchar(20)', 'int');
     const before = await get();

@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import type { SqliteColumnsInspectOutput } from '../../src/shared/sqliteColumns';
 import type { SqliteNetworkStructureColumn } from '../../src/shared/sqliteNetworkStructure';
 import { sqliteNetworkWidening } from '../../src/shared/sqliteNetworkColumnTypes';
-import { compareSqliteNetworkStructure, postgresFieldActions, selectedSqliteNetworkChanges, sqliteNetworkFieldOptions, sqliteNetworkStructureDifferences,
+import { compareSqliteNetworkStructure, postgresFieldActions, reboundNetworkFields, selectedSqliteNetworkChanges, sqliteNetworkFieldActions, sqliteNetworkFieldOptions, sqliteNetworkStructureDifferences,
   toggleSqliteNetworkField } from '../../src/renderer/sqliteNetworkStructure';
 import { sqliteNetworkStructureZh as text } from '../../src/renderer/locales/sqliteNetworkStructure.zh-CN';
 
@@ -23,6 +23,54 @@ function server(data: Partial<SqliteNetworkStructureColumn> = {}) {
 
 const outbound = [{ source: '本地列', target: 'remote', key: false }];
 const inbound = [{ source: 'remote', target: '本地列', key: false }];
+
+test('仅显式配对可勾选 SQLite 改名，单选不触发重建，与类型变更合并按旧名重建再改名', () => {
+  const db = local('TEXT');
+  const [row] = compareSqliteNetworkStructure(db, server(), 'target', inbound, 'mysql');
+  expect(sqliteNetworkFieldOptions(row, 'mysql')).toContainEqual({ kind: 'rename', label: text.renameTo('remote') });
+  const picked = toggleSqliteNetworkField(new Map(), row, 'rename', true);
+  const plan = selectedSqliteNetworkChanges([row], picked, 'mysql');
+  expect(plan.renames).toEqual([{ kind: 'rename', name: '本地列', newName: 'remote' }]);
+  expect(plan.rebuilds).toEqual([]);
+  expect(sqliteNetworkFieldActions(row, picked.get('本地列'), 'target', 'mysql')).toBe(1);
+  const both = toggleSqliteNetworkField(picked, row, 'type', true);
+  expect(sqliteNetworkFieldActions(row, both.get('本地列'), 'target', 'mysql')).toBe(2);
+  expect(selectedSqliteNetworkChanges([row], both, 'mysql')).toMatchObject({
+    renames: plan.renames, rebuilds: [{ column: '本地列', declaredType: 'INTEGER' }],
+  });
+  expect(compareSqliteNetworkStructure(db, server(), 'target', [], 'mysql').some(r => r.rename)).toBe(false);
+  expect(compareSqliteNetworkStructure({ ...db, readOnly: true }, server(), 'target', inbound, 'mysql')[0].rename).toBeUndefined();
+  db.columns.push({ ...db.columns[0], name: 'REMOTE', cid: 1 });
+  expect(compareSqliteNetworkStructure(db, server(), 'target', inbound, 'mysql')[0].rename).toBeUndefined();
+});
+
+test('网络库改名按目标规则核对名称，改名和扩容各自可选且准确计数', () => {
+  for (const family of ['mysql', 'postgresql'] as const) {
+    const db = local('INTEGER');
+    const metadata = server({ declaredType: family === 'postgresql' ? 'integer' : 'int' });
+    const [row] = compareSqliteNetworkStructure(db, metadata, 'source', outbound, family);
+    const picked = toggleSqliteNetworkField(new Map(), row, 'rename', true);
+    expect(selectedSqliteNetworkChanges([row], picked, family).alterations).toEqual([{ name: 'remote', renameTo: '本地列' }]);
+    const both = toggleSqliteNetworkField(picked, row, 'type', true);
+    expect(sqliteNetworkFieldActions(row, both.get('remote'), 'source', family)).toBe(family === 'mysql' ? 1 : 2);
+    expect(selectedSqliteNetworkChanges([row], both, family).alterations).toEqual([{ name: 'remote', renameTo: '本地列', widen: 'integer' }]);
+    metadata.columns.push({ ...metadata.columns[0], name: '本地列' });
+    expect(compareSqliteNetworkStructure(db, metadata, 'source', outbound, family)[0].networkAlter?.renameTo).toBeUndefined();
+    db.columns[0].name = 'Remote';
+    const [alias] = compareSqliteNetworkStructure(db, server(), 'source', [{ ...outbound[0], source: 'Remote' }], family);
+    expect(alias.networkAlter?.renameTo).toBe(family === 'mysql' ? undefined : 'Remote');
+  }
+});
+
+test('改名按核验顺序更新目标映射和筛选，保留来源、匹配键、筛选分组和未涉及列', () => {
+  const next = reboundNetworkFields([{ name: 'remote', newName: 'temp' }, { name: 'temp', newName: '最终列' }]);
+  const fields = [{ source: 'remote', target: 'remote', key: true }, { source: '另一列', target: 'REMOTE', key: false }];
+  expect(next.mapping(fields)).toEqual([{ source: 'remote', target: '最终列', key: true }, fields[1]]);
+  const rule = { column: 'remote', group: 'g1', value: 'remote' };
+  expect(next.filters([rule])).toEqual([{ column: '最终列', group: 'g1', value: 'remote' }]);
+  expect(fields[0].target).toBe('remote');
+  expect(rule.column).toBe('remote');
+});
 
 test('异名配对按新容量核对整数默认值，取消扩容不连带提交其他属性', () => {
   const rows = compareSqliteNetworkStructure(local('INTEGER', '9007199254740993'), server(), 'source', outbound, 'postgresql');

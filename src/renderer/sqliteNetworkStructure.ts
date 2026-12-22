@@ -1,4 +1,4 @@
-import type { SqliteColumnsAction, SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
+import { sqliteColumnRenameActionSchema, type SqliteColumnRenameAction, type SqliteColumnsAction, type SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
 import type { DataCompareMapping } from '../shared/dataCompareMapping';
 import { mappedColumns } from '../shared/dataCompareMapping';
 import type { SqliteNetworkStructureCatalogue, SqliteNetworkStructureColumn } from '../shared/sqliteNetworkStructure';
@@ -14,14 +14,14 @@ import { sqliteNetworkStructureZh as text } from './locales/sqliteNetworkStructu
 type Column = Pick<SqliteNetworkStructureColumn, 'name' | 'declaredType' | 'nullable' | 'generated' | 'hasDefault' | 'primaryOrder'>;
 export type SqliteNetworkColumnAddition = { name: string; storage: SqliteNetworkStorage; nullable: boolean; literal?: string };
 type NetworkLiteral = Pick<SqliteNetworkColumnAddition, 'storage'> & { literal: string };
-export type SqliteNetworkColumnChange = { name: string; widen?: SqliteNetworkStorage; nullable?: boolean; default?: NetworkLiteral | null };
+export type SqliteNetworkColumnChange = { name: string; renameTo?: string; widen?: SqliteNetworkStorage; nullable?: boolean; default?: NetworkLiteral | null };
 type NetworkFamily = 'mysql' | 'postgresql';
 export interface SqliteNetworkStructureRow {
   source?: Column; target?: Column; network: SqliteNetworkStructureColumn | undefined;
   sqliteType?: SqliteNetworkStructureColumn['sqliteType'] | 'REAL';
   changes: string[]; add?: Extract<SqliteColumnsAction, { kind: 'add' }>; rebuild?: SqliteTableRebuildChange;
   networkAdd?: SqliteNetworkColumnAddition; networkAlter?: SqliteNetworkColumnChange;
-  defaultNeedsType?: boolean;
+  rename?: SqliteColumnRenameAction; defaultNeedsType?: boolean;
 }
 const fold = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
 
@@ -81,12 +81,16 @@ function networkLiteral(storage: SqliteNetworkColumnAddition['storage'], value: 
   if (value.kind !== 'text' || !value.value.includes('\0')) return value.value;
 }
 
+function validNetworkName(name: string, family: NetworkFamily) {
+  return family === 'postgresql' ? postgresNewIdentifier.safeParse(name).success
+    : /^[\u0020-\u007e\u0080-\ud7ff\ue000-\uffff]{1,64}$/u.test(name) && name.trimEnd() === name;
+}
+
 function networkAddition(column: SqliteColumnsInspectOutput['columns'][number], value: SqliteTableCreateDefault | undefined,
   family: NetworkFamily): SqliteNetworkColumnAddition | undefined {
   const { name, notNull } = column;
   const storage = networkStorage(column.declaredType);
-  if (!storage || !value || (family === 'postgresql' ? !postgresNewIdentifier.safeParse(name).success
-    : !/^[\u0020-\u007e\u0080-\ud7ff\ue000-\uffff]{1,64}$/u.test(name) || name.trimEnd() !== name)) return;
+  if (!storage || !value || !validNetworkName(name, family)) return;
   const result = { name, storage, nullable: !notNull };
   if (value.kind === 'none' || value.kind === 'null') return result.nullable ? result : undefined;
   const literal = networkLiteral(storage, value, family);
@@ -160,6 +164,12 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
   const names = new Set(local.map(column => fold(column.name)));
   const serverNames = new Map<string, number>();
   for (const column of server.columns) serverNames.set(fold(column.name), (serverNames.get(fold(column.name)) ?? 0) + 1);
+  const mysqlNames = new Set(server.columns.map(column => column.name.toLowerCase()));
+  const mysqlCandidates = new Map<string, number>();
+  for (const column of local) {
+    const key = column.name.toLowerCase();
+    mysqlCandidates.set(key, (mysqlCandidates.get(key) ?? 0) + 1);
+  }
   const remote = new Map(server.columns.map(column => [column.name, column]));
   const localDefaults = new Map(sqlite.columns.map(column => [column.name, sqliteConstant(column.defaultSql)]));
   const definitions = new Map<string, ReturnType<typeof inspectSqliteTableColumnDefinitions>[number]>();
@@ -185,6 +195,7 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     const projectedType = network?.sqliteType === 'ANY' && !sqlite.strict ? 'REAL' : network?.sqliteType;
     const changes: string[] = [];
     let rebuild: SqliteTableRebuildChange | undefined;
+    let rename: SqliteColumnRenameAction | undefined;
     let networkAlter: SqliteNetworkColumnChange | undefined;
     let defaultNeedsType = false;
     if (!source || !target) changes.push(text.missing);
@@ -213,6 +224,20 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
         defaultNeedsType = !!networkAlter?.default && !fitsNetworkLiteral(network.declaredType, networkAlter.default, family);
         if (networkAlter?.widen) changes.push(text.capacity);
       }
+      // 只接受用户明确配对且未占用的名称。即使同批另一个字段要改名，也不借用它的旧名。
+      if (aliases.get(source.name) === target.name && source.name !== target.name && network.canAlter &&
+        !sqliteColumn.generated && !sqliteColumn.primaryOrder) {
+        if (sqliteSide === 'target' && !sqlite.readOnly && !names.has(fold(source.name)) && serverNames.get(fold(source.name)) === 1 &&
+          ![source.name, target.name].some(name => ['rowid', '_rowid_', 'oid'].includes(fold(name)))) {
+          const parsed = sqliteColumnRenameActionSchema.safeParse({ kind: 'rename', name: target.name, newName: source.name });
+          if (parsed.success) rename = parsed.data;
+        }
+        if (sqliteSide === 'source' && family && validNetworkName(source.name, family) &&
+          (family === 'postgresql' ? !remote.has(source.name) && !['ctid', 'xmin', 'cmin', 'xmax', 'cmax', 'tableoid'].includes(source.name)
+            : !mysqlNames.has(source.name.toLowerCase()) && mysqlCandidates.get(source.name.toLowerCase()) === 1)) {
+          networkAlter = { ...networkAlter, name: target.name, renameTo: source.name };
+        }
+      }
     }
     const mayAdd = sqliteSide === 'target' && !target && !sqlite.readOnly && network?.canAdd &&
       !names.has(fold(network.name)) && serverNames.get(fold(network.name)) === 1;
@@ -221,7 +246,8 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     }) : undefined;
     const networkAdd = source && !target ? outbound.get(source.name) : undefined;
     return { source, target, network, sqliteType: projectedType, changes, ...(column?.success ? { add: { kind: 'add', column: column.data } } : {}), ...(rebuild ? { rebuild } : {}),
-      ...(networkAdd ? { networkAdd } : {}), ...(networkAlter ? { networkAlter } : {}), ...(defaultNeedsType ? { defaultNeedsType } : {}) };
+      ...(networkAdd ? { networkAdd } : {}), ...(networkAlter ? { networkAlter } : {}), ...(rename ? { rename } : {}),
+      ...(defaultNeedsType ? { defaultNeedsType } : {}) };
   }
 
   const pairs = left.map(source => {
@@ -232,7 +258,7 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
   return [...pairs, ...right.filter(column => !claimed.has(column.name)).map(target => row(undefined, target))];
 }
 
-export type SqliteNetworkFieldOption = 'add' | 'type' | 'nullable' | 'default';
+export type SqliteNetworkFieldOption = 'add' | 'rename' | 'type' | 'nullable' | 'default';
 export type SqliteNetworkFieldSelection = ReadonlyMap<string, ReadonlySet<SqliteNetworkFieldOption>>;
 
 /** PostgreSQL 单精度字段扩容时，原有效默认值也要按双精度重述，占用一次默认值动作。 */
@@ -242,10 +268,31 @@ export function postgresFieldActions(row: SqliteNetworkStructureRow, chosen: Rea
     chosen.has('type') && !chosen.has('default') ? 1 : 0);
 }
 
+/** SQLite 重建时，改名在核对原字段值后另占一个动作。MySQL 的 CHANGE 一次包含全部属性。 */
+export function sqliteNetworkFieldActions(row: SqliteNetworkStructureRow, chosen: ReadonlySet<SqliteNetworkFieldOption> | undefined,
+  side: CompareSide, family: NetworkFamily) {
+  if (!chosen?.size || !(row.add || row.rebuild || row.rename || row.networkAlter || row.networkAdd)) return 0;
+  if (side === 'target') return chosen.has('rename') && chosen.size > 1 ? 2 : 1;
+  return family === 'postgresql' ? postgresFieldActions(row, chosen) : 1;
+}
+
+export type AppliedColumnRenames = readonly { name: string; newName: string }[];
+
+/** 只改写已确认的目标引用。多轮改名按提交顺序衔接，保留字段顺序、匹配键和原筛选组。 */
+export function reboundNetworkFields(renames: AppliedColumnRenames) {
+  const rename = (name: string) => renames.reduce((current, item) => item.name === current ? item.newName : current, name);
+  return {
+    mapping: (mapping: DataCompareMapping) => mapping.map(pair => ({ ...pair, target: rename(pair.target) })),
+    filters: <T extends { column: string }>(rules: T[]) => rules.map(rule => ({ ...rule, column: rename(rule.column) })),
+  };
+}
+
 /** 比较表中每个可操作属性对应独立选择，默认值可能依赖同列扩容或新的 SQLite 亲和性。 */
 export function sqliteNetworkFieldOptions(row: SqliteNetworkStructureRow, family: NetworkFamily) {
   const options: { kind: SqliteNetworkFieldOption; label: string }[] = [];
   const { rebuild, networkAlter: alter } = row;
+  const newName = row.rename?.newName ?? alter?.renameTo;
+  if (newName) options.push({ kind: 'rename', label: text.renameTo(newName) });
   if (row.add || row.networkAdd) options.push({ kind: 'add', label: text.add });
   if (rebuild?.declaredType) options.push({ kind: 'type', label: text.setType(rebuild.declaredType) });
   if (alter?.widen) options.push({ kind: 'type', label: text.widen(family === 'mysql'
@@ -277,9 +324,11 @@ export function toggleSqliteNetworkField(selection: SqliteNetworkFieldSelection,
 export function selectedSqliteNetworkChanges(rows: SqliteNetworkStructureRow[], selection: SqliteNetworkFieldSelection, family: NetworkFamily) {
   const rebuilds: SqliteTableRebuildChange[] = [], alterations: SqliteNetworkColumnChange[] = [];
   const additions: NonNullable<SqliteNetworkStructureRow['add']>[] = [], networkAdditions: SqliteNetworkColumnAddition[] = [];
-  for (const { rebuild, networkAlter, network, add, networkAdd, defaultNeedsType } of rows) {
+  const renames: SqliteColumnRenameAction[] = [];
+  for (const { rebuild, networkAlter, network, add, networkAdd, rename, defaultNeedsType } of rows) {
     if (add && selection.get(add.column.name)?.has('add')) additions.push(add);
     if (networkAdd && selection.get(networkAdd.name)?.has('add')) networkAdditions.push(networkAdd);
+    if (rename && selection.get(rename.name)?.has('rename')) renames.push(rename);
     const name = rebuild?.column ?? networkAlter?.name;
     if (name === undefined) continue;
     const chosen = selection.get(name);
@@ -294,6 +343,7 @@ export function selectedSqliteNetworkChanges(rows: SqliteNetworkStructureRow[], 
     }
     if (networkAlter && network) {
       const change: SqliteNetworkColumnChange = { name };
+      if (chosen.has('rename') && networkAlter.renameTo) change.renameTo = networkAlter.renameTo;
       if (chosen.has('type') && networkAlter.widen) change.widen = networkAlter.widen;
       if (chosen.has('nullable') && networkAlter.nullable !== undefined) change.nullable = networkAlter.nullable;
       if (selectDefault && networkAlter.default !== undefined) change.default = networkAlter.default;
@@ -304,10 +354,10 @@ export function selectedSqliteNetworkChanges(rows: SqliteNetworkStructureRow[], 
         if ((change.widen === 'real' || family === 'mysql' && (change.widen === 'text' || change.widen === 'blob')) && current?.kind === change.widen)
           change.default = { storage: change.widen, literal: current.value };
       }
-      if (change.widen || change.nullable !== undefined || change.default !== undefined) alterations.push(change);
+      if (change.renameTo || change.widen || change.nullable !== undefined || change.default !== undefined) alterations.push(change);
     }
   }
-  return { rebuilds, alterations, additions, networkAdditions };
+  return { rebuilds, alterations, additions, networkAdditions, renames };
 }
 
 export function sqliteNetworkPrimary(rows: SqliteNetworkStructureRow[]) {

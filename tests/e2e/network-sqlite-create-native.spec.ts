@@ -367,9 +367,9 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     }
     await direct.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
     await sqliteScope.getByRole('button', { name: sqliteFilters.addFilter, exact: true }).click();
-    await sqliteScope.getByLabel(sqliteFilters.filterColumn(1), { exact: true }).selectOption('id');
-    await sqliteScope.getByLabel(sqliteFilters.filterKind(1), { exact: true }).selectOption('integer');
-    await sqliteScope.getByLabel(sqliteFilters.filterValue(1), { exact: true }).fill('-1');
+    await sqliteScope.getByLabel(sqliteFilters.filterColumn(1), { exact: true }).selectOption('备注');
+    await sqliteScope.getByLabel(sqliteFilters.filterKind(1), { exact: true }).selectOption('text');
+    await sqliteScope.getByLabel(sqliteFilters.filterValue(1), { exact: true }).fill('目标原记录');
     await direct.locator('summary').filter({ hasText: batch.serverCompareFilter }).click();
     for (const [column, value] of [['flag', '1'], ['ref', '9007199254740993'], ['ref', '9007199254740994']]) {
       await serverScope.getByLabel(zh.table.text009).selectOption(column);
@@ -478,7 +478,7 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     writeLocal(`CREATE INDEX reverse_target_amount ON reverse_target(amount);
       ALTER TABLE reverse_target ADD COLUMN exact_number TEXT DEFAULT '9007199254740995';
       ALTER TABLE reverse_target ADD COLUMN unsafe_number TEXT DEFAULT '0012';
-      ALTER TABLE reverse_target ADD COLUMN type_only INT DEFAULT 19;
+      ALTER TABLE reverse_target ADD COLUMN legacy_number INT DEFAULT 19;
       ALTER TABLE reverse_target ADD COLUMN nullable_only INTEGER DEFAULT 12`);
     const keptIndexes = () => read("SELECT name, sql FROM sqlite_schema WHERE type='index' AND tbl_name='reverse_target'");
     const previousIndexes = keptIndexes();
@@ -486,8 +486,12 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     const rebuild = page.getByRole('dialog', { name: rebuildText.title, exact: true });
     const rebuildSql = rebuild.getByLabel(rebuildText.previewTitle, { exact: true });
     const rebuildApply = rebuild.getByRole('button', { name: rebuildText.apply, exact: true });
-    const change = (name: string, kind: 'type' | 'nullable' | 'default') =>
+    const change = (name: string, kind: 'type' | 'nullable' | 'default' | 'rename') =>
       structure.getByRole('checkbox', { name: structureText.changeField(name, kind), exact: true });
+    await structure.locator('summary').filter({ hasText: mapping.title }).click();
+    await structure.getByLabel(mapping.source, { exact: true }).selectOption('type_only');
+    await structure.getByLabel(mapping.target, { exact: true }).selectOption('legacy_number');
+    await structure.getByRole('button', { name: mapping.add, exact: true }).click();
     async function previewRebuild(defaultAmount: number, failure?: 'null' | 'loss') {
       await expect(structure.getByRole('row').filter({ hasText: 'amount ·' })).toContainText(structureText.defaultValue);
       await expect(structure.getByRole('row').filter({ hasText: 'preset_bytes ·' })).toContainText(structureText.same);
@@ -498,7 +502,9 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       await expect(change('exact_number', 'default')).toBeDisabled();
       await change('exact_number', 'type').check();
       await change('exact_number', 'default').check();
-      await change('type_only', 'type').check();
+      await change('legacy_number', 'type').check();
+      await expect(change('legacy_number', 'rename')).not.toBeChecked();
+      await change('legacy_number', 'rename').check();
       await change('nullable_only', 'nullable').check();
       await addToSqlite('sync_added').check();
       await structure.getByRole('button', { name: structureText.openRebuildDraft, exact: true }).click();
@@ -507,9 +513,12 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       await expect(rebuildSql).toContainText("DEFAULT '同步备注'");
       await expect(rebuildSql).toContainText('DEFAULT 91');
       await expect(rebuildSql).toContainText('DEFAULT 9007199254740993');
+      await expect(rebuildSql).toContainText('RENAME COLUMN "legacy_number" TO "type_only"');
       for (const label of [...Object.values(rebuildText.riskLabels), rebuildText.notNullRisk])
         await rebuild.getByRole('checkbox', { name: label, exact: true }).check();
       await rebuild.getByLabel(rebuildText.confirmation, { exact: true }).fill('main.reverse_target');
+      await expect(rebuildApply).toBeDisabled();
+      await rebuild.getByRole('checkbox', { name: structureText.confirmRename, exact: true }).check();
     }
     await previewRebuild(42);
     await query('ALTER TABLE draft_target ALTER COLUMN amount SET DEFAULT 84');
@@ -537,6 +546,7 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     expect(read("SELECT name FROM pragma_table_info('reverse_target') WHERE name='sync_added'")).toEqual([]);
     expect(read('SELECT DISTINCT unsafe_number, exact_number FROM reverse_target'))
       .toEqual([{ unsafe_number: '0012', exact_number: '9007199254740995' }]);
+    expect(read('SELECT DISTINCT legacy_number FROM reverse_target')).toEqual([{ legacy_number: 19 }]);
     await rebuild.getByRole('button', { name: rebuildText.close, exact: true }).click();
     await rebuild.getByRole('button', { name: rebuildText.discardClose, exact: true }).click();
 
@@ -565,6 +575,7 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await expect(change('amount', 'default')).toHaveCount(0);
     await expect(change('exact_number', 'type')).toHaveCount(0);
     await expect(change('exact_number', 'nullable')).toBeEnabled();
+    await expect(change('type_only', 'default')).toBeEnabled();
 
     // 同批同步普通索引和显式唯一索引，保留唯一性不同及带专有语义的目标定义。
     await query('CREATE INDEX compare_order ON draft_target(label, amount DESC)');
@@ -653,7 +664,27 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await indexDraft.getByRole('button', { name: indexText.close, exact: true }).click();
     await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_order' })).toContainText(indexCompareText.same);
     await indexCompare.getByRole('button', { name: indexCompareText.back, exact: true }).click();
+    // 单独改名走原生 ALTER，保留索引、原行，返回数据比较后沿用新列名及原筛选值。
+    await change('备注', 'rename').check();
+    await structure.getByRole('button', { name: structureText.openRebuildDraft, exact: true }).click();
+    await expect(columns.getByRole('button', { name: columnText.preview, exact: true, disabled: false })
+      .or(columns.getByRole('alert')).first()).toBeVisible();
+    await expect(columns.getByRole('alert')).toHaveCount(0);
+    await columns.getByRole('button', { name: columnText.preview, exact: true }).click();
+    await expect(columns.getByLabel(columnText.previewTitle)).toContainText('RENAME COLUMN "备注" TO "label"');
+    await columns.getByLabel(columnText.confirmation, { exact: true }).fill('main.reverse_target');
+    await expect(applyColumns).toBeDisabled();
+    await columns.getByRole('checkbox', { name: structureText.confirmRename, exact: true }).check();
+    await applyColumns.click();
+    await expect(columns.getByText(columnText.committed, { exact: true })).toBeVisible();
+    expect(read('SELECT CAST(id AS TEXT) AS id, label, amount FROM reverse_target ORDER BY id')).toEqual(prior);
+    expect(read("SELECT name FROM pragma_index_info('reverse_target_keep') ORDER BY seqno")).toEqual([{ name: 'label' }, { name: 'id' }]);
+    await columns.getByRole('button', { name: columnText.close, exact: true }).click();
     await structure.getByRole('button', { name: structureText.close, exact: true }).click();
+    await expect(direct.getByRole('cell', { name: 'label', exact: true })).toHaveCount(2);
+    await direct.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
+    await expect(sqliteScope.getByLabel(sqliteFilters.filterColumn(1), { exact: true })).toHaveValue('label');
+    await expect(sqliteScope.getByLabel(sqliteFilters.filterValue(1), { exact: true })).toHaveValue('目标原记录');
     await direct.getByRole('checkbox', { name: mapping.key + ' ref', exact: true }).check();
     await run.click();
     await expect(direct.getByText(batch.networkCompareIndependent, { exact: true })).toBeVisible();
@@ -967,7 +998,7 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       ratio ${pg ? 'REAL' : 'DOUBLE'} DEFAULT 0.5, payload ${pg ? 'BYTEA' : 'LONGBLOB'},
       must_fill VARCHAR(40), too_short VARCHAR(3), too_wide INTEGER,
       wide_qty SMALLINT NOT NULL DEFAULT 9, wide_ratio ${pg ? 'REAL' : 'FLOAT'} DEFAULT 0.5,
-      wide_bytes ${pg ? 'BYTEA' : 'VARBINARY(2)'}, keep_label VARCHAR(12) DEFAULT '旧值', keep_number INTEGER NOT NULL DEFAULT -21,
+      wide_bytes ${pg ? 'BYTEA' : 'VARBINARY(2)'}, keep_label VARCHAR(12) DEFAULT '旧值', legacy_number INTEGER NOT NULL DEFAULT -21,
       keep_ratio ${pg ? 'REAL' : 'FLOAT'} DEFAULT 0.1
     )${pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'}`);
     await query("INSERT INTO existing_target(ref,remote_label,qty,clear_value,lob_clear) VALUES (1,'keep',7,'untouched','untouched lob')");
@@ -991,6 +1022,9 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await structure.locator('summary').filter({ hasText: mapping.title }).click();
     await structure.getByLabel(mapping.source, { exact: true }).selectOption('本地标签');
     await structure.getByLabel(mapping.target, { exact: true }).selectOption('remote_label');
+    await structure.getByRole('button', { name: mapping.add, exact: true }).click();
+    await structure.getByLabel(mapping.source, { exact: true }).selectOption('keep_number');
+    await structure.getByLabel(mapping.target, { exact: true }).selectOption('legacy_number');
     await structure.getByRole('button', { name: mapping.add, exact: true }).click();
     const changed = page.getByRole('dialog', { name: structureText.networkSyncTitle, exact: true });
     const changesButton = structure.getByRole('button', { name: structureText.openNetworkSyncDraft, exact: true });
@@ -1061,15 +1095,15 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await expect(syncedLabel).not.toContainText(structureText.defaultValue);
 
     // 先核对超出原有容量的默认值必须依赖扩容，再分别核验旧行和省略这些字段的新行。
-    const wideFields = async () => {
+    const wideFields = async (column: 'legacy_number' | 'keep_number' = 'keep_number') => {
       const sql = `SELECT ${pg ? 'wide_qty::text' : 'CAST(wide_qty AS CHAR)'} AS qty_text,
-        wide_ratio, too_short, keep_label, ${pg ? 'keep_number::text' : 'CAST(keep_number AS CHAR)'} AS retained,
+        wide_ratio, too_short, keep_label, ${pg ? column + '::text' : 'CAST(' + column + ' AS CHAR)'} AS retained,
         ${pg ? 'keep_ratio::double precision' : 'keep_ratio'} AS actual_ratio,
         ${pg ? "encode(wide_bytes,'hex')" : 'LOWER(HEX(wide_bytes))'} AS raw_bytes FROM existing_target ORDER BY ref`;
       // MySQL 用二进制协议核对实际 FLOAT，避免文本协议将单精度原值显示成 0.1。
       return pg ? (await postgres!.query(sql)).rows : (await mysql!.execute<RowDataPacket[]>(sql))[0];
     };
-    const oldWide = await wideFields();
+    const oldWide = await wideFields('legacy_number');
     expect(oldWide[0].actual_ratio).toBe(Math.fround(0.1));
     for (const name of ['too_short', 'wide_qty', 'wide_ratio', ...(pg ? [] : ['wide_bytes'])]) {
       await expect(change(name, 'default')).toBeDisabled();
@@ -1082,13 +1116,15 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     }
     if (pg) await change('wide_bytes', 'default').check();
     await change('keep_label', 'type').check();
-    await change('keep_number', 'type').check();
+    await change('legacy_number', 'type').check();
+    await change('legacy_number', 'rename').check();
     await change('keep_ratio', 'type').check();
     await changesButton.click();
     await expect(changePreview.or(applyError).first()).toBeVisible();
     if (await applyError.isVisible()) throw Error(await applyError.innerText());
     await expect(changePreview).toContainText('9007199254740993');
     await expect(changePreview).toContainText(pg ? 'double precision' : 'DOUBLE');
+    await expect(changePreview).toContainText(pg ? 'RENAME COLUMN "legacy_number" TO "keep_number"' : 'CHANGE COLUMN `legacy_number` `keep_number`');
     await expect(changePreview).not.toContainText('新值');
     await changed.getByRole('textbox', { name: structureText.networkConfirm, exact: true })
       .fill(database + (pg ? '."public"."existing_target"' : '.existing_target'));
