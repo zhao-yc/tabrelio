@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { structureCompareReportZh as files, type StructureCompareBatchReport } from '../../shared/structureCompareReport';
+import { structureCompareReportZh as files, type SavedStructureFile, type StructureCompareBatchReport } from '../../shared/structureCompareReport';
 import { extractStructureRows, filterStructureRows, indexStructureReport, initialStructureFilter,
   needsReview, type StructureDetail, type StructureFilter } from '../structureReportBrowser';
 import { structureBrowserZh as text, structureFileZh } from '../locales/structureReportBrowser.zh-CN';
@@ -71,11 +71,16 @@ export function SyncReview({ items, sync, exclude, change }: {
 }
 
 /** 原窗口提供本次比较的勾选能力。过期后仍可只读浏览和导出打开时的报告。 */
-function StructureReportBrowser({ document, sync, close }: { document: StructureCompareBatchReport; sync?: StructureSync; close(): void }) {
+function StructureReportBrowser({ document, sync, close, initialFile }: {
+  document: StructureCompareBatchReport; sync?: StructureSync; close(): void; initialFile?: SavedStructureFile;
+}) {
   const index = useMemo(() => indexStructureReport(document), [document]);
   const save = useStructureReportSave();
   const [loading, setLoading] = useState(false);
-  const [file, setFile] = useState<FileReview>();
+  function reviewFile(opened: SavedStructureFile): FileReview {
+    return { name: opened.name, mode: fileMode(opened), ...reviewStructureFile(opened.report, index) };
+  }
+  const [file, setFile] = useState(() => initialFile && reviewFile(initialFile));
   const busy = loading || save.saving;
   const [filter, setFilter] = useState(initialStructureFilter);
   const [syncState, setSyncState] = useState('');
@@ -123,7 +128,7 @@ function StructureReportBrowser({ document, sync, close }: { document: Structure
     save.active.current = true; setLoading(true); save.clear();
     try {
       const opened = await invoke('structureCompare.report.open', {});
-      if (opened) setFile({ name: opened.name, mode: fileMode(opened), ...reviewStructureFile(opened.report, index) });
+      if (opened) setFile(reviewFile(opened));
     } catch (reason) { save.setError(errorMessage(reason)); }
     finally { save.active.current = false; setLoading(false); }
   }
@@ -248,7 +253,9 @@ export function sameStructureScope(previous: readonly unknown[], current: readon
 
 /** 绑定打开时的表对、原始比较及同步清单。目录刷新或连接版本变化时不能将旧勾选套到新报告上。 */
 export function useStructureBrowser(scope: readonly unknown[], bind: (report: StructureCompareBatchReport) => StructureSync) {
-  const [session, setSession] = useState<{ report: StructureCompareBatchReport; scope: readonly unknown[]; sync: StructureSync }>();
+  const [session, setSession] = useState<{
+    report: StructureCompareBatchReport; scope: readonly unknown[]; sync: StructureSync; file?: SavedStructureFile;
+  }>();
   const trigger = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
     if (!session && trigger.current) {
@@ -256,12 +263,12 @@ export function useStructureBrowser(scope: readonly unknown[], bind: (report: St
       trigger.current = null;
     }
   }, [session]);
-  function browse(snapshot: StructureCompareBatchReport, opener: HTMLButtonElement) {
+  function browse(snapshot: StructureCompareBatchReport, opener: HTMLButtonElement, file?: SavedStructureFile) {
     const sync = bind(snapshot);
     trigger.current = opener;
-    setSession({ report: snapshot, scope, sync });
+    setSession({ report: snapshot, scope, sync, file });
   }
   const current = session && sameStructureScope(session.scope, scope);
   return { browse, scope, bind, dialog: session && <StructureReportBrowser document={session.report} sync={current ? session.sync : undefined}
-    close={() => setSession(undefined)}/> };
+    initialFile={session.file} close={() => setSession(undefined)}/> };
 }

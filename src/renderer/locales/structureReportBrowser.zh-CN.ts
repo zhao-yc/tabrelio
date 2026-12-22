@@ -19,6 +19,21 @@ export const structureRecheckZh = {
   matches: (n: number) => `匹配 ${n} 项`,
 } as const;
 
+export const structurePairsZh = {
+  open: '从报告找回配对', title: '从结构报告找回配对', rows: '文件中的对象配对',
+  hint: '请核对当前连接和方向。仅按名称找回已存在的对象，重新读取两端结构，随后核对所选对象的差异。不会执行文件中的定义。',
+  replace: '确认替换当前清单并清除逐表设置、待建对象、同步勾选和预览。已保存的方案不受影响。',
+  run: '按所选配对重新比较', cancel: '保留原清单', search: '查找来源或目标对象', choose: '勾选匹配的可用配对', clear: '清除勾选',
+  source: '来源对象', target: '目标对象', state: '核对结果', ready: '可找回', select: (n: number) => `找回第 ${n} 对对象`,
+  reasons: { route: '连接或数据库不符', unsupported: '不支持此范围', source: '来源不可用', target: '目标不可用',
+    duplicate: '配对冲突', self: '同一对象' },
+  counts: (n: number, eligible: number, chosen: number) => `共 ${n} 对 · 可用 ${eligible} 对 · 已选 ${chosen} 对`,
+  hidden: (n: number) => `筛选隐藏了 ${n} 对已选对象，请清除筛选后核对。`,
+  limit: (tables: number, views: number) => `本次最多可选 ${tables} 对表${views ? '、' + views + ' 对视图' : ''}。`,
+  ambiguous: '存在同名连接，无法确定文件中的来源或目标。请先区分连接名称。',
+  stale: '当前连接、目录或清单已变化，请重新读取目录后再找回配对。',
+} as const;
+
 export const structureFileZh = {
   title: '核对结构差异文件', loading: '正在读取结构差异文件…', back: '返回差异明细',
   engine: '文件与当前比较使用的数据库类型不同，请在对应的结构比较窗口打开。',

@@ -42,6 +42,7 @@ import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { useStructureFilePairs } from './StructureFilePairs';
 import { useStructureRecheck } from './StructureRecheck';
 import { bindStructureSelection } from '../structureReportSelection';
 import { structureBrowserZh as browserText } from '../locales/structureReportBrowser.zh-CN';
@@ -1203,6 +1204,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
           if (selection.removed) setReceipt(text.removedSelections(selection.removed));
           setMeasured({ revision, scope, counts });
           recheck.finish(() => captureBatch(counts), inspect);
+          return true;
         }
       } else if (kind === 'preview' || kind === 'preview-data' || mixed) {
         clearPlan();
@@ -1404,6 +1406,18 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     queueMicrotask(() => { if (current) void run('directory'); });
     return () => { current = false; };
   }, [initialPairs]);
+  const recovery = useStructureFilePairs({
+    engine: 'sqlite', connections, catalogue: directory, disabled: locked || !visible, tableLimit: limit,
+    source: { ...dataSource, tables: directory?.source ?? [] }, target: { ...dataTarget, tables: directory?.target ?? [] },
+    browser, capture: captureBatch, compare: () => run('compare'), error: setError,
+    replace(tables) {
+      recheck.clear(); clearPlan(); clearComparison(); setReceipt(''); setError('');
+      setPage(0); setEditingPair(''); setSearch(''); setDifferenceFilter('all'); setDifferenceName('');
+      setIncludeMissingTriggers(false); setCopyDataSettings(new Map()); setSelectedViews(new Map()); setViewSearch(''); setViewPage(0);
+      setOverrides(new Map(tables.map(pair => [pair.source, pair.target])));
+      setSelected(new Set(tables.map(pair => pair.source)));
+    },
+  });
   const close = () => { if (!running.current) onClose(); };
   if (!visible) return null;
   const currentDataCheck = receipt ? currentStructureDataComparison(dataCheck, dataSource, dataTarget) : undefined;
@@ -1431,7 +1445,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     triggers: { confirmation: text.triggerConfirmation, apply: text.applyTriggers, hint: common.triggerSnapshot },
   }[reviewed?.kind ?? 'create'];
   const actionLabels = { create: common.create, replace: common.replace, drop: common.drop };
-  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog ?? recheck.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={recovery.dialog ?? browser.dialog ?? recheck.dialog}>
     <div className="modal-content schema-compare-content">
       <div className="form-grid">
         <Field label={common.source + common.connection}><select aria-label={common.source + common.connection}
@@ -1446,6 +1460,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
       <div className="schema-compare-pair-actions">
         <button disabled={locked || !valid} onClick={() => void run('directory')}>{text.read}</button>
         <button disabled={locked || !directory || swapBlocked} onClick={() => void run('swap')}>{common.swap}</button>
+        {recovery.button}
         <Field label={text.search}><input aria-label={text.search} disabled={locked || !directory} value={search} onChange={event => {
           setSearch(event.target.value); setPage(0); setEditingPair('');
         }}/></Field>

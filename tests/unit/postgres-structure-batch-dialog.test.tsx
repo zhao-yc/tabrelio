@@ -5,7 +5,9 @@ import { postgresDirectoryCounterparts, postgresDirectoryDifferences } from '../
 import { postgresStructureSelectionLimit, type PostgresStructureCatalogueObject } from '../../src/shared/postgresStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
 import { postgresStructureBatchZh as text } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
-import { structureBrowserZh as browser } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
+import { structureBrowserZh as browser, structurePairsZh as recover } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
+import { captureStructureCompareBatch } from '../../src/renderer/structureCompareReport';
+import { useWorkspace } from '../../src/renderer/store';
 import { memoryDocument, MemoryEvent } from '../fixtures/memory-dom';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -80,6 +82,58 @@ it('并行比较至多两对表，取消全部在途请求并保留完成结果'
     expect(results.filter(value => value === text.pending)).toHaveLength(3);
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+it('选择结构报告期间目标连接已更换，迟到的配对不得替换原清单或启动比较', async () => {
+  const document = memoryDocument();
+  const { createRoot } = await import('react-dom/client');
+  const tables = ['"public"."original"', '"public"."orders"', '"public"."archive"'];
+  const connections = [{ id: 'source', name: '来源' }, { id: 'target', name: '目标' }];
+  const initial = {
+    source: { connectionId: 'source', database: 'sales', table: tables[0] },
+    target: { connectionId: 'target', database: 'backup', table: tables[0] },
+  };
+  const report = captureStructureCompareBatch('postgresql', [0], () => ({
+    status: 'not-compared', object: 'table',
+    source: { connection: '来源', database: 'sales', table: tables[1] },
+    target: { connection: '目标', database: 'backup', table: tables[2] },
+  }));
+  let finishOpening!: () => void;
+  const selected = new Promise<void>(resolve => { finishOpening = resolve; });
+  const versions = useWorkspace.getState().connectionVersions;
+  const reads: string[] = [];
+  invoke.mockImplementation(async (command: string, input: { database?: string; source?: { table: string } }) => {
+    if (command === 'dataCompareProfiles.list') return [];
+    if (command === 'postgres.compareData.catalogue') return input.database ? tables : ['sales', 'backup'];
+    if (command === 'postgres.structureCompare.catalogue') return tables.map(name => ({ name, kind: 'table' }));
+    if (command === 'structureCompare.report.open') { await selected; return { name: '备份.json', report }; }
+    if (command === 'postgres.structureCompare.read') { reads.push(input.source!.table); return { differences: [] }; }
+    throw Error('测试收到意外请求 ' + command);
+  });
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  const button = (name: string) => host.querySelectorAll('button').find(node => node.textContent === name)!;
+  const click = (name: string) => act(async () => button(name).dispatchEvent(new MemoryEvent('click')));
+  const ignore = () => undefined;
+  try {
+    await act(async () => root.render(<PostgresStructureBatchDialog connections={connections} initial={initial}
+      onClose={ignore} onSingle={ignore} onDirtyChange={ignore} onRefresh={ignore} renderPair={ignore}/>));
+    await click(text.load);
+    await click(recover.open);
+    await act(async () => { useWorkspace.setState({ connectionVersions: { ...versions, target: (versions.target ?? 0) + 1 } }); });
+    await act(async () => { finishOpening(); });
+    expect(host.textContent).toContain(recover.stale);
+    expect(button(recover.choose).getAttribute('disabled')).not.toBeNull();
+    expect(button(recover.run).getAttribute('disabled')).not.toBeNull();
+    await click(recover.cancel);
+    expect(reads).toEqual([]);
+    await click(text.run);
+    expect(reads).toEqual([tables[0]]);
+  } finally {
+    await act(async () => root.unmount());
+    useWorkspace.setState({ connectionVersions: versions });
   }
 });
 

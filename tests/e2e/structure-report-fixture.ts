@@ -45,7 +45,7 @@ export async function saveStructureExtract(review: Locator, info: TestInfo, butt
 }
 
 /** 每次只授权本例原生保存产生的一个文件，取消后也要还原系统对话框。 */
-export async function loadStructureFile(review: Locator, info: TestInfo, name?: string) {
+export async function loadStructureFile(review: Locator, info: TestInfo, name?: string, buttonLabel: string = text.open) {
   await ownedDesktopResources(info).application.evaluate(({ dialog, BrowserWindow }, input) => {
     const original = dialog.showOpenDialog;
     dialog.showOpenDialog = (async (...args: unknown[]) => {
@@ -56,7 +56,7 @@ export async function loadStructureFile(review: Locator, info: TestInfo, name?: 
       return { canceled: !input.path, filePaths: input.path ? [input.path] : [] };
     }) as typeof original;
   }, { path: name ? info.outputPath(name) : '', title: text.open });
-  const open = review.getByRole('button', { name: text.open, exact: true });
+  const open = review.getByRole('button', { name: buttonLabel, exact: true });
   await open.click();
   if (!name) await expect(open).toBeEnabled();
 }

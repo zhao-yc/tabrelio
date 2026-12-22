@@ -28,6 +28,7 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { useStructureFilePairs } from './StructureFilePairs';
 import { useStructureRecheck } from './StructureRecheck';
 import { bindStructureSelection } from '../structureReportSelection';
 import { structureBrowserZh as browserText } from '../locales/structureReportBrowser.zh-CN';
@@ -700,7 +701,10 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
       for (let offset = 0; offset < comparedPairs.length && !work.stopped; offset += compareConcurrency) {
         await Promise.all(comparedPairs.slice(offset, offset + compareConcurrency).map(readPair));
       }
-      if (!work.stopped) recheck.finish(() => captureBatch(completed), inspect);
+      if (!work.stopped) {
+        recheck.finish(() => captureBatch(completed), inspect);
+        return true;
+      }
     } finally {
       active.current = undefined; setRunning(undefined); setStopping(false);
       setNotice((work.stopped ? text.stopped : text.finished) + (resetCount ? ' ' + text.comparisonSelectionsReset(resetCount) : ''));
@@ -826,6 +830,17 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     } finally { active.current = undefined; setRunning(undefined); setStopping(false); }
   }
 
+  const viewNames = (side: 0 | 1) => catalogue?.[side].filter(item => item.kind === 'view').map(item => item.name);
+  const recovery = useStructureFilePairs({
+    engine: 'postgresql', connections, catalogue, disabled: busy || unknown, tableLimit: batchPairLimit, viewLimit: postgresViewBatchLimits.views,
+    source: { ...source, tables: left, views: viewNames(0) }, target: { ...target, tables: right, views: viewNames(1) },
+    browser, capture: captureBatch, compare, error: setError,
+    replace(tables, views) {
+      if (!catalogue) return;
+      recheck.clear(); replaceComparison(sides, catalogue, tables, views.map(pair => ({ ...pair, create: false })), []);
+      setDifferenceName(''); setDifferenceSearch(''); setBulkCategory('all'); setIncludeTargetOnly(false);
+    },
+  });
   const currentDataCheck = currentStructureDataComparison(dataCheck, source, target);
   if (checkingData && currentDataCheck) return <PairedDataCompareDialog configuration={currentDataCheck} connections={connections}
     onClose={() => setCheckingData(false)}/>;
@@ -858,7 +873,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     }, staged.find(item => item.source === review.source.table));
   }
   const close = () => { if (!active.current) onClose(); };
-  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog ?? recheck.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={recovery.dialog ?? browser.dialog ?? recheck.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
       <div className="form-grid">
@@ -869,6 +884,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
       </div>
       <button type="button" disabled={busy || !hasScopes} onClick={() => void load()}>{text.load}</button>
       <button type="button" disabled={busy || !catalogue || unknown} onClick={() => void swap()}>{text.swap}</button>
+      {recovery.button}
       <button type="button" disabled={busy || !hasScopes || unknown} onClick={() => { clearPreview(); setViewEditor({}); }}>{text.addView}</button>
       <CompareNamedProfiles scope={profileScope} options={(catalogue || viewPairs.length) && !unknown ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
         text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>

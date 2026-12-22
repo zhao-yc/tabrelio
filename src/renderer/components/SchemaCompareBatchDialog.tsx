@@ -24,6 +24,7 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { useStructureFilePairs } from './StructureFilePairs';
 import { useStructureRecheck } from './StructureRecheck';
 import { bindStructureSelection } from '../structureReportSelection';
 import { structureBrowserZh as browserText } from '../locales/structureReportBrowser.zh-CN';
@@ -468,7 +469,10 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
         const failure = cleanupError || work.cancelError;
         if (failure) setError(failure);
         else setNotice(work.stopped ? text.stopped : text.finished);
-        if (!failure && !work.stopped) recheck.finish(() => captureBatch(resultsRef.current), inspect);
+        if (!failure && !work.stopped) {
+          recheck.finish(() => captureBatch(resultsRef.current), inspect);
+          return true;
+        }
       }
     } finally {
       active.current = null;
@@ -879,6 +883,15 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
     }
   }
 
+  const recovery = useStructureFilePairs({
+    engine: 'mysql-family', connections, catalogue, disabled: busy, tableLimit: batchPairLimit,
+    source: { ...source, tables: sourceNames }, target: { ...target, tables: targetNames },
+    browser, capture: captureBatch, compare: run, error: setError,
+    replace(tables) {
+      recheck.clear(); resetCatalogue(); setCatalogue(catalogue); setPairs(tables);
+      setReviewName(''); setDataCheck(undefined);
+    },
+  });
   const currentDataCheck = currentStructureDataComparison(dataCheck, source, target);
   if (checkingData && currentDataCheck) return <PairedDataCompareDialog configuration={currentDataCheck} connections={connections}
     onClose={() => setCheckingData(false)}/>;
@@ -894,7 +907,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   }, services.planBatch && services.applyBatch ? plan => stage(inspection, plan) : undefined);
 
   const close = () => { if (!active.current && !directoryOwner.current && !writeOwner.current) onClose(); };
-  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog ?? recheck.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={recovery.dialog ?? browser.dialog ?? recheck.dialog}>
     <div className="modal-content schema-compare-content">
       <p>{text.scope}</p>
       <div className="schema-compare-endpoints">
@@ -903,6 +916,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
       </div>
       <button onClick={() => void load()} disabled={busy || !sourceScope.success || !targetScope.success}>{loading ? text.loading : text.load}</button>
       <button onClick={() => void swap()} disabled={busy || !catalogue}>{text.swap}</button>
+      {recovery.button}
       <CompareNamedProfiles scope={profileScope} options={catalogue && !missingView && !invalidCreation ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
         text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <ErrorBox message={error}/>

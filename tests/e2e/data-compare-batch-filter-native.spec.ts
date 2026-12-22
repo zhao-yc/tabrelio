@@ -48,7 +48,8 @@ import { roundTripCompareProfile } from './compare-profile-file-fixture';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 import { loadStructureFile, saveStructureBatchReport, saveStructureExtract } from './structure-report-fixture';
 import { structureCompareReportZh as reportFiles } from '../../src/shared/structureCompareReport';
-import { structureBrowserZh as browser, structureFileZh as saved, structureRecheckZh as recheck } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
+import { structureBrowserZh as browser, structureFileZh as saved, structurePairsZh as recover,
+  structureRecheckZh as recheck } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
 
 const dialect = process.env.DBARK_BATCH_FILTER_DIALECT;
 test.skip(!dialect, '需要显式启用隔离的多表筛选实库专项');
@@ -134,7 +135,7 @@ async function comparisonFixture(info: TestInfo) {
 }
 
 /** 通过多表数据比较带入两侧配对，不修改结构工具的默认同步选项。 */
-async function compareStructurePairs(fixture: Awaited<ReturnType<typeof comparisonFixture>>, first: string, view?: string) {
+async function compareStructurePairs(fixture: Awaited<ReturnType<typeof comparisonFixture>>, first: string, view?: string, directoryOnly = false) {
   const { sqlite, postgres, text, page, command, names, databases, connect } = fixture;
   await connect();
   await (await command(text.title)).click();
@@ -151,6 +152,10 @@ async function compareStructurePairs(fixture: Awaited<ReturnType<typeof comparis
   const structure = page.getByRole('dialog', {
     name: sqlite ? sqliteStructure.title : postgres ? postgresStructure.title : mysqlStructure.title, exact: true,
   });
+  if (directoryOnly) {
+    await expect(structure.getByRole('button', { name: recover.open, exact: true })).toBeEnabled();
+    return structure;
+  }
   if (view) {
     await structure.locator('summary').filter({ hasText: postgresStructure.objectCatalogue }).click();
     await structure.getByRole('checkbox', { name: view + ' · ' + postgresStructure.objectKind.view, exact: true }).check();
@@ -1305,6 +1310,106 @@ test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字�
     if (!sqlite) {
       await left.exec('DROP TABLE report_a, report_b');
       await right.exec('DROP TABLE report_a, report_b');
+    }
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
+
+test('从结构报告找回配对，排除缺失对象并按选摘重新比较后只同步选中的列', async ({}, info) => {
+  const fixture = await comparisonFixture(info);
+  const { sqlite, postgres, mysqlFamily, targetDb, page, open } = fixture;
+  const tables = ['recover_a', 'recover_b', 'recover_c'];
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const table of tables) {
+      const prefix = 'CREATE TABLE ' + table + ' (id INTEGER PRIMARY KEY, ';
+      const suffix = ' INTEGER)' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec(prefix + 'shared_added' + suffix);
+      await right.exec(prefix + 'local_only' + suffix);
+      await right.exec('INSERT INTO ' + table + ' VALUES (1,42)');
+    }
+    const first = postgres ? '"public"."recover_a"' : 'recover_a', view = '"public"."recover_view"';
+    if (postgres) {
+      for (const side of [left, right]) await side.exec('CREATE VIEW ' + view + ' AS SELECT id FROM recover_a');
+      await right.exec('COMMENT ON VIEW ' + view + " IS '保留备注'");
+    }
+    const structure = await compareStructurePairs(fixture, first, postgres ? view : undefined);
+    const parent = (name: string) => structure.getByRole('button', { name, exact: true });
+    const dialog = page.getByRole('dialog', { name: browser.title, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    await parent(browser.open).click();
+    await saveStructureBatchReport(dialog, info);
+    await dialog.getByLabel(browser.search, { exact: true }).fill('shared_added');
+    await button(browser.selectAll).click();
+    await saveStructureExtract(dialog, info, browser.exportChecked);
+    await button(browser.back).click();
+    // 模拟下次打开。目标少一张表，来源新增一个字段，比较前还没有本次差异。
+    await right.exec('DROP TABLE recover_c');
+    await left.exec('ALTER TABLE recover_a ADD COLUMN fresh_only INTEGER');
+    await compareStructurePairs({ ...fixture, connect: async () => { await page.reload(); } }, first, undefined, true);
+    await loadStructureFile(structure, info, undefined, recover.open);
+    const picker = page.getByRole('dialog', { name: recover.title, exact: true });
+    const pick = (name: string) => picker.getByRole('button', { name, exact: true });
+    const candidates = picker.getByRole('table', { name: recover.rows }).locator('tbody tr');
+    const approved = picker.getByLabel(recover.replace, { exact: true });
+    await loadStructureFile(structure, info, reportFiles.batchName, recover.open);
+    await expect(candidates).toHaveCount(postgres ? 4 : 3);
+    const missing = candidates.filter({ hasText: 'recover_c' });
+    await expect(missing).toContainText(recover.reasons.target);
+    await expect(missing.getByRole('checkbox')).toBeDisabled();
+    await pick(recover.choose).click();
+    await expect(pick(recover.run)).toBeDisabled();
+    if (sqlite) await picker.screenshot({ path: info.outputPath('从报告找回配对.png') });
+    await pick(recover.cancel).click();
+    await expect(parent(browser.open)).toHaveCount(0);
+    await loadStructureFile(structure, info, reportFiles.batchName, recover.open);
+    await pick(recover.choose).click();
+    await approved.check();
+    await candidates.filter({ hasText: 'recover_b' }).getByRole('checkbox').uncheck();
+    await expect(approved).not.toBeChecked();
+    await approved.check();
+    await pick(recover.run).click();
+    const check = page.getByRole('dialog', { name: saved.title, exact: true });
+    const action = (name: string) => check.getByRole('button', { name, exact: true });
+    const results = check.getByRole('table', { name: saved.rows }).locator('tbody tr');
+    await expect(results.filter({ hasText: 'fresh_only' })).toContainText(recheck.states.fresh);
+    await expect(results.filter({ hasText: /recover_[bc]/ })).toHaveCount(0);
+    if (postgres) await expect(results.filter({ hasText: 'recover_view' })).toContainText(recheck.states.remaining);
+    await action(saved.back).click();
+    await button(browser.back).click();
+    await loadStructureFile(structure, info, browser.exportChecked + '.json', recover.open);
+    await pick(recover.choose).click();
+    const search = picker.getByLabel(recover.search, { exact: true });
+    await search.fill('recover_a');
+    await expect(picker.getByText(recover.hidden(1), { exact: true })).toBeVisible();
+    await expect(approved).toBeDisabled();
+    await search.clear();
+    await approved.check();
+    await pick(recover.run).click();
+    await expect(results).toHaveCount(2);
+    await expect(results.filter({ hasText: 'shared_added' })).toHaveCount(2);
+    await action(saved.choose).click();
+    await action(saved.picked(2)).click();
+    await button(browser.addSync).click();
+    const network = postgres ? postgresStructure : mysqlStructure;
+    await parent(sqlite ? sqliteStructure.previewColumns : network.batchPlan).click();
+    const confirm = structure.getByLabel(sqlite ? sqliteStructure.columnConfirmation : network.batchConfirm, { exact: true });
+    await expect(confirm).toHaveValue('');
+    const apply = parent(sqlite ? sqliteStructure.applyColumns : network.batchApply);
+    await expect(apply).toBeDisabled();
+    for (const table of tables.slice(0, 2)) expect(await right.read('SELECT * FROM ' + table)).toEqual([{ id: 1, local_only: 42 }]);
+    await confirm.fill(sqlite ? 'main' : targetDb);
+    if (mysqlFamily) await structure.getByRole('checkbox', { name: mysqlStructure.batchRisk, exact: true }).check();
+    await apply.click();
+    await expect(parent(recheck.run)).toBeEnabled();
+    for (const table of tables.slice(0, 2)) expect(await right.read('SELECT * FROM ' + table)).toEqual([{ id: 1, local_only: 42, shared_added: null }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    if (!sqlite) for (const side of [left, right]) {
+      if (postgres) await side.exec('DROP VIEW ' + view);
+      await side.exec('DROP TABLE recover_a, recover_b' + (side === left ? ', recover_c' : ''));
     }
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
   finally { await right?.close(); await left.close(); }
