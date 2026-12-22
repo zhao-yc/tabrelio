@@ -20,6 +20,8 @@ import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
 import { DataCompareBatchKeyPicker } from './DataCompareBatchKeyPicker';
 import { DataCompareBatchFilterPicker } from './DataCompareBatchFilterPicker';
+import { DataCompareBatchColumnPicker } from './DataCompareBatchColumnPicker';
+import { batchColumnsZh } from '../locales/dataCompareBatchColumns.zh-CN';
 import { DataCompareBatchSubset } from './DataCompareBatchSubset';
 import { orderedSubset, resetSubsetResults, subsetLimit, type BatchPairResult as Result, type SubsetAction } from '../dataCompareBatchSubset';
 import { subsetZh } from '../locales/dataCompareBatchSubset.zh-CN';
@@ -51,6 +53,7 @@ type Scopes = { source: CompareScope; target: CompareScope };
 type Catalogue = [string[], string[]];
 type Active = { stopped: boolean; taskId?: string };
 type PairEditor = { table: string; kind: 'mapping' | 'filter' };
+type BatchSetting = PairEditor['kind'] | 'columns';
 type CandidateNavigation = { offset: number; previous: number[] };
 type PreviewFilters = { filter: BatchPreviewFilter; search?: BatchPreviewFilter };
 type PreviewRowFilter = Omit<BatchPreviewFilter, 'valueSearch'>;
@@ -147,8 +150,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [excludedSyncSources, setExcludedSyncSources] = useState<ReadonlySet<string>>(new Set());
   const [draft, setDraft] = useState<ComparePair>({ source: '', target: '' });
   const [editing, setEditing] = useState<PairEditor>();
-  const [picker, setPicker] = useState<PairEditor['kind'] | 'subset'>();
+  const [picker, setPicker] = useState<BatchSetting | 'subset'>();
   const keyTrigger = useRef<HTMLButtonElement>(null);
+  const columnTrigger = useRef<HTMLButtonElement>(null);
   const filterTrigger = useRef<HTMLButtonElement>(null);
   const subsetTrigger = useRef<HTMLButtonElement>(null);
   const [review, setReview] = useState<ComparePair>();
@@ -307,14 +311,14 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     reportSave.clear();
     setPairs([...pairs, ...next]); setNotice(''); setRemainingPreview(undefined);
   };
-  function openPicker(kind: PairEditor['kind'] | 'subset') {
+  function openPicker(kind: BatchSetting | 'subset') {
     if (hasOperation() || locked || kind === 'filter' && fixedReview) return;
     generation.current++;
     setPicker(kind);
   }
   function closePicker() {
     setPicker(undefined);
-    const trigger = picker === 'mapping' ? keyTrigger : picker === 'subset' ? subsetTrigger : filterTrigger;
+    const trigger = picker === 'columns' ? columnTrigger : picker === 'mapping' ? keyTrigger : picker === 'subset' ? subsetTrigger : filterTrigger;
     requestAnimationFrame(() => trigger.current?.focus());
   }
   const close = () => {
@@ -323,7 +327,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   };
 
   /** 批量编辑只撤销改动表对的旧结果，保留其余配置和同步范围。已生成的写入预览不能中途换条件。 */
-  function acceptPicker(kind: PairEditor['kind'], next: ComparePair[]) {
+  function acceptPicker(kind: BatchSetting, next: ComparePair[]) {
     if (!mounted.current || picker !== kind || generation.current !== version || hasOperation() || syncPreview ||
       kind === 'filter' && fixedReview) return;
     const changed = pairs.filter((pair, index) => pair !== next[index]);
@@ -331,9 +335,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     generation.current++;
     setPairs(next);
     setResults(previous => resetSubsetResults(previous, changed));
-    if (editing?.kind === kind && changed.some(pair => pair.source === editing.table)) setEditing(undefined);
+    if (editing?.kind === (kind === 'columns' ? 'mapping' : kind) && changed.some(pair => pair.source === editing.table)) setEditing(undefined);
     reportSave.clear(); setRemainingPreview(undefined);
-    setError(''); setNotice((kind === 'mapping' ? batchKeysZh : batchFiltersZh).applied(changed.length)); closePicker();
+    const messages = { mapping: batchKeysZh, columns: batchColumnsZh, filter: batchFiltersZh };
+    setError(''); setNotice(messages[kind].applied(changed.length)); closePicker();
   }
 
   function openStructure(tablePairs: readonly ComparePair[]) {
@@ -713,6 +718,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           onClick={() => openPicker('subset')}>{subsetZh.open}</button>
         <button ref={keyTrigger} type="button" disabled={locked || pairs.every(pair => pair.mapping?.some(field => field.key))}
           aria-expanded={picker === 'mapping'} onClick={() => openPicker('mapping')}>{batchKeysZh.open}</button>
+        <button ref={columnTrigger} type="button" disabled={locked} aria-expanded={picker === 'columns'}
+          onClick={() => openPicker('columns')}>{batchColumnsZh.open}</button>
         {!fixedReview && <button ref={filterTrigger} type="button" disabled={locked}
           aria-expanded={picker === 'filter'} onClick={() => openPicker('filter')}>{batchFiltersZh.open}</button>}
       </div>}
@@ -722,6 +729,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         apply={applySubset} cancel={closePicker}/>}
       {picker === 'mapping' && <DataCompareBatchKeyPicker family={family} source={source} target={target} pairs={pairs}
         apply={selected => acceptPicker('mapping', applyBatchKeys(pairs, selected))} cancel={closePicker}/>}
+      {picker === 'columns' && <DataCompareBatchColumnPicker family={family} source={source} target={target} pairs={pairs}
+        fixed={fixedReview} apply={next => acceptPicker('columns', next)} cancel={closePicker}/>}
       {picker === 'filter' && !fixedReview && <DataCompareBatchFilterPicker family={family} source={source} target={target} pairs={pairs}
         apply={selected => acceptPicker('filter', applyBatchFilters(pairs, selected))} cancel={closePicker}/>}
       {!!pairs.length && <table aria-label={text.result}>

@@ -9,6 +9,7 @@ import { dataSyncReceiptZh as receiptText } from '../../src/shared/dataSyncRecei
 import { dataSyncSqlReviewZh as reviewText } from '../../src/shared/dataSyncSqlReview';
 import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { batchFiltersZh as filters } from '../../src/renderer/locales/dataCompareBatchFilters.zh-CN';
+import { batchColumnsZh as columns } from '../../src/renderer/locales/dataCompareBatchColumns.zh-CN';
 import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
@@ -40,7 +41,7 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 
 type FixtureConnection = { exec(sql: string): Promise<void>; read(sql: string): Promise<unknown>; close(): Promise<void> };
 
-// 两种验收共用同一组回环地址、临时文件与进程所有权检查，分别启动独立的客户端。
+// 多表验收共用同一组回环地址、临时文件与进程所有权检查，分别启动独立的客户端。
 async function comparisonFixture(info: TestInfo) {
   const sqlite = dialect === 'sqlite', postgres = dialect === 'postgresql';
   const mysqlFamily = !sqlite && !postgres;
@@ -116,6 +117,142 @@ async function comparisonFixture(info: TestInfo) {
   }
   return { sqlite, postgres, mysqlFamily, user, targetDb, text, sync, page, application, command, names, databases, open, connect };
 }
+
+test('批量设置比较字段保留异名列和各表主键，保存后重载，同步不更新排除列', async ({}, info) => {
+  const { sqlite, postgres, mysqlFamily, targetDb, text, sync, page, command, names, databases, open, connect } = await comparisonFixture(info);
+  const table = (suffix: string) => postgres ? '"public"."col_' + suffix + '"' : 'col_' + suffix;
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const suffix of ['a', 'b', 'c', 'd']) {
+      const create = 'CREATE TABLE col_' + suffix + ' (' + (suffix === 'b' ? 'code' : 'id') + ' INTEGER PRIMARY KEY, ';
+      const tail = ' VARCHAR(32), stamp VARCHAR(32))' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec(create + 'note' + tail);
+      await right.exec(create + (suffix === 'c' ? 'note' : 'label') + tail);
+      await left.exec("INSERT INTO col_" + suffix + " VALUES (1,'新值','来源时间')");
+      await right.exec("INSERT INTO col_" + suffix + " VALUES (1,'" + (suffix === 'c' ? '新值' : '旧值') + "','本地时间')");
+    }
+    await connect();
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [index, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(table('a'));
+    }
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    const button = (name: string) => overview.getByRole('button', { name, exact: true });
+    await button(batch.match).click();
+    const row = (suffix: string) => overview.getByRole('table', { name: batch.result, exact: true })
+      .getByRole('row').filter({ hasText: 'col_' + suffix });
+    const include = (suffix: string) => row(suffix).getByLabel(sync.includePair(table(suffix), table(suffix)), { exact: true });
+    await include('c').uncheck();
+    await include('d').uncheck();
+    const actions = row('b').getByLabel(batch.syncActionsForPair(table('b'), table('b')), { exact: true });
+    await actions.selectOption('update');
+    await row('a').getByRole('button', { name: batch.editFields, exact: true }).click();
+    const editor = overview.getByRole('region', { name: batch.fieldEditor(table('a'), table('a')), exact: true });
+    await editor.getByRole('button', { name: mapping.matchSameName, exact: true }).click();
+    await editor.getByLabel(mapping.key + ' id', { exact: true }).check();
+    await editor.getByLabel(mapping.source, { exact: true }).selectOption('note');
+    await editor.getByLabel(mapping.target, { exact: true }).selectOption('label');
+    await editor.getByRole('button', { name: mapping.add, exact: true }).click();
+    await row('a').getByRole('button', { name: batch.finishFields, exact: true }).click();
+    const panel = overview.getByRole('region', { name: columns.open, exact: true });
+    const mode = panel.getByLabel(columns.action, { exact: true });
+    const pick = (suffix: string) => panel.getByLabel(columns.choosePair(table(suffix), table(suffix)), { exact: true });
+    const choose = (name: string) => panel.getByLabel(columns.choose(name), { exact: true });
+    const click = (name: string) => panel.getByRole('button', { name, exact: true }).click();
+    const openPanel = async () => { await button(columns.open).click(); await expect(mode).toBeVisible(); };
+    await openPanel();
+    await mode.selectOption('copy');
+    await panel.getByLabel(columns.template, { exact: true }).selectOption({ label: table('a') + ' → ' + table('a') });
+    await expect(pick('a')).toBeDisabled();
+    await expect(pick('b')).toBeDisabled();
+    await expect(pick('c')).toBeDisabled();
+    await pick('d').check();
+    await panel.getByLabel(columns.keepKeys, { exact: true }).check();
+    await expect(pick('d')).not.toBeChecked();
+    await expect(panel).toContainText('code → code');
+    await click(columns.selectAll);
+    await expect(panel.getByRole('status')).toHaveText(columns.summary(2, 2, 4));
+    await click(columns.apply);
+    await button(batch.run).click();
+    for (const name of ['a', 'b', 'c', 'd']) await expect(row(name)).toContainText(batch.different + ' 1');
+
+    await openPanel();
+    await panel.getByLabel(columns.search, { exact: true }).fill('STA');
+    await choose('stamp').check();
+    await click(columns.selectNew);
+    await expect(panel.getByRole('status')).toHaveText(columns.summary(1, 4, 4));
+    await expect(pick('c')).toBeChecked();
+    await click(columns.apply);
+    await expect(row('c')).toContainText(batch.pending);
+    await expect(row('a')).toContainText(batch.different + ' 1');
+    await openPanel();
+    await choose('stamp').check();
+    await click(columns.selectAll);
+    await expect(panel.getByRole('status')).toHaveText(columns.summary(3, 3, 4));
+    await panel.getByRole('row').filter({ hasText: 'col_b' }).getByText(columns.mapping(2), { exact: true }).click();
+    await expect(panel.getByRole('row').filter({ hasText: 'col_b' })).toContainText('note → label');
+    if (sqlite) await panel.screenshot({ path: info.outputPath('批量设置比较字段.png') });
+    await click(columns.apply);
+    await expect(actions).toHaveValue('update');
+    await expect(include('d')).not.toBeChecked();
+    const profiles = overview.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    await profiles.locator('summary').click();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill('排除本地字段');
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await openPanel();
+    await mode.selectOption('fill');
+    await click(columns.selectAll);
+    await click(columns.apply);
+    await expect(row('b')).toContainText(batch.customFields(3));
+    await openPanel();
+    await mode.selectOption('reset');
+    await expect(pick('a')).toBeDisabled();
+    await pick('c').check();
+    await click(columns.apply);
+    await expect(row('c')).toContainText(batch.editFields);
+    await openPanel();
+    await mode.selectOption('keep');
+    await choose('note').check();
+    await pick('a').check();
+    await choose('stamp').check();
+    await expect(pick('a')).not.toBeChecked();
+    await choose('stamp').uncheck();
+    await pick('a').check();
+    await click(columns.apply);
+    await expect(row('a')).toContainText(batch.customFields(2));
+    await expect(row('b')).toContainText(batch.customFields(3));
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption('排除本地字段');
+    await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(row('b')).toContainText(batch.customFields(2));
+    await expect(row('c')).toContainText(batch.customFields(2));
+    await button(batch.run).click();
+    await expect(row('c')).toContainText(batch.equal + ' 1');
+    await expect(row('d')).toContainText(batch.different + ' 1');
+    await button(sync.preview).click();
+    const preview = overview.getByRole('group', { name: sync.previewTitle, exact: true });
+    await expect(preview).toContainText('插入 0 · 更新 2 · 删除 0');
+    await expect(button(columns.open)).toBeDisabled();
+    const values = (name: string) => right!.read('SELECT label,stamp FROM col_' + name);
+    expect(await values('a')).toEqual([{ label: '旧值', stamp: '本地时间' }]);
+    const first = sqlite ? 'main.col_a' : postgres ? targetDb + '."public"."col_a"' : '`' + targetDb + '`.`col_a`';
+    await overview.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill(first + ' 等 2 张表');
+    await button(sync.apply).click();
+    await expect(overview.getByRole('status').filter({ hasText: sync.confirmed })).toBeVisible();
+    for (const name of ['a', 'b']) expect(await values(name)).toEqual([{ label: '新值', stamp: '本地时间' }]);
+    expect(await values('d')).toEqual([{ label: '旧值', stamp: '本地时间' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
 
 test('多表同步使用各表筛选，既核对同键行也拒绝不完整范围', async ({}, info) => {
   test.setTimeout(135000);
