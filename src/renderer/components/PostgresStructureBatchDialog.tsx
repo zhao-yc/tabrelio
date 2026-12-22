@@ -28,6 +28,8 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { useStructureBatchRenames } from './StructureBatchRenames';
+import { batchRenamesZh as renameText } from '../locales/structureBatchRenames.zh-CN';
 import { useStructureFilePairs } from './StructureFilePairs';
 import { useStructureRecheck } from './StructureRecheck';
 import { bindStructureSelection } from '../structureReportSelection';
@@ -831,6 +833,45 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
   }
 
   const viewNames = (side: 0 | 1) => catalogue?.[side].filter(item => item.kind === 'view').map(item => item.name);
+  const renames = useStructureBatchRenames({
+    scope: browser.scope, enabled: !busy && !unknown && !!catalogue,
+    available: pairs.some(pair => results.has(resultKey('table', pair.source))),
+    collect: () => pairs.map(pair => {
+      const result = results.get(resultKey('table', pair.source));
+      const report = result && 'kind' in result && result.kind === 'table' ? result.report : undefined;
+      const plan = staged.find(item => item.source === pair.source);
+      const columns = report?.differences.filter(row => row.category === 'column') ?? [];
+      return {
+        source: pair.source, target: pair.target, paired: plan?.columnPairs,
+        remaining: postgresStructureSelectionLimit - (plan?.selected.length ?? 0),
+        blocked: !report?.canRenameColumns || plan && (plan.comparison !== report.stamp || plan.target !== pair.target) ? 'unavailable' :
+          plan && !plan.columnPairs?.length ? 'selected' : !plan && pair.columnPairs?.length ? 'saved' : undefined,
+        sources: columns.filter(row => row.source !== undefined && row.target === undefined).map(row => row.name),
+        targets: columns.filter(row => row.target !== undefined && row.source === undefined).map(row => row.name),
+      };
+    }),
+    apply(changes) {
+      if (active.current || unknown) return browserText.staleSelection;
+      // 已暂存的改名保留属性和比较戳。先在副本上合并，任何一张表超限都不更动原勾选。
+      const plans = new Map(staged.map(plan => [plan.source, plan]));
+      const next = [...pairs];
+      for (const [name, additions] of changes) {
+        const index = pairs.findIndex(item => item.source === name), pair = pairs[index];
+        const result = results.get(resultKey('table', name)), plan = plans.get(name);
+        if (!pair || !result || !('kind' in result) || result.kind !== 'table' || !result.report.canRenameColumns ||
+          plan && (!plan.columnPairs?.length || plan.comparison !== result.report.stamp || plan.target !== pair.target))
+          return browserText.staleSelection;
+        const columnPairs = [...plan?.columnPairs ?? [], ...additions];
+        const selected = [...plan?.selected ?? [], ...additions.map(column => postgresStructureColumnDifferenceId(column.source))];
+        if (!postgresStructureColumnPairsSchema.safeParse(columnPairs).success) return renameText.invalid;
+        if (selected.length > postgresStructureSelectionLimit) return text.bulkSelectionLimit(pair.target, postgresStructureSelectionLimit);
+        plans.set(name, { source: name, target: pair.target, comparison: result.report.stamp, columnPairs, selected });
+        next[index] = { ...pair, columnPairs: [...pair.columnPairs ?? [], ...additions] };
+      }
+      if (plans.size + createTables.length + stagedViews.length > batchPairLimit) return text.objectLimit(batchPairLimit);
+      setPairs(next); setStaged([...plans.values()]); clearPreview(); setError(''); setNotice(text.staged);
+    },
+  });
   const recovery = useStructureFilePairs({
     engine: 'postgresql', connections, catalogue, disabled: busy || unknown, tableLimit: batchPairLimit, viewLimit: postgresViewBatchLimits.views,
     source: { ...source, tables: left, views: viewNames(0) }, target: { ...target, tables: right, views: viewNames(1) },
@@ -873,7 +914,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     }, staged.find(item => item.source === review.source.table));
   }
   const close = () => { if (!active.current) onClose(); };
-  return <Modal title={text.title} wide onClose={close} subdialog={recovery.dialog ?? browser.dialog ?? recheck.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={renames.dialog ?? recovery.dialog ?? browser.dialog ?? recheck.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
       <div className="form-grid">
@@ -952,6 +993,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button></td></tr>;
         })}</tbody>
       </table></div>}
+      {renames.button}
       {!busy && !!results.size && <StructureCompareReportExport batch browse={browser.browse} disabled={!canCompare} capture={captureBatch}/>}
       {!!results.size && <fieldset>
         <legend>{text.compareDetails}</legend>

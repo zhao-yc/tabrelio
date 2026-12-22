@@ -1,0 +1,17 @@
+.structure-renames{display:flex;flex-direction:column;gap:10px;overflow-wrap:anywhere}
+.structure-renames>*{flex:none}
+.structure-renames p{font-size:12px;margin:0;line-height:1.6}
+.structure-renames .batch-key-tools{align-items:flex-end;gap:10px}
+.structure-renames .field{flex:1 1 170px;min-width:0}
+.structure-renames select{width:100%;min-width:0}
+.structure-renames .rename-template{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;max-height:10vh;overflow:auto;white-space:pre-wrap}
+.structure-renames-list{max-height:42vh;overflow:auto;overscroll-behavior:contain}
+.structure-renames-list table{width:100%;min-width:590px;table-layout:fixed;border-collapse:collapse}
+.structure-renames-list th,.structure-renames-list td{text-align:left;vertical-align:middle;padding:8px;border-bottom:1px solid var(--line-soft);white-space:pre-wrap}
+.structure-renames-list th{position:sticky;top:0;background:var(--surface-2)}
+.structure-renames-list th:last-child{width:38%}
+.structure-renames-list td div{display:flex;gap:6px;align-items:center;justify-content:space-between;color:var(--accent)}
+.structure-renames-list td div+div{margin-top:5px}
+.structure-renames-list td button{flex:none;min-height:24px;padding:3px 7px;font-size:11px}
+.structure-renames+.modal-footer{flex-wrap:wrap}
+.structure-renames+.modal-footer [role=status]{margin-right:auto}

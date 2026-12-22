@@ -42,6 +42,9 @@ import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { useStructureBatchRenames } from './StructureBatchRenames';
+import { batchRenamesZh as renameText } from '../locales/structureBatchRenames.zh-CN';
+import { sqliteColumnsLimits } from '../../shared/sqliteColumns';
 import { useStructureFilePairs } from './StructureFilePairs';
 import { useStructureRecheck } from './StructureRecheck';
 import { bindStructureSelection } from '../structureReportSelection';
@@ -1406,6 +1409,38 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     queueMicrotask(() => { if (current) void run('directory'); });
     return () => { current = false; };
   }, [initialPairs]);
+  const renames = useStructureBatchRenames({
+    scope: [...browser.scope, columnProfiles], available: comparable.some(row => rawDifferences?.has(row.source)),
+    enabled: !locked && !!targetProfile && !targetProfile.sqlite.readOnly,
+    collect: () => comparable.map(row => {
+      const options = renameChoicesByTable.get(row.source), paired = columnProfiles.get(row.source);
+      const chosen = picked.columns?.get(row.source);
+      return {
+        source: row.source, target: row.target, paired, remaining: sqliteColumnsLimits.actions - (paired?.length ?? 0),
+        blocked: !options ? 'unavailable' : chosen && [...chosen].some(name => !columnRenames.get(row.source)?.has(name)) ? 'selected' : undefined,
+        sources: [...options?.sources ?? []], targets: options?.targets ?? [],
+      };
+    }),
+    apply(changes) {
+      if (!live.current || running.current || locked || targetProfile?.sqlite.readOnly ||
+          currentState.current.scope !== scope || currentState.current.revision !== revision) return browserText.staleSelection;
+      const profiles = new Map(columnProfiles), columns = new Map(picked.columns);
+      for (const [table, additions] of changes) {
+        const raw = rawDifferences?.get(table)?.columns;
+        if (!raw || !selected.has(table)) return browserText.staleSelection;
+        const merged = [...profiles.get(table) ?? [], ...additions];
+        const pairs = new Map(merged.map(pair => [pair.source, pair.target]));
+        // 与单表配对共用动作校验。若任一配对未能合并为改名，不能退化为新增或删除列。
+        const converted = sqliteStructureColumnRenames(raw, pairs);
+        if (invalidColumnPairs(raw, pairs).length || merged.some(pair => !converted.some(row =>
+          row.name === pair.source && row.action?.kind === 'rename' && row.action.name === pair.target))) return renameText.invalid;
+        profiles.set(table, merged);
+        columns.set(table, new Set([...columns.get(table) ?? [], ...additions.map(pair => pair.source)]));
+      }
+      clearPlan(); setReceipt(''); setError(''); setEditingColumnPair(undefined);
+      setColumnProfiles(profiles); setPicked({ ...picked, columns });
+    },
+  });
   const recovery = useStructureFilePairs({
     engine: 'sqlite', connections, catalogue: directory, disabled: locked || !visible, tableLimit: limit,
     source: { ...dataSource, tables: directory?.source ?? [] }, target: { ...dataTarget, tables: directory?.target ?? [] },
@@ -1445,7 +1480,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     triggers: { confirmation: text.triggerConfirmation, apply: text.applyTriggers, hint: common.triggerSnapshot },
   }[reviewed?.kind ?? 'create'];
   const actionLabels = { create: common.create, replace: common.replace, drop: common.drop };
-  return <Modal title={text.title} wide onClose={close} subdialog={recovery.dialog ?? browser.dialog ?? recheck.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={renames.dialog ?? recovery.dialog ?? browser.dialog ?? recheck.dialog}>
     <div className="modal-content schema-compare-content">
       <div className="form-grid">
         <Field label={common.source + common.connection}><select aria-label={common.source + common.connection}
@@ -1466,6 +1501,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
         }}/></Field>
         <button disabled={locked || !comparable.length} onClick={() => void run('compare')}>{text.compare}</button>
         {recheck.controls(locked || !comparable.length, () => void run('compare', true))}
+        {renames.button}
         {!busy && comparable.some(row => rawDifferences?.has(row.source)) && <StructureCompareReportExport batch browse={browser.browse} disabled={locked}
           capture={captureBatch}/>}
         {source !== target && !!directory?.sourceViews.length && <button disabled={locked}

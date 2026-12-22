@@ -42,6 +42,7 @@ import { mysqlDataTransferZh as mysqlTransfer, mysqlDataTransferProfilesZh as my
 import { sqliteStructureBatchZh as sqliteStructure, sqliteStructureCompareZh } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { postgresStructureBatchZh as postgresStructure } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { schemaCompareBatchZh as mysqlStructure } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
+import { batchRenamesZh as renames } from '../../src/renderer/locales/structureBatchRenames.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -1578,6 +1579,100 @@ test('从结构报告找回配对，排除缺失对象并按选摘重新比较�
       if (postgres) await side.exec('DROP VIEW ' + view);
       await side.exec('DROP TABLE recover_a, recover_b' + (side === left ? ', recover_c' : ''));
     }
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
+
+test('跨表批量配对异名字段，保留多列和逐表例外，再次预览只改列名并核对原值', async ({}, info) => {
+  const fixture = await comparisonFixture(info);
+  const { sqlite, postgres, mysqlFamily, targetDb, page, open } = fixture;
+  const tables = ['codes_a', 'codes_b', 'codes_c'];
+  const tableName = (table: string) => postgres ? '"public"."' + table + '"' : table;
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const [index, table] of tables.entries()) {
+      const prefix = 'CREATE TABLE ' + table + ' (id INTEGER PRIMARY KEY, ';
+      const suffix = ')' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec(prefix + 'code INTEGER, marker INTEGER, extra_source INTEGER' + suffix);
+      await right.exec(prefix + (index === 2 ? 'legacy_code' : 'old_code') + ' INTEGER, old_marker INTEGER, local_flag INTEGER' + suffix);
+      await right.exec('INSERT INTO ' + table + ' VALUES (1,' + (10 + index) + ',42,99)');
+    }
+    const structure = await compareStructurePairs(fixture, tableName(tables[0]));
+    const parent = (name: string) => structure.getByRole('button', { name, exact: true });
+    const dialog = page.getByRole('dialog', { name: renames.title, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const select = (name: string) => dialog.getByRole('combobox', { name, exact: true });
+    const search = dialog.getByLabel(renames.search, { exact: true });
+    const addColumn = async (source: string, target: string, count: number) => {
+      await select(renames.source).selectOption(source);
+      await select(renames.target).selectOption(target);
+      await button(renames.fill(count)).click();
+    };
+    await parent(renames.title).click();
+    await expect(button(renames.apply)).toBeDisabled();
+    await addColumn('code', 'old_code', 2);
+    await search.fill('codes_b');
+    await expect(button(renames.apply)).toBeDisabled();
+    await expect(dialog.getByText(renames.hidden(1))).toBeVisible();
+    await button(renames.show).click();
+    await addColumn('marker', 'old_marker', 3);
+    await button(renames.remove(tableName('codes_c'), 'marker')).click();
+    await expect(dialog.getByText(renames.summary(2, 4))).toBeVisible();
+    await expect(select(renames.before(tableName('codes_a'))).locator('option[value="old_code"]')).toHaveCount(0);
+    await button(renames.remove(tableName('codes_b'), 'marker')).click();
+    await button(renames.remove(tableName('codes_b'), 'code')).click();
+    await select(renames.mode).selectOption('table');
+    await select(renames.example).selectOption(tableName('codes_a'));
+    await expect(dialog.getByText(renames.reasons.incomplete, { exact: true })).toBeVisible();
+    await expect(dialog.getByText(renames.summary(1, 2))).toBeVisible();
+    await dialog.screenshot({ path: info.outputPath('复用范例表.png') });
+    await button(renames.fill(1)).click();
+    await expect(dialog.getByText(renames.summary(2, 4))).toBeVisible();
+    await select(renames.mode).selectOption('column');
+    await dialog.screenshot({ path: info.outputPath('批量配对异名字段.png') });
+    await button(renames.apply).click();
+    const network = postgres ? postgresStructure : mysqlStructure;
+    const plan = parent(sqlite ? sqliteStructure.previewColumns : network.batchPlan);
+    const confirm = structure.getByLabel(sqlite ? sqliteStructure.columnConfirmation : network.batchConfirm, { exact: true });
+    const submit = parent(sqlite ? sqliteStructure.applyColumns : network.batchApply);
+    const checkSql = async (count: number) => {
+      await plan.click();
+      await expect(confirm).toHaveValue('');
+      const sql = (await structure.locator(mysqlFamily ? '.schema-compare-preview pre' : '.pg-create-sql').allTextContents()).join('\n');
+      expect(sql.match(/RENAME COLUMN/gi)).toHaveLength(count);
+      expect(sql.match(/old_marker/g)).toHaveLength(2);
+      expect(sql.match(/old_code/g)).toHaveLength(2);
+      expect(sql.includes('legacy_code')).toBe(count === 5);
+      expect(sql).not.toMatch(/DROP |ADD COLUMN|local_flag|extra_source/i);
+      await expect(submit).toBeDisabled();
+      await confirm.fill(sqlite ? 'main' : targetDb);
+      if (mysqlFamily) await structure.getByRole('checkbox', { name: mysqlStructure.batchRisk, exact: true }).check();
+      await expect(submit).toBeEnabled();
+    };
+    await checkSql(4);
+    for (const accept of [false, true]) {
+      await parent(renames.title).click();
+      await select(renames.source).selectOption('code');
+      await select(renames.before(tableName('codes_c'))).selectOption('legacy_code');
+      await expect(dialog.getByText(renames.summary(1, 1))).toBeVisible();
+      await button(accept ? renames.apply : renames.cancel).click();
+      if (!accept) await expect(submit).toBeEnabled();
+    }
+    await expect(confirm).toHaveCount(0);
+    await checkSql(5);
+    for (const [index, table] of tables.entries()) expect(await right.read('SELECT * FROM ' + table)).toEqual([
+      { id: 1, [index === 2 ? 'legacy_code' : 'old_code']: 10 + index, old_marker: 42, local_flag: 99 },
+    ]);
+    await submit.click();
+    await expect(parent(recheck.run)).toBeEnabled();
+    for (const [index, table] of tables.entries()) expect(await right.read('SELECT * FROM ' + table)).toEqual([
+      { id: 1, code: 10 + index, [index === 2 ? 'old_marker' : 'marker']: 42, local_flag: 99 },
+    ]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    if (!sqlite) for (const side of [left, right]) await side.exec('DROP TABLE ' + tables.join(', '));
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
   finally { await right?.close(); await left.close(); }
 });

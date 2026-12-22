@@ -24,6 +24,8 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { useStructureBatchRenames } from './StructureBatchRenames';
+import { batchRenamesZh as renameText } from '../locales/structureBatchRenames.zh-CN';
 import { useStructureFilePairs } from './StructureFilePairs';
 import { useStructureRecheck } from './StructureRecheck';
 import { bindStructureSelection } from '../structureReportSelection';
@@ -883,6 +885,44 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
     }
   }
 
+  const renames = useStructureBatchRenames({
+    scope: [...browser.scope, savedColumns], available: allReviews.length > 0,
+    enabled: !!catalogue && !busy && !!services.planBatch && !!services.applyBatch,
+    collect: () => pairs.map(pair => {
+      const review = allReviews.find(item => item.pair === pair)?.review;
+      const paired = review?.selection.columnPairs;
+      const columns = review?.report.rows.filter(row => row.category === 'columns') ?? [];
+      return {
+        ...pair, paired, remaining: schemaCompareLimits.selections - (paired?.length ?? 0),
+        blocked: lockedTargets.has(pair.target.toLowerCase()) ? 'staged' : !review?.report.canRenameColumns ? 'unavailable' :
+          !paired?.length && review.selection.ids.length ? 'selected' : !paired?.length && savedColumns.has(pair) ? 'saved' : undefined,
+        sources: columns.filter(row => row.status === 'added').map(row => row.name),
+        targets: columns.filter(row => row.status === 'removed').map(row => row.name),
+      };
+    }),
+    apply(changes) {
+      if (!alive.current || active.current || directoryOwner.current || writeOwner.current || resultsRef.current !== results ||
+        stagedRef.current.length !== staged.length || staged.some((plan, i) => plan !== stagedRef.current[i])) return browserText.staleSelection;
+      const next = new Map(results), saved = new Map(savedColumns);
+      for (const [name, additions] of changes) {
+        const pair = pairs.find(item => item.source === name), result = pair && results.get(pair);
+        if (!pair || !result || !('counts' in result) || !result.review || lockedTargets.has(pair.target.toLowerCase())) return browserText.staleSelection;
+        const { report, selection: before } = result.review;
+        if (before.ids.length && !before.columnPairs?.length) return browserText.staleSelection;
+        const columns = [...before.columnPairs ?? [], ...additions];
+        const selection = changeSchemaCompareColumnPairs(report, before, columns, before.renameAttributes);
+        if (selection.columnPairs?.length !== columns.length) return renameText.invalid;
+        next.set(pair, { ...result, review: { report, selection } });
+        saved.set(pair, saveSchemaCompareColumnPairs(selection));
+      }
+      // 逐表预览占用的快照也计入同一批次，不能用批量配对绕开总量与唯一目标检查。
+      const targets = [...staged.map(plan => plan.target.table), ...collectSelectedReviews(pairs, next, staged).map(item => item.pair.target)]
+        .map(name => name.toLowerCase());
+      if (targets.length > schemaCompareLimits.snapshots) return text.batchLimit(schemaCompareLimits.snapshots);
+      if (new Set(targets).size !== targets.length) return text.duplicateBatchTarget;
+      updateResults(() => next); setSavedColumns(saved); invalidateBatchPreview(); setReceipt(undefined); setError(''); setNotice('');
+    },
+  });
   const recovery = useStructureFilePairs({
     engine: 'mysql-family', connections, catalogue, disabled: busy, tableLimit: batchPairLimit,
     source: { ...source, tables: sourceNames }, target: { ...target, tables: targetNames },
@@ -907,7 +947,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   }, services.planBatch && services.applyBatch ? plan => stage(inspection, plan) : undefined);
 
   const close = () => { if (!active.current && !directoryOwner.current && !writeOwner.current) onClose(); };
-  return <Modal title={text.title} wide onClose={close} subdialog={recovery.dialog ?? browser.dialog ?? recheck.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={renames.dialog ?? recovery.dialog ?? browser.dialog ?? recheck.dialog}>
     <div className="modal-content schema-compare-content">
       <p>{text.scope}</p>
       <div className="schema-compare-endpoints">
@@ -949,6 +989,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
       </>}
       <div role="status">{applying ? text.batchLoading : stopping ? text.stopping : findingDependencies ? text.checkingDependencies :
         preparing ? text.preparing : running ? text.progress(results.size, pairs.length) : notice}</div>
+      {renames.button}
       {!busy && !!results.size && <StructureCompareReportExport batch browse={browser.browse} disabled={!catalogue} capture={captureBatch}/>}
       {!!pairs.length && <div className="schema-compare-results">
         <table aria-label={text.title}>
