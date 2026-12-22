@@ -420,9 +420,23 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       return { ...entry, filters: next?.filters ?? [], filterMode: next?.mode ?? 'all' };
     }))),
   });
+  const ranges = useTransferBatchFilters({
+    side: 'target', family: 'postgresql', source: scope(source), target: scope(target), disabled: disabled || !directory,
+    rows: entries.flatMap(entry => (entry.mode ?? mode) !== 'replace' ? [] : [{
+      source: entry.table, target: qualifiedName(entry), policy: text.modes.replace, replacing: true,
+      scope: entry.targetScope || 'required' as const,
+      current: entry.targetScope === 'filtered' ? { mode: entry.targetFilterMode, filters: entry.targetFilters } : undefined,
+      origin: { mode: entry.filterMode, filters: entry.filters }, mapping: entry.mapping.length ? entry.mapping : undefined,
+    }]),
+    apply: changes => edit(() => setEntries(previous => previous.map(entry => {
+      if (!changes.has(entry.table)) return entry;
+      const next = changes.get(entry.table);
+      return { ...entry, targetScope: next ? 'filtered' : 'all', targetFilters: next?.filters ?? [], targetFilterMode: next?.mode ?? 'all' };
+    }))),
+  });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={batchModes.dialog || batchFilters.dialog || batchColumns.dialog}>
+  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
       {initialDraft && <p>{initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
@@ -473,6 +487,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       {batchModes.button}
       {batchColumns.button}
       {batchFilters.button}
+      {ranges.button}
       {entries.map((entry, index) => {
         const origin = { ...source, table: entry.table }, destination = { ...target, table: qualifiedName(entry) };
         const tableMode = entry.mode ?? mode;
@@ -508,7 +523,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
             onFiltersChange={filters => update(entry.table, { filters })} onModeChange={filterMode => update(entry.table, { filterMode })}/>}
           {!creates && targetReady && <DataCompareMapping key={widgetKey + '/' + batchColumns.version(entry.table)} family="postgresql" transferMode={tableMode} source={origin} target={destination}
             disabled={disabled} mapping={entry.mapping} change={value => update(entry.table, { mapping: value })}/>}
-          {tableMode === 'replace' && targetReady && <PostgresTransferReplacement key={'replace' + widgetKey} endpoint={destination} scope={entry.targetScope}
+          {tableMode === 'replace' && targetReady && <PostgresTransferReplacement key={'replace' + widgetKey + '/' + ranges.version(entry.table)} endpoint={destination} scope={entry.targetScope}
             filters={entry.targetFilters} mode={entry.targetFilterMode} disabled={disabled}
             onScopeChange={targetScope => update(entry.table, { targetScope })}
             onFiltersChange={targetFilters => update(entry.table, { targetFilters })}

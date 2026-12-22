@@ -664,9 +664,40 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       setFilterEditors(previous => previous.source && changes.has(previous.source.table) ? { ...previous, source: undefined } : previous);
     },
   });
+  const ranges = useTransferBatchFilters({
+    side: 'target', family: 'mysql', source, target, disabled: busy,
+    rows: tables.flatMap(table => {
+      const action = contents.get(table);
+      if (!isMysqlDataTransferReplacement(action)) return [];
+      const current = selectedTargetFilters.find(item => item.table === table);
+      const origin = selectedFilters.find(item => item.table === table);
+      return [{ source: table, target: targetTableOf(table), policy: modeLabel(action), replacing: true,
+        scope: action === 'replaceRange' ? 'filtered' as const : 'all' as const,
+        current: current && { mode: current.filterMode, filters: current.filters },
+        origin: origin && { mode: origin.filterMode, filters: origin.filters }, editing: fieldEditor?.table === table,
+        mapping: currentMappings.find(item => item.table === table)?.fields }];
+    }),
+    apply: changes => {
+      if (active.current || busy) return;
+      // MySQL 的条件替换按来源表名绑定。只在范围类型切换时覆盖逐表方式，不能让同批其他表跟随改变。
+      const modes = new Map<string, 'replaceRange' | 'replace'>();
+      for (const [table, filter] of changes) {
+        const action = contents.get(table);
+        if (!isMysqlDataTransferReplacement(action)) return;
+        const next = filter ? 'replaceRange' : 'replace';
+        if (action !== next) modes.set(table, next);
+      }
+      invalidate();
+      if (modes.size) setTableContents(previous => [...previous.filter(item => !modes.has(item.table)),
+        ...[...modes].map(([table, content]) => ({ table, content }))]);
+      setTargetFilters(previous => [...previous.filter(item => !changes.has(item.table)), ...[...changes].flatMap(([table, next]) =>
+        next ? [{ table, filterMode: next.mode, filters: next.filters }] : [])]);
+      setFilterEditors(previous => previous.target && changes.has(previous.target.table) ? { ...previous, target: undefined } : previous);
+    },
+  });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={title} wide onClose={close} subdialog={batchModes.dialog || batchFilters.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
+  return <Modal title={title} wide onClose={close} subdialog={batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
     {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.content === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -827,6 +858,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     {batchModes.button}
     {batchColumns.button}
     {batchFilters.button}
+    {ranges.button}
     {filterOption && rowFilterFields('source')}
     {rangeReplace && !!tables.length && rowFilterFields('target')}
     <TransferNamedProfiles kind="mysql" options={configuration.data} disabled={busy} limits={mysqlDataTransferProfileLimits} text={profileText}

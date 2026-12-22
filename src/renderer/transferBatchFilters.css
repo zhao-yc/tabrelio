@@ -14,6 +14,8 @@
 .transfer-batch-filters td select,.transfer-batch-filters .field{max-width:100%;min-width:0}
 .transfer-batch-filters summary{cursor:pointer;color:var(--accent);margin:5px 0}
 .transfer-batch-filters td button{margin-top:6px}
+.transfer-batch-filters td strong{display:block;margin:8px 0 4px;font-size:11px}
+.transfer-range-review{display:flex;align-items:center;gap:6px;margin-top:12px;font-size:12px}
 .transfer-batch-filters .transfer-filter-summary{overflow:auto;max-height:9em}
 .transfer-batch-filters .sqlite-browse-rule select{width:auto;flex:1 1 96px;min-width:0;max-width:100%}
 .transfer-batch-filters .sqlite-browse-rule input:not([type=checkbox]){width:auto;flex:2 1 100px;min-width:0}

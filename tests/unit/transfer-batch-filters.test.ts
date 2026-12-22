@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { transferBatchFiltersZh as text } from '../../src/renderer/locales/transferBatchFilters.zh-CN';
-import { cloneSourceFilter, mysqlSourceFiltersFit, planSourceFilter, type FilterTable,
+import { transferBatchFiltersZh as text, transferBatchRangesZh as range } from '../../src/renderer/locales/transferBatchFilters.zh-CN';
+import { cloneSourceFilter, mysqlSourceFiltersFit, planSourceFilter, planTargetRange, type FilterTable,
   type NetworkSourceFilter } from '../../src/renderer/transferBatchFilters';
 import type { SqliteTransferFilterDraft } from '../../src/renderer/components/SqliteTransferFilter';
 
@@ -14,6 +14,65 @@ const remote: NetworkSourceFilter = { mode: 'any', filters: [
   { column: 'owner', operator: 'IN', values: ['北', '南'] },
   { column: 'count', operator: 'BETWEEN', values: ['0', '100'], enabled: false },
 ] };
+
+describe('批量设置目标替换范围', () => {
+  const target: FilterTable = { ...row, policy: '替换', replacing: true, scope: 'required' };
+  const fields = ['buyer', 'amount', 'owner'];
+  const mapping = [{ source: 'owner', target: 'buyer' }, { source: 'count', target: 'amount' }];
+  const matched = { ...target, origin: remote, mapping };
+
+  it.each(['mysql', 'postgresql'] as const)('%s 按来源配对转为独立目标条件，停用条件也不能偷换为同名字段', family => {
+    const plan = planTargetRange(family, matched, fields, 'source', local);
+    expect(plan).toEqual({ next: { mode: 'any', filters: [
+      { ...remote.filters[0], column: 'buyer' }, { ...remote.filters[1], column: 'amount' },
+    ] } });
+    if (!('next' in plan) || !plan.next) throw Error('缺少目标条件');
+    expect(plan.next.filters[0].values).not.toBe(remote.filters[0].values);
+    expect(planTargetRange(family, matched, ['buyer'], 'source', remote)).toEqual({ issue: range.unmapped('count') });
+    expect(planTargetRange(family, { ...matched, editing: true }, fields, 'source', remote)).toEqual({ issue: range.editing });
+    expect(planTargetRange(family, { ...matched, current: plan.next, scope: 'filtered' }, fields, 'source', remote))
+      .toEqual({ issue: text.same });
+  });
+
+  it('缺少来源条件或条件全部停用时，不能把转换解释为整表替换', () => {
+    const paused: NetworkSourceFilter = { mode: 'all', filters: [remote.filters[1]] };
+    for (const origin of [undefined, paused]) {
+      expect(planTargetRange('mysql', { ...target, origin }, fields, 'source', remote)).toEqual({ issue: range.noOrigin });
+    }
+    expect(planTargetRange('postgresql', target, fields, 'replace', paused)).toEqual({ issue: text.enable });
+    expect(planTargetRange('mysql', { ...target, current: paused }, fields, 'fill', remote)).toEqual({ issue: text.existing });
+  });
+
+  it('显式跳过、一列多用和未配对需逐列改选，禁止把两个来源条件合并到同一目标列', () => {
+    for (const list of [[{ source: 'owner', target: null }, mapping[1]], [mapping[1]], [...mapping, { source: 'owner', target: 'owner' }]]) {
+      const test = (name?: string) => planTargetRange('mysql', { ...matched, mapping: list }, fields, 'source', remote,
+        name ? new Map([['owner', name]]) : undefined);
+      expect(test()).toEqual({ issue: range.unmapped('owner') });
+      expect(test('amount')).toEqual({ issue: text.collapsed });
+      expect(test('buyer')).toHaveProperty('next.mode', 'any');
+    }
+  });
+
+  it('SQLite 默认按真实目标列名配对，精确整数及混合值保留，外键转换禁止照抄值', () => {
+    const input = { ...target, origin: local };
+    const names = ['OWNER', 'Raw'];
+    expect(planTargetRange('sqlite', input, names, 'source', remote)).toEqual({ next: { mode: 'or', filters: [
+      { ...local.filters[0], column: 'OWNER' }, { ...local.filters[1], column: 'Raw' },
+    ] } });
+    expect(planTargetRange('sqlite', { ...input, converted: ['OWNER'] }, names, 'source', remote)).toEqual({ issue: range.converted });
+    expect(planTargetRange('sqlite', input, names, 'source', remote, new Map([['owner', 'stale']]))).toEqual({ issue: text.missing('stale') });
+  });
+
+  it('只有明确选整表且目标可用时才移除条件，追加、新建、无目标与空目录均不能参与', () => {
+    const clear = (item: FilterTable, names = fields) => planTargetRange('postgresql', item, names, 'whole', remote);
+    expect(clear(row)).toEqual({ issue: range.notReplacing });
+    expect(clear({ ...target, target: '' })).toEqual({ issue: range.noTarget });
+    expect(clear(target, [])).toEqual({ issue: range.noFields });
+    expect(clear({ ...target, scope: 'all' })).toEqual({ issue: range.whole });
+    expect(clear(target)).toStrictEqual({ next: undefined });
+    expect(clear({ ...target, scope: 'filtered', current: remote })).toStrictEqual({ next: undefined });
+  });
+});
 
 describe('批量设置多表传输的来源条件', () => {
   it('SQLite 保留列表中精确整数、NULL、二进制和停用状态，每份草稿分配独立行号', () => {

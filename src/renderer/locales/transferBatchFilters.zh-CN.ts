@@ -21,3 +21,27 @@ export const transferBatchFiltersZh = {
   summary: (count: number, total: number) => `已勾选 ${count} 张表，本批可调整 ${total} 张`,
   apply: '应用到传输清单', cancel: '取消',
 };
+
+export const transferBatchRangesZh = {
+  ...transferBatchFiltersZh,
+  open: '批量设置目标替换范围', template: '目标条件模板', current: '当前目标范围', next: '拟替换的目标范围',
+  hint: '只列出替换写入的表。读取目标字段后，可设置条件或复用其他目标表的条件。',
+  loading: (count: number, total: number) => `已读取 ${count} / ${total} 张目标表`,
+  actions: { fill: '只为没有目标条件的表填入条件', replace: '用模板覆盖原目标条件',
+    source: '按各表的来源筛选设置目标条件', whole: '改为整表替换' },
+  overwrite: '覆盖后会替换原目标条件，包括已停用的条件。',
+  sourceHint: '按每张表已配对的字段转换来源条件。请核对目标列、值和类型，已有目标条件将被覆盖。条件不会随以后修改的来源筛选自动改变。',
+  replaceWarning: '执行时会先删除目标范围内的原记录，再写入来源记录。来源为空也可能发生删除。请在返回后重新预览。',
+  wholeWarning: '整表替换将删除勾选表中的全部目标记录，来源筛选不会限制删除范围。',
+  clearWarning: '整表替换会移除原目标条件。', whole: '整张目标表', required: '尚未选择替换范围', missingFilter: '待填写目标条件',
+  noOrigin: '没有已启用的来源条件。', noTarget: '请先指定目标表。', notReplacing: '此表未设置替换写入。',
+  unmapped: (field: string) => '请为来源字段「' + field + '」指定目标列。',
+  converted: '来源条件包含外键转换列，请用目标条件模板指定实际值。',
+  editing: '请先保存或关闭正在编辑的字段配对。', sourceFilter: '来源筛选', noFields: '未找到可用的目标字段。',
+  failed: '无法读取目标字段', budget: '整批目标条件超过 256 KiB，请减少条件或勾选的表。',
+  approve: (count: number) => `我已核对 ${count} 张表的目标替换条件`,
+  approveWhole: (count: number) => `我已核对 ${count} 张表，确认改为整表替换`,
+  copyFrom: (source: string) => '复用目标条件 ' + source, choose: (source: string) => '设置目标范围 ' + source,
+  change: (source: string, name: string) => source + ' 的目标条件字段 ' + name,
+  apply: '应用目标范围',
+};
