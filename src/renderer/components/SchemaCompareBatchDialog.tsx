@@ -928,6 +928,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
           </select></Field>
           <button type="button" disabled={!canAdd} onClick={() => { if (canAdd) append([draft]); }}>{text.add}</button>
           <TablePairPicker catalogue={catalogue} sources={sources} targets={targets} sameScope={sameScope} disabled={busy}
+            allSources={sourceNames} allTargets={targetNames}
             capacity={batchPairLimit - pairs.length - creations.filter(item => item.kind === 'table').length}
             quick={{ label: text.pairSame, pairs: () => suggestComparePairs(sources, targets, false, sameScope) }} append={append}/>
         </fieldset>

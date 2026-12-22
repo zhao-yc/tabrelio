@@ -154,6 +154,122 @@ async function compareStructurePairs(fixture: Awaited<ReturnType<typeof comparis
   return structure;
 }
 
+test('粘贴表对清单核对冲突，按清单顺序比较异名表并带入结构比较追加表对', async ({}, info) => {
+  const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, text, command } = await comparisonFixture(info);
+  const actual = (name: string) => postgres ? '"public"."' + name + '"' : name;
+  const pairs = [['list_seed', 'list_seed'], ['purchases', 'ledger_2026'], ['clients', 'accounts'], ['archive_note', 'note_index']];
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const [source, target] of pairs) {
+      const suffix = mysqlFamily ? ' ENGINE=InnoDB' : '';
+      const create = (table: string, extra = '') => 'CREATE TABLE ' + table + ' (id INTEGER PRIMARY KEY, note VARCHAR(32)' + extra + ')' + suffix;
+      await left.exec(create(source, source === 'archive_note' ? ', extra_value INTEGER' : ''));
+      await right.exec(create(target));
+      await left.exec("INSERT INTO " + source + " (id, note) VALUES (1,'source')");
+      await right.exec("INSERT INTO " + target + " VALUES (1,'original')");
+    }
+    if (postgres) {
+      // public 下的同名表已配对，仍须阻止短名误选另一个 schema。
+      await left.exec('CREATE SCHEMA pair_shadow');
+      await left.exec('CREATE TABLE pair_shadow.list_seed (id INTEGER PRIMARY KEY)');
+    }
+    await connect();
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [i, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[i] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[i]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(actual('list_seed'));
+    }
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    const button = (scope: Locator, name: string) => scope.getByRole('button', { name, exact: true });
+    const table = overview.getByRole('table', { name: batch.result, exact: true }).locator('tbody tr');
+    await expect(table).toHaveCount(1);
+    await button(overview, rules.paste).click();
+    const preview = page.getByRole('region', { name: rules.listTitle, exact: true });
+    const field = (name: string) => preview.getByLabel(name, { exact: true });
+    const input = field(rules.listInput), apply = button(preview, rules.apply);
+    await expect(input).toBeFocused();
+    await input.fill('list_seed');
+    await field(rules.sameName).check();
+    await expect(preview.getByText(postgres ? rules.ambiguousSource : rules.unavailableSource, { exact: true })).toBeVisible();
+    await field(rules.sameName).uncheck();
+    await input.fill('archive_note\tlist_seed');
+    await expect(preview.getByText(rules.unavailableTarget, { exact: true })).toBeVisible();
+    await input.fill('purchases\taccounts\nclients\taccounts');
+    await field(rules.search).fill('clients');
+    await expect(preview.getByText(rules.duplicate, { exact: true })).toBeVisible();
+    await expect(button(preview, rules.select)).toBeDisabled();
+    await input.fill('purchases\tledger_2026\n"未闭合');
+    await expect(preview.getByRole('alert')).toHaveText(rules.badQuotes);
+    await expect(apply).toBeDisabled();
+    const source = postgres ? 'public.purchases' : 'purchases';
+    const list = ['来源\t目标', source + '\tledger_2026', 'clients\tACCOUNTS', (postgres ? 'public.list_seed' : 'list_seed') + '\taccounts',
+      'archive_note\tmissing_table', 'missing_src\taccounts', '拼错列数'].join('\n');
+    await input.fill(list);
+    await field(rules.header).check();
+    await button(preview, rules.select).click();
+    await expect(apply).toBeEnabled();
+    await field(rules.ignoreCase).check();
+    await expect(apply).toBeDisabled();
+    await expect(preview.getByText(rules.listCount(6, 4), { exact: true })).toBeVisible();
+    await expect(preview.getByText(rules.unavailableSource, { exact: true })).toBeVisible();
+    await expect(preview.getByText(rules.missingSource, { exact: true })).toBeVisible();
+    await expect(preview.getByText(rules.missing, { exact: true })).toBeVisible();
+    await expect(preview.getByText(rules.invalidPair, { exact: true })).toBeVisible();
+    await button(preview, rules.select).click();
+    await expect(field(rules.choose(actual('purchases'), actual('ledger_2026')))).toBeChecked();
+    await expect(field(rules.choose(actual('clients'), actual('accounts')))).toBeChecked();
+    await field(rules.search).fill('accounts');
+    await expect(preview.getByRole('status')).toHaveText(rules.summary(2, 31, 1));
+    await preview.screenshot({ path: info.outputPath('粘贴表对清单.png') });
+    await apply.click();
+    await expect(table).toHaveCount(3);
+    for (const [i, [a, b]] of pairs.slice(0, 3).entries()) {
+      await expect(table.nth(i).getByRole('cell').nth(1)).toHaveText(actual(a));
+      await expect(table.nth(i).getByRole('cell').nth(2)).toHaveText(actual(b));
+    }
+    await button(overview, batch.run).click();
+    await expect(table.filter({ hasText: batch.different + ' 1' })).toHaveCount(3);
+    await button(overview, batch.comparePairedStructures).click();
+    const structure = page.getByRole('dialog', {
+      name: sqlite ? sqliteStructure.title : postgres ? postgresStructure.title : mysqlStructure.title, exact: true,
+    });
+    await button(structure, rules.paste).click();
+    await field(rules.format).selectOption('csv');
+    await input.fill('"archive_note","note_index"');
+    await field(rules.choose(actual('archive_note'), actual('note_index'))).check();
+    await apply.click();
+    await button(structure, sqlite ? sqliteStructure.compare : postgres ? postgresStructure.run : mysqlStructure.run).click();
+    await button(structure, browser.open).click();
+    const detail = page.getByRole('dialog', { name: browser.title, exact: true });
+    const full = await saveStructureBatchReport(detail, info);
+    expect(full.comparisons.map(entry => {
+      if (entry.status !== 'compared' && !(entry.status === 'summary' && entry.reason === 'same')) throw Error('未读取所选表对');
+      const pair = entry.status === 'compared' ? entry.report : entry;
+      return [pair.source.table, pair.target.table];
+    }).sort()).toEqual(pairs.map(pair => pair.map(actual)).sort());
+    const extra = detail.getByRole('table', { name: browser.rows }).getByRole('row').filter({ hasText: 'extra_value' });
+    await expect(extra).toContainText('archive_note');
+    await expect(extra).toContainText('note_index');
+    for (const [, target] of pairs) expect(await right.read('SELECT * FROM ' + target)).toEqual([{ id: 1, note: 'original' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    if (!sqlite) {
+      if (postgres) {
+        await left.exec('DROP TABLE pair_shadow.list_seed');
+        await left.exec('DROP SCHEMA pair_shadow');
+      }
+      await left.exec('DROP TABLE ' + pairs.map(pair => pair[0]).join(', '));
+      await right.exec('DROP TABLE ' + pairs.map(pair => pair[1]).join(', '));
+    }
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
+
 test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字段互不干扰且保留同步勾选', async ({}, info) => {
   const fixture = await comparisonFixture(info);
   const { sqlite, postgres, mysqlFamily, page, open } = fixture;

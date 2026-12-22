@@ -6,6 +6,10 @@
 .table-pair-preview{min-width:0;scroll-margin-block:10px}
 .table-pair-preview fieldset{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0;border:1px solid var(--line-soft);border-radius:6px;padding:10px;margin:8px 0 0}
 .table-pair-preview p{margin:0}
+.table-pair-preview textarea{min-width:0;width:100%;min-height:72px;resize:vertical;tab-size:4;font:inherit;font-family:monospace;white-space:pre;overflow:auto}
+.table-pair-preview .warning-text,.table-pair-preview .table-pair-issue{color:var(--warning)}
+.table-pair-preview td span{display:block;max-height:6em;overflow:auto}
+.table-pair-preview .table-pair-record{width:56px;color:var(--muted);font-variant-numeric:tabular-nums}
 .table-pair-preview legend{padding-inline:6px;font-weight:600}
 .table-pair-schemas,.table-pair-rules{display:grid;gap:8px;grid-template-columns:repeat(2,minmax(0,1fr))}
 .table-pair-rules{grid-template-columns:repeat(4,minmax(0,1fr))}

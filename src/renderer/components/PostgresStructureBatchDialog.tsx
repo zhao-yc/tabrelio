@@ -916,6 +916,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
           </div>
           <button type="button" disabled={!canAdd} onClick={() => append([draft])}>{text.add}</button>
           <TablePairPicker catalogue={catalogue} sources={sources} targets={targets} postgres schemas={schemas}
+            allSources={left} allTargets={right}
             sameScope={sameScope} disabled={busy || unknown} capacity={batchPairLimit - pairs.length - createTables.length}
             quick={{ label: text.pairSame, pairs: () => suggestComparePairs(availableSource, availableTarget, true, sameScope)
               .filter(pair => matches(pair.source) && matches(pair.target)) }} append={append}/>

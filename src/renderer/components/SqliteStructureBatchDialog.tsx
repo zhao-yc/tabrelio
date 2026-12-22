@@ -1487,6 +1487,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
       {loaded && !directory && <p role="alert">{text.changed}</p>}
       {directory && <>
         <TablePairPicker catalogue={directory} sources={ruleSources} targets={directory.target} targetOwners={targetOwners}
+          allSources={directory.source} allTargets={directory.target}
           sameScope={source === target} capacity={limit - selected.size - selectedViews.size} disabled={locked} append={appendTablePairs}/>
         <div className="schema-compare-pair-actions">
           <button disabled={locked || !matchedPaired.length} onClick={() => chooseFilteredTables('paired')}>{text.selectPairedTables}</button>

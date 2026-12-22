@@ -838,6 +838,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         </div>
         <button disabled={!canAdd || pairs.length >= batchPairLimit} onClick={() => { append([draft]); setDraft({ source: '', target: '' }); }}>{text.add}</button>
         <TablePairPicker catalogue={catalogues} capacity={batchPairLimit - pairs.length} sameScope={sameScope}
+          allSources={catalogues[0]} allTargets={catalogues[1]}
           sources={catalogues[0].filter(name => !pairedSources.has(name))} targets={catalogues[1].filter(name => !pairedTargets.has(name))}
           postgres={family === 'postgresql'} disabled={locked}
           quick={{ label: text.match, pairs: () => suggestComparePairs(...catalogues, family === 'postgresql', sameScope).filter(pair => !used(pair)) }}

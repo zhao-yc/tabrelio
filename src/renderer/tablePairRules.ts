@@ -1,7 +1,11 @@
 import { postgresRelationName } from '../shared/postgresSql';
 
 export type TablePair = { source: string; target: string };
-export type PairCandidate = TablePair & { issue?: 'missing' | 'ambiguous' | 'duplicate' | 'self' | 'occupied' };
+export type PairCandidate = TablePair & {
+  record?: number;
+  issue?: 'missing' | 'ambiguous' | 'duplicate' | 'self' | 'occupied' | 'missingSource' | 'ambiguousSource' |
+    'repeatedSource' | 'invalidPair' | 'invalidSingle' | 'unavailableSource' | 'unavailableTarget';
+};
 export type TablePairRules = {
   sourcePrefix: string; sourceSuffix: string; targetPrefix: string; targetSuffix: string;
   sourceSchema: string; targetSchema: string; ignoreCase: boolean;
@@ -11,32 +15,43 @@ export const emptyTablePairRules: TablePairRules = {
   sourceSchema: '', targetSchema: '', ignoreCase: false,
 };
 
-type Entry = { full: string; schema: string; name: string };
-export function tablePairDirectory(names: readonly string[], postgres: boolean) {
+export type TablePairEntry = { full: string; schema: string; name: string; unavailable?: boolean };
+/** 粘贴清单必须先按完整目录消除歧义，再检查配对资格。已用、筛掉的表仍参与短名冲突检查。 */
+export function tablePairDirectory(names: readonly string[], postgres: boolean, available?: readonly string[]) {
+  const allowed = available && new Set(available);
   const entries = [...new Set(names)].map(full => ({
     full, ...(postgres ? postgresRelationName(full) : { schema: '', name: full }),
+    ...(allowed && !allowed.has(full) ? { unavailable: true } : {}),
   }));
   return { entries, schemas: [...new Set(entries.map(item => item.schema))].filter(Boolean).sort() };
 }
 
 /** 仅折叠 ASCII 大小写，避免 Unicode 字符大小写转换改变长度，导致截取前后缀时偏移。 */
-const fold = (name: string) => name.replace(/[A-Z]/g, char => char.toLowerCase());
+const foldTableName = (name: string) => name.replace(/[A-Z]/g, char => char.toLowerCase());
 
-/** 只按字面规则查找目录中的真实表名。目标短名仅用于检索或显示缺失项，不能作为待执行的标识符。 */
-export function planTablePairs(sources: readonly Entry[], targets: readonly Entry[], sameScope: boolean, rules: TablePairRules,
-  targetOwners?: ReadonlyMap<string, string>): PairCandidate[] {
-  const normalize = rules.ignoreCase ? fold : (value: string) => value;
-  const prefix = normalize(rules.sourcePrefix), suffix = normalize(rules.sourceSuffix);
-  const byName = new Map<string, Entry | null>(), qualified = new Map<string, Entry | null>();
-  function index(map: Map<string, Entry | null>, key: string, entry: Entry) {
+/** 同名或折叠后重名的项标记为 null，不能任取一张表。schema 始终精确匹配。 */
+export function tablePairIndex(entries: readonly TablePairEntry[], schema: string, ignoreCase: boolean) {
+  const normalize = ignoreCase ? foldTableName : (value: string) => value;
+  const byName = new Map<string, TablePairEntry | null>(), qualified = new Map<string, TablePairEntry | null>();
+  function index(map: Map<string, TablePairEntry | null>, key: string, entry: TablePairEntry) {
     map.set(key, map.has(key) ? null : entry);
   }
-  for (const entry of targets) {
-    if (rules.targetSchema && entry.schema !== rules.targetSchema) continue;
+  for (const entry of entries) {
+    if (schema && entry.schema !== schema) continue;
     const name = normalize(entry.name);
     index(byName, name, entry);
     index(qualified, JSON.stringify([entry.schema, name]), entry);
   }
+  return (name: string, owner?: string) => owner === undefined ? byName.get(normalize(name)) :
+    qualified.get(JSON.stringify([owner, normalize(name)]));
+}
+
+/** 只按字面规则查找目录中的真实表名。目标短名仅用于检索或显示缺失项，不能作为待执行的标识符。 */
+export function planTablePairs(sources: readonly TablePairEntry[], targets: readonly TablePairEntry[], sameScope: boolean, rules: TablePairRules,
+  targetOwners?: ReadonlyMap<string, string>): PairCandidate[] {
+  const normalize = rules.ignoreCase ? foldTableName : (value: string) => value;
+  const prefix = normalize(rules.sourcePrefix), suffix = normalize(rules.sourceSuffix);
+  const lookup = tablePairIndex(targets, rules.targetSchema, rules.ignoreCase);
   const result: PairCandidate[] = [];
   const owners = new Map<string, PairCandidate>();
   for (const entry of sources) {
@@ -45,10 +60,9 @@ export function planTablePairs(sources: readonly Entry[], targets: readonly Entr
     if (name.length < prefix.length + suffix.length || !name.startsWith(prefix) || !name.endsWith(suffix)) continue;
     const middle = entry.name.slice(prefix.length, name.length - suffix.length);
     const expected = rules.targetPrefix + middle + rules.targetSuffix;
-    const lookup = normalize(expected);
     // 未指定目标 schema 时先试同一 schema，找不到才接受唯一短名。null 表示有歧义，不能继续回退。
-    const local = qualified.get(JSON.stringify([rules.targetSchema || entry.schema, lookup]));
-    const target = local === undefined ? byName.get(lookup) : local;
+    const local = lookup(expected, rules.targetSchema || entry.schema);
+    const target = local === undefined ? lookup(expected) : local;
     const candidate: PairCandidate = { source: entry.full, target: target?.full ?? expected };
     if (!target) candidate.issue = target === null ? 'ambiguous' : 'missing';
     else if (sameScope && entry.schema === target.schema && entry.name === target.name) candidate.issue = 'self';
