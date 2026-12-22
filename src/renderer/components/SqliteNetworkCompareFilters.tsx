@@ -29,9 +29,10 @@ export function SqliteNetworkCompareFilters({ scope, sqlite, network, disabled, 
     }).catch(reason => { if (current) setError(errorMessage(reason)); });
     return () => { current = false; };
   }, [open, fields, endpoint]);
-  const sqliteEditor = <SqliteTransferFilter {...scope.sqlite} title={text.sqliteCompareFilter} hint={text.networkCompareFilterHint}
+  // 换向仅调整展示顺序，保留各自正在编辑的条件、展开状态和已读取的字段列表。
+  const sqliteEditor = <SqliteTransferFilter key="sqlite" {...scope.sqlite} title={text.sqliteCompareFilter} hint={text.networkCompareFilterHint}
     draft={sqlite} disabled={disabled} onChange={changeSqlite}/>;
-  const networkEditor = <details onToggle={event => setOpen(event.currentTarget.open)}>
+  const networkEditor = <details key="network" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{text.serverCompareFilter}{count ? ` · ${count}` : ''}</summary>
     {open && (error ? <ErrorBox message={error}/> : fields ? <CrossEngineFilterPanel columns={fields} value={network} disabled={disabled}
       onChange={changeNetwork}/> : <p role="status">{text.loading}</p>)}

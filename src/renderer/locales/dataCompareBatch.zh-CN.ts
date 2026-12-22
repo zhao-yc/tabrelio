@@ -15,6 +15,7 @@ export const dataCompareBatchZh = {
   sqliteNetworkScope: '两侧分别读取快照。网络库的值按迁移到 SQLite 的类型表示，与 SQLite 实际存储的值比较。',
   sqliteNetworkReceipt: '已带入历史回执中的库名和表对。',
   sqliteNetworkDirection: '比较方向',
+  swappedNetwork: '已交换两侧，筛选仍跟随原表。请核对新的右侧目标并重新比较。',
   sqliteOnLeft: 'SQLite → 网络库',
   sqliteOnRight: '网络库 → SQLite',
   sqliteNetworkFamily: '网络库类型',

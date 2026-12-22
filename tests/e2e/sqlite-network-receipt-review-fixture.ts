@@ -3,6 +3,7 @@ import { dataTransferReceiptZh as receipt } from '../../src/shared/dataTransferR
 import { sqliteDataCompareZh as compare, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { dataCompareProfilesZh } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -20,6 +21,7 @@ export async function compareSqliteNetworkReceipt(page: Page, table: string, fie
   await bind.getByRole('button', { name: receipt.openReview, exact: true }).click();
   const dialog = page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true });
   const run = dialog.getByRole('button', { name: compare.run, exact: true });
+  await expect(dialog.getByRole('button', { name: dataCompareProfilesZh.swap, exact: true })).toHaveCount(0);
   await expect(run).toBeDisabled();
   for (const [source, target] of fields) {
     await dialog.getByLabel(mapping.source, { exact: true }).selectOption(source);

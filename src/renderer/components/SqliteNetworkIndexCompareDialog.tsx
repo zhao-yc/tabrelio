@@ -6,7 +6,6 @@ import type { SqliteNetworkCompareScope } from '../../shared/sqliteNetworkCompar
 import type { SqliteNetworkIndexCatalogue } from '../../shared/sqliteNetworkStructure';
 import { tableIndexPatchLimits } from '../../shared/tableIndexPatches';
 import type { TableIndexPatchTarget } from '../../shared/tableIndexTasks';
-import { postgresDataCompareZh } from '../../shared/postgresDataCompare';
 import { structureCompareReportFormat, type StructureCompareReport } from '../../shared/structureCompareReport';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteNetworkIndexesZh as text, sqliteNetworkStructureZh as structureText } from '../locales/sqliteNetworkStructure.zh-CN';
@@ -16,6 +15,7 @@ import { useWorkspace } from '../store';
 import { structureReportEndpoint } from '../structureCompareReport';
 import { SqliteIndexesDialog, sqliteIndexesServices, type SqliteIndexesSelection, type SqliteIndexesServices } from './SqliteIndexesDialog';
 import { SqliteNetworkIndexSyncDialog } from './SqliteNetworkIndexSyncDialog';
+import { SqliteNetworkDirections } from './SqliteNetworkDirections';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { ErrorBox, Modal } from './ui';
 
@@ -23,9 +23,9 @@ type Result = { local: SqliteIndexesInspectOutput; network: SqliteNetworkIndexCa
 type Draft = { kind: 'sqlite'; target: SqliteIndexesTarget; version: number; selection: SqliteIndexesSelection; services: SqliteIndexesServices }
   | { kind: 'network'; target: TableIndexPatchTarget; changes: SqliteNetworkIndexChange[]; editStamp: string };
 
-export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, onClose, onDirtyChange, onIndexFinished, onNetworkApplied }: {
+export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, onSwap, onClose, onDirtyChange, onIndexFinished, onNetworkApplied }: {
   scope: SqliteNetworkCompareScope; mapping: DataCompareMapping; connections: readonly ConnectionProfile[];
-  onClose(): void; onDirtyChange(dirty: boolean): void;
+  onSwap(): void; onClose(): void; onDirtyChange(dirty: boolean): void;
   onIndexFinished(target: SqliteIndexesTarget, version: number, verified: boolean): void;
   onNetworkApplied(target: TableIndexPatchTarget, verified: boolean): void;
 }) {
@@ -160,8 +160,7 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
 
   return <Modal title={text.title} wide onClose={() => { if (!active.current) onClose(); }}>
     <div className="modal-content sqlite-data-compare">
-      <div className="sqlite-data-compare-pair"><strong>{postgresDataCompareZh.source} · {left.connection} / {left.database} / {left.table}</strong>
-        <strong>{postgresDataCompareZh.target} · {right.connection} / {right.database} / {right.table}</strong></div>
+      <SqliteNetworkDirections source={left} target={right} disabled={busy} onSwap={() => { if (!active.current) onSwap(); }}/>
       <p>{text.coverage}</p><p>{inbound && result?.local.readOnly ? text.readOnly : !inbound && result && !result.network.editStamp ? text.networkReadOnly : text.scope}</p>
       {busy && <p role="status">{text.loading}</p>}
       <ErrorBox message={error || mappingError || (stale ? structureText.routesChanged : '')}/>

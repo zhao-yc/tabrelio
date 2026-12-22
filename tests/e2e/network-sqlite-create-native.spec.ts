@@ -1,4 +1,4 @@
-import { test as base, expect } from '@playwright/test';
+import { test as base, expect, type TestInfo } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { compareSqliteNetworkReceipt } from './sqlite-network-receipt-review-fixture';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
@@ -36,9 +36,8 @@ test.skip(!enabled, '需要本轮独占网络数据库与 SQLite 临时目标文
 test.use({ trace: 'off', video: 'off', screenshot: 'off', ...(enabled ? { preserveOnUnconfirmedExit: true } : {}) });
 test.describe.configure({ timeout: 150000, retries: 0 });
 
-test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源复核与原子回滚', async ({}, info) => {
-  const runtime = require('./desktop-fixture') as Runtime;
-  const { page, application } = runtime.ownedDesktopResources(info);
+/** 两个场景都只允许本轮独占的网络库与源码窗口，使用各自的临时 SQLite 文件。 */
+function networkCase(info: TestInfo) {
   const dialect = process.env.DBARK_NETWORK_SQLITE_CREATE_DIALECT ?? '', pg = dialect === 'postgresql';
   const database = (pg ? process.env.DBARK_POSTGRES_TEST_DATABASE : process.env.DBARK_TRANSFER_DATABASE) ?? '';
   const user = pg ? process.env.DBARK_POSTGRES_TEST_USER ?? '' : database;
@@ -50,6 +49,171 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       !/^tabrelio_js_[a-f0-9]{12}$/.test(database) || !/^[a-f0-9]{64}$/.test(password) ||
       !Number.isInteger(port) || port <= 1024 || port > 65535) throw Error('仅允许本轮独占网络数据库与原生源码窗口');
   const host = '127.0.0.1', config = { host, database, user, password, port };
+  return { dialect, pg, database, config };
+}
+
+async function bindNetworkCase(info: TestInfo, file: string) {
+  const { page, application } = (require('./desktop-fixture') as Runtime).ownedDesktopResources(info);
+  const { config, dialect } = networkCase(info);
+  await application.evaluate(({ dialog }, path) => {
+    const original = dialog.showOpenDialog;
+    dialog.showOpenDialog = (async (...args: unknown[]) => {
+      dialog.showOpenDialog = original;
+      const options = args.at(-1) as Electron.OpenDialogOptions;
+      if (!options.filters?.[0]?.extensions.includes('sqlite')) throw Error('只允许授权本轮 SQLite 目标');
+      return { canceled: false, filePaths: [path] };
+    }) as typeof original;
+  }, file);
+  const targetName = 'SQLite 独占新表目标';
+  const sourceId = await page.evaluate(async ({ config, targetName, dialect }) => {
+    const id = 'network-sqlite-create-target';
+    const selected = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
+    if (!selected) throw Error('SQLite 临时文件未授权');
+    await window.dbark.invoke('connections.save', { id, name: targetName, group: '', color: '#123456', dialect: 'sqlite',
+      sqlite: { fileToken: selected.token, readOnly: false, busyTimeoutMs: 1000 } });
+    const source = await window.dbark.invoke('connections.save', { id: '', ...config, name: '独占网络来源',
+      group: '', color: '#123456', dialect, rememberPassword: false });
+    return source.id;
+  }, { config, targetName, dialect: dialect as 'mysql' | 'mariadb' | 'postgresql' });
+  await page.reload();
+  return { targetName, sourceId };
+}
+
+test('跨库数据、字段和索引换向后保留配对，清空旧选择并核验新的写入目标', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page, application } = runtime.ownedDesktopResources(info);
+  const { pg, database, config } = networkCase(info);
+  const file = join(runtime.dataDir, '换向.sqlite');
+  const local = new DatabaseSync(file);
+  const postgres = pg ? new Client({ ...config, connectionTimeoutMillis: 5000 }) : undefined;
+  const mysql = pg ? undefined : await createConnection({ ...config, connectTimeout: 5000 });
+  const query = (sql: string) => postgres ? postgres.query(sql) : mysql!.query(sql);
+  try {
+    await postgres?.connect();
+    local.exec(`CREATE TABLE swap_local(id INTEGER PRIMARY KEY, caption TEXT NOT NULL, local_flag INTEGER);
+      INSERT INTO swap_local VALUES(1,'本地',1),(3,'仅本地',1);
+      CREATE INDEX local_order ON swap_local(caption)`);
+    await query('CREATE TABLE swap_remote(ref BIGINT PRIMARY KEY, label VARCHAR(64) NOT NULL, remote_flag INTEGER)' +
+      (pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'));
+    await query("INSERT INTO swap_remote VALUES(1,'远程',1),(2,'仅远程',1)");
+    await query('CREATE INDEX remote_order ON swap_remote(label)');
+    const { sourceId } = await bindNetworkCase(info, file);
+    const remoteTable = pg ? '"public"."swap_remote"' : 'swap_remote';
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: batch.sqliteNetworkTitle, exact: true })).click();
+    const data = page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true });
+    const swap = page.getByRole('button', { name: profileText.swap, exact: true });
+    const run = data.getByRole('button', { name: compareText.run, exact: true });
+    const preview = data.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true });
+    const row = data.getByRole('checkbox', { name: sqliteDataSyncZh.select + ' INTEGER 1', exact: true });
+    const match = data.getByRole('checkbox', { name: batch.matchNetworkFilteredKeys, exact: true });
+    await data.getByLabel(compareText.source + compareText.connection, { exact: true }).selectOption('network-sqlite-create-target');
+    await data.getByLabel(compareText.source + compareText.table, { exact: true }).selectOption('swap_local');
+    await data.getByLabel(compareText.target + compareText.connection, { exact: true }).selectOption(sourceId);
+    await data.getByLabel(compareText.target + '数据库', { exact: true }).selectOption(database);
+    await data.getByLabel(compareText.target + compareText.table, { exact: true }).selectOption(remoteTable);
+    await data.getByRole('button', { name: batch.openNetworkComparison, exact: true }).click();
+    for (const [source, target] of [['id', 'ref'], ['caption', 'label']]) {
+      await data.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await data.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await data.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await expect(run).toBeDisabled();
+    await swap.click();
+    const remoteKey = data.getByRole('checkbox', { name: mapping.key + ' ref', exact: true });
+    await remoteKey.check();
+    await data.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
+    const sqlite = data.getByRole('group', { name: batch.sqliteCompareFilter, exact: true });
+    await sqlite.getByRole('button', { name: sqliteFilters.addFilter, exact: true }).click();
+    await sqlite.getByLabel(sqliteFilters.filterColumn(1), { exact: true }).selectOption('local_flag');
+    await sqlite.getByLabel(sqliteFilters.filterKind(1), { exact: true }).selectOption('integer');
+    await sqlite.getByLabel(sqliteFilters.filterValue(1), { exact: true }).fill('1');
+    const summary = data.locator('summary').filter({ hasText: batch.serverCompareFilter });
+    await summary.click();
+    const server = summary.locator('..');
+    await server.getByLabel(zh.table.text009).selectOption('remote_flag');
+    await server.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+    await server.getByLabel(zh.table.text011).fill('1');
+    await server.getByRole('button', { name: zh.table.text013, exact: true }).click();
+    await match.check();
+    await run.click();
+    await row.check();
+    await preview.click();
+    await expect(data.getByRole('group', { name: sqliteDataSyncZh.preview, exact: true })).toContainText('main.swap_local');
+    await expect(swap).toBeDisabled();
+    await data.getByRole('button', { name: sqliteDataSyncZh.back, exact: true }).click();
+    await swap.click();
+    await expect(row).toHaveCount(0);
+    await expect(preview).toHaveCount(0);
+    await expect(match).toBeChecked();
+    await expect(data.getByRole('checkbox', { name: mapping.key + ' id', exact: true })).toBeChecked();
+    await expect(sqlite.getByLabel(sqliteFilters.filterColumn(1), { exact: true })).toHaveValue('local_flag');
+    await expect(server.getByLabel(zh.table.text011)).toBeVisible();
+    await run.click();
+    await expect(row).toBeVisible();
+    await expect(row).not.toBeChecked();
+    await expect(preview).toBeDisabled();
+    const report = await setDataCompareReportPath(application, info, '换向报告.json', reportText.defaultName);
+    await data.getByRole('button', { name: reportText.save, exact: true }).click();
+    await expect(data.getByText(reportText.saved(3), { exact: true })).toBeVisible();
+    expect(dataCompareReportSchema.parse(JSON.parse(readFileSync(report, 'utf8')))).toMatchObject({
+      source: { database: 'main', table: 'swap_local' }, target: { database, table: remoteTable },
+      keyColumns: [{ source: 'id', target: 'ref' }], columns: [{ source: 'id', target: 'ref' }, { source: 'caption', target: 'label' }],
+      filterScope: 'either-side', sqliteNetworkFilters: { sqliteSide: 'source', sqlite: { filters: [{ column: 'local_flag' }] },
+        network: { rules: [{ column: 'remote_flag' }] } },
+    });
+    await row.check();
+    await preview.click();
+    const confirmation = pg ? database + '.' + remoteTable : '`' + database + '`.`swap_remote`';
+    await data.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill(confirmation);
+    await data.getByRole('button', { name: sqliteDataSyncZh.apply, exact: true }).click();
+    await expect(data.getByRole('status').filter({ hasText: /已确认.*提交/ }).first()).toBeVisible();
+    const sql = 'SELECT label FROM swap_remote ORDER BY ref';
+    expect(postgres ? (await postgres.query(sql)).rows : (await mysql!.query<RowDataPacket[]>(sql))[0])
+      .toEqual([{ label: '本地' }, { label: '仅远程' }]);
+    expect(local.prepare('SELECT caption FROM swap_local ORDER BY id').all()).toEqual([{ caption: '本地' }, { caption: '仅本地' }]);
+
+    await data.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
+    const fields = page.getByRole('dialog', { name: structureText.title, exact: true });
+    const addition = fields.getByRole('checkbox', { name: structureText.addField('local_flag'), exact: true });
+    await addition.check();
+    await swap.click();
+    await expect(fields.getByText('主键顺序 · ref → id', { exact: true })).toBeVisible();
+    await expect(fields.getByRole('button', { name: structureText.openDraft, exact: true })).toBeDisabled();
+    await fields.getByRole('button', { name: indexCompareText.open, exact: true }).click();
+    const indexes = page.getByRole('dialog', { name: indexCompareText.title, exact: true });
+    await indexes.getByRole('checkbox', { name: indexCompareText.selected('remote_order'), exact: true }).check();
+    await swap.click();
+    await expect(indexes.getByRole('row').filter({ hasText: 'remote_order' })).toContainText(indexCompareText.targetOnly);
+    await expect(indexes.getByRole('checkbox', { name: indexCompareText.removal('remote_order'), exact: true })).not.toBeChecked();
+    await expect(indexes.getByRole('button', { name: indexCompareText.preview, exact: true })).toBeDisabled();
+    await indexes.getByRole('button', { name: indexCompareText.back, exact: true }).click();
+    await expect(fields.getByText('主键顺序 · id → ref', { exact: true })).toBeVisible();
+    await expect(addition).not.toBeChecked();
+    await swap.click();
+    await expect(fields.getByText('主键顺序 · ref → id', { exact: true })).toBeVisible();
+    await fields.getByRole('button', { name: structureText.close, exact: true }).click();
+    await expect(remoteKey).toBeChecked();
+    await expect(match).toBeChecked();
+    await run.click();
+    await expect(data.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 1 · 仅左侧 1 · 仅右侧 1 · 字段值不同 0');
+    await data.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+    await expect(data.getByLabel(batch.sqliteNetworkDirection, { exact: true })).toHaveValue('target');
+    await data.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
+    await swap.click();
+    await fields.getByRole('button', { name: structureText.choose, exact: true }).click();
+    await expect(data.getByLabel(batch.sqliteNetworkDirection, { exact: true })).toHaveValue('source');
+    await expect(data.getByLabel(compareText.target + compareText.table, { exact: true })).toHaveValue(remoteTable);
+  } finally {
+    local.close();
+    await postgres?.end();
+    await mysql?.end();
+  }
+});
+
+test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源复核与原子回滚', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page, application } = runtime.ownedDesktopResources(info);
+  const { dialect, pg, database, config } = networkCase(info);
   const postgres = pg ? new Client({ ...config, connectionTimeoutMillis: 5000 }) : undefined;
   const mysql = pg ? undefined : await createConnection({ ...config, connectTimeout: 5000 });
   const query = (sql: string) => postgres ? postgres.query(sql) : mysql!.query(sql);
@@ -76,27 +240,7 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await query('INSERT INTO payloads VALUES ' + seeds.join(', ') + ", (1,'应排除',NULL,NULL,NULL,0,NULL,NULL)");
     await query("INSERT INTO duplicates VALUES (1,'第一行',NULL,NULL,1.5,1,NULL,NULL), (1,'第二行',NULL,NULL,2.5,1,NULL,NULL)");
 
-    await application.evaluate(({ dialog }, path) => {
-      const original = dialog.showOpenDialog;
-      dialog.showOpenDialog = (async (...args: unknown[]) => {
-        dialog.showOpenDialog = original;
-        const options = args.at(-1) as Electron.OpenDialogOptions;
-        if (!options.filters?.[0]?.extensions.includes('sqlite')) throw Error('只允许授权本轮 SQLite 目标');
-        return { canceled: false, filePaths: [path] };
-      }) as typeof original;
-    }, file);
-    const targetName = 'SQLite 独占新表目标';
-    const sourceId = await page.evaluate(async ({ config, targetName, dialect }) => {
-      const id = 'network-sqlite-create-target';
-      const selected = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
-      if (!selected) throw Error('SQLite 临时文件未授权');
-      await window.dbark.invoke('connections.save', { id, name: targetName, group: '', color: '#123456', dialect: 'sqlite',
-        sqlite: { fileToken: selected.token, readOnly: false, busyTimeoutMs: 1000 } });
-      const source = await window.dbark.invoke('connections.save', { id: '', ...config, name: '独占网络来源',
-        group: '', color: '#123456', dialect, rememberPassword: false });
-      return source.id;
-    }, { config, targetName, dialect: dialect as 'mysql' | 'mariadb' | 'postgresql' });
-    await page.reload();
+    const { sourceId, targetName } = await bindNetworkCase(info, file);
     const connection = page.locator('.connection-node').filter({ has: page.locator('.connection-row .tree-label').filter({ hasText: targetName }) });
     await connection.locator('.connection-row .tree-label').filter({ hasText: targetName }).click();
     const main = connection.locator('.database-row').filter({ has: page.getByRole('button', { name: 'main', exact: true }) });

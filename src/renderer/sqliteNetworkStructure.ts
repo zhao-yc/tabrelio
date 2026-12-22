@@ -1,9 +1,7 @@
 import { sqliteColumnRenameActionSchema, type SqliteColumnRenameAction, type SqliteColumnsAction, type SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
-import type { DataCompareMapping } from '../shared/dataCompareMapping';
-import { mappedColumns } from '../shared/dataCompareMapping';
+import { mappedColumns, reverseDataCompareMapping, type CompareSide, type DataCompareMapping } from '../shared/dataCompareMapping';
 import type { SqliteNetworkStructureCatalogue, SqliteNetworkStructureColumn } from '../shared/sqliteNetworkStructure';
 import { mysqlStorageTypes, postgresStorageTypes, sqliteNetworkWidening, type SqliteNetworkStorage } from '../shared/sqliteNetworkColumnTypes';
-import type { CompareSide } from '../shared/dataCompareMapping';
 import type { StructureCompareReport } from '../shared/structureCompareReport';
 import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema, type SqliteTableCreateDefault } from '../shared/sqliteTableCreate';
 import { sqliteTableRebuildChangesSchema, type SqliteTableRebuildChange } from '../shared/sqliteTableRebuild';
@@ -277,13 +275,27 @@ export function sqliteNetworkFieldActions(row: SqliteNetworkStructureRow, chosen
 }
 
 export type AppliedColumnRenames = readonly { name: string; newName: string }[];
+export type NetworkStructureReturn = {
+  sqliteSide: CompareSide;
+  renames?: { sqlite: AppliedColumnRenames; network: AppliedColumnRenames };
+};
 
-/** 只改写已确认的目标引用。多轮改名按提交顺序衔接，保留字段顺序、匹配键和原筛选组。 */
-export function reboundNetworkFields(renames: AppliedColumnRenames) {
+/** 多轮改名按提交顺序衔接，只改写对应引擎的字段引用。 */
+export function reboundNetworkFields(renames: AppliedColumnRenames, side: CompareSide = 'target') {
   const rename = (name: string) => renames.reduce((current, item) => item.name === current ? item.newName : current, name);
   return {
-    mapping: (mapping: DataCompareMapping) => mapping.map(pair => ({ ...pair, target: rename(pair.target) })),
+    mapping: (mapping: DataCompareMapping) => mapping.map(pair => ({ ...pair, [side]: rename(pair[side]) })),
     filters: <T extends { column: string }>(rules: T[]) => rules.map(rule => ({ ...rule, column: rename(rule.column) })),
+  };
+}
+
+/** 结构窗口可多次换向。返回时按最终方向重排原比较映射，分别重放两库已核验的改名，忽略仅供结构比较的临时配对。 */
+export function resumeNetworkComparison(original: CompareSide, { sqliteSide, renames }: NetworkStructureReturn) {
+  const sqlite = reboundNetworkFields(renames?.sqlite ?? [], sqliteSide);
+  const network = reboundNetworkFields(renames?.network ?? [], sqliteSide === 'source' ? 'target' : 'source');
+  return {
+    mapping: (pairs: DataCompareMapping) => network.mapping(sqlite.mapping(original === sqliteSide ? pairs : reverseDataCompareMapping(pairs))),
+    sqliteFilters: sqlite.filters, networkRules: network.filters,
   };
 }
 

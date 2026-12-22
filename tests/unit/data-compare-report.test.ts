@@ -77,7 +77,7 @@ describe('表数据比较报告', () => {
     } as const;
     const parsed = dataCompareReportSchema.parse({
       ...captureDataCompareReport({ ...output, snapshot: 'separate-engines', filterScope: 'independent' }, mapping,
-        output.differences, { ...context, engine: 'sqlite-network' }), sqliteNetworkFilters: filters,
+        output.differences, { ...context, source: { ...context.source, database: 'inventory' }, engine: 'sqlite-network' }), sqliteNetworkFilters: filters,
     });
     expect(JSON.parse(encodeDataCompareReport(parsed)).sqliteNetworkFilters).toEqual(filters);
     expect(dataCompareReportSchema.safeParse({ ...parsed, engine: 'sqlite' }).success).toBe(false);
@@ -85,6 +85,20 @@ describe('表数据比较报告', () => {
     expect(dataCompareReportSchema.parse(matched).filterScope).toBe('either-side');
     expect(dataCompareReportSchema.safeParse({ ...matched, sqliteNetworkFilters: { ...filters, sqliteSide: 'source' } }).success).toBe(false);
     expect(dataCompareReportSchema.safeParse({ ...parsed, sqliteNetworkFilters: undefined }).success).toBe(false);
+  });
+
+  it('SQLite 作为来源也可导出两侧命中键报告，按实际方向核对数据库和筛选范围', () => {
+    const report = captureDataCompareReport({ ...output, snapshot: 'separate-engines' }, mapping, output.differences, {
+      ...context, engine: 'sqlite-network', target: { ...context.target, database: 'inventory' },
+      sqliteNetworkFilters: { sqliteSide: 'source', network: { mode: 'all', rules: [{ column: 'active', operator: '=', value: '1' }] } },
+    });
+    expect(validateCommand('dataCompare.report.save', { report })).toEqual({ report });
+    expect(JSON.parse(encodeDataCompareReport(report))).toMatchObject({
+      filterScope: 'either-side', sqliteNetworkFilters: { sqliteSide: 'source' }, keyColumns: report.keyColumns,
+    });
+    for (const invalid of [{ ...report, source: report.target }, { ...report, snapshot: 'shared' },
+      { ...report, filterScope: undefined }, { ...report, sqliteNetworkFilters: { ...report.sqliteNetworkFilters, sqliteSide: 'target' } }])
+      expect(dataCompareReportSchema.safeParse(invalid).success).toBe(false);
   });
 
   it('多表报告逐对计量并保留失败范围，超额时不截断数据或加入不完整的表对', () => {

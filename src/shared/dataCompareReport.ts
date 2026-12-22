@@ -58,11 +58,13 @@ export const dataCompareReportSchema = z.object({
   ? report.version === transferDataCompareReportVersion && report.engine !== 'sqlite-network' && !report.comparisonFilter && !report.filterScope &&
     (report.engine === 'sqlite') === (report.transferScope.family === 'sqlite')
   : report.version === 1, '报告版本、数据库类型与传输范围不一致')
-  .refine(report => report.engine === 'sqlite-network'
-    ? !report.comparisonFilter && (report.sqliteNetworkFilters
-      ? report.filterScope === 'independent' || report.filterScope === 'either-side' && report.sqliteNetworkFilters.sqliteSide === 'target'
-      : !report.filterScope)
-    : !report.sqliteNetworkFilters, 'SQLite 跨引擎报告的筛选须与实际读取范围一致')
+  .refine(report => {
+    if (report.engine !== 'sqlite-network') return !report.sqliteNetworkFilters;
+    // 两个方向都能按命中键回查，SQLite 端固定使用 main。跨库比较始终使用独立快照。
+    if (report.comparisonFilter || report.snapshot !== 'separate') return false;
+    const filters = report.sqliteNetworkFilters;
+    return filters ? !!report.filterScope && report[filters.sqliteSide].database === 'main' : !report.filterScope;
+  }, 'SQLite 跨引擎报告的筛选须与实际读取范围一致')
   .refine(({ scope, columns }) => scope.mode === 'selected' ||
   (scope.changedColumn === undefined || scope.changedColumn < columns.length) &&
   (scope.valueSearch?.column === undefined || scope.valueSearch.column < columns.length), '差异报告的筛选字段与列映射不一致')

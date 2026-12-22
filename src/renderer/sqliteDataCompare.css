@@ -1,5 +1,7 @@
 .sqlite-data-compare{display:grid;gap:12px;max-height:72vh;overflow:auto}
 .sqlite-data-compare-pair,.sqlite-data-compare-filter{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.sqlite-network-directions{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:12px;overflow-wrap:anywhere}
+@media(max-width:660px){.sqlite-network-directions{grid-template-columns:1fr;justify-items:start;gap:6px}}
 .sqlite-data-compare-endpoint,.sqlite-data-compare-filter{min-width:0;border:1px solid var(--line-soft);padding:8px}
 .sqlite-data-compare table{width:100%;table-layout:fixed;border-collapse:collapse}
 .sqlite-data-compare th,.sqlite-data-compare td{padding:6px;border-bottom:1px solid var(--line-soft);text-align:left;overflow-wrap:anywhere}

@@ -29,8 +29,9 @@ import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteNetworkCompareFilters } from './SqliteNetworkCompareFilters';
 import { SqliteNetworkCompareProfiles } from './SqliteNetworkCompareProfiles';
+import { SqliteNetworkDirections } from './SqliteNetworkDirections';
 import type { RenderSqliteNetworkStructure } from './SqliteNetworkStructureDialog';
-import { reboundNetworkFields } from '../sqliteNetworkStructure';
+import { resumeNetworkComparison } from '../sqliteNetworkStructure';
 import type { SqliteTransferFilterDraft } from './SqliteTransferFilter';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import '../sqliteDataCompare.css';
@@ -71,7 +72,7 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
 }
 
 export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderNetworkStructure, renderTransfer, transferScope, readOnly = false,
-  networkReview, selectedNetworkTables = false, initialNetworkFilters, onApplyNetworkProfile }: {
+  networkReview, selectedNetworkTables = false, initialNetworkProfile, onApplyNetworkProfile, onNetworkSideChange }: {
   connections: readonly Connection[]; onClose(): void;
   initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
@@ -81,17 +82,22 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   readOnly?: boolean;
   networkReview?: SqliteNetworkCompareScope;
   selectedNetworkTables?: boolean;
-  initialNetworkFilters?: SqliteNetworkCompareInput['filters'];
+  initialNetworkProfile?: SqliteNetworkCompareProfile;
+  onNetworkSideChange?(side: SqliteNetworkCompareScope['sqliteSide']): void;
   onApplyNetworkProfile?(profile: SqliteNetworkCompareProfile): void;
 }) {
   const fixedReview = readOnly || !!transferScope || !!networkReview;
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
-  const [source, setSource] = useState<Selection>(initialPair?.source ?? initial), [target, setTarget] = useState<Selection>(initialPair?.target ?? initial);
+  const [localSource, setSource] = useState<Selection>(initialPair?.source ?? initial), [localTarget, setTarget] = useState<Selection>(initialPair?.target ?? initial);
+  // 跨库表对由选表页维护唯一方向，报告、传输和同步一律使用当前方向的端点。
+  const [source, target] = !networkReview ? [localSource, localTarget] : networkReview.sqliteSide === 'source'
+    ? [networkReview.sqlite, networkReview.network] : [networkReview.network, networkReview.sqlite];
+  const initialNetworkFilters = initialNetworkProfile?.filters;
   const [batch, setBatch] = useState(false);
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [networkStructureOpen, setNetworkStructureOpen] = useState(false);
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
-  const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
+  const [mapping, setMapping] = useState<Mapping>(initialNetworkProfile?.mapping ?? initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
   const [sqliteRange, setSqliteRange] = useState<SqliteTransferFilterDraft>(() => ({
     filters: sqliteFilterDrafts(initialNetworkFilters?.sqlite?.filters ?? [], uid), mode: initialNetworkFilters?.sqlite?.mode ?? 'and',
@@ -184,12 +190,20 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     return true;
   }
 
+  const canSwap = networkReview ? selectedNetworkTables && !!onNetworkSideChange : !fixedReview;
+  const swapReady = networkReview ? distinct : ready;
+  /** 跨库筛选始终绑定原表。换向保留未完成的配对，但不复用旧目标的差异选择、同步快照或确认。 */
   function swap() {
-    if (!canConfigure() || !ready) return;
-    setSource(target); setTarget(source);
-    setMapping(reverseDataCompareMapping(mapping));
-    setFilter(reverseCompareFilter(filter));
+    if (!canSwap || !canConfigure() || !swapReady) return;
     clear();
+    setMapping(reverseDataCompareMapping(mapping));
+    if (networkReview) {
+      onNetworkSideChange?.(networkReview.sqliteSide === 'source' ? 'target' : 'source');
+      setSyncStatus(batchText.swappedNetwork);
+    } else {
+      setSource(target); setTarget(source);
+      setFilter(reverseCompareFilter(filter));
+    }
   }
 
   async function compare() {
@@ -250,14 +264,14 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   const canSelect = fixedReview || !!output?.syncSnapshotId;
   const selectLabel = output?.syncSnapshotId ? syncText.select : reportText.selection;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
-  if (networkStructureOpen && networkReview && renderNetworkStructure) return renderNetworkStructure(networkReview, mapping, renames => {
-    if (renames?.length) {
-      const rebound = reboundNetworkFields(renames);
-      setMapping(rebound.mapping);
-      if (networkReview.sqliteSide === 'target') setSqliteRange(range => ({ ...range, filters: rebound.filters(range.filters) }));
-      else setServerRange(range => ({ ...range, rules: rebound.filters(range.rules) }));
-    }
-    clear(); setNetworkStructureOpen(false); setSyncStatus(batchText.returnedFromStructure);
+  if (networkStructureOpen && networkReview && renderNetworkStructure) return renderNetworkStructure(networkReview, mapping, result => {
+    const rebound = resumeNetworkComparison(networkReview.sqliteSide, result);
+    setMapping(rebound.mapping);
+    setSqliteRange(range => ({ ...range, filters: rebound.sqliteFilters(range.filters) }));
+    setServerRange(range => ({ ...range, rules: rebound.networkRules(range.rules) }));
+    onNetworkSideChange?.(result.sqliteSide);
+    clear(); setNetworkStructureOpen(false);
+    setSyncStatus(networkReview.sqliteSide === result.sqliteSide ? batchText.returnedFromStructure : batchText.swappedNetwork);
   }, true);
   if (structure && renderStructure) return renderStructure(structure, () => {
     clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
@@ -272,10 +286,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     <div className="modal-content sqlite-data-compare">
       <p>{networkReview ? [!selectedNetworkTables && batchText.sqliteNetworkReceipt, batchText.sqliteNetworkScope].filter(Boolean).join(' ')
         : readOnly ? batchText.fromTransferReceipt : text.intro}</p>
-      {networkReview ? <div className="sqlite-data-compare-pair">
-        <strong>{text.source} · {Object.values(describe(source, 'source')).join(' / ')}</strong>
-        <strong>{text.target} · {Object.values(describe(target, 'target')).join(' / ')}</strong>
-      </div> : <div className="sqlite-data-compare-pair">
+      {networkReview ? <SqliteNetworkDirections source={describe(source, 'source')} target={describe(target, 'target')}
+        disabled={!swapReady || locked} onSwap={canSwap ? swap : undefined}/> : <div className="sqlite-data-compare-pair">
         <SqliteCompareEndpoint label={text.source} connections={connections} disabled={locked || fixedReview} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
         <SqliteCompareEndpoint label={text.target} connections={connections} disabled={locked || fixedReview} selection={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
       </div>}
@@ -382,7 +394,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
       </button>}
       <span className="grow"/>
-      {!initialPair && <button disabled={locked} onClick={() => {
+      {!initialPair && !networkReview && <button disabled={locked} onClick={() => {
         if (!canConfigure()) return;
         if (hasFilter && !sqliteCompareFilterSchema.safeParse(filter).success) {
           setError(batchText.invalidFilter); return;

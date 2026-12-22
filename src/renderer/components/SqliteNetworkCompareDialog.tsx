@@ -22,7 +22,9 @@ export function SqliteNetworkCompareDialog({ connections, renderTransfer, render
   const [dialect, setDialect] = useState<'postgres' | 'mysql'>(postgres.length ? 'postgres' : 'mysql');
   const [sqlite, setSqlite] = useState(blanks);
   const [network, setNetwork] = useState({ ...blanks, database: '' });
-  const [comparison, setComparison] = useState<{ version: number; scope: SqliteNetworkCompareScope; profile?: SqliteNetworkCompareProfile }>();
+  const [comparison, setComparison] = useState<Omit<SqliteNetworkCompareScope, 'sqliteSide'> & {
+    version: number; profile?: SqliteNetworkCompareProfile;
+  }>();
   const [structure, setStructure] = useState<SqliteNetworkCompareScope>();
   const networkConnections = dialect === 'postgres' ? postgres : mysql;
   const generation = useRef(0);
@@ -31,7 +33,8 @@ export function SqliteNetworkCompareDialog({ connections, renderTransfer, render
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   function openComparison(scope: SqliteNetworkCompareScope, profile?: SqliteNetworkCompareProfile) {
-    setComparison({ scope, profile, version: ++generation.current });
+    setSqliteSide(scope.sqliteSide);
+    setComparison({ sqlite: scope.sqlite, network: scope.network, profile, version: ++generation.current });
   }
 
   function loadProfile(next: SqliteNetworkCompareProfile) {
@@ -40,18 +43,16 @@ export function SqliteNetworkCompareDialog({ connections, renderTransfer, render
     setSqlite(scope.sqlite);
     setNetwork({ connectionId, database, table });
     setDialect('family' in scope.network ? 'mysql' : 'postgres');
-    setSqliteSide(scope.sqliteSide);
     openComparison(scope, next);
   }
 
-  if (structure && renderNetworkStructure) return renderNetworkStructure(structure, [], () => {
-    generation.current++; setStructure(undefined);
+  if (structure && renderNetworkStructure) return renderNetworkStructure(structure, [], result => {
+    generation.current++; setSqliteSide(result.sqliteSide); setStructure(undefined);
   });
   if (comparison) {
-    const { sqlite, network, sqliteSide } = comparison.scope;
-    const pair = sqliteSide === 'source' ? { source: sqlite, target: network } : { source: network, target: sqlite };
-    return <SqliteDataCompareDialog key={comparison.version} connections={connections} initialPair={{ ...pair, mapping: comparison.profile?.mapping }}
-      networkReview={comparison.scope} initialNetworkFilters={comparison.profile?.filters} onApplyNetworkProfile={loadProfile} renderTransfer={renderTransfer}
+    return <SqliteDataCompareDialog key={comparison.version} connections={connections} initialNetworkProfile={comparison.profile}
+      networkReview={{ sqlite: comparison.sqlite, network: comparison.network, sqliteSide }} onNetworkSideChange={setSqliteSide}
+      onApplyNetworkProfile={loadProfile} renderTransfer={renderTransfer}
       renderNetworkStructure={renderNetworkStructure} selectedNetworkTables onClose={() => { generation.current++; setComparison(undefined); }}/>;
   }
   const scope = sqliteNetworkCompareScopeSchema.safeParse({ sqliteSide, sqlite: { connectionId: sqlite.connectionId, table: sqlite.table, database: 'main' },

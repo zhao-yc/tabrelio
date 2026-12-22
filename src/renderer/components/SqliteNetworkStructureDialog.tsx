@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ConnectionProfile } from '../../shared/contracts';
-import type { DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
+import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import type { SqliteColumnRenameAction, SqliteColumnsInspectOutput, SqliteColumnsOutcome, SqliteColumnsTarget } from '../../shared/sqliteColumns';
 import { sqliteColumnsLimits } from '../../shared/sqliteColumns';
 import type { SqliteIndexesTarget } from '../../shared/sqliteIndexes';
@@ -16,7 +16,7 @@ import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability
 import { assertSqliteTableRebuildTargetAvailable } from '../sqliteTableRebuildAvailability';
 import { sqliteColumnStructureKey } from '../sqliteStructureColumnsCompare';
 import { compareSqliteNetworkStructure, reboundNetworkFields, selectedSqliteNetworkChanges, sqliteNetworkFieldActions, sqliteNetworkFieldOptions, sqliteNetworkPrimary,
-  type AppliedColumnRenames,
+  type AppliedColumnRenames, type NetworkStructureReturn,
   sqliteNetworkStructureDifferences, toggleSqliteNetworkField, type SqliteNetworkColumnAddition, type SqliteNetworkColumnChange,
   type SqliteNetworkFieldSelection, type SqliteNetworkStructureRow } from '../sqliteNetworkStructure';
 import { useWorkspace } from '../store';
@@ -26,11 +26,12 @@ import { SqliteColumnsDialog, sqliteColumnsServices, type SqliteColumnsServices 
 import { SqliteTableRebuildDialog, sqliteTableRebuildServices, type SqliteTableRebuildSelection, type SqliteTableRebuildServices } from './SqliteTableRebuildDialog';
 import { SqliteNetworkColumnSyncDialog } from './SqliteNetworkColumnSyncDialog';
 import { SqliteNetworkIndexCompareDialog } from './SqliteNetworkIndexCompareDialog';
+import { SqliteNetworkDirections } from './SqliteNetworkDirections';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { ErrorBox, Modal } from './ui';
 import '../sqliteDataCompare.css';
 
-type Back = (renames?: AppliedColumnRenames) => void;
+type Back = (result: NetworkStructureReturn) => void;
 export type RenderSqliteNetworkStructure = (scope: SqliteNetworkCompareScope, mapping: Mapping, back: Back, fromData?: boolean) => ReactNode;
 type CataloguePair = { sqlite: SqliteColumnsInspectOutput; network: SqliteNetworkStructureCatalogue; versions: string };
 type Draft = { fingerprint: string; targetVersion: number } & (
@@ -38,7 +39,7 @@ type Draft = { fingerprint: string; targetVersion: number } & (
   { kind: 'rebuild'; selection: SqliteTableRebuildSelection; services: SqliteTableRebuildServices }
 );
 
-export function SqliteNetworkStructureDialog({ scope, initialMapping, connections, fromData, onClose, onDirtyChange, onApplied, onUncertain, onRebuildFinished, onNetworkApplied, onIndexFinished }: {
+export function SqliteNetworkStructureDialog({ scope: initialScope, initialMapping, connections, fromData, onClose, onDirtyChange, onApplied, onUncertain, onRebuildFinished, onNetworkApplied, onIndexFinished }: {
   scope: SqliteNetworkCompareScope; initialMapping: Mapping; connections: readonly ConnectionProfile[]; fromData?: boolean;
   onClose: Back; onDirtyChange(dirty: boolean): void;
   onApplied(outcome: SqliteColumnsOutcome, version: number): void; onUncertain(target: SqliteColumnsTarget, version: number): void;
@@ -46,13 +47,14 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
   onNetworkApplied(target: TableColumnPatchTarget, verified: boolean): void;
   onIndexFinished(target: SqliteIndexesTarget, version: number, verified: boolean): void;
 }) {
+  const [scope, setScope] = useState(initialScope);
   const [mapping, setMapping] = useState(initialMapping);
   const [result, setResult] = useState<CataloguePair>();
   const [selected, setSelected] = useState<SqliteNetworkFieldSelection>(new Map());
   const [draft, setDraft] = useState<Draft>();
   const [networkDraft, setNetworkDraft] = useState<{ additions: SqliteNetworkColumnAddition[]; changes: SqliteNetworkColumnChange[] }>();
   const [showIndexes, setShowIndexes] = useState(false);
-  const indexesChanged = useRef(false);
+  const refreshFields = useRef(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const alive = useRef(false), active = useRef<{ network: string; sqlite: string; cancelled: boolean }>(undefined);
   const { sqlite, network, sqliteSide } = scope;
@@ -60,7 +62,9 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
   const family = 'family' in network ? 'mysql' : 'postgresql';
   const versionKey = (versions: Record<string, number>) => JSON.stringify([versions[sqlite.connectionId] ?? 0, versions[network.connectionId] ?? 0]);
   const versions = useWorkspace(state => versionKey(state.connectionVersions));
-  const applied = useRef<{ versions: string; renames: AppliedColumnRenames }>({ versions, renames: [] });
+  const applied = useRef<{ versions: string; renames: NonNullable<NetworkStructureReturn['renames']> }>({
+    versions, renames: { sqlite: [], network: [] },
+  });
   const currentVersions = () => versionKey(useWorkspace.getState().connectionVersions);
   const stale = !!result && result.versions !== versions;
   const back = fromData ? text.close : text.choose;
@@ -83,14 +87,14 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
     : family === 'mysql' ? tableColumnPatchLimits.patches : 16;
 
   /** 两侧读取与释放成对进行。任何一侧失效都不交付半份报告。 */
-  async function read() {
+  async function read(direction = scope) {
     if (active.current) return;
     const job = { network: uid(), sqlite: uid(), cancelled: false }, at = currentVersions();
     active.current = job; setBusy(true); setError(''); setResult(undefined); setSelected(new Map());
     try {
       const [local, remote] = await Promise.allSettled([
         invoke('sqlite.columns.inspect', { ...sqlite, taskId: job.sqlite }),
-        invoke('sqlite.networkStructure.inspect', { ...scope, taskId: job.network }),
+        invoke('sqlite.networkStructure.inspect', { ...direction, taskId: job.network }),
       ]);
       if (local.status === 'fulfilled') await sqliteColumnsServices.release({ catalogueId: local.value.catalogueId });
       if (!alive.current || job.cancelled) return;
@@ -131,11 +135,25 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
   function recordRenames(items?: AppliedColumnRenames) {
     if (!items?.length || result?.versions !== currentVersions()) return;
     setMapping(reboundNetworkFields(items).mapping);
-    if (applied.current.versions === result.versions) applied.current.renames = [...applied.current.renames, ...items];
+    if (applied.current.versions === result.versions) {
+      const engine = sqliteSide === 'target' ? 'sqlite' : 'network';
+      const { renames } = applied.current;
+      renames[engine] = [...renames[engine], ...items];
+    }
   }
 
   function close() {
-    if (!active.current) onClose(applied.current.versions === currentVersions() ? applied.current.renames : undefined);
+    if (!active.current) onClose({ sqliteSide, renames: applied.current.versions === currentVersions() ? applied.current.renames : undefined });
+  }
+
+  /** 换向必须重新读取目标能力。索引页按方向重新挂载，回到字段页后再读字段，防止沿用旧方向的勾选。 */
+  function swap() {
+    if (active.current || draft || networkDraft) return;
+    const next: SqliteNetworkCompareScope = { ...scope, sqliteSide: sqliteSide === 'source' ? 'target' : 'source' };
+    setScope(next); setMapping(reverseDataCompareMapping);
+    if (showIndexes) {
+      setResult(undefined); setSelected(new Map()); refreshFields.current = true;
+    } else void read(next);
   }
 
   function prepareDraft() {
@@ -213,13 +231,13 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
   function closeDraft() { setDraft(undefined); void read(); }
 
   // 字段预览会核对依赖对象。索引已提交或结果待核对时，旧字段目录不能继续作为预览依据。
-  if (showIndexes) return <SqliteNetworkIndexCompareDialog scope={scope} mapping={mapping} connections={connections}
+  if (showIndexes) return <SqliteNetworkIndexCompareDialog key={sqliteSide} scope={scope} mapping={mapping} connections={connections} onSwap={swap}
     onClose={() => {
       setShowIndexes(false);
-      if (indexesChanged.current) { indexesChanged.current = false; void read(); }
+      if (refreshFields.current) { refreshFields.current = false; void read(); }
     }} onDirtyChange={onDirtyChange}
-    onIndexFinished={(...args) => { indexesChanged.current = true; onIndexFinished(...args); }}
-    onNetworkApplied={(...args) => { indexesChanged.current = true; onNetworkApplied(...args); }}/>;
+    onIndexFinished={(...args) => { refreshFields.current = true; onIndexFinished(...args); }}
+    onNetworkApplied={(...args) => { refreshFields.current = true; onNetworkApplied(...args); }}/>;
 
   if (draft?.kind === 'rebuild') return <SqliteTableRebuildDialog target={sqlite} targetVersion={draft.targetVersion}
     selection={draft.selection} services={draft.services} beforeWriteCheck={verifySource} onDirtyChange={onDirtyChange}
@@ -245,8 +263,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
 
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
-      <div className="sqlite-data-compare-pair"><strong>{postgresDataCompareZh.source} · {left.connection} / {left.database} / {left.table}</strong>
-        <strong>{postgresDataCompareZh.target} · {right.connection} / {right.database} / {right.table}</strong></div>
+      <SqliteNetworkDirections source={left} target={right} disabled={busy} onSwap={swap}/>
       <p>{text.coverage}</p>
       {sqliteSide === 'target' && result && !result.sqlite.readOnly && <p>{text.addHint}</p>}
       {canRebuild && <p>{text.rebuildHint}</p>}

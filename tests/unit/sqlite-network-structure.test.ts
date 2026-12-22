@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import type { SqliteColumnsInspectOutput } from '../../src/shared/sqliteColumns';
 import type { SqliteNetworkStructureColumn } from '../../src/shared/sqliteNetworkStructure';
 import { sqliteNetworkWidening } from '../../src/shared/sqliteNetworkColumnTypes';
-import { compareSqliteNetworkStructure, postgresFieldActions, reboundNetworkFields, selectedSqliteNetworkChanges, sqliteNetworkFieldActions, sqliteNetworkFieldOptions, sqliteNetworkStructureDifferences,
+import { compareSqliteNetworkStructure, postgresFieldActions, reboundNetworkFields, resumeNetworkComparison, selectedSqliteNetworkChanges, sqliteNetworkFieldActions, sqliteNetworkFieldOptions, sqliteNetworkStructureDifferences,
   toggleSqliteNetworkField } from '../../src/renderer/sqliteNetworkStructure';
 import { sqliteNetworkStructureZh as text } from '../../src/renderer/locales/sqliteNetworkStructure.zh-CN';
 
@@ -70,6 +70,26 @@ test('改名按核验顺序更新目标映射和筛选，保留来源、匹配�
   expect(next.filters([rule])).toEqual([{ column: '最终列', group: 'g1', value: 'remote' }]);
   expect(fields[0].target).toBe('remote');
   expect(rule.column).toBe('remote');
+});
+
+test('字段和索引多次换向后按实际库回填两边的改名，不把同名列或临时配对串到另一端', () => {
+  const pairs = [{ source: '旧名', target: '旧名', key: true }, { source: '内容', target: 'value', key: false },
+    { source: '分区', target: 'region', key: true }];
+  const renames = {
+    sqlite: [{ name: '旧名', newName: '临时' }, { name: '临时', newName: '编号' }],
+    network: [{ name: '旧名', newName: 'id' }, { name: '临时', newName: 'other' }],
+  };
+  const switched = resumeNetworkComparison('source', { sqliteSide: 'target', renames });
+  const reversed = [{ source: 'id', target: '编号', key: true }, { source: 'value', target: '内容', key: false },
+    { source: 'region', target: '分区', key: true }];
+  expect(switched.mapping(pairs)).toEqual(reversed);
+  const rules = [{ column: '旧名', enabled: false, value: '旧名' }, { column: '临时', enabled: true, value: '编号' }];
+  expect(switched.networkRules(rules)).toEqual([{ ...rules[0], column: 'id' }, { ...rules[1], column: 'other' }]);
+  expect(switched.sqliteFilters(rules)).toEqual([{ ...rules[0], column: '编号' }, { ...rules[1], column: '编号' }]);
+  const restored = resumeNetworkComparison('target', { sqliteSide: 'source' }).mapping(reversed);
+  expect(restored).toEqual(resumeNetworkComparison('source', { sqliteSide: 'source', renames }).mapping(pairs));
+  expect(restored[0]).toEqual({ source: '编号', target: 'id', key: true });
+  expect(pairs[0]).toEqual({ source: '旧名', target: '旧名', key: true });
 });
 
 test('异名配对按新容量核对整数默认值，取消扩容不连带提交其他属性', () => {
