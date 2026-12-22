@@ -390,7 +390,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     }),
     apply: changes => edit(() => setTables(previous => previous.map(pair => {
       const change = changes.get(pair.source);
-      return change ? { ...pair, columns: change.fields.map(({ source, target }) => ({ source, name: target })) } : pair;
+      return change ? { ...pair, columns: change.fields.map(({ source, target }) => ({ source, name: target })),
+        matchKey: change.matchKey === undefined ? pair.matchKey : change.matchKey ?? undefined } : pair;
     }))),
   });
   const batchFilters = useTransferBatchFilters({

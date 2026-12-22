@@ -389,7 +389,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     apply: changes => edit(() => setEntries(previous => previous.map(entry => {
       const change = changes.get(entry.table);
       if (!change) return entry;
-      const keys = new Set(entry.mapping.filter(field => field.key).map(field => field.target));
+      const keys = new Set(change.matchKey === undefined ? entry.mapping.filter(field => field.key).map(field => field.target)
+        : change.matchKey?.columns ?? []);
       return { ...entry, mapping: change.fields.map(field => ({ ...field, key: keys.has(field.target) })) };
     }))),
   });

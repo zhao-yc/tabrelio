@@ -3,15 +3,17 @@ import type { CompareScope } from '../../shared/dataCompareBatch';
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
 import { batchColumnsZh as common } from '../locales/dataCompareBatchColumns.zh-CN';
 import { transferColumnsZh as text } from '../locales/transferBatchColumns.zh-CN';
+import { transferKeysZh as keyText } from '../locales/transferBatchKeys.zh-CN';
 import { transferBatchFiltersZh as filters } from '../locales/transferBatchFilters.zh-CN';
 import { planTransferColumns, readTransferColumns, transferFieldIssue, type TransferColumnChange,
   type TransferColumnPair, type TransferColumnRule, type TransferColumnTable } from '../transferBatchColumns';
 import { BatchColumnChoices } from './DataCompareBatchColumnPicker';
+import { TransferBatchKeys } from './TransferBatchKeys';
 import { useBatchPairScan } from './useBatchPairScan';
 import { Field, Modal } from './ui';
 import '../transferBatchColumns.css';
 
-type Options = {
+export type TransferColumnOptions = {
   family: DataCompareProfileFamily; source: CompareScope; target: CompareScope;
   rows: TransferColumnTable[]; disabled: boolean; apply(changes: Map<string, TransferColumnChange>): void;
 };
@@ -53,7 +55,7 @@ function FieldList({ row, change }: { row: TransferColumnPair; change?: Transfer
   </>;
 }
 
-function TransferBatchColumns({ options, close }: { options: Options; close(): void }) {
+function TransferBatchColumns({ options, close }: { options: TransferColumnOptions; close(): void }) {
   const { family, source, target, rows } = options;
   // 父窗口在每次渲染时都创建表对数组。只让真实的连接、表对、映射或写入方式变化中断扫描。
   const signature = JSON.stringify([family, source, target, rows]);
@@ -164,8 +166,8 @@ function TransferBatchColumns({ options, close }: { options: Options; close(): v
   </Modal>;
 }
 
-export function useTransferBatchColumns(options: Options) {
-  const [open, setOpen] = useState(false);
+export function useTransferBatchColumns(options: TransferColumnOptions) {
+  const [open, setOpen] = useState<'fields' | 'keys'>();
   const [versions, setVersions] = useState(new Map<string, number>());
   // PostgreSQL 的逐表编辑器缓存未配对选项。只在外部替换该表映射时重新读取，保留其他表的编辑状态。
   function apply(changes: Map<string, TransferColumnChange>) {
@@ -177,8 +179,13 @@ export function useTransferBatchColumns(options: Options) {
     }
   }
   return {
-    button: options.rows.length >= 2 && <button type="button" disabled={options.disabled} onClick={() => setOpen(true)}>{text.open}</button>,
+    button: options.rows.length >= 2 && <>
+      <button type="button" disabled={options.disabled} onClick={() => setOpen('fields')}>{text.open}</button>
+      {options.rows.filter(row => row.keyed).length >= 2 &&
+        <button type="button" disabled={options.disabled} onClick={() => setOpen('keys')}>{keyText.open}</button>}
+    </>,
     version: (table: string) => versions.get(table) ?? 0,
-    dialog: open && <TransferBatchColumns options={{ ...options, apply }} close={() => setOpen(false)}/>,
+    dialog: open === 'keys' ? <TransferBatchKeys options={{ ...options, apply }} close={() => setOpen(undefined)}/> :
+      open === 'fields' && <TransferBatchColumns options={{ ...options, apply }} close={() => setOpen(undefined)}/>,
   };
 }

@@ -16,7 +16,7 @@ export type TransferColumnTable = {
   mysqlSources?: string[]; editing?: boolean;
 };
 export type TransferDirectory = {
-  names: string[]; primary: string[]; generated: string[]; keys?: { name: string; columns: string[] }[];
+  names: string[]; primary: string[]; primaryName?: string; generated: string[]; keys?: { name: string; columns: string[] }[];
 };
 export type TransferColumnPair = {
   family: Family; pair: TransferColumnTable; left: TransferDirectory; right: TransferDirectory;
@@ -24,7 +24,10 @@ export type TransferColumnPair = {
 };
 export type TransferColumnRule = { mode: 'keep' | 'exclude'; names: ReadonlySet<string> }
   | { mode: 'pair'; source: string; target: string } | { mode: 'copy'; template?: TransferColumnPair } | { mode: 'fill' } | { mode: 'common' };
-export type TransferColumnChange = { fields: Field[]; sources: string[] };
+/** matchKey 未提供时沿用逐表设置，null 明确恢复默认主键规则。 */
+export type TransferColumnChange = {
+  fields: Field[]; sources: string[]; matchKey?: { name: string; columns: string[] } | null;
+};
 type Plan = { issue: string } | { next: TransferColumnChange };
 
 /** 只读目录。显式唯一键须与当前目标目录核对，按键写入的资格仍由原传输预览校验。 */
@@ -34,12 +37,13 @@ async function directory(family: Family, scope: CompareScope, table: string, exp
     const info = await invoke('mysql.dataTransfer.fields', { ...endpoint, taskId: uid() });
     if (info.objectKind !== 'table' || info.engine.toUpperCase() !== 'INNODB' || info.columns.length > mysqlDataTransferLimits.columns)
       throw Error(text.unavailable);
-    return { names: info.columns.map(c => c.name), primary: info.primaryKey, keys: info.transferMatchKeys,
+    return { names: info.columns.map(c => c.name), primary: info.primaryKey, primaryName: 'PRIMARY', keys: info.transferMatchKeys,
       generated: info.columns.filter(c => c.generated).map(c => c.name) };
   }
   if (family === 'postgresql' && explicit) {
     const info = await invoke('postgres.structure.read', { ...endpoint, includeCompareKeys: true });
     return { names: info.columns.map(c => c.name), primary: info.constraints.find(c => c.kind === 'p')?.keyColumns ?? [],
+      primaryName: info.indexes.find(index => index.primary)?.name,
       generated: info.columns.filter(c => c.generation).map(c => c.name), keys: info.compareKeys };
   }
   const info = await invoke('metadata.tableElements', { ...endpoint, ...(explicit ? { sqliteTransferKeys: true as const } : {}) });
@@ -47,14 +51,21 @@ async function directory(family: Family, scope: CompareScope, table: string, exp
     generated: info.columns.filter(c => c.generated).map(c => c.name), keys: info.sqliteTransferKeys };
 }
 
-export async function readTransferColumns(family: Family, source: CompareScope, target: CompareScope,
-  pair: TransferColumnTable, current: () => boolean) {
+/** 选择传输键时，即使之前未指定键也要从目标表读取可选索引。 */
+export async function readTransferDirectories(family: Family, source: CompareScope, target: CompareScope,
+  pair: TransferColumnTable, current: () => boolean, includeKeys: boolean) {
   if (!pair.target) throw Error(text.empty);
   if (pair.editing) throw Error(text.editing);
   const left = await directory(family, source, pair.source, false);
   if (!current()) return;
-  const right = await directory(family, target, pair.target, !!pair.explicitKey);
-  if (current()) return prepareTransferColumns(family, pair, left, right);
+  const right = await directory(family, target, pair.target, includeKeys);
+  if (current()) return { family, pair, left, right };
+}
+
+export async function readTransferColumns(family: Family, source: CompareScope, target: CompareScope,
+  pair: TransferColumnTable, current: () => boolean) {
+  const info = await readTransferDirectories(family, source, target, pair, current, !!pair.explicitKey);
+  if (info) return prepareTransferColumns(family, pair, info.left, info.right);
 }
 
 /** SQLite 只折叠 ASCII 大小写，默认不复制生成列。外键转换由传输引擎独立计算，不参加普通字段配对。 */

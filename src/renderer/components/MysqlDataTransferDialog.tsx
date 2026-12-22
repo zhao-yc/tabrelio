@@ -632,7 +632,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       if (active.current) return;
       invalidate();
       setMappings(previous => [...previous.filter(item => !changes.has(item.table)), ...[...changes].map(([table, change]) => {
-        const matchKey = currentMappings.find(item => item.table === table)?.matchKey;
+        const matchKey = change.matchKey === undefined ? currentMappings.find(item => item.table === table)?.matchKey : change.matchKey;
         return { table, fields: mysqlTransferFields(change), ...(matchKey ? { matchKey } : {}) };
       })]);
     },

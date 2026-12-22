@@ -17,3 +17,8 @@
 .transfer-fields-diff ins{color:var(--accent)}
 .transfer-columns-footer{flex-wrap:wrap}
 .transfer-columns-footer [role=status]{margin-right:auto}
+.transfer-keys td select{width:100%;margin:0 0 6px}
+.transfer-keys td button{min-height:26px;padding:3px 8px;margin-top:6px;font-size:11px}
+.transfer-keys>label{display:flex;align-items:center;gap:6px;font-size:12px}
+.transfer-keys td details{max-height:22vh}
+.transfer-keys td .muted{margin-top:5px}
