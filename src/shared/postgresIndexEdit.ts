@@ -21,7 +21,7 @@ const change = z.discriminatedUnion('kind', [
 ]);
 export const postgresIndexPreviewSchema = postgresStructureInputSchema.extend({
   editStamp: z.string().regex(/^[a-f0-9]{64}$/), changes: z.array(change).min(1).max(16),
-  ordinaryOnly: z.literal(true).optional(),
+  fullColumnsOnly: z.literal(true).optional(),
 }).strict();
 export const postgresIndexApplySchema = postgresStructureInputSchema.extend({ token: z.uuid() }).strict();
 export type PostgresIndexPreviewInput = z.infer<typeof postgresIndexPreviewSchema>;
@@ -95,7 +95,7 @@ export function postgresIndexPlan(source: PostgresStructureResult, raw: Postgres
 
 /** 核对真实索引目录中的键顺序、包含列、唯一性、有效状态和排序标志。 */
 export function matchesCreatedPostgresIndex(actual: ObservedIndex, expected: CreatedIndex) {
-  if (!actual.parts || !actual.ready || !actual.valid || actual.unique !== expected.unique || actual.method !== expected.method ||
+  if (!actual.parts || !actual.ready || !actual.valid || actual.unique !== expected.unique || actual.nullsNotDistinct || actual.method !== expected.method ||
       actual.parts.length !== expected.keys.length + expected.include.length) return false;
   return actual.parts.every((part, index) => {
     const key = expected.keys[index];

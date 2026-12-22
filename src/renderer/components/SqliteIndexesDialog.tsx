@@ -7,6 +7,7 @@ import { sqliteIndexDesignSchema, sqliteIndexesActionsSchema, sqliteIndexesInspe
 import { acquireWorkspaceBusy, useWorkspace, type WorkspaceBusyLease } from '../store';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteIndexesZh as text } from '../locales/sqliteIndexes.zh-CN';
+import { sqliteNetworkIndexesZh } from '../locales/sqliteNetworkStructure.zh-CN';
 import { ErrorBox, Field, Modal, Spinner, UsageHelp } from './ui';
 import '../sqliteIndexes.css';
 
@@ -36,6 +37,8 @@ function moved<T>(values: T[], index: number, delta: -1 | 1): T[] { const next =
 export function SqliteIndexesDialog({ target, targetVersion, focusName, selection, beforeWriteCheck, onClose, onDirtyChange, onApplied, onExecutionUncertain, services = sqliteIndexesServices }: Props) {
   const fixed = useRef({ target: Object.freeze({ ...target }), inputTarget: target, version: targetVersion, profile: useWorkspace.getState().connections.find(value => value.id === target.connectionId), services, selection, beforeWriteCheck, onClose, onDirtyChange, onApplied, onExecutionUncertain, key: 'sqlite-indexes:' + uid() }).current;
   const [draft, setDraft] = useState<Draft>({ groups: [], confirmation: '', locked: false }), live = useRef(draft); live.current = draft;
+  const [confirmedUniquePreview, setConfirmedUniquePreview] = useState<string>();
+  const confirmUnique = !!fixed.selection && draft.groups.some(group => group.actions.some(action => action.kind === 'create' && action.design.unique));
   const [busy, setBusy] = useState(false), [closing, setClosing] = useState(false), [discard, setDiscard] = useState(false), [reread, setReread] = useState(false), [error, setError] = useState(''), [message, setMessage] = useState(''), [progress, setProgress] = useState<TaskEvent>(), [timeRevision, tick] = useState(0);
   const lifetime = useRef<object | null>(null), invalid = useRef(false), closed = useRef(false), operation = useRef<Operation | undefined>(undefined), consumed = useRef(new Set<string>()), sourceEpoch = useRef(0);
   const propsNow = useRef({ target, targetVersion, services }); propsNow.current = { target, targetVersion, services };
@@ -76,7 +79,11 @@ export function SqliteIndexesDialog({ target, targetVersion, focusName, selectio
     const fact = parsed.data, existing = live.current.outcome;
     const result = op.committed ?? (existing && JSON.stringify(existing.fact) === JSON.stringify(fact) ? existing : sqliteIndexesOutcomeSchema.parse({ operationId: fact.operationId, target: fact.target, outcome: fact.commitAcknowledged ? 'committed' : 'rolled-back', fact, message: sqliteIndexesFactMessage(fact), definitionVerified: false }));
     op.uncertain = false; if (fact.commitAcknowledged) op.committed = result;
-    if (lifetime.current === op.lifetime) { if (live.current.outcome !== result) replace({ ...live.current, preview: undefined, confirmation: '', outcome: result, fact: result.fact, locked: fact.commitAcknowledged }); setMessage(fact.commitAcknowledged ? text.committed : sqliteIndexesFactMessage(fact)); }
+    if (lifetime.current === op.lifetime) {
+      if (live.current.outcome !== result) replace({ ...live.current, preview: undefined, confirmation: '', outcome: result, fact: result.fact, locked: fact.commitAcknowledged });
+      // 完整回包中的唯一性或外键诊断随已确认回滚保留，单独的事实事件才使用通用说明。
+      setMessage(fact.commitAcknowledged ? text.committed : result.message);
+    }
     return true;
   }
   async function finish(op: Operation): Promise<void> {
@@ -153,7 +160,8 @@ export function SqliteIndexesDialog({ target, targetVersion, focusName, selectio
   }
   /** 原预览仅消费一次，真实回执保留到关闭；失败可重新预览，unknown与ACK永久锁原批。 */
   function apply(): void {
-    const chosen = draft.preview; if (!editable() || !chosen || fixed.profile?.dialect !== 'sqlite' || fixed.profile.sqlite.readOnly || draft.catalogue?.readOnly || draft.confirmation !== chosen.confirmation || Date.parse(chosen.expiresAt) <= Date.now() || consumed.current.has(chosen.previewId)) return;
+    const chosen = draft.preview; if (!editable() || !chosen || fixed.profile?.dialect !== 'sqlite' || fixed.profile.sqlite.readOnly || draft.catalogue?.readOnly || draft.confirmation !== chosen.confirmation ||
+      (confirmUnique && confirmedUniquePreview !== chosen.previewId) || Date.parse(chosen.expiresAt) <= Date.now() || consumed.current.has(chosen.previewId)) return;
     const op = begin('apply'); if (!op) return; consumed.current.add(chosen.previewId);
     op.promise = (async () => {
       try {
@@ -184,7 +192,46 @@ export function SqliteIndexesDialog({ target, targetVersion, focusName, selectio
   /** 关闭可取消只读/尚未提交阶段；COMMIT边界后仍等原Promise，绝不假报撤销。 */
   function close(confirmed = false): void { if (!local() || closing) return; if (!confirmed && (!draft.outcome?.fact.commitAcknowledged && (draft.groups.length || draft.editor || draft.locked || operation.current))) { setDiscard(true); return; } const token = lifetime.current, epoch = sourceEpoch.current, op = operation.current; closed.current = true; setClosing(true); stop(op); void (async () => { if (op?.promise) await op.promise; if (op?.cancel) await op.cancel; await releaseAll(); if (lifetime.current === token && sourceEpoch.current === epoch) { fixed.onDirtyChange?.(false); fixed.onClose(); } })().catch(reason => { closed.current = false; if (lifetime.current) setClosing(false); report(reason); }); }
   useLayoutEffect(() => { rendered.current = ticket; return () => { if (rendered.current === ticket) rendered.current = undefined; }; });
-  useEffect(() => { const token = {}; lifetime.current = token; const observe = () => { if (!current()) { stop(); tick(value => value + 1); } }; const unsubscribe = useWorkspace.subscribe(observe), tasks = fixed.services.subscribe(event => { const op = operation.current; if (!op || event.taskId !== op.id) return; if (op.kind === 'apply' && event.sqliteIndexes) { if (event.sqliteIndexesOperation !== 'apply') return; const parsed = sqliteIndexesFactSchema.safeParse(event.sqliteIndexes); if (!parsed.success || !sameTarget(parsed.data.target) || parsed.data.requestedStatements !== op.expectedStatements) return; try { if (op.fact) assertSqliteIndexesFactTransition(op.fact, parsed.data); } catch { return; } op.fact = parsed.data; if (parsed.data.commitMayHaveBeenSent || parsed.data.phase === 'unknown') op.commitBoundary = true; if (lifetime.current) { const next = { ...live.current, fact: parsed.data }; live.current = next; op.draft = next; setDraft(next); } if (op.resultReceived) reconcileAcknowledged(op); } if (!current()) stop(op); if (lifetime.current) { setProgress(event); /* 原Promise回包或事件已验证的ACK高于任何迟到进度，release仍在途也不能降级。 */ if (op.fact?.commitAcknowledged) setMessage(text.committed); else if (op.fact?.rollbackAcknowledged) setMessage(sqliteIndexesFactMessage(op.fact)); else if (op.resultReceived && op.uncertain) setMessage(text.unknown); else if (op.commitBoundary) setMessage(text.commitBoundary); } }); observe(); tick(value => value + 1); return () => { unsubscribe(); tasks(); if (lifetime.current === token) lifetime.current = null; stop(); if (!operation.current) void releaseAll().catch(report); fixed.onDirtyChange?.(false); }; }, []);
+  useEffect(() => {
+    const token = {};
+    lifetime.current = token;
+    const observe = () => { if (!current()) { stop(); tick(value => value + 1); } };
+    const unsubscribe = useWorkspace.subscribe(observe);
+    const tasks = fixed.services.subscribe(event => {
+      const op = operation.current;
+      if (!op || event.taskId !== op.id) return;
+      if (op.kind === 'apply' && event.sqliteIndexes) {
+        if (event.sqliteIndexesOperation !== 'apply') return;
+        const parsed = sqliteIndexesFactSchema.safeParse(event.sqliteIndexes);
+        if (!parsed.success || !sameTarget(parsed.data.target) || parsed.data.requestedStatements !== op.expectedStatements) return;
+        try { if (op.fact) assertSqliteIndexesFactTransition(op.fact, parsed.data); } catch { return; }
+        op.fact = parsed.data;
+        if (parsed.data.commitMayHaveBeenSent || parsed.data.phase === 'unknown') op.commitBoundary = true;
+        if (lifetime.current) {
+          const next = { ...live.current, fact: parsed.data };
+          live.current = next; op.draft = next; setDraft(next);
+        }
+        if (op.resultReceived) reconcileAcknowledged(op);
+      }
+      if (!current()) stop(op);
+      if (!lifetime.current) return;
+      setProgress(event);
+      // 已收到的原始回包优先于迟到的进度和通用回滚提示。
+      if (op.fact?.commitAcknowledged) setMessage(text.committed);
+      else if (op.fact?.rollbackAcknowledged) {
+        if (!op.resultReceived) setMessage(sqliteIndexesFactMessage(op.fact));
+      } else if (op.resultReceived && op.uncertain) setMessage(text.unknown);
+      else if (op.commitBoundary) setMessage(text.commitBoundary);
+    });
+    observe(); tick(value => value + 1);
+    return () => {
+      unsubscribe(); tasks();
+      if (lifetime.current === token) lifetime.current = null;
+      stop();
+      if (!operation.current) void releaseAll().catch(report);
+      fixed.onDirtyChange?.(false);
+    };
+  }, []);
   const valid = current(), disabled = busy || closing || !valid || draft.locked, catalogue = draft.catalogue, editor = draft.editor, previewed = draft.preview, catalogueExpired = !!catalogue && Date.parse(catalogue.expiresAt) <= Date.now(), previewExpired = !!previewed && Date.parse(previewed.expiresAt) <= Date.now(), renderedOperation = operation.current;
   useEffect(() => { if (!valid) stop(); }, [valid]);
   useEffect(() => { const now = Date.now(), times = [catalogue?.expiresAt, previewed?.expiresAt].filter((value): value is string => !!value).map(Date.parse).filter(value => value > now); if (!times.length) return; const timer = setTimeout(() => tick(value => value + 1), Math.max(1, Math.min(...times) - now + 1)); return () => clearTimeout(timer); }, [catalogue, previewed, timeRevision]);
@@ -203,8 +250,13 @@ export function SqliteIndexesDialog({ target, targetVersion, focusName, selectio
       {editor.design.keys.map((key, index) => <div className="sqlite-index-key" key={index}><select aria-label={text.keyKind(index + 1)} value={key.kind} disabled={draftDisabled} onChange={event => editKey(editor, key, event.target.value === 'expression' ? { kind: 'expression', expression: '', order: key.order, ...(key.collation ? { collation: key.collation } : {}) } : { kind: 'column', name: catalogue.columns[0].name, order: key.order, ...(key.collation ? { collation: key.collation } : {}) })}><option value="column">{text.column}</option><option value="expression">{text.expression}</option></select>{key.kind === 'column' ? <select aria-label={text.keyColumn(index + 1)} value={key.name} disabled={draftDisabled} onChange={event => { if (catalogue.columns.some(column => column.name === event.target.value)) editKey(editor, key, { ...key, name: event.target.value }); }}>{catalogue.columns.map(column => <option key={column.name} value={column.name}>{column.name}</option>)}</select> : <input aria-label={text.keyExpression(index + 1)} value={key.expression} disabled={draftDisabled} onChange={event => editKey(editor, key, { ...key, expression: event.target.value })}/>}<select aria-label={text.keyOrder(index + 1)} value={key.order} disabled={draftDisabled} onChange={event => editKey(editor, key, { ...key, order: event.target.value === 'desc' ? 'desc' : 'asc' })}><option value="asc">{text.asc}</option><option value="desc">{text.desc}</option></select><select aria-label={text.keyCollation(index + 1)} value={key.collation ?? ''} disabled={draftDisabled} onChange={event => { if (event.target.value && !catalogue.collations.includes(event.target.value)) return; const { collation: _old, ...rest } = key; editKey(editor, key, { ...rest, ...(event.target.value ? { collation: event.target.value } : {}) }); }}><option value="">{text.inheritCollation}</option>{key.collation && !catalogue.collations.includes(key.collation) && <option value={key.collation} disabled>{key.collation} · {text.unknownCollation}</option>}{catalogue.collations.map(name => <option key={name} value={name}>{name}</option>)}</select><button type="button" aria-label={text.upKey(index + 1)} disabled={draftDisabled || index === 0} onClick={() => editDesign(editor, { ...editor.design, keys: moved(editor.design.keys, index, -1) })}>↑</button><button type="button" aria-label={text.downKey(index + 1)} disabled={draftDisabled || index === editor.design.keys.length - 1} onClick={() => editDesign(editor, { ...editor.design, keys: moved(editor.design.keys, index, 1) })}>↓</button><button type="button" aria-label={text.removeKey(index + 1)} disabled={draftDisabled || editor.design.keys.length <= 1} onClick={() => editDesign(editor, { ...editor.design, keys: editor.design.keys.filter(value => value !== key) })}>×</button></div>)}
       <button type="button" disabled={draftDisabled || editor.design.keys.length >= sqliteIndexesLimits.keys} onClick={() => editDesign(editor, { ...editor.design, keys: [...editor.design.keys, { kind: 'column', name: catalogue.columns[0].name, order: 'asc' }] })}>{text.addKey}</button><Field label={text.where}><textarea aria-label={text.where} value={editor.design.where ?? ''} disabled={draftDisabled} onChange={event => { const { where: _old, ...rest } = editor.design; editDesign(editor, { ...rest, ...(event.target.value.trim() ? { where: event.target.value } : {}) }); }}/></Field><div className="sqlite-index-actions"><button type="button" disabled={draftDisabled || editor.manual && !editor.confirmed} onClick={() => saveDesign(editor)}>{text.saveDesign}</button><button type="button" disabled={draftDisabled} onClick={() => { if (draft.editor === editor) change({ editor: undefined }); }}>{text.cancelDesign}</button></div></section>}
     {!!draft.groups.length && <section aria-label={text.actions}><h3>{text.actions}</h3><ol>{draft.groups.map((group, index) => <li key={group.id}>{group.label}<button type="button" aria-label={text.removeAction(index + 1)} disabled={draftDisabled} onClick={() => { if (draft.groups.includes(group)) change({ groups: draft.groups.filter(value => value !== group) }); }}>×</button></li>)}</ol><p className="warning-text">{text.dangerous}</p></section>}
-    {previewed && <section><p>{text.previewHint}</p><p>{text.previewCounts(previewed.added, previewed.removed, previewed.sql.length)}</p><pre aria-label={text.previewTitle}>{previewed.sql.join('\n\n')}</pre><Field label={text.confirmationHint(previewed.confirmation)}><input aria-label={text.confirmation} value={draft.confirmation} disabled={disabled || previewExpired} onChange={event => { if (editable() && draft.preview === previewed && Date.parse(previewed.expiresAt) > Date.now()) replace({ ...draft, confirmation: event.target.value }); }}/></Field></section>}
+    {previewed && <section><p>{text.previewHint}</p><p>{text.previewCounts(previewed.added, previewed.removed, previewed.sql.length)}</p><pre aria-label={text.previewTitle}>{previewed.sql.join('\n\n')}</pre>
+      {confirmUnique && <label><input type="checkbox" disabled={disabled || previewExpired}
+        checked={confirmedUniquePreview === previewed.previewId}
+        onChange={event => { if (editable() && draft.preview === previewed) setConfirmedUniquePreview(event.target.checked ? previewed.previewId : undefined); }}/>
+        {sqliteNetworkIndexesZh.confirmUnique}</label>}
+      <Field label={text.confirmationHint(previewed.confirmation)}><input aria-label={text.confirmation} value={draft.confirmation} disabled={disabled || previewExpired} onChange={event => { if (editable() && draft.preview === previewed && Date.parse(previewed.expiresAt) > Date.now()) replace({ ...draft, confirmation: event.target.value }); }}/></Field></section>}
     {fact && <details aria-label={text.factTitle}><summary>{text.phases[fact.phase]}</summary><dl><dt>{text.factOperation}</dt><dd>{fact.operationId}</dd><dt>{text.factTarget}</dt><dd>{fact.target.connectionId} / {fact.target.database} / {fact.target.table}</dd><dt>{text.factRequested}</dt><dd>{fact.requestedStatements}</dd><dt>{text.factCompleted}</dt><dd>{fact.completedStatements}</dd></dl></details>}
     <ErrorBox message={!valid ? text.invalid : error}/>{catalogueExpired && <p className="warning-text">{previewed && !previewExpired ? text.catalogueExpiredPreview : text.catalogueExpired}</p>}{previewExpired && <ErrorBox message={text.previewExpired}/>} {message && <p role="status">{message}</p>}{progress && <p role="status">{progress.message}</p>}{busy && <Spinner text={text.loading}/>} {reread && <p>{text.reread}</p>}{discard && <p>{text.discard}</p>}
-  </div><footer className="modal-footer">{discard ? <><button type="button" disabled={closing} onClick={() => { if (local()) setDiscard(false); }}>{text.keep}</button><button type="button" disabled={closing} onClick={() => close(true)}>{text.discardClose}</button></> : reread ? <><button type="button" disabled={disabled} onClick={() => { if (local()) setReread(false); }}>{text.keep}</button><button type="button" disabled={disabled} onClick={() => inspect(true)}>{text.discardRead}</button></> : <><button type="button" disabled={closing} onClick={() => close()}>{text.close}</button><span className="grow"/>{busy && renderedOperation && <button type="button" disabled={renderedOperation.resultReceived || renderedOperation.commitBoundary || renderedOperation.fact?.commitAcknowledged || renderedOperation.fact?.rollbackAcknowledged} title={renderedOperation.fact && (renderedOperation.resultReceived || renderedOperation.fact.commitAcknowledged || renderedOperation.fact.rollbackAcknowledged) ? sqliteIndexesFactMessage(renderedOperation.fact) : renderedOperation.commitBoundary ? text.commitBoundary : undefined} onClick={() => { if (local() && operation.current === renderedOperation) stop(renderedOperation); }}>{text.stop}</button>}<button type="button" disabled={draftDisabled || !draft.groups.length || !!editor} onClick={preview}>{text.preview}</button><button type="button" className="primary" disabled={disabled || !previewed || previewExpired || isReadOnly || catalogue?.readOnly || draft.confirmation !== previewed.confirmation || consumed.current.has(previewed.previewId)} onClick={apply}>{text.apply}</button></>}</footer></Modal>;
+  </div><footer className="modal-footer">{discard ? <><button type="button" disabled={closing} onClick={() => { if (local()) setDiscard(false); }}>{text.keep}</button><button type="button" disabled={closing} onClick={() => close(true)}>{text.discardClose}</button></> : reread ? <><button type="button" disabled={disabled} onClick={() => { if (local()) setReread(false); }}>{text.keep}</button><button type="button" disabled={disabled} onClick={() => inspect(true)}>{text.discardRead}</button></> : <><button type="button" disabled={closing} onClick={() => close()}>{text.close}</button><span className="grow"/>{busy && renderedOperation && <button type="button" disabled={renderedOperation.resultReceived || renderedOperation.commitBoundary || renderedOperation.fact?.commitAcknowledged || renderedOperation.fact?.rollbackAcknowledged} title={renderedOperation.fact && (renderedOperation.resultReceived || renderedOperation.fact.commitAcknowledged || renderedOperation.fact.rollbackAcknowledged) ? sqliteIndexesFactMessage(renderedOperation.fact) : renderedOperation.commitBoundary ? text.commitBoundary : undefined} onClick={() => { if (local() && operation.current === renderedOperation) stop(renderedOperation); }}>{text.stop}</button>}<button type="button" disabled={draftDisabled || !draft.groups.length || !!editor} onClick={preview}>{text.preview}</button><button type="button" className="primary" disabled={disabled || !previewed || previewExpired || isReadOnly || catalogue?.readOnly || draft.confirmation !== previewed.confirmation || (confirmUnique && confirmedUniquePreview !== previewed.previewId) || consumed.current.has(previewed.previewId)} onClick={apply}>{text.apply}</button></>}</footer></Modal>;
 }

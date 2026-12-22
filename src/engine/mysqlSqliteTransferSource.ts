@@ -38,7 +38,7 @@ function sqliteValue(value: string | null, kind: SqliteTransferSnapshot['kinds']
   return Object.is(float, -0) ? '-0' : String(float);
 }
 
-/** 元数据锁内读取原生索引定义。特殊索引可查看原文，投影只使用明确的普通 InnoDB 全列键。 */
+/** 元数据锁内读取原生索引定义。仅投影 InnoDB 中可按完整字段重建的 B-tree 键。 */
 async function readMysqlSqliteIndexes(context: TransferContext, target: MysqlSqliteSource): Promise<SqliteTransferSnapshot> {
   const read = await readStructureDefinition(context, target, true);
   const document = structureDocumentOf(read);
@@ -47,7 +47,7 @@ async function readMysqlSqliteIndexes(context: TransferContext, target: MysqlSql
     tail[index + 1]?.value === '=' && tail[index + 2]?.value.toUpperCase() === 'INNODB');
   const indexes: SqliteNetworkIndex[] = readSchemaCompareIndexes(document).indexes.filter(index => index.kind !== 'primary').map(index => ({
     name: index.name, unique: index.kind === 'unique', method: index.method ?? '—', definition: index.rawSql,
-    plain: innodb && index.kind === 'ordinary' && index.method === 'BTREE' && !index.opaqueReasons.length &&
+    plain: innodb && (index.kind === 'ordinary' || index.kind === 'unique') && index.method === 'BTREE' && !index.opaqueReasons.length &&
       index.attributes.every(attribute => attribute.kind === 'method' || attribute.kind === 'comment') &&
       index.parts.length > 0 && index.parts.every(part => part.columnName !== undefined && part.prefixLength === undefined && !part.opaqueReasons.length),
     parts: index.parts.map(part => ({ name: part.columnName ?? null, order: part.direction ?? 'asc' })),

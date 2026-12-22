@@ -27,7 +27,7 @@ const networkIndex = z.object({
   replacementProtected: z.literal(true).optional(),
   definition: z.string().min(1).max(256 * 1024),
   parts: z.array(z.object({ name: indexName.nullable(), order: z.enum(['asc', 'desc']) }).strict()).max(128),
-}).strict().refine(index => !index.plain || !index.unique && index.method.toUpperCase() === 'BTREE' &&
+}).strict().refine(index => !index.plain || index.method.toUpperCase() === 'BTREE' &&
   index.parts.length > 0 && index.parts.every(part => part.name !== null));
 export type SqliteNetworkIndex = z.infer<typeof networkIndex>;
 export const sqliteNetworkIndexCatalogueSchema = z.object({

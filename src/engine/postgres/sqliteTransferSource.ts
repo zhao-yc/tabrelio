@@ -37,14 +37,17 @@ function sourceColumn(name: string, oid: string) {
   return { sql: `pg_catalog.encode(${content}, 'hex')`, kind, convert: (hex: string) => decoder.decode(Buffer.from(hex, 'hex')) } as const;
 }
 
-/** 目录中保留注释、表空间、存储参数或聚簇标记的索引可以比较，但不能作为跨库替换目标。 */
-export async function readPostgresOrdinaryIndexFacts(connection: PostgresConnection, oid: string) {
+/** 含专有属性或支撑外键的索引保持可比较，标记为需要保留的目标定义。 */
+export async function readPostgresFullColumnIndexFacts(connection: PostgresConnection, oid: string) {
   const plain = await connection.query(`SELECT x.indexrelid, CASE WHEN x.indisclustered OR i.reltablespace <> 0 OR i.reloptions IS NOT NULL
-    OR pg_catalog.obj_description(i.oid, 'pg_class') IS NOT NULL THEN 'protected' ELSE 'replaceable' END
+    OR pg_catalog.obj_description(i.oid, 'pg_class') IS NOT NULL OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint c WHERE c.contype = 'f' AND c.conindid = i.oid
+    ) THEN 'protected' ELSE 'replaceable' END
     FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
     JOIN pg_catalog.pg_am m ON m.oid = i.relam AND m.amname = 'btree'
     WHERE x.indrelid = $1::pg_catalog.oid AND x.indislive AND x.indisvalid AND x.indisready
-      AND NOT x.indisunique AND NOT x.indisreplident AND x.indpred IS NULL AND x.indexprs IS NULL AND x.indnatts = x.indnkeyatts
+      AND NOT x.indisprimary AND NOT x.indisexclusion AND NOT x.indisreplident AND x.indpred IS NULL AND x.indexprs IS NULL AND x.indnatts = x.indnkeyatts
+      AND NOT COALESCE((pg_catalog.to_jsonb(x)->>'indnullsnotdistinct')::boolean, false)
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(x.indkey) WITH ORDINALITY AS k(attnum, pos)
         LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum AND NOT a.attisdropped
         LEFT JOIN pg_catalog.pg_opclass o ON o.oid = x.indclass[(k.pos - 1)::int]
@@ -58,15 +61,15 @@ export async function readPostgresOrdinaryIndexFacts(connection: PostgresConnect
   return new Map(plain.rows.map(row => [String(row.c0), row.c1 === 'replaceable']));
 }
 
-/** 通过 pg_index 证明普通全列键。原始 DDL 只供审阅，绝不作为 SQLite SQL 执行。 */
+/** 通过 pg_index 核对全列键、默认排序和空值唯一性语义。原始 DDL 仅供审阅。 */
 async function readPostgresSqliteIndexes(connection: PostgresConnection, table: string, check: () => void): Promise<SqliteTransferSnapshot> {
   const { output, oid, indexIds } = await readPostgresStructureFacts(connection, table);
   if (output.kind !== 'r' && output.kind !== 'p') throw Error('请选择 PostgreSQL 普通表或分区表');
   check();
-  const supported = await readPostgresOrdinaryIndexFacts(connection, oid);
+  const supported = await readPostgresFullColumnIndexFacts(connection, oid);
   const indexes: SqliteNetworkIndex[] = output.indexes.filter(index => !index.primary).map(index => ({
     name: index.name, unique: index.unique, method: index.method, definition: index.definition,
-    plain: index.method === 'btree' && !index.constraint && supported.has(indexIds.get(index.name)!) &&
+    plain: index.method === 'btree' && !index.constraint && !index.nullsNotDistinct && supported.has(indexIds.get(index.name)!) &&
       !!index.parts?.length && index.parts.every(part => part.key && !!part.column && part.nullsFirst === part.descending),
     ...(supported.get(indexIds.get(index.name)!) === false ? { replacementProtected: true as const } : {}),
     parts: (index.parts ?? []).filter(part => part.key).map(part => ({ name: part.column ?? null, order: part.descending ? 'desc' : 'asc' })),

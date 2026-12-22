@@ -173,8 +173,10 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
             : onlySource ? text.sourceOnly : text.targetOnly;
           const eligible = actionCount(row), choice = selectionName(row);
           const checked = !!choice && selected.includes(choice);
+          const uniqueness = row.sqlite && row.network && row.sqlite.unique !== row.network.unique ? text.uniquenessDiffers
+            : (row.sqlite ?? row.network)?.unique ? text.unique : undefined;
           return <tr key={JSON.stringify([row.sqlite?.name, row.network?.name])}>
-            <td><strong>{name}</strong><details><summary>{text.definition}</summary>
+            <td><strong>{name}</strong>{uniqueness && <span> · {uniqueness}</span>}<details><summary>{text.definition}</summary>
               {row.network && <pre>{row.network.definition}</pre>}
               {row.sqlite && <pre>{row.sqlite.sql ?? text.automatic}</pre>}
             </details></td>

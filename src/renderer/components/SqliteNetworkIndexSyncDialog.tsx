@@ -30,10 +30,11 @@ function mysqlIndexPatches(snapshot: TableIndexGetOutput, changes: SqliteNetwork
       if (!columnRef) throw Error(text.networkTargetChanged);
       return { columnRef, direction: key.order };
     });
+    const kind = change.unique ? 'unique' : 'ordinary';
     if (!change.replace) return { op: 'add', clientKey: uid(),
-      definition: { kind: 'ordinary', name: change.name, method: 'BTREE', keyParts, comment: '' } };
+      definition: { kind, name: change.name, method: 'BTREE', keyParts, comment: '' } };
     const original = snapshot.indexes.find(index => index.name === change.name);
-    if (original?.editableDefinition?.kind !== 'ordinary' || original.unsupportedReasons.length ||
+    if (original?.editableDefinition?.kind !== kind || original.unsupportedReasons.length ||
         original.editableDefinition.keyParts.some(key => key.prefixLength !== undefined)) throw Error(text.networkTargetChanged);
     return { op: 'alter', indexRef: original.indexRef, changes: { keyParts } };
   }));
@@ -49,8 +50,10 @@ export function SqliteNetworkIndexSyncDialog({ target, family, changes, editStam
   const [warnings, setWarnings] = useState<string[]>([]);
   const [confirmation, setConfirmation] = useState(''), [accepted, setAccepted] = useState(new Set<string>());
   const [replacement, setReplacement] = useState(false);
+  const [uniqueConfirmed, setUniqueConfirmed] = useState(false);
   const confirmationText = `${target.database}.${target.table}`;
   const confirmReplacement = family === 'postgresql' && changes.some(change => change.replace);
+  const confirmUnique = changes.some(change => change.unique);
 
   function check() {
     if (!alive.current) throw Error(structureText.routesChanged);
@@ -92,10 +95,10 @@ export function SqliteNetworkIndexSyncDialog({ target, family, changes, editStam
       if (family === 'postgresql') {
         const patches = changes.flatMap<PostgresIndexChange>(change => [
           ...(change.replace ? [{ kind: 'drop' as const, from: change.name }] : []),
-          { kind: 'create', name: change.name, method: 'btree', unique: false, include: [],
+          { kind: 'create', name: change.name, method: 'btree', unique: change.unique, include: [],
             keys: change.keys.map(key => ({ column: key.name, direction: key.order, nulls: 'default' })) },
         ]);
-        const planned = await invoke('postgres.indexEdit.preview', { ...target, editStamp, changes: patches, ordinaryOnly: true });
+        const planned = await invoke('postgres.indexEdit.preview', { ...target, editStamp, changes: patches, fullColumnsOnly: true });
         check();
         setPreview({ token: planned.token, sql: planned.statements.join('\n'), warnings: [], acknowledgements: [] });
       } else {
@@ -127,6 +130,7 @@ export function SqliteNetworkIndexSyncDialog({ target, family, changes, editStam
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
   const confirmed = !!preview && confirmation === confirmationText && (!confirmReplacement || replacement) &&
+    (!confirmUnique || uniqueConfirmed) &&
     (family === 'postgresql' || indexAcknowledgementsComplete(preview.acknowledgements, accepted));
 
   async function apply() {
@@ -185,6 +189,8 @@ export function SqliteNetworkIndexSyncDialog({ target, family, changes, editStam
         })}
         {confirmReplacement && <label><input type="checkbox" checked={replacement}
           onChange={event => setReplacement(event.target.checked)}/>{text.postgresReplacement}</label>}
+        {confirmUnique && <label><input type="checkbox" checked={uniqueConfirmed}
+          onChange={event => setUniqueConfirmed(event.target.checked)}/>{text.confirmUnique}</label>}
         <Field label={structureText.networkConfirmHint(confirmationText)}>
           <input aria-label={text.networkConfirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/>
         </Field>

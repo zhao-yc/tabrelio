@@ -8,7 +8,7 @@ import { indexDefinitionSchema, tableIndexPatchLimits } from '../shared/tableInd
 type LocalIndex = SqliteIndexesInspectOutput['indexes'][number];
 type Status = 'sqliteOnly' | 'networkOnly' | 'same' | 'changed' | 'review';
 type OrderedColumn = { name: string; order: 'asc' | 'desc' };
-export type SqliteNetworkIndexChange = { name: string; replace: boolean; keys: OrderedColumn[] };
+export type SqliteNetworkIndexChange = { name: string; replace: boolean; unique: boolean; keys: OrderedColumn[] };
 export type SqliteNetworkIndexRow = { sqlite?: LocalIndex; network?: SqliteNetworkIndex; status: Status;
   actions?: SqliteIndexesAction[]; networkChange?: SqliteNetworkIndexChange };
 const fold = (name: string) => name.replace(/[A-Z]/g, char => char.toLowerCase());
@@ -19,7 +19,7 @@ export function sqliteIndexCatalogueKey(value: SqliteIndexesInspectOutput) {
 }
 
 function localKeys(index: LocalIndex, columns: SqliteIndexesInspectOutput['columns']): OrderedColumn[] | undefined {
-  if (index.origin !== 'c' || index.unique || index.partial || !index.sql) return;
+  if (index.origin !== 'c' || index.partial || !index.sql) return;
   const parsed = parseSqliteIndexDesign(index.sql, columns);
   if (!parsed || parsed.keys.some(key => key.kind !== 'column' || key.collation !== undefined)) return;
   const keys = index.keys.filter(key => key.key).sort((left, right) => left.seqno - right.seqno);
@@ -40,12 +40,12 @@ export function compareSqliteNetworkIndexes(local: SqliteIndexesInspectOutput, r
 
   function outbound(sqlite: LocalIndex, keys: OrderedColumn[] | undefined, network?: SqliteNetworkIndex): SqliteNetworkIndexChange | undefined {
     if (sqliteSide !== 'source' || !remote.editStamp || !family || !keys?.length || keys.length > tableIndexPatchLimits.keyParts ||
-      (network && (!network.plain || network.replacementProtected))) return;
+      (network && (!network.plain || network.replacementProtected || network.unique !== sqlite.unique))) return;
     const name = network?.name ?? sqlite.name;
     if (!(family === 'postgresql' ? postgresNewIdentifier : indexDefinitionSchema.shape.name).safeParse(name).success) return;
     const mapped = keys.map(key => ({ name: networkFields.get(key.name), order: key.order }));
     if (mapped.some(key => key.name === undefined) || new Set(mapped.map(key => key.name)).size !== mapped.length) return;
-    return { name, replace: !!network, keys: mapped as OrderedColumn[] };
+    return { name, replace: !!network, unique: sqlite.unique, keys: mapped as OrderedColumn[] };
   }
 
   const localIndexes = new Map(local.indexes.filter(index => index.origin !== 'pk').map(index => [fold(index.name), index]));
@@ -57,7 +57,7 @@ export function compareSqliteNetworkIndexes(local: SqliteIndexesInspectOutput, r
     const targetKeys = network.parts.map(part => ({ name: part.name === null ? undefined : fields.get(part.name), order: part.order }));
     const existingKeys = sqlite && localKeys(sqlite, local.columns);
     const comparable = network.plain && targetKeys.every(key => key.name !== undefined);
-    if (sqlite && (!comparable || !existingKeys)) return { sqlite, network, status: 'review' };
+    if (sqlite && (!comparable || !existingKeys || sqlite.unique !== network.unique)) return { sqlite, network, status: 'review' };
     if (sqlite && JSON.stringify(existingKeys) === JSON.stringify(targetKeys)) return { sqlite, network, status: 'same' };
     const status = sqlite ? 'changed' : 'networkOnly';
     if (sqliteSide === 'source') return { sqlite, network, status, networkChange: sqlite && outbound(sqlite, existingKeys, network) };
@@ -65,7 +65,7 @@ export function compareSqliteNetworkIndexes(local: SqliteIndexesInspectOutput, r
     const keys = targetKeys.map((key): SqliteIndexesKey => ({ kind: 'column', name: key.name!, order: key.order }));
     const parsed = sqliteIndexesActionsSchema.safeParse([
       ...(sqlite ? [{ kind: 'drop', name: sqlite.name }] : []),
-      { kind: 'create', design: { name: sqlite?.name ?? network.name, unique: false, keys } },
+      { kind: 'create', design: { name: sqlite?.name ?? network.name, unique: network.unique, keys } },
     ]);
     return { sqlite, network, status, ...(parsed.success ? { actions: parsed.data } : {}) };
   });
