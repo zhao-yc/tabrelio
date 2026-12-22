@@ -24,6 +24,7 @@ import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { errorMessage, invoke, uid } from '../lib';
 import { applySqliteStructureSync } from '../sqliteStructureSync';
 import { ErrorBox, Field, Modal } from './ui';
+import { useComparedRenames } from './ComparedStructure';
 import { SqliteStructureEndpoint as Endpoint, type SqliteStructureSelection as Selection } from './SqliteStructureEndpoint';
 import { SqliteViewStructureCompareDialog } from './SqliteViewStructureCompareDialog';
 import { SqliteViewBatchSyncDialog } from './SqliteViewBatchSyncDialog';
@@ -101,6 +102,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   Props & { initial?: SqliteStructurePair; onViews?(): void; onBatch?(pair: SqliteStructurePair): void; onBack?(): void }) {
   const empty = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState(initial?.source ?? empty), [target, setTarget] = useState(initial?.target ?? empty);
+  const linked = useComparedRenames('sqlite', { ...source, database: 'main' }, { ...target, database: 'main' });
   const [scope, setScope] = useState<Scope>('indexes');
   const [comparison, setComparison] = useState<Comparison>();
   const [columnRenames, setColumnRenames] = useState<ReadonlyMap<string, string>>(() => new Map());
@@ -258,6 +260,9 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   function committed(result: SqliteIndexesOutcome | SqliteColumnsOutcome | SqliteTableRebuildOutcome, version: number, writer: WriteScope) {
     setReceipt(result.message);
     setUnknown(result.outcome === 'unknown');
+    if (writer !== 'indexes' && result.outcome === 'committed' && result.fact.commitAcknowledged && result.definitionVerified)
+      linked?.verified({ source: source.table, target: result.target.table },
+        columnRenameActions.map(action => ({ source: action.newName, target: action.name })));
     if (result.outcome === 'committed' || result.outcome === 'unknown')
       onApplied(result.target, version, result.fact.commitAcknowledged && result.definitionVerified === true, writer,
         writer === 'columns' && renamesColumns);

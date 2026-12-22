@@ -29,6 +29,7 @@ import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
 import { useStructureBatchRenames } from './StructureBatchRenames';
+import { useComparedRenames } from './ComparedStructure';
 import { batchRenamesZh as renameText } from '../locales/structureBatchRenames.zh-CN';
 import { useStructureFilePairs } from './StructureFilePairs';
 import { useStructureRecheck } from './StructureRecheck';
@@ -176,6 +177,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
 }) {
   const [sides, setSides] = useState(initial);
   const { source, target } = sides;
+  const comparison = useComparedRenames('postgresql', source, target);
   const sameScope = sameCompareScope(source, target);
   const hasScopes = !!(source.connectionId && source.database && target.connectionId && target.database);
   const [catalogue, setCatalogue] = useState<PostgresStructureCatalogue>();
@@ -812,6 +814,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
         const result = await invoke('postgres.structureCompare.batch.apply', { ...request, token: preview!.token, confirmation });
         if (result.outcome === 'committed') {
           recheck.remember(captureBatch, result.message);
+          for (const table of staged) if (table.columnPairs) comparison?.verified(table, table.columnPairs);
           forgetColumnPairs(new Set(staged.filter(table => table.columnPairs?.length).map(table => table.source)));
           const newViews = preview?.views?.filter(view => view.create) ?? [];
           const createdViews = new Set(newViews.map(view => view.source));
@@ -834,6 +837,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
 
   const viewNames = (side: 0 | 1) => catalogue?.[side].filter(item => item.kind === 'view').map(item => item.name);
   const renames = useStructureBatchRenames({
+    comparison,
     scope: browser.scope, enabled: !busy && !unknown && !!catalogue,
     available: pairs.some(pair => results.has(resultKey('table', pair.source))),
     collect: () => pairs.map(pair => {

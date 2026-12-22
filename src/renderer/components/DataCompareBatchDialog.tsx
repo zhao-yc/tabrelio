@@ -43,6 +43,7 @@ import { DataCompareUpdateFields, DataCompareValueFilter, dataCompareValueCondit
 import { BatchUpdateFieldPicker } from './BatchUpdateFieldPicker';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
+import { ComparedStructure } from './ComparedStructure';
 import { comparedTransferDraft, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
 import { ComparedTransferButtons, useComparedTransferKeys } from './ComparedTransferKeys';
 import type { TransferReviewScope } from '../transferDataCompare';
@@ -815,7 +816,11 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       if (versions !== differences.versions) { setResults(new Map()); setNotice(differenceText.changed); }
       setDifferences(undefined);
     }}/>;
-  if (structure && renderStructure) return renderStructure(structure, () => void backToComparison(text.returnedFromStructure));
+  if (structure && renderStructure) return <ComparedStructure batch={structure} pairs={fixedReview ? [] : pairs}
+    render={renderStructure} back={update => {
+      if (update) { setPairs(update.pairs); setEditing(undefined); }
+      void backToComparison(update?.notice ?? text.returnedFromStructure);
+    }}/>;
   if (keyedTransfer.review) return keyedTransfer.review;
   if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => void backToComparison(text.returnedFromTransfer));
   if (review) return renderPair(endpoints({ source, target }, review),

@@ -12,6 +12,7 @@ import { ColumnDropEffects, PostgresTableStructureDifferences } from './Postgres
 import { PostgresViewCompareDialog } from './PostgresViewCompareDialog';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
+import { useComparedRenames } from './ComparedStructure';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { capturePostgresStructureReport } from '../structureCompareReport';
@@ -54,6 +55,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
   const [source, setSource] = useState<Endpoint>(sides?.source ?? initial), [target, setTarget] = useState<Endpoint>(sides?.target ?? initial);
+  const linked = useComparedRenames('postgresql', source, target);
   const [report, setReport] = useState<PostgresStructureComparison>();
   const [selected, setSelected] = useState<string[]>([]);
   const [copyPartitions, setCopyPartitions] = useState<string[]>([]);
@@ -157,6 +159,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
       else {
         const outcome = await invoke('postgres.structureCompare.apply', { ...input, token: preview!.token, confirmation });
         if (outcome.outcome === 'committed') {
+          if (renaming) linked?.verified({ source: source.table, target: target.table }, columnPairs);
           setMessage(outcome.message); setReport(undefined); setSelected([]); setColumnPairs([]); setPairedSelected([]);
           onRefresh(target.connectionId, renaming);
         } else {

@@ -25,6 +25,7 @@ import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
 import { useStructureBatchRenames } from './StructureBatchRenames';
+import { useComparedRenames } from './ComparedStructure';
 import { batchRenamesZh as renameText } from '../locales/structureBatchRenames.zh-CN';
 import { useStructureFilePairs } from './StructureFilePairs';
 import { useStructureRecheck } from './StructureRecheck';
@@ -117,6 +118,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   renderCreate(selection: MysqlDataTransferStructureSelection, back: () => void, invalidate: (result?: MysqlDataTransferResult) => void): ReactNode;
 }) {
   const [{ source, target }, setSides] = useState(initial);
+  const comparison = useComparedRenames('mysql', source, target);
   const [catalogue, setCatalogue] = useState<Catalogue>();
   const [catalogueRevision, setCatalogueRevision] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -850,8 +852,14 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
       if (alive.current) {
         const verified = new Set(result.tables.filter(item => item.status === 'verified' && sameCompareScope(item.target, target) &&
           affected.has(item.target.table)).map(item => item.target.table));
-        forgetVerifiedRenames(new Map(plans.flatMap(plan => plan.columnPairs && verified.has(plan.target.table)
-          ? [[plan.target.table, plan.columnPairs]] : [])));
+        const renamed = new Map(plans.flatMap(plan => plan.columnPairs && verified.has(plan.target.table)
+          ? [[plan.target.table, plan.columnPairs] as const] : []));
+        // MySQL 的 DDL 可能部分成功。只带回逐表核验通过的改名。
+        for (const pair of pairs) {
+          const columns = renamed.get(pair.target);
+          if (columns) comparison?.verified(pair, columns);
+        }
+        forgetVerifiedRenames(renamed);
         setDataCheck(structureDataComparison('mysql', source, target, pairs, [...verified]));
         if (verified.size) recheck.remember(captureBatch, result.status === 'verified' ? text.batchDone : text.batchIncomplete);
         setReceipt(result);
@@ -886,6 +894,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   }
 
   const renames = useStructureBatchRenames({
+    comparison,
     scope: [...browser.scope, savedColumns], available: allReviews.length > 0,
     enabled: !!catalogue && !busy && !!services.planBatch && !!services.applyBatch,
     collect: () => pairs.map(pair => {

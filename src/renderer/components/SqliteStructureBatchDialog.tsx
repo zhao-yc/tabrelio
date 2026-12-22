@@ -43,6 +43,7 @@ import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
 import { useStructureBatchRenames } from './StructureBatchRenames';
+import { useComparedRenames } from './ComparedStructure';
 import { batchRenamesZh as renameText } from '../locales/structureBatchRenames.zh-CN';
 import { sqliteColumnsLimits } from '../../shared/sqliteColumns';
 import { useStructureFilePairs } from './StructureFilePairs';
@@ -513,6 +514,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
   const [checkingData, setCheckingData] = useState(false);
   const dataSource = { connectionId: source, database: 'main' } as const;
   const dataTarget = { connectionId: target, database: 'main' } as const;
+  const comparison = useComparedRenames('sqlite', dataSource, dataTarget);
   const running = useRef<Job | undefined>(undefined), live = useRef(true);
   const ownedPreview = useRef<Preview | undefined>(undefined);
   const targetVersion = versions[target] ?? 0, scope = connectionScope(source, target, versions);
@@ -1302,6 +1304,14 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
             ...creations.map(pair => ({ source: pair.source, target: pair.name }))];
           const rememberDataCheck = (verifiedTables: readonly string[]) =>
             setDataCheck(structureDataComparison('sqlite', dataSource, dataTarget, dataPairs, verifiedTables));
+          // 只使用送交本次预览的字段动作。方案中未勾选的配对不能作为已执行的改名。
+          const rememberRenames = (verifiedTables: readonly string[]) => {
+            for (const { pair, changes } of columnGroups) {
+              if (!verifiedTables.includes(pair.target.table)) continue;
+              comparison?.verified({ source: pair.source.table, target: pair.target.table }, changes.flatMap(item =>
+                item.action?.kind === 'rename' ? [{ source: item.action.newName, target: item.action.name }] : []));
+            }
+          };
           if (reviewed.kind === 'rebuild') {
             sentRebuild = reviewed.data;
             const result = await applySqliteStructureSync('sqlite.tableRebuild.apply', { ...input,
@@ -1313,6 +1323,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
               clearComparison();
               const verified = result.fact.commitAcknowledged && result.definitionVerified === true;
+              if (verified && result.outcome === 'committed') rememberRenames(result.fact.tables ?? [result.target.table]);
               if (verified) rememberDataCheck([...(result.fact.tables ?? [result.target.table]), ...(result.fact.createdTables ?? [])]);
               if (result.fact.triggers) onCombinedTriggersApplied(result.target, result.fact.triggers, targetVersion, verified);
               onStructureApplied(result.target, targetVersion, verified, 'rebuild');
@@ -1345,6 +1356,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
               clearComparison();
               const verified = result.fact.commitAcknowledged && result.definitionVerified === true;
+              if (verified && result.outcome === 'committed' && reviewed.kind === 'columns')
+                rememberRenames(result.fact.tables ?? [result.target.table]);
               if (verified) rememberDataCheck([...(result.fact.tables ?? [result.target.table]),
                 ...('createdTables' in result.fact && Array.isArray(result.fact.createdTables) ? result.fact.createdTables : [])]);
               if (reviewed.kind === 'columns' && reviewed.data.triggers)
@@ -1410,6 +1423,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     return () => { current = false; };
   }, [initialPairs]);
   const renames = useStructureBatchRenames({
+    comparison,
     scope: [...browser.scope, columnProfiles], available: comparable.some(row => rawDifferences?.has(row.source)),
     enabled: !locked && !!targetProfile && !targetProfile.sqlite.readOnly,
     collect: () => comparable.map(row => {

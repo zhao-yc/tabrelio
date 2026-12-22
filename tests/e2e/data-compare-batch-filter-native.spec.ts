@@ -43,6 +43,9 @@ import { sqliteStructureBatchZh as sqliteStructure, sqliteStructureCompareZh } f
 import { postgresStructureBatchZh as postgresStructure } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { schemaCompareBatchZh as mysqlStructure } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { batchRenamesZh as renames } from '../../src/renderer/locales/structureBatchRenames.zh-CN';
+import { compareRenamesZh as linked } from '../../src/renderer/locales/compareStructureRenames.zh-CN';
+import { postgresStructureCompareZh as pgPair } from '../../src/shared/postgresStructureCompare';
+import { schemaCompareZh as mysqlPair } from '../../src/renderer/locales/schemaCompare.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -1579,6 +1582,196 @@ test('从结构报告找回配对，排除缺失对象并按选摘重新比较�
       if (postgres) await side.exec('DROP VIEW ' + view);
       await side.exec('DROP TABLE recover_a, recover_b' + (side === left ? ', recover_c' : ''));
     }
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
+
+test('单表数据比较复用列配对，提交一张表的改名后带回筛选并复查记录', async ({}, info) => {
+  const { sqlite, postgres, mysqlFamily, targetDb, text, page, command, names, databases, open, connect } = await comparisonFixture(info);
+  const name = postgres ? '"public"."linked_one"' : 'linked_one';
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    const tail = ' VARCHAR(32))' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+    for (const side of [left, right]) {
+      await side.exec('CREATE TABLE linked_one (id INTEGER PRIMARY KEY, ' + (side === left ? 'note' : 'label') + tail);
+      await side.exec("INSERT INTO linked_one VALUES (1,'sample'),(2,'other')");
+    }
+    await connect();
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [i, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[i] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[i]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(name);
+    }
+    await single.getByLabel(text.filterColumn, { exact: true }).fill('note');
+    await single.getByLabel(text.filterTargetColumn, { exact: true }).fill('label');
+    await single.getByLabel(text.filterValue, { exact: true }).fill('sample');
+    await single.getByText(mapping.title, { exact: true }).click();
+    for (const [source, target] of [['id', 'id'], ['note', 'label']]) {
+      await single.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await single.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await single.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await single.getByLabel(mapping.key + ' id', { exact: true }).check();
+    await single.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
+    const network = postgres ? postgresStructure : mysqlStructure;
+    const structure = page.getByRole('dialog', { name: sqlite ? sqliteStructure.title : network.title, exact: true });
+    const parent = (name: string) => structure.getByRole('button', { name, exact: true });
+    await parent(sqlite ? sqliteStructure.compare : network.run).click();
+    await parent(renames.title).click();
+    const picker = page.getByRole('dialog', { name: renames.title, exact: true });
+    await expect(picker.getByRole('combobox', { name: renames.mode, exact: true })).toHaveValue('comparison');
+    await expect(picker.getByRole('button', { name: renames.apply, exact: true })).toBeDisabled();
+    await picker.getByRole('button', { name: renames.fill(1), exact: true }).click();
+    await expect(picker.getByText(renames.summary(1, 1))).toBeVisible();
+    await expect(picker.getByLabel(linked.acknowledge, { exact: true })).toHaveCount(0);
+    await picker.getByRole('button', { name: renames.apply, exact: true }).click();
+    if (sqlite) {
+      await parent(sqliteStructure.previewColumns).click();
+      await structure.getByLabel(sqliteStructure.columnConfirmation, { exact: true }).fill('main.linked_one');
+      await parent(sqliteStructure.applyColumns).click();
+      await expect(parent(recheck.run)).toBeEnabled();
+    } else {
+      // 网络库的批量提交需要两张表，单表走原来的独立预览和确认。
+      await parent(network.inspect).click();
+      const detail = page.getByRole('dialog', { name: postgres ? pgPair.title : mysqlPair.title, exact: true });
+      const button = (name: string) => detail.getByRole('button', { name, exact: true });
+      await button(postgres ? pgPair.run : mysqlPair.start).click();
+      await button(postgres ? pgPair.preview : mysqlPair.preview).click();
+      await detail.getByLabel(postgres ? pgPair.confirmation : mysqlPair.syncTarget, { exact: true }).fill(targetDb + '.' + name);
+      if (mysqlFamily) await detail.getByLabel(mysqlPair.syncRisk, { exact: true }).check();
+      await button(postgres ? pgPair.apply : mysqlPair.sync).click();
+      await button(network.back).click();
+    }
+    await parent(batch.backToDataComparison).click();
+    const review = page.getByRole('dialog', { name: linked.title, exact: true });
+    await expect(review.getByText(linked.summary(1))).toBeVisible();
+    await review.getByRole('button', { name: linked.apply, exact: true }).click();
+    await expect(single.getByText(linked.updated(1), { exact: true })).toBeVisible();
+    await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('');
+    await expect(single.getByLabel(text.filterValue, { exact: true })).toHaveValue('sample');
+    await single.getByRole('button', { name: text.run, exact: true }).click();
+    await expect(single.getByRole('status').filter({ hasText: text.equal + ' 1' })).toBeVisible();
+    expect(await right.read('SELECT * FROM linked_one ORDER BY id')).toEqual([{ id: 1, note: 'sample' }, { id: 2, note: 'other' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    if (!sqlite) for (const side of [left, right]) await side.exec('DROP TABLE linked_one');
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
+
+test('从数据比较复用异名配对，核对改名回执后更新键和筛选并重新比较，拒绝已复现的旧列', async ({}, info) => {
+  const { sqlite, postgres, mysqlFamily, targetDb, text, page, command, names, databases, open, connect } = await comparisonFixture(info);
+  const table = (name: string) => postgres ? '"public"."' + name + '"' : name;
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const [suffix, key, note] of [['a', 'legacy_key', 'label'], ['b', 'old_code', 'memo']]) {
+      const end = ' VARCHAR(32), untouched INTEGER)' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec('CREATE TABLE linked_' + suffix + ' (id INTEGER PRIMARY KEY, code INTEGER NOT NULL, note' + end);
+      await right.exec('CREATE TABLE linked_' + suffix + ' (id INTEGER PRIMARY KEY, ' + key + ' INTEGER NOT NULL, ' + note + end);
+      await left.exec("INSERT INTO linked_" + suffix + " VALUES (1,7,'sample',5),(2,9,'other',6)");
+      await right.exec("INSERT INTO linked_" + suffix + " VALUES (1,7,'sample',88),(2,9,'other',99)");
+    }
+    await connect();
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    const a = table('linked_a'), b = table('linked_b');
+    for (const [i, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[i] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[i]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(a);
+    }
+    async function map(editor: Locator, key: string, note: string) {
+      for (const [source, target] of [['code', key], ['note', note]]) {
+        await editor.getByLabel(mapping.source, { exact: true }).selectOption(source);
+        await editor.getByLabel(mapping.target, { exact: true }).selectOption(target);
+        await editor.getByRole('button', { name: mapping.add, exact: true }).click();
+      }
+      await editor.getByLabel(mapping.key + ' code', { exact: true }).check();
+    }
+    await single.getByLabel(text.filterColumn, { exact: true }).fill('note');
+    await single.getByLabel(text.filterTargetColumn, { exact: true }).fill('label');
+    await single.getByLabel(text.filterValue, { exact: true }).fill('sample');
+    await single.getByText(mapping.title, { exact: true }).click();
+    await map(single, 'legacy_key', 'label');
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    const button = (name: string) => overview.getByRole('button', { name, exact: true });
+    const row = (name: string) => overview.getByRole('table', { name: batch.result, exact: true }).getByRole('row').filter({ hasText: name });
+    await button(batch.match).click();
+    await row(b).getByRole('button', { name: batch.editFields, exact: true }).click();
+    await map(overview.getByRole('region', { name: batch.fieldEditor(b, b), exact: true }), 'old_code', 'memo');
+    await row(b).getByRole('button', { name: batch.finishFields, exact: true }).click();
+    const actions = row(b).getByLabel(batch.syncActionsForPair(b, b), { exact: true });
+    await actions.selectOption('update');
+    const compare = async () => {
+      await button(batch.run).click();
+      await expect(row(a)).toContainText(batch.equal + ' 1');
+      await expect(row(b)).toContainText(batch.equal + ' 2');
+    };
+    await compare();
+    await button(batch.comparePairedStructures).click();
+    const network = postgres ? postgresStructure : mysqlStructure;
+    const structure = page.getByRole('dialog', { name: sqlite ? sqliteStructure.title : network.title, exact: true });
+    const parent = (name: string) => structure.getByRole('button', { name, exact: true });
+    await parent(sqlite ? sqliteStructure.compare : network.run).click();
+    await parent(renames.title).click();
+    const picker = page.getByRole('dialog', { name: renames.title, exact: true });
+    await expect(picker.getByRole('combobox', { name: renames.mode, exact: true })).toHaveValue('comparison');
+    await expect(picker.getByText('legacy_key → code · ' + linked.key, { exact: true })).toBeVisible();
+    await expect(picker.getByText(renames.summary(0, 0))).toBeVisible();
+    await picker.getByRole('button', { name: renames.fill(2), exact: true }).click();
+    await expect(picker.getByText(renames.summary(2, 4))).toBeVisible();
+    const add = picker.getByRole('button', { name: renames.apply, exact: true });
+    await expect(add).toBeDisabled();
+    await picker.getByLabel(linked.acknowledge, { exact: true }).check();
+    await picker.getByRole('button', { name: renames.remove(b, 'note'), exact: true }).click();
+    await expect(add).toBeDisabled();
+    await picker.getByRole('button', { name: renames.fill(1), exact: true }).click();
+    await picker.getByLabel(linked.acknowledge, { exact: true }).check();
+    await picker.screenshot({ path: info.outputPath('复用数据比较配对.png') });
+    await add.click();
+    await parent(sqlite ? sqliteStructure.previewColumns : network.batchPlan).click();
+    const confirmation = structure.getByLabel(sqlite ? sqliteStructure.columnConfirmation : network.batchConfirm, { exact: true });
+    await expect(confirmation).toHaveValue('');
+    const sql = (await structure.locator(mysqlFamily ? '.schema-compare-preview pre' : '.pg-create-sql').allTextContents()).join('\n');
+    expect(sql.match(/RENAME COLUMN/gi)).toHaveLength(4);
+    expect(sql).not.toMatch(/DROP |ADD COLUMN|untouched|sample/i);
+    await confirmation.fill(sqlite ? 'main' : targetDb);
+    if (mysqlFamily) await structure.getByRole('checkbox', { name: mysqlStructure.batchRisk, exact: true }).check();
+    await parent(sqlite ? sqliteStructure.applyColumns : network.batchApply).click();
+    await expect(parent(recheck.run)).toBeEnabled();
+    await parent(batch.backToDataComparison).click();
+    const review = page.getByRole('dialog', { name: linked.title, exact: true });
+    const update = review.getByRole('button', { name: linked.apply, exact: true });
+    await expect(review.getByText(linked.summary(2))).toBeVisible();
+    await expect(review.getByText('label → note', { exact: true })).toHaveCount(2);
+    await review.screenshot({ path: info.outputPath('核对数据比较改名.png') });
+    // 用本例新建表模拟另一窗口在回执后重新添加旧列。整批必须保持在待核对状态。
+    await right.exec('ALTER TABLE linked_b ADD COLUMN old_code INTEGER');
+    await update.click();
+    await expect(review.getByText(linked.changed(b), { exact: true })).toBeVisible();
+    await review.getByLabel(linked.select(b), { exact: true }).uncheck();
+    await expect(review.getByText(linked.summary(1))).toBeVisible();
+    await right.exec('ALTER TABLE linked_b DROP COLUMN old_code');
+    await review.getByLabel(linked.select(b), { exact: true }).check();
+    await update.click();
+    await expect(overview.getByText(linked.updated(2), { exact: true })).toBeVisible();
+    await expect(row(a)).toContainText(batch.configuredFilter('note'));
+    await expect(row(a)).not.toContainText('label');
+    await expect(actions).toHaveValue('update');
+    await compare();
+    for (const name of ['linked_a', 'linked_b']) expect(await right.read('SELECT * FROM ' + name + ' ORDER BY id')).toEqual([
+      { id: 1, code: 7, note: 'sample', untouched: 88 }, { id: 2, code: 9, note: 'other', untouched: 99 },
+    ]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    if (!sqlite) for (const side of [left, right]) await side.exec('DROP TABLE linked_a, linked_b');
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
   finally { await right?.close(); await left.close(); }
 });

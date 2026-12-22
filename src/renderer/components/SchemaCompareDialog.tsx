@@ -4,6 +4,7 @@ import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch.zh-CN';
 import type { SchemaCompareSavedColumnPair } from '../../shared/dataCompareProfiles';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
+import { useComparedRenames } from './ComparedStructure';
 import { SchemaCompareCollationFields, SchemaCompareColumnPairFields, SchemaCompareResults } from './SchemaCompareResults';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
@@ -55,6 +56,7 @@ interface AcceptedSelection extends SchemaCompareSelection {
 export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, onStage, fixedPair, parentPairs, columnPairs, onColumnPairsChange, closeLabel = text.close }: SchemaCompareDialogProps) {
   const fallback = { connectionId: '', database: '', table: '' };
   const [source, setSource] = useState<SchemaCompareTarget>(initialSource ?? fallback), [target, setTarget] = useState<SchemaCompareTarget>(initialTarget ?? fallback);
+  const linked = useComparedRenames('mysql', source, target);
   const [report, setReport] = useState<SchemaCompareResult | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false), [closing, setClosing] = useState(false);
   const [selection, setSelection] = useState<SchemaCompareSelection>({ ids: [] });
   const selected = selection.ids;
@@ -194,6 +196,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         const result = await apply({ taskId: crypto.randomUUID(), snapshotId: id, previewId: draft.value.synchronization!.previewId,
           target: draft.value.target, confirmation, acknowledge: true });
         if (result.status === 'verified') renamed = draft.selection.columnPairs;
+        if (alive.current && renamed) linked?.verified({ source: report.source.table, target: draft.value.target.table }, renamed);
         if (alive.current) setSyncMessage(result.status === 'verified' ? text.syncSuccess(result.changed) : result.message ?? text.syncUnverified);
       } catch (reason) { if (alive.current) setError(reason instanceof Error ? reason.message : text.failed); }
       finally {

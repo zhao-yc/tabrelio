@@ -23,6 +23,7 @@ import { dataCompareResultZh as resultText } from '../locales/dataCompareResult.
 import { emptySqliteCompareFilter, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
+import { ComparedStructure } from './ComparedStructure';
 import { comparedSingleTransfer, singleTransferBatch, comparedSqliteInboundTransfer, comparedSqliteOutboundTransfer, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
 import { ComparedTransferButtons, useComparedTransferKeys } from './ComparedTransferKeys';
 import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
@@ -292,9 +293,13 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, all
     clear(); setNetworkStructureOpen(false);
     setSyncStatus(networkReview.sqliteSide === result.sqliteSide ? batchText.returnedFromStructure : batchText.swappedNetwork);
   }, true);
-  if (structure && renderStructure) return renderStructure(structure, () => {
-    clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
-  });
+  if (structure && renderStructure) return <ComparedStructure batch={structure} render={renderStructure}
+    pairs={fixedReview ? [] : [{ source: source.table, target: target.table, mapping, filter }]} back={update => {
+      const next = update?.pairs[0];
+      if (next?.mapping) setMapping(next.mapping);
+      if (next?.filter && 'value' in next.filter) setFilter(next.filter);
+      clear(); setStructure(undefined); setSyncStatus(update?.notice ?? batchText.returnedFromStructure);
+    }}/>;
   if (keyedTransfer.review) return keyedTransfer.review;
   if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => {
     clear(); setTransferDraft(undefined); setSyncStatus(batchText.returnedFromTransfer);

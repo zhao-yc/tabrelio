@@ -2,44 +2,60 @@ import { useRef, useState } from 'react';
 import { commonRenameNames, planRenameReuse, renameChoices, renameExamples, renameSources, setRename, validRenames,
   type RenameEdits, type RenameTable } from '../structureBatchRenames';
 import { batchRenamesZh as text } from '../locales/structureBatchRenames.zh-CN';
+import { compareRenamesZh as dataText } from '../locales/compareStructureRenames.zh-CN';
+import type { RenameLink } from '../compareStructureRenames';
 import { sameStructureScope } from './StructureReportBrowser';
 import { ErrorBox, Field, Modal } from './ui';
 import '../structureBatchRenames.css';
 
 type Options = {
   scope: readonly unknown[]; enabled: boolean; available: boolean;
+  comparison?: RenameLink;
   collect(): RenameTable[]; apply(changes: RenameEdits): string | undefined;
 };
 const options = (names: [string, number][]) => names.map(([name, count]) =>
   <option key={name} value={name}>{text.option(name, count)}</option>);
 
-function reusePreview(proposal: ReturnType<typeof planRenameReuse> | undefined, isExample: boolean) {
+function reusePreview(proposal: ReturnType<typeof planRenameReuse> | undefined, isExample: boolean,
+  mapped?: ReturnType<RenameLink['lookup']>) {
   if (!proposal) return text.chooseExample;
   if (isExample) return text.exampleTable;
   if (!Array.isArray(proposal)) return text.reasons[proposal];
-  return proposal.map(pair => <div key={pair.source}>{pair.target} → {pair.source}</div>);
+  return proposal.map(pair => <div key={pair.source}>{pair.target} → {pair.source}
+    {mapped?.some(field => field.key && field.target === pair.target) && ' · ' + dataText.key}</div>);
 }
 
-function RenameDialog({ tables, stale, apply, close }: {
-  tables: RenameTable[]; stale: boolean; apply: Options['apply']; close(): void;
+function RenameDialog({ tables, stale, apply, close, comparison }: {
+  tables: RenameTable[]; stale: boolean; apply: Options['apply']; close(): void; comparison?: RenameLink;
 }) {
   const initial = useRef<HTMLSelectElement>(null);
   const [sources] = useState(() => renameSources(tables));
   const [source, setSource] = useState(''), [target, setTarget] = useState('');
-  const [reuse, setReuse] = useState(false), [template, setTemplate] = useState('');
+  // 从数据比较带入的字段只作候选展示，必须显式填入才会进入本次清单。
+  const hasMappings = tables.some(table => comparison?.lookup(table)?.length);
+  const [mode, setMode] = useState(hasMappings ? 'comparison' : 'column'), [template, setTemplate] = useState('');
+  const [acknowledged, setAcknowledged] = useState(false);
+  const fromData = mode === 'comparison', reuse = mode !== 'column';
   const [search, setSearch] = useState(''), [error, setError] = useState('');
   const [changes, setChanges] = useState<RenameEdits>(new Map());
   const examples = renameExamples(tables, changes);
-  const example = reuse && examples.find(item => item.table === template);
+  const example = mode === 'table' && examples.find(item => item.table === template);
   const query = search.trim().toLowerCase();
   const visible = tables.filter(item => !query || [item.source, item.target].some(name => name.toLowerCase().includes(query)))
-    .map(table => ({ ...renameChoices(table, reuse ? '' : source, changes),
-      proposal: example ? planRenameReuse(table, example.pairs, changes) : undefined } as const));
+    .map(table => {
+      const mapped = comparison?.lookup(table);
+      const fields = fromData ? mapped : example ? example.pairs : undefined;
+      return { ...renameChoices(table, reuse ? '' : source, changes), mapped,
+        proposal: fields ? planRenameReuse(table, fields, changes) : undefined } as const;
+    });
+  // 无论配对来自哪个入口，只要影响原比较键就必须单独核对。改动后原确认失效。
+  const affectsKey = tables.some(table => comparison?.lookup(table)?.some(field => field.key &&
+    changes.get(table.source)?.some(pair => pair.target === field.target)));
   const hidden = changes.size - visible.filter(row => row.changes.length).length;
   const targets = commonRenameNames(visible.filter(row => !row.current).map(row => row.targets));
   const matches = visible.filter(row => reuse ? Array.isArray(row.proposal) : !row.current && row.targets.includes(target));
   const count = [...changes.values()].reduce((sum, pairs) => sum + pairs.length, 0);
-  const update = (next: RenameEdits) => { setChanges(next); setTarget(''); setError(''); };
+  const update = (next: RenameEdits) => { setChanges(next); setTarget(''); setError(''); setAcknowledged(false); };
   function fill() {
     let next = changes;
     for (const row of matches) {
@@ -50,7 +66,7 @@ function RenameDialog({ tables, stale, apply, close }: {
     update(next);
   }
   function confirm() {
-    if (hidden || stale || !changes.size) return;
+    if (hidden || stale || !changes.size || affectsKey && !acknowledged) return;
     const issue = validRenames(tables, changes) ? apply(changes) : text.invalid;
     if (issue) setError(issue); else close();
   }
@@ -59,12 +75,13 @@ function RenameDialog({ tables, stale, apply, close }: {
       {stale ? <ErrorBox message={text.stale}/> : <>
         <p>{text.hint}</p>
         <div className="batch-key-tools">
-          <Field label={text.mode}><select aria-label={text.mode} ref={initial} value={reuse ? 'table' : 'column'}
-            onChange={event => { setReuse(event.target.value === 'table'); setTarget(''); setTemplate(''); }}>
+          <Field label={text.mode}><select aria-label={text.mode} ref={initial} value={mode}
+            onChange={event => { setMode(event.target.value); setTarget(''); setTemplate(''); }}>
             <option value="column">{text.byName}</option>
             <option value="table" disabled={!examples.length}>{text.byTable}</option>
+            {hasMappings && <option value="comparison">{dataText.mode}</option>}
           </select></Field>
-          {reuse ? <Field label={text.example}><select aria-label={text.example} value={example ? example.table : ''}
+          {fromData ? null : reuse ? <Field label={text.example}><select aria-label={text.example} value={example ? example.table : ''}
             onChange={event => setTemplate(event.target.value)}>
             <option value="">{text.chooseTable}</option>
             {examples.map(item => <option key={item.table} value={item.table}>{item.table}</option>)}
@@ -84,23 +101,23 @@ function RenameDialog({ tables, stale, apply, close }: {
             onChange={event => { setSearch(event.target.value); setTarget(''); }}/></Field>
           <button disabled={!search} onClick={() => { setSearch(''); setTarget(''); }}>{text.show}</button>
         </div>
-        <p>{reuse ? text.reuseTip : sources.length ? text.tip : text.none}</p>
+        <p>{fromData ? dataText.hint : reuse ? text.reuseTip : sources.length ? text.tip : text.none}</p>
         {example && <div className="rename-template"><strong>{text.template}</strong>
           {example.pairs.map(pair => <span key={pair.source}>{pair.target} → {pair.source}</span>)}</div>}
         <div className="structure-renames-list">
           <table aria-label={text.list}>
             <thead><tr><th>{text.table}</th><th>{reuse ? text.preview : text.field}</th><th>{text.pending}</th></tr></thead>
-            <tbody>{visible.map(({ table, problem, targets, current, changes: pairs, proposal }) =>
+            <tbody>{visible.map(({ table, problem, targets, current, changes: pairs, proposal, mapped }) =>
               <tr key={table.source}>
                 <td>{table.source}<br/>→ {table.target}</td>
-                <td>{reuse ? reusePreview(proposal, table.source === template) : problem ? text.reasons[problem] :
+                <td>{fromData && !mapped ? dataText.missing : reuse ? reusePreview(proposal, table.source === template, mapped) : problem ? text.reasons[problem] :
                   <select aria-label={text.before(table.source)} value={current}
                     onChange={event => update(setRename(changes, table.source, source, event.target.value))}>
                     <option value="">{text.skip}</option>
                     {targets.map(name => <option key={name} value={name}>{name}</option>)}
                   </select>}</td>
                 <td>{pairs.map(pair => <div key={pair.source}>
-                  <span>{pair.target} → {pair.source}</span>
+                  <span>{pair.target} → {pair.source}{mapped?.some(field => field.key && field.target === pair.target) && ' · ' + dataText.key}</span>
                   <button aria-label={text.remove(table.source, pair.source)}
                     onClick={() => update(setRename(changes, table.source, pair.source, ''))}>{text.undo}</button>
                 </div>)}</td>
@@ -109,6 +126,8 @@ function RenameDialog({ tables, stale, apply, close }: {
           {!visible.length && <p>{text.emptyList}</p>}
         </div>
         <ErrorBox message={hidden ? text.hidden(hidden) : error}/>
+        {affectsKey && <label className="inline-field"><input type="checkbox" checked={acknowledged}
+          onChange={event => setAcknowledged(event.target.checked)}/>{dataText.acknowledge}</label>}
         <p>{text.review}</p>
       </>}
     </div>
@@ -116,17 +135,18 @@ function RenameDialog({ tables, stale, apply, close }: {
       <span role="status">{text.summary(changes.size, count)}</span>
       <button disabled={stale || !count} onClick={() => update(new Map())}>{text.reset}</button>
       <button onClick={close}>{text.cancel}</button>
-      <button className="primary" disabled={stale || !count || !!hidden} onClick={confirm}>{text.apply}</button>
+      <button className="primary" disabled={stale || !count || !!hidden || affectsKey && !acknowledged} onClick={confirm}>{text.apply}</button>
     </footer>
   </Modal>;
 }
 
 /** 打开时固定比较来源及原勾选。即使同名对象再次比较，也不能接受旧明细中的配对。 */
-export function useStructureBatchRenames({ scope, enabled, available, collect, apply }: Options) {
+export function useStructureBatchRenames({ scope, enabled, available, collect, apply, comparison }: Options) {
   const [session, setSession] = useState<{ scope: readonly unknown[]; tables: RenameTable[] }>();
+  const binding = [...scope, comparison];
   return {
-    button: available && <button type="button" disabled={!enabled} onClick={() => setSession({ tables: collect(), scope })}>{text.title}</button>,
-    dialog: session && <RenameDialog tables={session.tables} stale={!enabled || !available || !sameStructureScope(session.scope, scope)}
+    button: available && <button type="button" disabled={!enabled} onClick={() => setSession({ tables: collect(), scope: binding })}>{text.title}</button>,
+    dialog: session && <RenameDialog tables={session.tables} comparison={comparison} stale={!enabled || !available || !sameStructureScope(session.scope, binding)}
       apply={apply} close={() => setSession(undefined)}/>,
   };
 }
