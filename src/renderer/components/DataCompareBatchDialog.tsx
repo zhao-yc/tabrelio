@@ -2,14 +2,14 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, typ
 import { batchSyncActions, batchSyncActionsForPair, batchSyncLimits, batchSyncSelectionIssue, batchSyncTargetNameLimit, hasBatchPreviewFilter, resolveBatchSyncSelection,
   type BatchPreviewFilter, type BatchSyncAction, type BatchSyncPreview } from '../../shared/dataCompareBatchSync';
 import { sqliteDataSyncZh as syncText } from '../../shared/sqliteDataCompare';
-import { dataCompareFilterScopeZh, type DataCompareFilterScope } from '../../shared/dataCompareFilterScope';
+import { dataCompareFilterScopeZh } from '../../shared/dataCompareFilterScope';
 import { compareFilterColumn, networkCompareFilterSchema, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import type { DataCompareDifferenceValue } from '../../shared/dataCompareDifferenceFilter';
 import { dataCompareKeySearchLimit, displayServerCompareValue, displaySqliteCompareValue } from '../../shared/dataCompareValues';
 import { dataCompareReportZh as reportText } from '../../shared/dataCompareReport';
 import { sqliteBatchSyncZh, postgresBatchSyncZh, mysqlBatchSyncZh } from '../locales/sqliteBatchSync.zh-CN';
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
-import { postgresDataCompareZh, type PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
+import { postgresDataCompareZh } from '../../shared/postgresDataCompare';
 import { mysqlDataCompareZh } from '../../shared/mysqlDataCompare';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, reverseComparePair, sameCompareScope, type ComparePair, type ComparePairEndpoints, type CompareScope,
   type DataCompareBatchConfiguration, type DataCompareBatchDraft } from '../../shared/dataCompareBatch';
@@ -20,6 +20,9 @@ import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
 import { DataCompareBatchKeyPicker } from './DataCompareBatchKeyPicker';
 import { DataCompareBatchFilterPicker } from './DataCompareBatchFilterPicker';
+import { DataCompareBatchSubset } from './DataCompareBatchSubset';
+import { orderedSubset, resetSubsetResults, subsetLimit, type BatchPairResult as Result, type SubsetAction } from '../dataCompareBatchSubset';
+import { subsetZh } from '../locales/dataCompareBatchSubset.zh-CN';
 import { applyBatchFilters } from '../dataCompareBatchFilters';
 import { batchFiltersZh } from '../locales/dataCompareBatchFilters.zh-CN';
 import { TablePairPicker } from './TablePairPicker';
@@ -45,7 +48,6 @@ import { dataCompareProfilesZh as profileText } from '../locales/dataCompareProf
 
 type Scopes = { source: CompareScope; target: CompareScope };
 type Catalogue = [string[], string[]];
-type Result = { counts: PostgresDataCompareOutput['counts']; equal: number; filterScope?: DataCompareFilterScope } | { error: string };
 type Active = { stopped: boolean; taskId?: string };
 type PairEditor = { table: string; kind: 'mapping' | 'filter' };
 type CandidateNavigation = { offset: number; previous: number[] };
@@ -144,9 +146,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [excludedSyncSources, setExcludedSyncSources] = useState<ReadonlySet<string>>(new Set());
   const [draft, setDraft] = useState<ComparePair>({ source: '', target: '' });
   const [editing, setEditing] = useState<PairEditor>();
-  const [picker, setPicker] = useState<PairEditor['kind']>();
+  const [picker, setPicker] = useState<PairEditor['kind'] | 'subset'>();
   const keyTrigger = useRef<HTMLButtonElement>(null);
   const filterTrigger = useRef<HTMLButtonElement>(null);
+  const subsetTrigger = useRef<HTMLButtonElement>(null);
   const [review, setReview] = useState<ComparePair>();
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
@@ -302,14 +305,14 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     reportSave.clear();
     setPairs([...pairs, ...next]); setNotice(''); setRemainingPreview(undefined);
   };
-  function openPicker(kind: PairEditor['kind']) {
+  function openPicker(kind: PairEditor['kind'] | 'subset') {
     if (hasOperation() || locked || kind === 'filter' && fixedReview) return;
     generation.current++;
     setPicker(kind);
   }
   function closePicker() {
     setPicker(undefined);
-    const trigger = picker === 'mapping' ? keyTrigger : filterTrigger;
+    const trigger = picker === 'mapping' ? keyTrigger : picker === 'subset' ? subsetTrigger : filterTrigger;
     requestAnimationFrame(() => trigger.current?.focus());
   }
   const close = () => {
@@ -325,24 +328,44 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (!changed.length) return;
     generation.current++;
     setPairs(next);
-    setResults(previous => {
-      const retained = new Map(previous);
-      for (const pair of changed) retained.delete(pair);
-      return retained;
-    });
+    setResults(previous => resetSubsetResults(previous, changed));
     if (editing?.kind === kind && changed.some(pair => pair.source === editing.table)) setEditing(undefined);
     reportSave.clear(); setRemainingPreview(undefined);
     setError(''); setNotice((kind === 'mapping' ? batchKeysZh : batchFiltersZh).applied(changed.length)); closePicker();
   }
 
   function openStructure(tablePairs: readonly ComparePair[]) {
-    if (renderStructure && !syncPreview && !hasOperation()) setStructure(comparisonTableBatch(family, source, target, tablePairs));
+    if (!renderStructure || syncPreview || hasOperation()) return;
+    if (tablePairs.length > subsetLimit(family, 'structure')) return openPicker('subset');
+    const batch = comparisonTableBatch(family, source, target, tablePairs);
+    if (batch) setStructure(batch); else setError(subsetZh.invalid);
   }
 
-  function openTransfer() {
-    if (!renderTransfer || !configuration.success || syncPreview || hasOperation()) return;
-    try { setTransferDraft(comparedTransferDraft(configuration.data)); }
+  function openTransfer(batch: DataCompareBatchConfiguration) {
+    if (!renderTransfer || syncPreview || hasOperation()) return;
+    if (batch.pairs.length > subsetLimit(family, 'transfer')) return openPicker('subset');
+    try { setTransferDraft(comparedTransferDraft(batch)); }
     catch (reason) { setError(errorMessage(reason)); }
+  }
+
+  /** 仅本次选择参与操作，原清单、表对顺序和未选表的配置均保留。回执核对仍然只能比较和导出。 */
+  function applySubset(action: SubsetAction, checked: ReadonlySet<ComparePair>) {
+    if (!mounted.current || picker !== 'subset' || generation.current !== version || hasOperation() || syncPreview) return;
+    if (fixedReview && action !== 'compare' && action !== 'export') return;
+    const selected = orderedSubset(pairs, checked, subsetLimit(family, action));
+    if (!selected.length) return;
+    if (action === 'structure') {
+      closePicker(); openStructure(selected); return;
+    }
+    const batch = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs: selected });
+    if (!batch.success) return;
+    closePicker();
+    if (action === 'transfer') openTransfer(batch.data);
+    else if (action === 'sync') {
+      generation.current++;
+      setExcludedSyncSources(new Set(pairs.filter(pair => !checked.has(pair)).map(pair => pair.source)));
+      setRemainingPreview(undefined); setError(''); setNotice(subsetZh.applied(selected.length));
+    } else void run(action === 'export', selected);
   }
 
   /** 返回比较时保留设置并确认两侧表仍存在，旧差异不能用于新预览。 */
@@ -362,15 +385,17 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   }
 
   /** 每对复用既有只读任务。单对失败保留错误并继续，停止只取消当前任务并阻止后续派发。 */
-  async function run(exportDetails = false) {
-    if (hasOperation() || syncPreview || !configuration.success) return;
+  async function run(exportDetails = false, selected = pairs) {
+    if (hasOperation() || syncPreview || !dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs: selected }).success) return;
     generation.current++;
     const work: Active = { stopped: false };
     const report = exportDetails ? collectDataCompareBatchReport(undefined, !!transferScopes) : undefined;
     active.current = work;
-    setRunning(true); setNotice(''); setError(''); setResults(new Map()); reportSave.clear();
+    setRunning(true); setNotice(''); setError(''); reportSave.clear();
+    // 结果以原表对对象为键。校验后的副本仅用于传输，比较必须使用清单中原对象。
+    setResults(previous => resetSubsetResults(previous, selected));
     try {
-      for (const pair of pairs) {
+      for (const pair of selected) {
         if (work.stopped) break;
         work.taskId = uid();
         const targets = endpoints({ source, target }, pair);
@@ -405,7 +430,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       active.current = undefined;
       setRunning(false);
     }
-    if (report && !work.stopped && mounted.current) await reportSave.save(report.document);
+    if (!work.stopped && mounted.current) {
+      if (selected.length < pairs.length) setNotice(subsetZh.refreshed(selected.length, pairs.length - selected.length));
+      if (report) await reportSave.save(report.document);
+    }
   }
 
   function stop() {
@@ -442,7 +470,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     setRemainingPreview(undefined);
   }
 
-  /** 只写入预览使用勾选范围，比较仍会读取全部表对。 */
+  /** 同步勾选范围只用于写入预览，与临时选择的比较和导出范围相互独立。 */
   function setSyncIncluded(sources: readonly string[], included: boolean) {
     if (hasOperation() || syncPreview) return;
     setExcludedSyncSources(previous => {
@@ -674,11 +702,17 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           append={next => { append(next); if (next.length) setDraft({ source: '', target: '' }); }}/>
       </fieldset>}
       {pairs.length > 1 && <div className="batch-key-tools">
+        <button ref={subsetTrigger} type="button" disabled={locked} aria-expanded={picker === 'subset'}
+          onClick={() => openPicker('subset')}>{subsetZh.open}</button>
         <button ref={keyTrigger} type="button" disabled={locked || pairs.every(pair => pair.mapping?.some(field => field.key))}
           aria-expanded={picker === 'mapping'} onClick={() => openPicker('mapping')}>{batchKeysZh.open}</button>
         {!fixedReview && <button ref={filterTrigger} type="button" disabled={locked}
           aria-expanded={picker === 'filter'} onClick={() => openPicker('filter')}>{batchFiltersZh.open}</button>}
       </div>}
+      {picker === 'subset' && <DataCompareBatchSubset family={family} source={source} target={target} pairs={pairs}
+        results={results} excluded={excludedSyncSources} fixed={fixedReview} transferReview={!!transferScopes}
+        structure={!!renderStructure && !fixedReview} transfer={!!renderTransfer && !fixedReview}
+        apply={applySubset} cancel={closePicker}/>}
       {picker === 'mapping' && <DataCompareBatchKeyPicker family={family} source={source} target={target} pairs={pairs}
         apply={selected => acceptPicker('mapping', applyBatchKeys(pairs, selected))} cancel={closePicker}/>}
       {picker === 'filter' && !fixedReview && <DataCompareBatchFilterPicker family={family} source={source} target={target} pairs={pairs}
@@ -937,7 +971,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       </button>}
       {renderStructure && !syncPreview && <button type="button" disabled={locked || !configuration.success}
         onClick={() => openStructure(pairs)}>{text.comparePairedStructures}</button>}
-      {renderTransfer && !syncPreview && <button type="button" disabled={locked || !configuration.success} onClick={openTransfer}>{text.openTransferDraft}</button>}
+      {renderTransfer && !syncPreview && <button type="button" disabled={locked || !configuration.success}
+        onClick={() => { if (configuration.success) openTransfer(configuration.data); }}>{text.openTransferDraft}</button>}
       {running && <button onClick={stop}>{text.cancel}</button>}
       {syncPhase === 'preview' && <button onClick={stopSyncPreview}>{text.cancel}</button>}
       {syncPreview ? <>

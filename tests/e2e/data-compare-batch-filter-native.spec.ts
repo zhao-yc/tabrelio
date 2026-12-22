@@ -9,6 +9,7 @@ import { dataSyncReceiptZh as receiptText } from '../../src/shared/dataSyncRecei
 import { dataSyncSqlReviewZh as reviewText } from '../../src/shared/dataSyncSqlReview';
 import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { batchFiltersZh as filters } from '../../src/renderer/locales/dataCompareBatchFilters.zh-CN';
+import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
@@ -101,6 +102,9 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await right.exec('CREATE TABLE draft_aux_target (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
     await left.exec("INSERT INTO draft_source VALUES (81,'选中'),(82,'范围外')");
     await left.exec("INSERT INTO draft_aux VALUES (91,'第二对'),(92,'不得传输')");
+    await left.exec('CREATE TABLE hold_left (id INTEGER PRIMARY KEY)' + tableEngine);
+    await right.exec('CREATE TABLE hold_right (id INTEGER PRIMARY KEY)' + tableEngine);
+    await left.exec('INSERT INTO hold_left VALUES (93)');
     await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
     await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
     await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
@@ -282,11 +286,34 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(chooseFilter('draft_aux', 'draft_aux_target')).toBeChecked();
     await editFilters(filters.apply);
     await expect(draftBatch.getByText(filters.applied(1), { exact: true })).toBeVisible();
+    const batchTransfer = page.getByRole('dialog', { name: sqlite ? sqliteTransfer.title : postgres ? postgresBatchTransfer.title : mysqlDataTransferTitle, exact: true });
+    await draftBatch.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
+    await expect(batchTransfer.getByText(batch.transferDraftFromComparison, { exact: true })).toBeVisible();
+    await batchTransfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
     await draftBatch.getByRole('button', { name: batch.run, exact: true }).click();
     await expect(draftBatch.getByRole('row').filter({ hasText: 'draft_aux_target' })).toContainText('仅左侧 1 · 仅右侧 0 · 字段值不同 0');
     expect(await right.read('SELECT id FROM draft_aux_target')).toEqual([]);
-    await draftBatch.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
-    const batchTransfer = page.getByRole('dialog', { name: sqlite ? sqliteTransfer.title : postgres ? postgresBatchTransfer.title : mysqlDataTransferTitle, exact: true });
+    // 增加一张能正常写入的表，但不把它带入传输。搜索隐藏的选择必须先核对，草稿才可打开。
+    await draftBatch.getByLabel(batch.source, { exact: true }).selectOption(relation('hold_left'));
+    await draftBatch.getByLabel(batch.target, { exact: true }).selectOption(relation('hold_right'));
+    await draftBatch.getByRole('button', { name: batch.add, exact: true }).click();
+    const chooseSome = (dialog: Locator) => dialog.getByRole('button', { name: subset.open, exact: true }).click();
+    const partial = page.getByRole('region', { name: subset.open, exact: true });
+    const partialButton = (name: string) => partial.getByRole('button', { name, exact: true });
+    const partialView = partial.getByLabel(subset.view, { exact: true });
+    const partialSearch = partial.getByLabel(subset.search, { exact: true });
+    const selectPair = (source: string, target = source) => partial.getByLabel(subset.choose(relation(source), relation(target)), { exact: true });
+    await chooseSome(draftBatch);
+    await partialView.selectOption('source-only');
+    await partialButton(subset.select).click();
+    await expect(partial.getByRole('status')).toHaveText(subset.summary(2, 3));
+    await partialSearch.fill('draft_target');
+    await expect(partial).toContainText(subset.hidden(1));
+    await expect(partialButton(subset.transfer)).toBeDisabled();
+    await partialButton(subset.show).click();
+    await expect(selectPair('draft_source', 'draft_target')).toBeChecked();
+    await expect(selectPair('draft_aux', 'draft_aux_target')).toBeChecked();
+    await partialButton(subset.transfer).click();
     await batchTransfer.getByRole('button', { name: sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview, exact: true }).click();
     const applyDraft = batchTransfer.getByRole('button', { name: sqlite ? sqliteTransfer.apply : postgres ? postgresBatchTransfer.applyBatchWrite : mysqlTransfer.apply, exact: true });
     await batchTransfer.getByLabel(sqlite ? sqliteTransfer.confirm : postgres ? postgresBatchTransfer.confirm : mysqlTransfer.targetHint, { exact: true }).fill(sqlite ? 'main' : targetDb);
@@ -295,8 +322,25 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(batchTransfer.getByRole('button', { name: batch.openTransferScope, exact: true })).toBeEnabled();
     expect(await right.read('SELECT id,label FROM draft_target ORDER BY id')).toEqual([{ id: 81, label: '选中' }]);
     expect(await right.read('SELECT id,note FROM draft_aux_target')).toEqual([{ id: 91, note: '第二对' }]);
+    expect(await right.read('SELECT id FROM hold_right')).toEqual([]);
     await batchTransfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
     await expect(draftBatch.getByText(batch.returnedFromTransfer, { exact: true })).toBeVisible();
+    await expect(draftBatch.getByRole('row').filter({ hasText: 'hold_right' })).toContainText(batch.pending);
+    await chooseSome(draftBatch);
+    await selectPair('hold_left', 'hold_right').check();
+    await partialButton(subset.structure).click();
+    const subsetStructure = page.getByRole('dialog', {
+      name: sqlite ? sqliteStructure.title : postgres ? postgresStructure.title : mysqlStructure.title, exact: true,
+    });
+    if (sqlite) {
+      await expect(subsetStructure).toContainText(sqliteStructure.selected(1));
+      await expect(subsetStructure.getByLabel(sqliteStructure.select('hold_left'), { exact: true })).toBeChecked();
+    } else {
+      await expect(subsetStructure.getByRole('cell', { name: relation('hold_right'), exact: true })).toBeVisible();
+      await expect(subsetStructure.getByRole('cell', { name: relation('draft_target'), exact: true })).toHaveCount(0);
+    }
+    await subsetStructure.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
+    await expect(draftBatch.getByRole('table', { name: batch.result, exact: true }).locator('tbody>tr')).toHaveCount(3);
     await draftBatch.getByRole('button', { name: batch.return, exact: true }).click();
     await single.getByLabel(text.source + text.table, { exact: true }).selectOption(relation('alpha'));
     await single.getByLabel(text.target + text.table, { exact: true }).selectOption(relation('alpha'));
@@ -414,7 +458,20 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(prepare).toBeDisabled();
     await expect(run).toBeEnabled();
     await includeAll.click();
-    await includePair('gamma').uncheck();
+    await chooseSome(overview);
+    await partialView.selectOption('incomplete');
+    await expect(selectPair('gamma')).toBeVisible();
+    await partialView.selectOption('changed');
+    await partialButton(subset.select).click();
+    await expect(partial.getByRole('status')).toHaveText(subset.summary(2, 4));
+    await partialView.selectOption('all');
+    await expect(selectPair('gamma')).not.toBeChecked();
+    await expect(selectPair('delta')).not.toBeChecked();
+    if (sqlite) await partial.screenshot({ path: info.outputPath('选择部分表对.png') });
+    await selectPair('delta').check();
+    await partialButton(subset.sync).click();
+    await expect(includePair('gamma')).not.toBeChecked();
+    await expect(includePair('delta')).toBeChecked();
     await expect(overview.getByText(sync.tableSelectionCount(3, 4), { exact: true })).toBeVisible();
     await expect(pair('gamma')).toContainText(text.independentScope);
 
@@ -440,6 +497,29 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     } finally {
       await right.exec('ALTER TABLE delta RENAME COLUMN removed_filter TO region');
     }
+    // 比较报告保留失败项。修复列后只重试这一对，再逆序勾选两张表生成原清单顺序的新报告。
+    await chooseSome(overview);
+    await partialView.selectOption('failed');
+    await partialButton(subset.select).click();
+    await expect(selectPair('delta')).toBeChecked();
+    await partialButton(subset.compare).click();
+    await expect(overview.getByText(subset.refreshed(1, 3), { exact: true })).toBeVisible();
+    await expect(pair('delta')).toContainText(text.matchedScope);
+    await expect(pair('gamma')).toContainText(text.independentScope);
+    await expect(pair('beta')).toContainText('相同 130');
+    const partialPath = info.outputPath('selected-pairs.json');
+    await chooseSome(overview);
+    await selectPair('beta').check();
+    await selectPair('alpha').check();
+    await chooseReportFile(partialPath, reportText.batchName);
+    await partialButton(subset.export).click();
+    await expect(overview.getByText(reportText.batchSaved(2, 0), { exact: true })).toBeVisible();
+    const partialReport = dataCompareBatchReportSchema.parse(JSON.parse(await readFile(partialPath, 'utf8')));
+    expect(partialReport.comparisons.map(entry => entry.status === 'compared' && entry.report.source.table))
+      .toEqual([relation('alpha'), relation('beta')]);
+    await expect(includePair('gamma')).not.toBeChecked();
+    await expect(pair('gamma')).toContainText(text.independentScope);
+    await expect(pair('delta')).toContainText(text.matchedScope);
     expect(await data(right)).toEqual(targetSnapshot);
     expect(await data(left)).toEqual(sourceSnapshot);
 
