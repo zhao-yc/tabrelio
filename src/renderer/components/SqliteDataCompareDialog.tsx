@@ -328,7 +328,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         family={networkReview?.sqliteSide === 'target' ? networkFamily ?? family : family}
         targetFamily={networkReview?.sqliteSide === 'source' ? networkFamily : family}
         source={{ ...source, database: describe(source, 'source').database }} target={{ ...target, database: describe(target, 'target').database }}
-        inline={!!networkReview} suggestSameName={!!networkReview}
+        inline={!!networkReview}
         disabled={locked} mapping={mapping} change={next => { setMapping(next); clear(); }}/>}
       {!fixedReview && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyConfiguration}/>}

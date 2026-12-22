@@ -279,7 +279,13 @@ export function SidebarTreeProvider({ children, queryInsertion }: { children: Re
       if (!left || !valid()) return;
       try {
         const next = sidebarTableRequest(left, table, action);
-        if (next) { setRequest(next); return; }
+        if (next) {
+          // 进入工具后来源提示已完成引导，避免它挡住弹窗底部的操作。保留其他通知及错误。
+          const notice = useWorkspace.getState().notice;
+          if (notice?.text === text.sourceHint && !notice.error) useWorkspace.setState({ notice: undefined });
+          setRequest(next);
+          return;
+        }
       } catch { /* 不把内部合同报错或连接信息带入通知。 */ }
       useWorkspace.getState().notify(text.invalidPair, true);
     };

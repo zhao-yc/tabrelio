@@ -35,6 +35,13 @@ test('对象树标记来源表，中央列表打开比较和传输，关闭不�
         INSERT INTO "${left}" VALUES (1, '相同'),(2,'${index}');
         CREATE TABLE "${right}"(id INTEGER PRIMARY KEY, memo TEXT);
         INSERT INTO "${right}" VALUES (3,'保留')`);
+      if (!index) database.exec(`CREATE TABLE orders(shop INTEGER, sku INTEGER, note TEXT, PRIMARY KEY(sku, shop));
+        INSERT INTO orders VALUES (1, 21, '来源');
+        CREATE UNIQUE INDEX partial_key ON orders(shop) WHERE sku > 0;
+        CREATE UNIQUE INDEX computed_key ON orders(shop, lower(note))`);
+      else database.exec(`CREATE TABLE records(product INTEGER, shop INTEGER, note TEXT);
+        CREATE UNIQUE INDEX "分店和产品" ON records(shop, product);
+        INSERT INTO records VALUES (21, 1, '目标')`);
     } finally { database.close(); }
   }
   try {
@@ -100,6 +107,33 @@ test('对象树标记来源表，中央列表打开比较和传输，关闭不�
     await page.keyboard.press('Escape');
     await strip.getByRole('button', { name: menu.clearSource }).click();
     await expect(strip).toHaveCount(0);
+    const orders = await tableMenu(page, 'left', 'main', 'orders');
+    const records = await tableMenu(page, 'right', 'main', 'records');
+    await orders.action('setSource');
+    await records.action('compareData');
+    await data.getByText(mapping.title, { exact: true }).click();
+    await data.getByRole('button', { name: mapping.readKeys, exact: true }).click();
+    const leftKey = data.getByLabel(mapping.sourceKey, { exact: true });
+    const rightKey = data.getByLabel(mapping.targetKey, { exact: true });
+    const useKey = data.getByRole('button', { name: mapping.useKey, exact: true });
+    await expect(leftKey.locator('option')).toHaveText([mapping.automatic, mapping.keyName(true, '', ['sku', 'shop'])]);
+    await expect(rightKey.locator('option')).toHaveText([mapping.automatic, mapping.keyName(false, '分店和产品', ['shop', 'product'])]);
+    await expect(useKey).toBeDisabled();
+    await expect(data.getByText(mapping.missing, { exact: true })).toBeVisible();
+    await rightKey.selectOption('0');
+    await expect(data.getByText(mapping.ordered, { exact: true })).toBeVisible();
+    await expect(useKey).toBeInViewport({ ratio: 1 });
+    await expect(page.getByText(menu.sourceHint, { exact: true })).toHaveCount(0);
+    await data.screenshot({ path: info.outputPath('SQLite联合键配对.png') });
+    await expect(data.getByText(mapping.plan('shop → shop，sku → product', 3), { exact: true })).toBeVisible();
+    await expect(data.getByRole('checkbox', { name: mapping.key + ' shop', exact: true })).toHaveCount(0);
+    await useKey.click();
+    for (const name of ['shop', 'sku']) await expect(data.getByRole('checkbox', { name: mapping.key + ' ' + name, exact: true })).toBeChecked();
+    await expect(data.getByRole('checkbox', { name: mapping.key + ' note', exact: true })).not.toBeChecked();
+    await data.getByRole('button', { name: text.run, exact: true }).click();
+    await expect(data.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await data.getByRole('button', { name: text.close, exact: true }).click();
+    await orders.action('clearSource');
     await readonly.action('setSource');
     await page.reload();
     await expect(page.locator('.object-browser:visible')).toBeVisible();
@@ -230,6 +264,15 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await overview.getByLabel(batch.source, { exact: true }).selectOption('mapped_source');
     await overview.getByLabel(batch.target, { exact: true }).selectOption('mapped_target');
     await overview.getByRole('button', { name: batch.add, exact: true }).click();
+    const ledger = pairRow('ledger');
+    await ledger.getByRole('button', { name: batch.editFields, exact: true }).click();
+    const ledgerFields = overview.getByRole('region', { name: batch.fieldEditor('ledger', 'ledger'), exact: true });
+    await ledgerFields.getByRole('button', { name: mapping.readKeys, exact: true }).click();
+    await expect(ledgerFields.getByText(mapping.plan('id → id', 3), { exact: true })).toBeVisible();
+    await ledgerFields.getByRole('button', { name: mapping.useKey, exact: true }).click();
+    await expect(ledgerFields.getByRole('checkbox', { name: mapping.key + ' id', exact: true })).toBeChecked();
+    await ledgerFields.getByRole('button', { name: mapping.reset, exact: true }).click();
+    await ledger.getByRole('button', { name: batch.finishFields, exact: true }).click();
     const mappedRow = pairRow('mapped_source');
     await mappedRow.getByRole('button', { name: batch.editFields, exact: true }).click();
     const editor = overview.getByRole('region', { name: batch.fieldEditor('mapped_source', 'mapped_target'), exact: true });

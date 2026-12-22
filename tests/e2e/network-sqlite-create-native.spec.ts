@@ -31,6 +31,7 @@ import { navigationMenuItem } from './navigation-menu';
 import { sidebarMenuItem } from './sidebar-menu';
 import { tableMenu } from './sidebar-table-tools-fixture';
 import { postgresDataCompareZh } from '../../src/shared/postgresDataCompare';
+import { postgresTableTransferZh as postgresTransfer } from '../../src/shared/postgresTableTransfer';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 
 type Runtime = typeof import('./desktop-fixture');
@@ -107,6 +108,7 @@ test('从对象树双向打开 SQLite 与网络表的比较、结构和传输，
       await query('CREATE TABLE ' + name + '(id BIGINT PRIMARY KEY, memo VARCHAR(64) NOT NULL)' +
         (pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'));
     }
+    await query('CREATE UNIQUE INDEX remote_memo ON tree_remote(memo)');
     await query("INSERT INTO tree_remote VALUES(2,'远程')");
     await query("INSERT INTO tree_second VALUES(2,'另一侧')");
     const { sourceId } = await bindNetworkCase(info, file);
@@ -125,6 +127,30 @@ test('从对象树双向打开 SQLite 与网络表的比较、结构和传输，
     };
     // 异构数据库必须由用户明确选择匹配键，菜单不根据字段名替用户选键。
     const run = data.getByRole('button', { name: compareText.run, exact: true });
+    await expect(run).toBeDisabled();
+    const readKeys = data.getByRole('button', { name: mapping.readKeys, exact: true });
+    await readKeys.click();
+    const primary = data.getByLabel(mapping.targetKey, { exact: true });
+    await expect(primary).toHaveValue('0');
+    await expect(primary.locator('option')).toHaveText([mapping.automatic, mapping.keyName(true, '', ['id']),
+      mapping.keyName(false, 'remote_memo', ['memo'])]);
+    await expect(data.getByText(mapping.plan('id → id', 2), { exact: true })).toBeVisible();
+    await expect(run).toBeDisabled();
+    await data.getByRole('button', { name: mapping.useKey, exact: true }).click();
+    await expect(data.getByRole('checkbox', { name: mapping.key + ' id', exact: true })).toBeChecked();
+    await run.click();
+    const summary = data.getByRole('status').filter({ hasText: mapping.keyLabel });
+    await expect(summary).toContainText('仅左侧 1 · 仅右侧 1');
+    await readKeys.click();
+    await primary.selectOption({ label: mapping.keyName(false, 'remote_memo', ['memo']) });
+    await expect(summary).toBeVisible();
+    await data.getByRole('button', { name: mapping.useKey, exact: true }).click();
+    await expect(summary).toHaveCount(0);
+    await expect(data.getByRole('checkbox', { name: mapping.key + ' id', exact: true })).not.toBeChecked();
+    await expect(data.getByRole('checkbox', { name: mapping.key + ' memo', exact: true })).toBeChecked();
+    await run.click();
+    await expect(summary).toContainText('仅左侧 1 · 仅右侧 1');
+    await data.getByRole('button', { name: mapping.clear, exact: true }).click();
     await expect(run).toBeDisabled();
     for (const name of ['id', 'memo']) {
       await data.getByLabel(mapping.source, { exact: true }).selectOption(name);
@@ -161,9 +187,29 @@ test('从对象树双向打开 SQLite 与网络表的比较、结构和传输，
     await expect(same.getByLabel(labels.target + labels.table, { exact: true })).toHaveValue(table('tree_second'));
     await same.getByRole('button', { name: labels.run, exact: true }).click();
     await expect(same.getByRole('status').filter({ hasText: labels.sourceRows })).toContainText('字段值不同 1');
+    await same.getByText(mapping.title, { exact: true }).click();
+    await same.getByRole('button', { name: mapping.readKeys, exact: true }).click();
+    await same.getByLabel(mapping.targetKey, { exact: true }).selectOption('');
+    await same.getByLabel(mapping.sourceKey, { exact: true }).selectOption({ label: mapping.keyName(false, 'remote_memo', ['memo']) });
+    await same.getByRole('button', { name: mapping.useKey, exact: true }).click();
+    await same.getByRole('button', { name: labels.run, exact: true }).click();
+    await expect(same.getByRole('status').filter({ hasText: labels.sourceRows })).toContainText('仅左侧 2 · 仅右侧 1 · 字段值不同 0');
     await page.keyboard.press('Escape');
     await expect(same).toBeHidden();
 
+    if (pg) {
+      await other.action('transferData');
+      const transfer = page.getByRole('dialog', { name: postgresTransfer.title, exact: true });
+      await transfer.getByLabel(postgresTransfer.mode, { exact: true }).selectOption('merge');
+      await transfer.getByText(postgresTransfer.mapping, { exact: true }).click();
+      await transfer.getByRole('button', { name: mapping.readKeys, exact: true }).click();
+      await expect(transfer.getByLabel(mapping.sourceKey, { exact: true })).toHaveCount(0);
+      await transfer.getByRole('button', { name: mapping.useKey, exact: true }).click();
+      await transfer.getByRole('button', { name: postgresTransfer.preview, exact: true }).click();
+      await expect(transfer.getByText(postgresTransfer.matchKey + ' tree_second_pkey（id）', { exact: true })).toBeVisible();
+      await transfer.locator('footer').getByRole('button', { name: postgresTransfer.close, exact: true }).click();
+      expect((await postgres!.query('SELECT memo FROM tree_second')).rows).toEqual([{ memo: '另一侧' }]);
+    }
     const copy = await tableMenu(page, sqliteId, 'main', 'tree_copy');
     await copy.action('compareStructure');
     const fields = page.getByRole('dialog', { name: structureText.title, exact: true });
