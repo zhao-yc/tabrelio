@@ -6,6 +6,7 @@ import { orderedSubset, resetSubsetResults, subsetLimit, subsetMatches, subsetSt
 import { DataCompareBatchSubset } from '../../src/renderer/components/DataCompareBatchSubset';
 import { subsetZh as text } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
 import { keyedTransferZh } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { syncPolicyZh as policy } from '../../src/renderer/locales/dataCompareBatchPolicy.zh-CN';
 import { useWorkspace } from '../../src/renderer/store';
 import { memoryDocument, MemoryEvent } from '../fixtures/memory-dom';
 
@@ -30,6 +31,22 @@ it('按左右表名和上次结果交叉筛选，不把同步勾选当作临时�
   expect(subsetStatus({ error: '失效' })).toBe('failed');
   expect(subsetStatus(same)).toBe('same');
   expect(subsetStatus({ ...changed, filterScope: 'either-side' })).toBe('different');
+});
+
+it('表级限制与本次可用动作分开筛选，未纳入的表始终不参与本次动作', () => {
+  const find = (view: SubsetView, included = true) => subsetMatches(first, changed, view, '', checked,
+    included ? new Set() : excluded, ['update', 'delete']);
+  expect(find('custom', false)).toBe(true);
+  expect(find('inherit')).toBe(false);
+  expect(find('inactive')).toBe(true);
+  expect(find('inactive', false)).toBe(false);
+  expect(find('insert')).toBe(false);
+  expect(find('update')).toBe(false);
+  expect(find('delete')).toBe(false);
+  expect(subsetMatches(first, changed, 'insert', 'orders', checked, excluded, ['insert'])).toBe(false);
+  expect(subsetMatches(first, changed, 'insert', 'orders', checked, new Set(), ['insert'])).toBe(true);
+  expect(subsetMatches(second, undefined, 'delete', '', checked, excluded, ['delete'])).toBe(true);
+  expect(subsetMatches(second, undefined, 'inherit', '', checked, excluded)).toBe(true);
 });
 
 it('独立筛选即使返回零差异或有左侧独有行，也不能列入已完成核对的表', () => {
@@ -93,7 +110,8 @@ it('只读核对仅提供比较和报告。表对、结果或连接变化后不�
   try {
     await render(1);
     expect(host.textContent).toContain(text.restricted);
-    for (const label of [text.sync, text.transfer, keyedTransferZh.subset, text.structure, text.views.included]) expect(host.textContent).not.toContain(label);
+    for (const label of [text.sync, text.transfer, keyedTransferZh.subset, text.structure, text.views.included,
+      text.views.custom, text.views.delete, policy.open, policy.preview]) expect(host.textContent).not.toContain(label);
     await click(text.select);
     await click(text.export);
     expect(apply).toHaveBeenCalledExactlyOnceWith('export', new Set(pairs));
@@ -109,6 +127,49 @@ it('只读核对仅提供比较和报告。表对、结果或连接变化后不�
     expect(host.textContent).toContain(text.changed);
     expect(host.textContent).not.toContain(text.compare);
     expect(apply).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => root.unmount());
+    useWorkspace.setState({ connectionVersions: initial });
+  }
+});
+
+it('从批量同步设置返回时保留选区，切换批次开关或失效连接会撤销应用入口', async () => {
+  const document = memoryDocument();
+  const { createRoot } = await import('react-dom/client');
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  const source = { connectionId: 'plan-left', database: 'db' }, target = { connectionId: 'plan-right', database: 'db' };
+  const pairs = [first, second], results = new Map<ComparePair, BatchPairResult>([[first, changed], [second, same]]);
+  const apply = vi.fn(), initial = useWorkspace.getState().connectionVersions;
+  const render = (key: number, actions: ('insert' | 'update' | 'delete')[]) => act(async () => root.render(
+    <DataCompareBatchSubset key={key} family="mysql" source={source} target={target} pairs={pairs} results={results}
+      actions={actions} excluded={excluded} fixed={false} transferReview={false} transfer structure cancel={vi.fn()} apply={apply}/>));
+  const click = async (name: string) => {
+    const button = host.querySelectorAll('button').find(item => item.textContent === name);
+    if (!button) throw Error('未找到按钮 ' + name);
+    await act(async () => { button.dispatchEvent(new MemoryEvent('click')); });
+  };
+  try {
+    await render(1, ['insert', 'update']);
+    await click(text.select);
+    expect(host.textContent).toContain(policy.blocked);
+    await click(policy.open);
+    expect(host.textContent).toContain(policy.summary(2, 0, 1, 2));
+    await click(policy.back);
+    expect(host.textContent).toContain(text.summary(2, 2));
+    await click(policy.open);
+    await render(1, ['insert', 'delete']);
+    expect(host.textContent).toContain(text.changed);
+    expect(host.textContent).not.toContain(policy.apply);
+    await render(2, ['insert', 'delete']);
+    await click(text.select);
+    await click(policy.open);
+    expect(host.textContent).toContain(policy.deleteOn);
+    await act(async () => useWorkspace.getState().invalidateConnection(source.connectionId));
+    expect(host.textContent).toContain(text.changed);
+    expect(host.textContent).not.toContain(policy.preview);
+    expect(apply).not.toHaveBeenCalled();
   } finally {
     await act(async () => root.unmount());
     useWorkspace.setState({ connectionVersions: initial });

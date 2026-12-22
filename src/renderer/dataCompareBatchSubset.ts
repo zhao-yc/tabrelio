@@ -1,13 +1,15 @@
 import { batchPairLimit, type ComparePair, type DataCompareBatchConfiguration } from '../shared/dataCompareBatch';
+import { batchSyncActionsForPair, type BatchSyncAction } from '../shared/dataCompareBatchSync';
 import type { PostgresDataCompareOutput } from '../shared/postgresDataCompare';
 import { mysqlDataTransferLimits } from '../shared/mysqlDataTransfer';
 import { postgresTableTransferBatchLimits } from '../shared/postgresTableTransfer';
 import { sqliteTableCopyBatchLimit } from '../shared/sqliteTableCreate';
 
 export type BatchPairResult = Pick<PostgresDataCompareOutput, 'counts' | 'equal' | 'filterScope'> | { error: string };
-export type SubsetAction = 'compare' | 'export' | 'structure' | 'transfer' | 'keyed' | 'sync';
+export type SubsetAction = 'compare' | 'export' | 'structure' | 'transfer' | 'keyed' | 'sync' | 'policy' | 'preview';
 export type SubsetStatus = 'pending' | 'failed' | 'incomplete' | 'different' | 'same';
-export type SubsetView = 'all' | SubsetStatus | 'source-only' | 'target-only' | 'changed' | 'included' | 'excluded' | 'checked';
+export const syncSubsetViews = ['included', 'excluded', 'inherit', 'custom', 'inactive', 'insert', 'update', 'delete'] as const;
+export type SubsetView = 'all' | SubsetStatus | 'source-only' | 'target-only' | 'changed' | 'checked' | typeof syncSubsetViews[number];
 
 /** 不完整的独立筛选没有核对两侧全部同键记录，不能判定为相同或已确认的数据差异。 */
 export function subsetStatus(result?: BatchPairResult): SubsetStatus {
@@ -19,12 +21,19 @@ export function subsetStatus(result?: BatchPairResult): SubsetStatus {
 }
 
 export function subsetMatches(pair: ComparePair, result: BatchPairResult | undefined, view: SubsetView, query: string,
-  checked: ReadonlySet<ComparePair>, excluded: ReadonlySet<string>) {
+  checked: ReadonlySet<ComparePair>, excluded: ReadonlySet<string>, actions: readonly BatchSyncAction[] = []) {
   const name = query.toLowerCase();
   if (name && !pair.source.toLowerCase().includes(name) && !pair.target.toLowerCase().includes(name)) return false;
   if (view === 'all') return true;
   if (view === 'checked') return checked.has(pair);
   if (view === 'included' || view === 'excluded') return excluded.has(pair.source) === (view === 'excluded');
+  if (view === 'inherit' || view === 'custom') return !!pair.syncActions === (view === 'custom');
+  // 逐表限制可随方案保存。按本次可用操作查找时，还要考虑本批次开关与表的纳入状态。
+  if (view === 'inactive' || view === 'insert' || view === 'update' || view === 'delete') {
+    if (excluded.has(pair.source)) return false;
+    const effective = batchSyncActionsForPair(actions, pair.syncActions);
+    return view === 'inactive' ? !effective.length : effective.includes(view);
+  }
   const status = subsetStatus(result);
   if (view === 'source-only' || view === 'target-only' || view === 'changed') {
     return status === 'different' && !!result && 'counts' in result && result.counts[view === 'changed' ? 'different' : view] > 0;

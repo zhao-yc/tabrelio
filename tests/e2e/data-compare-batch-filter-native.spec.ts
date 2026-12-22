@@ -11,6 +11,7 @@ import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareRepor
 import { batchFiltersZh as filters } from '../../src/renderer/locales/dataCompareBatchFilters.zh-CN';
 import { batchColumnsZh as columns } from '../../src/renderer/locales/dataCompareBatchColumns.zh-CN';
 import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
+import { syncPolicyZh as policy } from '../../src/renderer/locales/dataCompareBatchPolicy.zh-CN';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
@@ -117,6 +118,183 @@ async function comparisonFixture(info: TestInfo) {
   }
   return { sqlite, postgres, mysqlFamily, user, targetDb, text, sync, page, application, command, names, databases, open, connect };
 }
+
+test('批量调整同步操作保留结果，临时选区只处理勾选表并沿用到剩余预览及跨段查找', async ({}, info) => {
+  const { sqlite, postgres, mysqlFamily, targetDb, text, sync, page, command, names, databases, open, connect } = await comparisonFixture(info);
+  const table = (suffix: string) => postgres ? '"public"."scope_' + suffix + '"' : 'scope_' + suffix;
+  const first = sqlite ? 'main.scope_a' : postgres ? targetDb + '."public"."scope_a"' : '`' + targetDb + '`.`scope_a`';
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const name of ['a', 'b', 'c', 'd']) {
+      const sql = 'CREATE TABLE scope_' + name + ' (id INTEGER PRIMARY KEY, note VARCHAR(32))' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec(sql); await right.exec(sql);
+    }
+    await left.exec("INSERT INTO scope_a VALUES (1,'新甲'),(2,'新乙'),(3,'多余插入')");
+    await right.exec("INSERT INTO scope_a VALUES (1,'旧甲'),(2,'旧乙'),(4,'禁止删除')");
+    await left.exec("INSERT INTO scope_b VALUES (22000,'另一张表')");
+    await right.exec("INSERT INTO scope_b VALUES (22000,'保持原值')");
+    await left.exec("INSERT INTO scope_c VALUES (1,'未选项')");
+    await connect();
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [index, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(table('a'));
+    }
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    const button = (name: string) => overview.getByRole('button', { name, exact: true });
+    await button(batch.match).click();
+    const pair = (suffix: string) => overview.getByRole('table', { name: batch.result, exact: true })
+      .getByRole('row').filter({ hasText: 'scope_' + suffix });
+    const include = (suffix: string) => pair(suffix).getByLabel(sync.includePair(table(suffix), table(suffix)), { exact: true });
+    const allowed = (suffix: string) => pair(suffix).getByLabel(batch.syncActionsForPair(table(suffix), table(suffix)), { exact: true });
+    const picker = overview.getByRole('region', { name: subset.open, exact: true });
+    const check = (suffix: string) => picker.getByLabel(subset.choose(table(suffix), table(suffix)), { exact: true });
+    const panel = overview.getByRole('region', { name: policy.open, exact: true });
+    const mode = panel.getByLabel(policy.mode, { exact: true }), scope = panel.getByLabel(policy.scope, { exact: true });
+    const action = (name: string) => panel.getByRole('checkbox', { name, exact: true });
+    const choose = async (...items: string[]) => {
+      await button(subset.open).click();
+      for (const name of items) await check(name).check();
+    };
+    await button(batch.run).click();
+    await expect(pair('d')).toContainText(batch.different + ' 0');
+    await choose('a', 'b');
+    const query = picker.getByLabel(subset.search, { exact: true });
+    await query.fill('scope_a');
+    await expect(button(policy.open)).toBeDisabled();
+    await expect(button(policy.preview)).toBeDisabled();
+    await button(subset.show).click();
+    await button(policy.open).click();
+    await scope.selectOption('only');
+    await mode.selectOption('replace');
+    await expect(panel).toContainText(policy.choose);
+    await action(sqliteDataSyncZh.update).check();
+    await action(sqliteDataSyncZh.delete).check();
+    await expect(panel).toContainText(policy.deleteOff);
+    await expect(panel).toContainText(policy.summary(2, 4, 2, 4));
+    await expect(panel).toContainText('插入 0 · 更新 3 · 删除 0');
+    if (sqlite) await panel.screenshot({ path: info.outputPath('批量设置同步操作.png') });
+    await button(policy.apply).click();
+    await expect(pair('a')).toContainText(batch.different + ' 2');
+    await expect(pair('b')).toContainText(batch.different + ' 1');
+    await expect(allowed('a')).toHaveValue('update,delete');
+    await expect(include('c')).not.toBeChecked();
+    await expect(include('d')).not.toBeChecked();
+    await choose('d');
+    await expect(button(policy.preview)).toBeDisabled();
+    await expect(picker).toContainText(policy.blocked);
+    await button(policy.open).click();
+    await scope.selectOption('include');
+    await mode.selectOption('replace');
+    await action(sqliteDataSyncZh.insert).check();
+    await button(policy.apply).click();
+    await expect(include('d')).toBeChecked();
+    await choose('d');
+    await button(policy.open).click();
+    await mode.selectOption('forbid');
+    await action(sqliteDataSyncZh.insert).check();
+    await expect(panel).toContainText(policy.empty(table('d')));
+    await expect(button(policy.apply)).toHaveCount(0);
+    await button(policy.back).click();
+    await expect(check('d')).toBeChecked();
+    await button(subset.cancel).click();
+
+    const profiles = overview.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    await profiles.locator('summary').click();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill('保留操作限制');
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await allowed('a').selectOption('insert');
+    await include('c').check();
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption('保留操作限制');
+    await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(allowed('a')).toHaveValue('update,delete');
+    await expect(allowed('d')).toHaveValue('insert');
+    await expect(include('c')).not.toBeChecked();
+    await expect(overview.getByRole('checkbox', { name: sqliteDataSyncZh.delete, exact: true })).not.toBeChecked();
+    await profiles.locator('summary').click();
+
+    // 保存在方案中的删除权限不能绕过当前批次关闭的删除开关。
+    await choose();
+    const view = picker.getByLabel(subset.view, { exact: true });
+    await view.selectOption('delete');
+    await expect(picker).toContainText(subset.empty);
+    await view.selectOption('update');
+    await expect(check('a')).toBeVisible();
+    await expect(check('b')).toBeVisible();
+    await expect(check('c')).toHaveCount(0);
+    await expect(check('d')).toHaveCount(0);
+    await view.selectOption('insert');
+    await expect(check('d')).toBeVisible();
+    await expect(check('a')).toHaveCount(0);
+    await button(subset.cancel).click();
+
+    // 只处理甲表的一条更新，再从剩余预览继续，乙表一直是已纳入同步的有效表。
+    await choose('a');
+    await button(policy.preview).click();
+    const preview = overview.getByRole('group', { name: sync.previewTitle, exact: true });
+    const confirmation = overview.getByLabel(sqliteDataSyncZh.confirm, { exact: true });
+    await expect(preview).toContainText(policy.temporary(1));
+    await expect(preview).toContainText('插入 0 · 更新 2 · 删除 0');
+    const scopeDetails = preview.locator('details').filter({ hasText: policy.temporary(1) });
+    await scopeDetails.locator('summary').click();
+    await expect(scopeDetails).toContainText(table('a') + ' → ' + table('a'));
+    await expect(scopeDetails).not.toContainText(table('b'));
+    await expect(include('b')).toBeChecked();
+    await preview.getByRole('listitem').getByRole('checkbox').last().uncheck();
+    await confirmation.fill(first);
+    await button(sync.apply).click();
+    await expect(overview.getByRole('status').filter({ hasText: sync.confirmed })).toBeVisible();
+    await button(policy.resume(1)).click();
+    await expect(preview).toContainText(policy.temporary(1));
+    await expect(preview).toContainText(sync.selectionCount(0, 1));
+    await expect(confirmation).toHaveValue('');
+    await preview.getByRole('button', { name: sync.selectAll, exact: true }).click();
+    await confirmation.fill(first);
+    await button(sync.apply).click();
+    await expect(overview.getByRole('status').filter({ hasText: sync.confirmed })).toBeVisible();
+    expect(await right.read('SELECT id,note FROM scope_a ORDER BY id')).toEqual([
+      { id: 1, note: '新甲' }, { id: 2, note: '新乙' }, { id: 4, note: '禁止删除' },
+    ]);
+    expect(await right.read('SELECT note FROM scope_b')).toEqual([{ note: '保持原值' }]);
+    expect(await right.read('SELECT id FROM scope_c')).toEqual([]);
+
+    // 乙表有同键更新，跨段和全量检索都不能把它带入丁表临时预览。
+    for (let start = 20000; start <= 22000; start += 500) {
+      const values = Array.from({ length: Math.min(500, 22001 - start) }, (_, i) => '(' + (start + i) + ",'候选记录')");
+      await left.exec('INSERT INTO scope_d VALUES ' + values.join(','));
+    }
+    await choose('d');
+    await button(policy.preview).click();
+    await expect(preview).toContainText(sync.candidateRange(1, 2000, 2001));
+    await preview.getByRole('button', { name: sync.nextCandidates, exact: true }).click();
+    await expect(preview).toContainText(sync.candidateRange(2001, 2001, 2001));
+    await preview.getByLabel(sync.filterKey, { exact: true }).fill('22000');
+    await preview.getByRole('button', { name: sync.searchAllCandidates, exact: true }).click();
+    await expect(preview).toContainText('全部候选匹配 1 条');
+    await expect(preview.getByRole('listitem')).toContainText('22000');
+    await expect(preview).toContainText(policy.temporary(1));
+    await preview.getByRole('button', { name: sync.resetCandidateSearch, exact: true }).click();
+    await expect(preview).toContainText(sync.candidateRange(1, 2000, 2001));
+    await button(sync.back).click();
+    await expect(include('b')).toBeChecked();
+    await expect(include('c')).not.toBeChecked();
+    await expect(allowed('d')).toHaveValue('insert');
+    await button(sync.preview).click();
+    await expect(preview).toContainText(sync.candidateRange(1, 2000, 2002));
+    await expect(preview).not.toContainText(policy.temporary(1));
+    expect(await right.read('SELECT id FROM scope_d')).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
 
 test('批量设置比较字段保留异名列和各表主键，保存后重载，同步不更新排除列', async ({}, info) => {
   const { sqlite, postgres, mysqlFamily, targetDb, text, sync, page, command, names, databases, open, connect } = await comparisonFixture(info);

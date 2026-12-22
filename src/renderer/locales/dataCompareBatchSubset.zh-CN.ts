@@ -6,6 +6,8 @@ export const subsetZh = {
     all: '全部', checked: '已勾选', different: '有差异', 'source-only': '有左侧独有行', 'target-only': '有右侧独有行',
     changed: '有字段值差异', same: '未发现差异', failed: '读取失败', pending: '待比较', incomplete: '筛选范围不完整',
     included: '已纳入同步', excluded: '未纳入同步',
+    inherit: '操作沿用批次', custom: '已设置逐表操作', inactive: '已纳入但无可用操作',
+    insert: '本批次允许插入', update: '本批次允许更新', delete: '本批次允许删除',
   },
   count: (label: string, count: number) => `${label}（${count}）`,
   summary: (selected: number, total: number) => `已勾选 ${selected} / ${total} 对表`,
