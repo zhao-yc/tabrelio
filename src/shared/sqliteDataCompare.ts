@@ -39,6 +39,7 @@ export interface SqliteDataCompareOutput {
   syncUpdateFields?: number[];
   restoredSelection?: RestoredDataCompareSelection;
   filterScope?: DataCompareFilterScope;
+  sqliteNetworkKeyRange?: { sqliteSide: 'source' | 'target'; side: 'source' | 'target' };
   keyColumns: string[];
   columns: string[];
   sourceRows: number;

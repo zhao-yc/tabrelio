@@ -1,7 +1,7 @@
 import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataCompareMapping';
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { selectDataSyncRows } from '../shared/dataCompareSyncSelection';
-import type { SqliteNetworkSyncSource } from '../shared/sqliteNetworkCompare';
+import { sqliteNetworkLookupRange, sqliteNetworkResultRange, type SqliteNetworkSyncSource } from '../shared/sqliteNetworkCompare';
 import { compareSqliteSourceToNetwork, matchSqliteNetworkRows, mysqlSqliteSyncCodec, type SqliteNetworkMatch } from './sqliteNetworkSync';
 import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
 import type { NetworkTransferCompareScope } from '../shared/transferCompareScope';
@@ -278,7 +278,7 @@ export class MysqlDataCompareTasks {
     const previous = this.previousSelection(compare.previousSelection, scope);
     const prepared = await this.withCompareTask({ source: target, target, taskId: compare.taskId }, (work, check) =>
       this.withCompareSnapshots(work, check, (_, read) => read(async context => {
-        const readRange = match ? compare.filters?.network ?? 'keys' : undefined;
+        const readRange = match ? sqliteNetworkLookupRange(compare) : undefined;
         const data = await readTable(context, target, undefined, compare.mapping, 'target', true, readRange);
         const codecs = data.filtered.columns.map(column => mysqlSqliteSyncCodec(column.type));
         const metadata = await readMysqlSyncTarget(context, target).catch(() => { context.checkCancelled(); check(); return undefined; });
@@ -295,11 +295,11 @@ export class MysqlDataCompareTasks {
           mapped: { keys: snapshot.keys, originals: original.columns }, rows: compared.rows.map(({ position, after }) => ({
             before: position === undefined ? undefined : original.rows[position], after,
           })) };
-        return { output: { ...compared.output, ...(match && { filterScope: 'either-side' as const }) }, evidence };
+        return { output: { ...compared.output, ...sqliteNetworkResultRange(compare, compared.output.counts) }, evidence };
       })));
     if (!prepared) return;
     return this.rememberSync(prepared.output, prepared.evidence, { source, target, previousSelection: compare.previousSelection },
-      JSON.stringify([source, target, compare.mapping, compare.filters]), previous, scope);
+      JSON.stringify([source, target, compare.mapping, compare.filters, compare.keysFrom]), previous, scope);
   }
 
   private previousSelection(previousSelection: Input['previousSelection'], scope?: Scope) {

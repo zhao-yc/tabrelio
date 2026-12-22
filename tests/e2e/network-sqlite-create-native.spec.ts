@@ -37,7 +37,7 @@ test.skip(!enabled, '需要本轮独占网络数据库与 SQLite 临时目标文
 test.use({ trace: 'off', video: 'off', screenshot: 'off', ...(enabled ? { preserveOnUnconfirmedExit: true } : {}) });
 test.describe.configure({ timeout: 150000, retries: 0 });
 
-/** 两个场景都只允许本轮独占的网络库与源码窗口，使用各自的临时 SQLite 文件。 */
+/** 各场景只允许本轮独占的网络库与源码窗口，使用各自的临时 SQLite 文件。 */
 function networkCase(info: TestInfo) {
   const dialect = process.env.DBARK_NETWORK_SQLITE_CREATE_DIALECT ?? '', pg = dialect === 'postgresql';
   const database = (pg ? process.env.DBARK_POSTGRES_TEST_DATABASE : process.env.DBARK_TRANSFER_DATABASE) ?? '';
@@ -79,6 +79,133 @@ async function bindNetworkCase(info: TestInfo, file: string) {
   await page.reload();
   return { targetName, sourceId };
 }
+
+test('仅按一侧匹配键核对大表，保留原表范围并双向同步所选差异', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page, application } = runtime.ownedDesktopResources(info);
+  const { pg, database, config } = networkCase(info);
+  const file = join(runtime.dataDir, '单侧匹配键.sqlite');
+  const local = new DatabaseSync(file);
+  const postgres = pg ? new Client({ ...config, connectionTimeoutMillis: 5000 }) : undefined;
+  const mysql = pg ? undefined : await createConnection({ ...config, connectTimeout: 5000 });
+  const query = (sql: string) => postgres ? postgres.query(sql) : mysql!.query(sql);
+  const a = '9007199254740993', b = '9007199254740994', c = '9007199254740995';
+  try {
+    await postgres?.connect();
+    local.exec(`CREATE TABLE key_local(id INTEGER PRIMARY KEY, caption TEXT NOT NULL);
+      INSERT INTO key_local VALUES (${a},'本地'),(${b},'新增')`);
+    await query('CREATE TABLE key_remote(ref BIGINT PRIMARY KEY, label VARCHAR(64) NOT NULL)' +
+      (pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'));
+    await query(`INSERT INTO key_remote VALUES (${a},'远程'),(${c},'仅远程')`);
+    for (let start = 1; start <= 10001; start += 1000) {
+      const values = Array.from({ length: Math.min(1000, 10002 - start) }, (_, i) => `(${start + i},'原记录')`);
+      await query('INSERT INTO key_remote VALUES ' + values.join(','));
+    }
+    const { sourceId } = await bindNetworkCase(info, file);
+    const table = pg ? '"public"."key_remote"' : 'key_remote';
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: batch.sqliteNetworkTitle, exact: true })).click();
+    const data = page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true });
+    const button = (name: string) => data.getByRole('button', { name, exact: true });
+    const range = data.getByLabel(batch.networkKeyRange, { exact: true });
+    const run = button(compareText.run);
+    const summary = data.getByRole('status').filter({ hasText: mapping.keyLabel });
+    const row = (id: string) => data.getByRole('checkbox', { name: sqliteDataSyncZh.select + ' INTEGER ' + id, exact: true });
+    const compare = async (expected: string) => {
+      await run.click();
+      await expect(summary.or(data.getByRole('alert')).first()).toBeVisible({ timeout: 15000 });
+      await expect(data.getByRole('alert')).toHaveCount(0);
+      await expect(summary).toContainText(expected);
+    };
+    async function sync(id: string, confirmation: string) {
+      await row(id).check();
+      await button(sqliteDataSyncZh.preview).click();
+      await data.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill(confirmation);
+      await button(sqliteDataSyncZh.apply).click();
+      await expect(data.getByRole('status').filter({ hasText: /已确认.*提交/ }).first()).toBeVisible();
+    }
+    await data.getByLabel(compareText.source + compareText.connection, { exact: true }).selectOption('network-sqlite-create-target');
+    await data.getByLabel(compareText.source + compareText.table, { exact: true }).selectOption('key_local');
+    await data.getByLabel(compareText.target + compareText.connection, { exact: true }).selectOption(sourceId);
+    await data.getByLabel(compareText.target + '数据库', { exact: true }).selectOption(database);
+    await data.getByLabel(compareText.target + compareText.table, { exact: true }).selectOption(table);
+    await button(batch.openNetworkComparison).click();
+    for (const [source, target] of [['id', 'ref'], ['caption', 'label']]) {
+      await data.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await data.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await button(mapping.add).click();
+    }
+    await data.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    await expect(range).toHaveValue('');
+    await run.click();
+    await expect(data.getByRole('alert')).toContainText(/10000|10,000|预算|上限/);
+    await range.selectOption({ label: batch.sourceKeys });
+    await compare('左侧行数 2 · 右侧行数 1 · 相同 0 · 仅左侧 1 · 仅右侧 0 · 字段值不同 1');
+    await expect(data.getByText(batch.sourceKeysResult, { exact: true })).toBeVisible();
+    const path = await setDataCompareReportPath(application, info, '左侧取键.json', reportText.defaultName);
+    await button(reportText.save).click();
+    await expect(data.getByText(reportText.saved(2), { exact: true })).toBeVisible();
+    const report = dataCompareReportSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
+    expect(report.sqliteNetworkKeyRange).toEqual({ sqliteSide: 'source', side: 'source' });
+    expect(report.sqliteNetworkFilters).toBeUndefined();
+    await sync(b, pg ? database + '.' + table : '`' + database + '`.`key_remote`');
+    const counts = `SELECT count(*) AS n FROM key_remote WHERE (ref BETWEEN 1 AND 10001 AND label='原记录')
+      OR (ref=${a} AND label='远程') OR (ref=${b} AND label='新增') OR (ref=${c} AND label='仅远程')`;
+    expect(Number(postgres ? (await postgres.query(counts)).rows[0].n : (await mysql!.query<RowDataPacket[]>(counts))[0][0].n)).toBe(10004);
+
+    // 换向仍从原 SQLite 表取键，保存后重新打开也不能将网络库整表作为来源传输。
+    await button(profileText.swap).click();
+    await expect(range.locator('option:checked')).toHaveText(batch.targetKeys);
+    await expect(summary).toHaveCount(0);
+    await data.getByText(profileText.title, { exact: true }).click();
+    await data.getByLabel(profileText.name, { exact: true }).fill('本地键');
+    await button(profileText.add).click();
+    await expect(data.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await button(batch.returnToNetworkTables).click();
+    await data.getByText(profileText.title, { exact: true }).click();
+    await data.getByLabel(profileText.select, { exact: true }).selectOption('本地键');
+    await button(profileText.apply).click();
+    await expect(range).toHaveValue('sqlite');
+    await expect(button(batch.openTransferDraft)).toBeDisabled();
+    await compare('左侧行数 2 · 右侧行数 2 · 相同 1 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+
+    // 切换大表一端，在自己的测试表中保留另一组范围外记录。
+    await query('DELETE FROM key_remote WHERE ref BETWEEN 1 AND 10001');
+    local.exec(`WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n < 10001)
+      INSERT INTO key_local SELECT n,'原记录' FROM ids`);
+    await range.selectOption({ label: batch.sourceKeys });
+    await expect(summary).toHaveCount(0);
+    await compare('左侧行数 3 · 右侧行数 2 · 相同 1 · 仅左侧 1 · 仅右侧 0 · 字段值不同 1');
+    await sync(a, 'main.key_local');
+    expect(local.prepare('SELECT caption FROM key_local WHERE id > 10001 ORDER BY id').all()).toEqual([{ caption: '远程' }, { caption: '新增' }]);
+    expect(local.prepare("SELECT count(*) AS n FROM key_local WHERE caption='原记录'").get()).toEqual({ n: 10001 });
+    await button(profileText.swap).click();
+    await expect(range).toHaveValue('network');
+    await compare('左侧行数 2 · 右侧行数 3 · 相同 2 · 仅左侧 0 · 仅右侧 1 · 字段值不同 0');
+    await expect(data.getByText(batch.targetKeysResult, { exact: true })).toBeVisible();
+    await row(c).check();
+    await button(sqliteDataSyncZh.preview).click();
+    await expect(data.getByRole('group', { name: sqliteDataSyncZh.preview, exact: true })).toContainText(sqliteDataSyncZh.delete + ' 1');
+    await expect(range).toBeDisabled();
+    await button(sqliteDataSyncZh.back).click();
+    const server = data.locator('summary').filter({ hasText: batch.serverCompareFilter });
+    await server.click();
+    const editor = server.locator('..');
+    await editor.getByLabel(zh.table.text009).selectOption('ref');
+    await editor.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+    await editor.getByLabel(zh.table.text011).fill('0');
+    await editor.getByRole('button', { name: zh.table.text013, exact: true }).click();
+    // 单独检查 option 的原生状态，父 select 仍然可用，允许返回双侧范围。
+    const blocked = range.locator('option[value="sqlite"]');
+    await expect(blocked).toHaveJSProperty('disabled', true);
+    expect(await blocked.evaluate(element => element.matches(':disabled'))).toBe(true);
+    await expect(range).toBeEnabled();
+    await compare('左侧行数 0 · 右侧行数 0 · 相同 0 · 仅左侧 0 · 仅右侧 0 · 字段值不同 0');
+  } finally {
+    local.close();
+    await postgres?.end();
+    await mysql?.end();
+  }
+});
 
 test('跨库数据、字段和索引换向后保留配对，清空旧选择并核验新的写入目标', async ({}, info) => {
   const runtime = require('./desktop-fixture') as Runtime;
@@ -398,6 +525,15 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       differences: expect.arrayContaining([{ kind: 'different', key: [{ type: 'integer', value: '9007199254740993' }],
         cells: [{ column: 1, source: '预览后变化', target: '来源 1' }] }]),
     });
+
+    // 历史回执也可限制范围，按右侧键核对时不列出传输前被筛掉的来源记录。
+    const receiptRange = comparison.getByLabel(batch.networkKeyRange, { exact: true });
+    await receiptRange.selectOption({ label: batch.targetKeys });
+    await comparison.getByRole('button', { name: compareText.run, exact: true }).click();
+    await expect(comparison.getByRole('status').filter({ hasText: mapping.keyLabel }))
+      .toContainText('左侧行数 133 · 右侧行数 133 · 相同 132 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await expect(comparison.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true })).toHaveCount(0);
+    await receiptRange.selectOption('');
 
     // 两侧整表均超过读取门槛。按原生条件缩小范围后，同一字段配对可直接再用。
     for (let start = 1; start <= 10_001; start += 1000) {

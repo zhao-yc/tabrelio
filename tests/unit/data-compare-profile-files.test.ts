@@ -80,6 +80,9 @@ const sqliteNetworkProfile = { ...sqliteNetworkScope, sqliteSide: 'source', sour
 const pausedSqlite = { mode: 'or', filters: [{ ...sqliteNetworkFilters.sqlite.filters[0], enabled: false }] };
 const pausedNetwork = { ...pgFilter, rules: pgFilter.rules.map(rule => ({ ...rule, enabled: false })) };
 cases.push({ scope: sqliteNetworkScope, configuration: sqliteNetworkProfile },
+  { scope: sqliteNetworkScope, configuration: { ...sqliteNetworkProfile, keysFrom: 'sqlite', filters: undefined } },
+  { scope: sqliteNetworkScope, configuration: { ...sqliteNetworkProfile, keysFrom: 'network',
+    filters: { sqlite: pausedSqlite, network: pgFilter } } },
   { scope: sqliteNetworkScope, configuration: { ...sqliteNetworkProfile, matchFilteredKeys: true,
     filters: { sqlite: pausedSqlite, network: pausedNetwork } } },
   { scope: sqliteNetworkScope, configuration: { ...sqliteNetworkProfile, matchFilteredKeys: true,
@@ -142,6 +145,8 @@ it('SQLite 跨库比较方案拒绝运行字段、缺失匹配键及错误的连
   expect(() => add({ ...sqliteNetworkProfile, taskId: '旧任务' })).toThrow();
   expect(() => add({ ...sqliteNetworkProfile, sync: true })).toThrow();
   expect(() => add({ ...sqliteNetworkProfile, matchFilteredKeys: true, filters: undefined })).toThrow();
+  expect(() => add({ ...sqliteNetworkProfile, keysFrom: 'sqlite' })).toThrow();
+  expect(() => add({ ...sqliteNetworkProfile, keysFrom: 'network', matchFilteredKeys: true, filters: { network: pgFilter } })).toThrow();
   expect(() => add({ ...sqliteNetworkProfile, filters: { sqlite: { mode: 'or', filters: [] } } })).toThrow();
   expect(() => add({ ...sqliteNetworkProfile, filters: { sqlite: { mode: 'and', filters: [
     { ...pausedSqlite.filters[0], value: { kind: 'integer', value: '9223372036854775808' } },
@@ -168,6 +173,25 @@ it('只读按键回查须有生效条件，不能携带同步选择或把全停�
   const previousSelection = { snapshotId: '5a172503-6874-4c6a-8ecc-60f42a5f5b9b', selected: [0] };
   expect(() => validate({ ...input, previousSelection })).toThrow();
   expect(validate({ ...input, sync: true, previousSelection })).toMatchObject({ sync: true, previousSelection });
+});
+
+it('单侧取键方案反向打开时沿用原表，执行接口拒绝另一侧条件或同时启用两侧回查', () => {
+  const input = { sqlite: sqliteEnd, network: sqliteNetworkProfile.target, sqliteSide: 'source', mapping, taskId: 'one-side' };
+  const validate = (value: unknown) => validateCommand('sqlite.compareNetworkData', value);
+  for (const keysFrom of ['sqlite', 'network'] as const) {
+    const filters = { [keysFrom]: sqliteNetworkFilters[keysFrom] };
+    const range = { ...input, keysFrom };
+    expect(validate(range)).toEqual(range);
+    expect(validate({ ...range, sync: true, filters })).toMatchObject({ keysFrom, sync: true, filters });
+    expect(() => validate({ ...range, filters: sqliteNetworkFilters })).toThrow();
+    expect(() => validate({ ...range, filters, matchFilteredKeys: true })).toThrow();
+    const [selected] = store.mutateDataCompareProfiles({ ...sqliteNetworkScope, kind: 'add',
+      profile: { name: keysFrom, configuration: { ...sqliteNetworkProfile, keysFrom, filters } } }).slice(-1);
+    const reviewPair = { sqlite: sqliteEnd, network: sqliteNetworkProfile.target, sqliteSide: 'target' };
+    const copy = store.readDataCompareProfile(validateCommand('dataCompareProfiles.read', { ...sqliteNetworkScope, selected, reviewPair }));
+    expect(copy).toMatchObject({ sqliteSide: 'target', keysFrom, source: input.network, target: input.sqlite, filters });
+  }
+  expect(() => validate({ ...input, keysFrom: 'source' })).toThrow();
 });
 
 it('回执按实际表对筛选方案并反转联合键，只能按回执方向另存，原方案的方向和修订保持不变', () => {

@@ -4,7 +4,7 @@ import { postgresRelationName } from './postgresSql';
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferEndpointSchema } from './mysqlDataTransfer';
 import { isPostgresTableFiltered, postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
-import { sqliteDataCompareLimits, sqliteDataCompareSchema } from './sqliteDataCompare';
+import { sqliteDataCompareLimits, sqliteDataCompareSchema, type SqliteDataCompareOutput } from './sqliteDataCompare';
 import { sqliteResultCellMatches } from './sqliteResultStorage';
 import { sqliteTablePageSchema } from './sqliteTableBrowse';
 
@@ -65,17 +65,55 @@ export const sqliteNetworkCompareFiltersSchema = savedFilters.safeExtend({
 export const sqliteNetworkCompareReportFiltersSchema = sqliteNetworkCompareFiltersSchema.safeExtend({
   sqliteSide: sqliteNetworkCompareScopeSchema.shape.sqliteSide,
 });
+const keysFrom = z.enum(['sqlite', 'network']).optional();
+export const sqliteNetworkKeyRangeSchema = z.object({
+  sqliteSide: sqliteNetworkCompareScopeSchema.shape.sqliteSide,
+  side: z.enum(['source', 'target']),
+}).strict();
+
+/** 范围绑定实际表，左右互换时随表移动。只接受取键表的条件，不能暗中丢弃另一侧的筛选。 */
+function validKeyRange(input: { keysFrom?: 'sqlite' | 'network'; matchFilteredKeys?: true; filters?: z.infer<typeof savedFilters> }) {
+  if (!input.keysFrom) return true;
+  if (input.matchFilteredKeys) return false;
+  return input.keysFrom === 'sqlite' ? !isPostgresTableFiltered(input.filters?.network)
+    : !input.filters?.sqlite?.filters.some(rule => rule.enabled !== false);
+}
+const keyRangeError = '只按一侧取键时，请停用另一侧的筛选及两侧命中键核对';
 export const sqliteNetworkCompareSchema = sqliteNetworkCompareScopeSchema.extend({
   taskId: sqliteDataCompareSchema.shape.taskId,
   mapping: dataCompareMappingSchema,
   filters: sqliteNetworkCompareFiltersSchema.optional(),
   matchFilteredKeys: z.literal(true).optional(),
+  keysFrom,
   sync: z.literal(true).optional(),
   previousSelection: sqliteDataCompareSchema.shape.previousSelection,
-}).refine(input => !input.matchFilteredKeys || !!input.filters, '按匹配键核对需要启用筛选条件')
+}).refine(validKeyRange, keyRangeError)
+  .refine(input => !input.matchFilteredKeys || !!input.filters, '按匹配键核对需要启用筛选条件')
   .refine(input => input.sync || !input.previousSelection, '恢复选中差异需要同步比较');
 export type SqliteNetworkCompareScope = z.infer<typeof sqliteNetworkCompareScopeSchema>;
 export type SqliteNetworkCompareInput = z.infer<typeof sqliteNetworkCompareSchema>;
+
+/** 主进程、SQLite 读取和网络同步必须对是否需要交换键集合达成一致，空集合也要完成回查。 */
+export function sqliteNetworkUsesLookup(input: SqliteNetworkCompareInput) {
+  return !!input.keysFrom || !!input.filters && !!(input.matchFilteredKeys || input.sync);
+}
+
+/** 未筛选的网络库只有在明确作为取键表时才能全表读取，否则只查另一侧给出的键。 */
+export function sqliteNetworkLookupRange(input: SqliteNetworkCompareInput) {
+  return input.filters?.network ?? (input.keysFrom === 'network' ? 'all' as const : 'keys' as const);
+}
+
+/** 结果范围由执行路径生成。在签发同步快照前拒绝范围外的差异，避免将无关记录列为待删除。 */
+export function sqliteNetworkResultRange(input: SqliteNetworkCompareInput, counts: SqliteDataCompareOutput['counts']):
+    Pick<SqliteDataCompareOutput, 'filterScope' | 'sqliteNetworkKeyRange'> {
+  const { keysFrom, sqliteSide } = input;
+  if (keysFrom) {
+    const side = (keysFrom === 'sqlite') === (sqliteSide === 'source') ? 'source' : 'target';
+    if (counts[side === 'source' ? 'target-only' : 'source-only']) throw Error('比较结果包含所选匹配键范围以外的记录');
+    return { sqliteNetworkKeyRange: { sqliteSide, side } };
+  }
+  return input.filters ? { filterScope: sqliteNetworkUsesLookup(input) ? 'either-side' : 'independent' } : {};
+}
 
 /** 只接收 Main 已读出的 SQLite 原值，不允许渲染进程提供待写入的数据行。 */
 export const sqliteNetworkSyncRowsSchema = z.array(z.array(keyValue.nullable()).max(dataCompareMappingLimit))
@@ -89,13 +127,14 @@ export type SqliteNetworkSyncSource = z.infer<typeof sqliteNetworkSyncSourceSche
 
 const endpoints = sqliteNetworkCompareScopeSchema.shape;
 const profileOptions = { family: z.literal('sqlite-network'), mapping: dataCompareMappingSchema,
-  filters: savedFilters.optional(), matchFilteredKeys: z.literal(true).optional() };
+  filters: savedFilters.optional(), matchFilteredKeys: z.literal(true).optional(), keysFrom };
 
 /** 方案按左右端点保存，筛选仍跟随实际引擎。两端的连接可通过方案文件重新绑定。 */
 export const sqliteNetworkCompareProfileSchema = z.discriminatedUnion('sqliteSide', [
   z.object({ ...profileOptions, sqliteSide: z.literal('source'), source: endpoints.sqlite, target: endpoints.network }).strict(),
   z.object({ ...profileOptions, sqliteSide: z.literal('target'), source: endpoints.network, target: endpoints.sqlite }).strict(),
 ]).refine(({ source, target }) => source.connectionId !== target.connectionId, '请选择两个不同类型的连接')
+  .refine(validKeyRange, keyRangeError)
   .refine(input => !input.matchFilteredKeys || !!input.filters, '按匹配键核对需要保存筛选条件');
 export type SqliteNetworkCompareProfile = z.infer<typeof sqliteNetworkCompareProfileSchema>;
 

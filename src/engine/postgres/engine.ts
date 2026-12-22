@@ -13,7 +13,7 @@ import { postgresSequenceTargets, postgresSequenceVisibleSql, readPostgresSequen
 import { randomUUID } from 'node:crypto';
 import { readPostgresFullColumnIndexFacts, readPostgresSqliteSnapshot } from './sqliteTransferSource';
 import type { SqliteTransferDestination, SqliteTransferReadMode } from '../sqliteTransferSnapshot';
-import { sqliteNetworkCompareProjectionSchema, type SqliteNetworkCompareProjection, type SqliteNetworkSyncSource } from '../../shared/sqliteNetworkCompare';
+import { sqliteNetworkCompareProjectionSchema, sqliteNetworkLookupRange, sqliteNetworkResultRange, type SqliteNetworkCompareProjection, type SqliteNetworkSyncSource } from '../../shared/sqliteNetworkCompare';
 import { compareSqliteSourceToNetwork, matchSqliteNetworkRows, postgresSqliteSyncCodec, type SqliteNetworkMatch } from '../sqliteNetworkSync';
 import { postgresSqliteSourceSchema, type PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
 import type {
@@ -1092,7 +1092,7 @@ export class PostgresEngine {
     const prepared = await this.withCompareTask(compare.taskId, profile, profile, { source: target, target },
       (_, readTarget) => readTarget(async (connection, check) => {
         const data = await readPostgresCompareTable(connection, target, undefined, check,
-          { capture: true, mapping: compare.mapping, side: 'target', range: match ? compare.filters?.network ?? 'keys' : undefined });
+          { capture: true, mapping: compare.mapping, side: 'target', range: match ? sqliteNetworkLookupRange(compare) : undefined });
         const codecs = data.typeOids.map(postgresSqliteSyncCodec);
         const resolved = match ? await matchSqliteNetworkRows(rows, data.filtered, compare.mapping, codecs, check, data.readKeys,
           keys => match.readSource(keys), (values, indexes) => canonicalizePostgresSqliteFloats(connection, values,
@@ -1111,11 +1111,11 @@ export class PostgresEngine {
           })),
         };
         if (evidence) await canonicalizePostgresSqliteFloats(connection, evidence.rows.flatMap(row => row.after ? [row.after] : []), data.typeOids, check);
-        return { output: { ...compared.output, ...(match && { filterScope: 'either-side' as const }) }, evidence };
+        return { output: { ...compared.output, ...sqliteNetworkResultRange(compare, compared.output.counts) }, evidence };
       }));
     if (!prepared) return;
     return this.rememberSyncSnapshot(prepared.output, prepared.evidence, { source, target, owner: raw.owner, revision: raw.connectionRevision, previousSelection },
-      JSON.stringify([source, target, compare.mapping, compare.filters]), previous);
+      JSON.stringify([source, target, compare.mapping, compare.filters, compare.keysFrom]), previous);
   }
 
   private previousSyncSelection(previous: Input['previousSelection'], owner: string, revision: number) {

@@ -107,6 +107,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   }));
   const [serverRange, setServerRange] = useState<PostgresAdvancedTableFilter>(initialNetworkFilters?.network ?? { rules: [], mode: 'all' });
   const [matchFilteredKeys, setMatchFilteredKeys] = useState(initialNetworkProfile?.matchFilteredKeys === true);
+  const [keysFrom, setKeysFrom] = useState(initialNetworkProfile?.keysFrom);
+  const targetKeysOnly = !!keysFrom && keysFrom === (networkReview?.sqliteSide === 'target' ? 'sqlite' : 'network');
   const hasNetworkRules = sqliteRange.filters.length > 0 || serverRange.rules.length > 0;
   const serverConditions = isPostgresTableFiltered(serverRange) ? serverRange : undefined;
   const hasActiveRules = !!serverConditions || sqliteRange.filters.some(rule => rule.enabled !== false);
@@ -186,7 +188,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     const pair = sqliteSide === 'source' ? { source: sqlite, target: network } : { source: network, target: sqlite };
     try {
       const filters = networkConditions(true);
-      const parsed = sqliteNetworkCompareProfileSchema.safeParse({ ...pair, family: 'sqlite-network', sqliteSide, mapping, filters,
+      const parsed = sqliteNetworkCompareProfileSchema.safeParse({ ...pair, family: 'sqlite-network', sqliteSide, mapping, filters, keysFrom,
         ...(filters && matchFilteredKeys ? { matchFilteredKeys: true } : {}) });
       return parsed.success ? parsed.data : undefined;
     } catch { return undefined; }
@@ -224,9 +226,9 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     running.current = taskId; setBusy(true); clear(!!output);
     try {
       const networkFilters = networkConditions();
-      const next = networkReview ? await invoke('sqlite.compareNetworkData', { ...networkReview, taskId, mapping, filters: networkFilters,
+      const next = networkReview ? await invoke('sqlite.compareNetworkData', { ...networkReview, taskId, mapping, filters: networkFilters, keysFrom,
         ...(networkFilters && matchFilteredKeys ? { matchFilteredKeys: true } : {}),
-        ...(allowNetworkSync && (!networkFilters || matchFilteredKeys) ? { sync: true, previousSelection } : {}) }) :
+        ...(allowNetworkSync && (!networkFilters || matchFilteredKeys || keysFrom) ? { sync: true, previousSelection } : {}) }) :
         await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
         ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}),
         ...(fixedReview ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
@@ -312,14 +314,15 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
       </div>}
       {transferScope ? <p>{batchText.fromTransferScope}</p> : !fixedReview && <SqliteCompareFilterFields value={filter} disabled={locked} change={next => { setFilter(next); clear(); }}/>}
       {networkReview && <SqliteNetworkCompareFilters scope={networkReview} sqlite={sqliteRange} network={serverRange} disabled={locked}
-        changeSqlite={update => { if (canConfigure()) { setSqliteRange(update); clear(); } }}
-        changeNetwork={next => { if (!canConfigure()) return false; setServerRange(next); clear(); return true; }}/>}
-      {networkReview && hasNetworkRules && <label>
+        keysFrom={keysFrom} changeRange={next => { if (canConfigure()) { setKeysFrom(next); setMatchFilteredKeys(false); clear(); } }}
+        changeSqlite={update => { if (canConfigure() && keysFrom !== 'network') { setSqliteRange(update); clear(); } }}
+        changeNetwork={next => { if (!canConfigure() || keysFrom === 'sqlite') return false; setServerRange(next); clear(); return true; }}/>}
+      {networkReview && !keysFrom && hasNetworkRules && <label>
         <input type="checkbox" checked={matchFilteredKeys} disabled={locked || !hasActiveRules} onChange={event => {
           if (canConfigure()) { setMatchFilteredKeys(event.target.checked); clear(); }
         }}/>{allowNetworkSync ? batchText.matchNetworkFilteredKeys : batchText.matchNetworkFilteredKeysReadOnly}
       </label>}
-      {networkReview && hasNetworkRules && !hasActiveRules && <p>{batchText.networkFiltersDisabled}</p>}
+      {networkReview && !keysFrom && hasNetworkRules && !hasActiveRules && <p>{batchText.networkFiltersDisabled}</p>}
       {distinct && <DataCompareMapping key={JSON.stringify([source.connectionId, source.table, target.connectionId, target.table])}
         family={networkReview?.sqliteSide === 'target' ? networkFamily ?? family : family}
         targetFamily={networkReview?.sqliteSide === 'source' ? networkFamily : family}
@@ -343,9 +346,10 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         {output.snapshot !== 'separate-engines' && <p>{output.snapshot === 'one-file' ? text.singleSnapshot : text.splitSnapshot}</p>}
         {output.filterScope && <p>{output.filterScope === 'either-side' ? text.matchedScope
           : networkReview ? batchText.networkCompareIndependent : text.independentScope}</p>}
+        {output.sqliteNetworkKeyRange && <p>{output.sqliteNetworkKeyRange.side === 'source' ? batchText.sourceKeysResult : batchText.targetKeysResult}</p>}
         <p role="status">{keyTitle}　{output.keyColumns.join('，')}　{[[text.sourceRows, output.sourceRows], [text.targetRows, output.targetRows], [text.equal, output.equal], ...kinds.map(item => [text[item], output.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>
         {output.syncSnapshotId ? <p>{networkReview && (networkTarget ? batchText.sqliteSourceSyncSnapshot : batchText.networkSyncSnapshot)} {mapping.length ? mappingText.sync : syncText.scope}　{syncText.count(marked.size)}</p> :
-          allowSync && output.differences.length > 0 && (!networkReview || !readNetworkFilters || matchFilteredKeys) &&
+          allowSync && output.differences.length > 0 && (!networkReview || !readNetworkFilters || matchFilteredKeys || keysFrom) &&
             <p>{networkTarget ? batchText.sqliteSourceSyncUnavailable : networkReview ? syncText.unavailable : mapping.length ? mappingText.sqliteSyncUnavailable : syncText.unavailable}</p>}
         {preview && <fieldset disabled={syncBusy}>
           <legend>{syncText.preview}</legend>
@@ -383,8 +387,9 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     </div>
     <footer className="modal-footer"><button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
       {renderTransfer && (!networkReview || selectedNetworkTables) && !preview && <button type="button"
-        disabled={locked || fixedSqliteTarget || (networkReview ? !distinct || !mapping.length : !ready)} onClick={() => {
-        if (!canConfigure()) return;
+        disabled={locked || fixedSqliteTarget || targetKeysOnly || (networkReview ? !distinct || !mapping.length : !ready)} onClick={() => {
+        // 右侧取键无法直接表达为左侧传输筛选，不能将范围意外扩大为左侧整表。
+        if (!canConfigure() || targetKeysOnly) return;
         try {
           const draft = !networkReview ? comparedSingleTransfer(family, { source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
             mapping: mapping.length ? mapping : undefined, filter: hasFilter ? filter : undefined }) : networkReview.sqliteSide === 'source'

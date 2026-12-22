@@ -3,7 +3,7 @@ import { batchPairLimit } from './dataCompareBatch';
 import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
 import { dataCompareDifferenceFilterSchema } from './dataCompareDifferenceFilter';
 import { transferReviewScopeSchema } from './transferCompareScope';
-import { sqliteNetworkCompareReportFiltersSchema } from './sqliteNetworkCompare';
+import { sqliteNetworkCompareReportFiltersSchema, sqliteNetworkKeyRangeSchema } from './sqliteNetworkCompare';
 
 export const dataCompareReportFormat = 'tabrelio.data-comparison';
 export const dataCompareBatchReportFormat = 'tabrelio.data-comparison-batch';
@@ -43,6 +43,7 @@ export const dataCompareReportSchema = z.object({
   snapshot: z.enum(['shared', 'separate']),
   comparisonFilter,
   sqliteNetworkFilters: sqliteNetworkCompareReportFiltersSchema.optional(),
+  sqliteNetworkKeyRange: sqliteNetworkKeyRangeSchema.optional(),
   transferScope,
   filterScope: z.enum(['either-side', 'independent']).optional(),
   scope: z.discriminatedUnion('mode', [
@@ -59,10 +60,21 @@ export const dataCompareReportSchema = z.object({
     (report.engine === 'sqlite') === (report.transferScope.family === 'sqlite')
   : report.version === 1, '报告版本、数据库类型与传输范围不一致')
   .refine(report => {
-    if (report.engine !== 'sqlite-network') return !report.sqliteNetworkFilters;
+    const range = report.sqliteNetworkKeyRange;
+    if (report.engine !== 'sqlite-network') return !report.sqliteNetworkFilters && !range;
     // 两个方向都能按命中键回查，SQLite 端固定使用 main。跨库比较始终使用独立快照。
     if (report.comparisonFilter || report.snapshot !== 'separate') return false;
     const filters = report.sqliteNetworkFilters;
+    if (range) {
+      // 不带筛选时也要记录哪张表提供了键，防止把局部核对报告误认为两张整表的比较。
+      const excluded = range.side === 'source' ? 'target-only' : 'source-only';
+      const { sourceRows, targetRows, equal, differences } = report.totals;
+      return !report.filterScope && report[range.sqliteSide].database === 'main' &&
+        (!filters || filters.sqliteSide === range.sqliteSide && !(range.side === range.sqliteSide ? filters.network : filters.sqlite)) &&
+        !differences[excluded] && !report.differences.some(item => item.kind === excluded) &&
+        sourceRows === equal + differences.different + differences['source-only'] &&
+        targetRows === equal + differences.different + differences['target-only'];
+    }
     return filters ? !!report.filterScope && report[filters.sqliteSide].database === 'main' : !report.filterScope;
   }, 'SQLite 跨引擎报告的筛选须与实际读取范围一致')
   .refine(({ scope, columns }) => scope.mode === 'selected' ||

@@ -15,6 +15,7 @@ import type { QueryOutcome, SqliteConnectionProfile, TaskEvent } from '../../src
 vi.mock('electron', () => ({ utilityProcess: { fork: () => { throw Error('SQLite运行时测试必须使用真实隔离Node进程'); } } }));
 import { SqliteRuntime } from '../../src/main/sqliteRuntime';
 import { requireBatchSyncSelection } from '../../src/shared/dataCompareBatchSync';
+import { reverseDataCompareMapping } from '../../src/shared/dataCompareMapping';
 
 interface ProcessRecord { child: ChildProcess; kills: number; sent: SqliteWorkerRequest[]; exited: Promise<SqliteProcessExit>; }
 const directories: string[] = [], processes: ProcessRecord[] = [], runtimes = new Set<SqliteRuntime>();
@@ -274,6 +275,54 @@ describe('SQLite 数据比较真实快照', () => {
     filters: import('../../src/shared/sqliteTableBrowse').SqliteTableFilter[] = [], controller = new AbortController()) {
     return app.request('sqlite.compareData', { source: { source, target, filters, mode: 'and', taskId: 'compare-fixture' }, signal: controller.signal, assertOwner() {} });
   }
+
+  it('单侧取键用实际存储值回查复合键，不能把网络库的额外键带回比较或同步快照', async () => {
+    const profile = fixture(), { runtime: app } = runtime([profile]);
+    seed(profile, `CREATE TABLE keyed(id INTEGER, code TEXT, value TEXT);
+      INSERT INTO keyed VALUES(9223372036854775807,'领用','原值'),(2,'未选','保留')`);
+    const source = { taskId: 'limited', sqlite: endpoint(profile, 'keyed'), sqliteSide: 'source', keysFrom: 'sqlite',
+      network: { connectionId: 'server', database: 'orders', table: 'inbound' },
+      mapping: [{ source: 'code', target: 'name', key: true }, { source: 'value', target: 'note', key: false },
+        { source: 'id', target: 'ref', key: true }],
+      filters: { sqlite: { mode: 'and', filters: [{ column: 'code', operator: 'eq', value: { kind: 'text', value: '领用' } }] } } };
+    const options = { source, signal: new AbortController().signal, assertOwner() {} };
+    const id = { type: 'integer', value: '9223372036854775807' }, other = { type: 'integer', value: '2' };
+    const readNetwork = vi.fn(async () => [['领用', '原值', id]]);
+    const result = await app.request('sqlite.compareNetworkData', { ...options, readNetwork });
+    expect(readNetwork).toHaveBeenCalledExactlyOnceWith([['领用', id]]);
+    expect(result).toMatchObject({ equal: 1, sourceRows: 1, targetRows: 1, sqliteNetworkKeyRange: { sqliteSide: 'source', side: 'source' } });
+    await expect(app.request('sqlite.compareNetworkData', { ...options, readNetwork: async () => [['未选', '保留', other]] }))
+      .rejects.toThrow('超出 SQLite 核对范围');
+    await expect(app.request('sqlite.compareNetworkSource', { ...options, source: { ...source, sync: true },
+      readScope: async () => [['领用', id], ['未选', other]] })).rejects.toThrow('超出 SQLite 核对范围');
+    seed(profile, "INSERT INTO keyed VALUES(9223372036854775807,'领用','重复')");
+    await expect(app.request('sqlite.compareNetworkData', { ...options, readNetwork })).rejects.toThrow('重复主键');
+    expect(readNetwork).toHaveBeenCalledOnce();
+  });
+
+  it('网络库单侧无筛选时仅回查给出的键，空范围不能触发读取 SQLite 整表', async () => {
+    const profile = fixture(), { runtime: app } = runtime([profile]);
+    seed(profile, `CREATE TABLE large_table(id INTEGER PRIMARY KEY, note TEXT);
+      WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n < 10001)
+      INSERT INTO large_table SELECT n,'本地' FROM ids`);
+    const source = { taskId: 'network-only', sqlite: endpoint(profile, 'large_table'), sqliteSide: 'target', keysFrom: 'network',
+      network: { connectionId: 'server', database: 'orders', table: 'inbound' },
+      mapping: [{ source: 'ref', target: 'id', key: true }, { source: 'label', target: 'note', key: false }] };
+    const options = { source, signal: new AbortController().signal, assertOwner() {} };
+    const id = { type: 'integer', value: '10001' };
+    const readNetwork = vi.fn(async () => [[id, '远程']]);
+    const output = await app.request('sqlite.compareNetworkData', { ...options, readNetwork });
+    expect(readNetwork).toHaveBeenCalledExactlyOnceWith();
+    expect(output).toMatchObject({ sourceRows: 1, targetRows: 1, counts: { different: 1, 'target-only': 0 },
+      sqliteNetworkKeyRange: { sqliteSide: 'target', side: 'source' } });
+    const empty = await app.request('sqlite.compareNetworkData', { ...options, readNetwork: async () => [] });
+    expect(empty).toMatchObject({ sourceRows: 0, targetRows: 0, equal: 0, differences: [] });
+    const readScope = vi.fn(async () => [[id]]);
+    expect(await app.request('sqlite.compareNetworkSource', { ...options, source: { ...source, sqliteSide: 'source',
+      mapping: reverseDataCompareMapping(source.mapping), sync: true },
+      readScope })).toEqual([[id, '本地']]);
+    expect(readScope).toHaveBeenCalledExactlyOnceWith([]);
+  });
 
   it('跨文件复合主键比较全部真实差异，精确保留64位整数、BLOB、NULL及数值存储类型', async () => {
     const a = fixture('left'), b = fixture('right'), { runtime: app } = runtime([a, b]);

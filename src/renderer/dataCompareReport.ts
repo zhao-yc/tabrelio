@@ -17,6 +17,7 @@ export function captureDataCompareReport(output: CompareOutput, mapping: DataCom
   return {
     format: dataCompareReportFormat, version: context.transferScope ? transferDataCompareReportVersion : 1, ...context, snapshot: shared ? 'shared' : 'separate',
     ...(output.filterScope ? { filterScope: output.filterScope } : {}),
+    ...('sqliteNetworkKeyRange' in output && output.sqliteNetworkKeyRange ? { sqliteNetworkKeyRange: output.sqliteNetworkKeyRange } : {}),
     columns: output.columns.map((column, index) => {
       const name = typeof column === 'string' ? column : column.name;
       return { source: name, target: mapping[index]?.target ?? name, ...(typeof column === 'string' ? {} : { type: column.type }) };

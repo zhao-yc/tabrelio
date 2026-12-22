@@ -57,7 +57,7 @@ import { crossEngineCompareReportInputSchema } from '../shared/crossEngineCompar
 import { crossEngineCompareBatchSelectionSchema, crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineStructureExportSchema, crossEngineSyncPreviewSchema,
   crossEngineTransferCompareCommandSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
-import { sqliteNetworkCompareProjectionSchema, sqliteNetworkSyncSourceSchema } from '../shared/sqliteNetworkCompare';
+import { sqliteNetworkCompareProjectionSchema, sqliteNetworkSyncSourceSchema, sqliteNetworkUsesLookup } from '../shared/sqliteNetworkCompare';
 import { SqliteNetworkMatch } from './sqliteNetworkSync';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
 import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
@@ -379,7 +379,7 @@ export class Engine {
       const mysql = command === 'mysql.compareData.sqliteSource';
       if (mysql !== ('family' in compare.network) || (mysql ? !['mysql', 'mariadb'].includes(targetProfile.dialect) : targetProfile.dialect !== 'postgresql'))
         throw Error('SQLite 同步的原目标方言不符');
-      const match = compare.filters ? new SqliteNetworkMatch(compare.taskId, compare.mapping.length) : undefined;
+      const match = sqliteNetworkUsesLookup(compare) ? new SqliteNetworkMatch(compare.taskId, compare.mapping.length) : undefined;
       this.sqliteNetworkMatch = match;
       try {
         if (!mysql) return await this.postgres.compareSqliteSource(input, snapshot, match);

@@ -32,7 +32,7 @@ import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataComp
 import type { SqliteEditClaim } from './sqliteTableEdit';
 import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput,
   type SqliteDataCompareOutput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
-import type { SqliteNetworkCompareInput, SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
+import { sqliteNetworkUsesLookup, type SqliteNetworkCompareInput, type SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
 import { mappedKeyNames } from '../shared/dataCompareMapping';
 import { sqliteNetworkIndexCatalogueSchema, sqliteNetworkStructureCatalogueSchema, type SqliteNetworkStructureInspectInput } from '../shared/sqliteNetworkStructure';
 import { sameConnectionFamily } from '../shared/connectionDialect';
@@ -1912,7 +1912,7 @@ async function compareSqliteNetworkData(input: SqliteNetworkCompareInput, owner:
       const output = await broker.request('sqlite.compareNetworkData', { source: input, readNetwork, signal, assertOwner, capture });
       assertOwner();
       return registerSqliteSyncSnapshot(output, evidence, { owner: owner!, revision, networkSourceId: input.network.connectionId,
-        configuration: JSON.stringify([input.network, input.sqlite, input.mapping, input.filters, sourceSchema]) }, input.previousSelection, previous);
+        configuration: JSON.stringify([input.network, input.sqlite, input.mapping, input.filters, input.keysFrom, sourceSchema]) }, input.previousSelection, previous);
     } finally { signal.removeEventListener('abort', cancel); }
   });
 }
@@ -1943,9 +1943,10 @@ async function compareSqliteSourceForNetworkSync(input: SqliteNetworkCompareInpu
       return Promise.race([broker.request('network.compareData.sqliteScope', { taskId }), started.done.then(() => undefined)]);
     } });
     assertOwner();
-    const started = input.filters ? record : begin(rows);
+    const lookup = sqliteNetworkUsesLookup(input);
+    const started = lookup ? record : begin(rows);
     if (!started) throw Error('SQLite 筛选同步的原读取已结束');
-    if (input.filters && rows) await broker.request('network.compareData.sqliteRows', { taskId, rows });
+    if (lookup && rows) await broker.request('network.compareData.sqliteRows', { taskId, rows });
     const result = await started.done as SqliteDataCompareOutput | undefined;
     assertOwner();
     if (started.cancelled) throw Error(sqliteDataCompareZh.cancelled);

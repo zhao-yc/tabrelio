@@ -101,6 +101,24 @@ describe('表数据比较报告', () => {
       expect(dataCompareReportSchema.safeParse(invalid).success).toBe(false);
   });
 
+  it('单侧取键报告明确记录取键方向和 SQLite 端，拒绝越界差异、错误行数及取键表以外的筛选', () => {
+    const sqliteNetworkKeyRange = { side: 'source', sqliteSide: 'target' } as const;
+    const report = captureDataCompareReport({ ...output, snapshot: 'separate-engines', filterScope: undefined, sqliteNetworkKeyRange },
+      mapping, output.differences, { ...context, engine: 'sqlite-network', source: { ...context.source, database: 'warehouse' } });
+    expect(JSON.parse(encodeDataCompareReport(report)).sqliteNetworkKeyRange).toEqual(sqliteNetworkKeyRange);
+    const conditions = { sqliteSide: 'target', network: { mode: 'all', rules: [{ column: 'flag', operator: '=', value: '1' }] } };
+    expect(dataCompareReportSchema.parse({ ...report, sqliteNetworkFilters: conditions }).sqliteNetworkFilters).toEqual(conditions);
+    for (const patch of [
+      { engine: 'sqlite' }, { snapshot: 'shared' }, { filterScope: 'either-side' },
+      { sqliteNetworkKeyRange: { side: 'target', sqliteSide: 'target' } },
+      { sqliteNetworkKeyRange: { side: 'source', sqliteSide: 'source' } },
+      { sqliteNetworkFilters: { ...conditions, sqliteSide: 'source' } },
+      { sqliteNetworkFilters: { sqliteSide: 'target', sqlite: { mode: 'and', filters: [{ column: 'code', operator: 'notNull' }] } } },
+      { totals: { ...report.totals, targetRows: 2 } },
+      { differences: [{ kind: 'target-only', key: output.differences[0].key, cells: [{ column: 2, target: null }] }] },
+    ]) expect(dataCompareReportSchema.safeParse({ ...report, ...patch }).success).toBe(false);
+  });
+
   it('多表报告逐对计量并保留失败范围，超额时不截断数据或加入不完整的表对', () => {
     const report = captureDataCompareReport(output, mapping, output.differences, { ...context, scope: { mode: 'filtered', key: '', kind: 'all' } });
     const compared = { status: 'compared' as const, report };
