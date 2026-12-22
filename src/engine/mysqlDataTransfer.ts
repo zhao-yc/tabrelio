@@ -50,7 +50,7 @@ interface TransferForeignKey {
 export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
   columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string;
-    nullable?: boolean; hasDefault?: boolean;
+    nullable?: boolean; hasDefault?: boolean; defaultDefinition?: ReadColumnDefault;
     crossFamilyType?: string; allowsOmission: boolean; generated?: true; onUpdate?: true; autoIncrement?: true;
     characterEncoding?: TableEncodingPair; enumLabels?: readonly string[]; enumLabelCount?: number }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
@@ -153,9 +153,10 @@ export async function readTransferAutoIncrement(context: StructureTaskContext, e
 
 /** 保留服务器原定义和完整的跨库引用，供后续配对及目标回读。 */
 export async function readTransferTable(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string,
-  { preserveTableOptions = false, explicitEncoding = false, portableSql = false, lockedForeignKeys = false, creationSource = false,
+  { preserveTableOptions = false, explicitEncoding = false, portableSql = false, lockedForeignKeys = false, creationSource = false, readDefaults = false,
     nativeEnumFields = [], probeEnums = false }: {
-    preserveTableOptions?: boolean; explicitEncoding?: boolean; portableSql?: boolean; lockedForeignKeys?: boolean; creationSource?: boolean;
+    preserveTableOptions?: boolean; explicitEncoding?: boolean; portableSql?: boolean; lockedForeignKeys?: boolean;
+    creationSource?: boolean; readDefaults?: boolean;
     nativeEnumFields?: readonly string[]; probeEnums?: boolean;
   } = {}): Promise<TransferTable> {
   const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name }, { storage: preserveTableOptions }), doc = structureDocumentOf(read);
@@ -274,6 +275,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     const enumeration = typeName === 'ENUM' ? mysqlEnumCatalogue(column, doc.context) : undefined;
     return { name: column.name, type: column.type.raw, typeName, binary, typeSignature,
       nullable: nullability.get(column.name), hasDefault: column.default.kind !== 'none' && column.default.kind !== 'null',
+      ...(readDefaults ? { defaultDefinition: column.default } : {}),
       ...(encoding.charset && encoding.collation ? { characterEncoding: { charset: encoding.charset, collation: encoding.collation } } : {}),
       ...(enumeration ? { enumLabelCount: enumeration.count, ...(enumeration.labels ? { enumLabels: enumeration.labels } : {}) } : {}),
       crossFamilyType: portableTransferType(column.type.raw, typeName, tokens, encoding.charset), ...(computed ? { generated: true as const } : {}),

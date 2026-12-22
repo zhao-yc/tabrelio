@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { sqliteNetworkCompareScopeSchema } from './sqliteNetworkCompare';
+import { sqliteTableCreateDefaultSchema } from './sqliteTableCreate';
 
 export const sqliteNetworkStructureInspectSchema = sqliteNetworkCompareScopeSchema.extend({ taskId: z.uuid() });
 export type SqliteNetworkStructureInspectInput = z.infer<typeof sqliteNetworkStructureInspectSchema>;
@@ -9,6 +10,8 @@ const column = z.object({
   nullable: z.boolean(), generated: z.boolean(), hasDefault: z.boolean(),
   primaryOrder: z.number().int().min(0).max(1024),
   sqliteType: z.enum(['TEXT', 'INTEGER', 'ANY', 'BLOB']), canAdd: z.boolean(),
+  sqliteDefault: sqliteTableCreateDefaultSchema.refine(value => !value.kind.startsWith('current-') &&
+    (value.kind !== 'text' || !value.value.includes('\0'))).optional(),
 }).strict();
 export type SqliteNetworkStructureColumn = z.infer<typeof column>;
 export const sqliteNetworkStructureCatalogueSchema = z.object({

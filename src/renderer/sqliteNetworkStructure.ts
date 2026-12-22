@@ -13,6 +13,7 @@ type Column = Pick<SqliteNetworkStructureColumn, 'name' | 'declaredType' | 'null
 export type SqliteNetworkColumnAddition = { name: string; storage: 'integer' | 'real' | 'text' | 'blob'; nullable: boolean; literal?: string };
 export interface SqliteNetworkStructureRow {
   source?: Column; target?: Column; network: SqliteNetworkStructureColumn | undefined;
+  sqliteType?: SqliteNetworkStructureColumn['sqliteType'] | 'REAL';
   changes: string[]; add?: Extract<SqliteColumnsAction, { kind: 'add' }>; networkAdd?: SqliteNetworkColumnAddition;
 }
 const fold = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
@@ -84,11 +85,13 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     const sqliteColumn = sqliteSide === 'source' ? source : target;
     const serverName = (sqliteSide === 'source' ? target : source)?.name;
     const network = serverName === undefined ? undefined : remote.get(serverName);
+    // 普通 SQLite 表中的 ANY 有数值亲和性。带 REAL 默认值的列使用 REAL，保持整数形浮点数的存储类别。
+    const projectedType = network?.sqliteType === 'ANY' && network.sqliteDefault?.kind === 'real' && !sqlite.strict ? 'REAL' : network?.sqliteType;
     const changes: string[] = [];
     if (!source || !target) changes.push(text.missing);
     else if (network && sqliteColumn) {
       if (source.name !== target.name) changes.push(text.names);
-      if (sqliteColumn.declaredType.trim().toUpperCase() !== network.sqliteType) changes.push(text.type);
+      if (sqliteColumn.declaredType.trim().toUpperCase() !== projectedType) changes.push(text.type);
       if (source.nullable !== target.nullable) changes.push(text.nullable);
       if (source.generated !== target.generated) changes.push(text.generated);
       if (source.hasDefault !== target.hasDefault) changes.push(text.defaultValue);
@@ -96,10 +99,10 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     const mayAdd = sqliteSide === 'target' && !target && !sqlite.readOnly && network?.canAdd &&
       !names.has(fold(network.name)) && serverNames.get(fold(network.name)) === 1;
     const column = mayAdd && network ? sqliteTableCreateColumnSchema.safeParse({
-      name: network.name, declaredType: network.sqliteType, nullable: true, default: { kind: 'none' },
+      name: network.name, declaredType: projectedType ?? network.sqliteType, nullable: network.nullable, default: network.sqliteDefault ?? { kind: 'none' },
     }) : undefined;
     const networkAdd = source && !target ? outbound.get(source.name) : undefined;
-    return { source, target, network, changes, ...(column?.success ? { add: { kind: 'add', column: column.data } } : {}),
+    return { source, target, network, sqliteType: projectedType, changes, ...(column?.success ? { add: { kind: 'add', column: column.data } } : {}),
       ...(networkAdd ? { networkAdd } : {}) };
   }
 
@@ -120,12 +123,15 @@ export function sqliteNetworkPrimary(rows: SqliteNetworkStructureRow[]) {
 }
 
 export function sqliteNetworkStructureDifferences(rows: SqliteNetworkStructureRow[]): StructureCompareReport['differences'] {
-  const definition = (column: Column, network?: SqliteNetworkStructureColumn) => JSON.stringify({ ...column,
-    ...(network ? { sqliteType: network.sqliteType } : {}) });
+  const definition = (column: Column, { network, sqliteType }: SqliteNetworkStructureRow) => {
+    const { name, declaredType, nullable, generated, hasDefault, primaryOrder } = column;
+    return JSON.stringify({ name, declaredType, nullable, generated, hasDefault, primaryOrder,
+      ...(column === network ? { canAdd: network.canAdd, sqliteType } : {}) });
+  };
   const differences: StructureCompareReport['differences'] = rows.filter(row => row.changes.length).map(row => ({
     category: 'columns', name: (row.source ?? row.target)!.name, status: row.target ? row.source ? 'changed' : 'removed' : 'added',
-    source: row.source && { definition: definition(row.source, row.source === row.network ? row.network : undefined) },
-    target: row.target && { definition: definition(row.target, row.target === row.network ? row.network : undefined) },
+    source: row.source && { definition: definition(row.source, row) },
+    target: row.target && { definition: definition(row.target, row) },
     changedProperties: row.changes,
   }));
   const key = sqliteNetworkPrimary(rows);

@@ -12,6 +12,7 @@ import { collectSqliteComparisonValues, emptySqliteTransferRows, openSqliteTrans
   type SqliteTransferSnapshot } from './sqliteTransferSnapshot';
 import { structureTaskQuery } from './structureDefinition';
 import { readSqliteNetworkKeyScope, sqliteNetworkKeyPart } from './sqliteNetworkCompareKeys';
+import { mysqlSqliteColumnDefault } from './sqliteNetworkColumnDefaults';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const integers = new Set(['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'INTEGER', 'BIGINT', 'YEAR']);
@@ -40,7 +41,7 @@ export async function readMysqlSqliteSnapshot(context: TransferContext, request:
   const { table: name, database, connectionId, filter } = request, endpoint = { database, connectionId };
   await beginMysqlTransferSource(context);
   await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(database, name) + ' LIMIT 0');
-  const table = await readTransferTable(context, endpoint, name, { lockedForeignKeys: true });
+  const table = await readTransferTable(context, endpoint, name, { lockedForeignKeys: true, readDefaults: mode === 'structure' });
   if (!table.serverIdentity) throw Error('无法核对 MySQL／MariaDB 来源实例');
   const columns = sqliteTransferProjection(table.columns, comparison?.columns);
   const definition = { sourceColumns: columns.map(column => column.name), kinds: columns.map(sqliteKind),
@@ -49,14 +50,16 @@ export async function readMysqlSqliteSnapshot(context: TransferContext, request:
     await structureTaskQuery(context, 'ROLLBACK');
     context.checkCancelled();
     const primary = table.indexes.find(index => index.kind === 'primary')?.parts.map(part => part.columnName) ?? [];
-    if (columns.some(column => column.nullable === undefined || column.hasDefault === undefined)) throw Error('网络库字段的可空性或默认值目录不完整');
-    return { ...emptySqliteTransferRows, ...definition, structure: columns.map((column, index) => ({
-      name: column.name, declaredType: column.type, nullable: column.nullable!, generated: !!column.generated,
-      hasDefault: column.hasDefault!, primaryOrder: primary.indexOf(column.name) + 1,
-      sqliteType: sqliteNetworkStorageType[definition.kinds[index]],
-      canAdd: column.nullable === true && !column.generated && !column.hasDefault && !column.onUpdate &&
-        !column.autoIncrement && !primary.includes(column.name),
-    })) };
+    return { ...emptySqliteTransferRows, ...definition, structure: columns.map((column, index) => {
+      if (column.nullable === undefined || column.hasDefault === undefined || !column.defaultDefinition)
+        throw Error('网络库字段的可空性或默认值目录不完整');
+      const sqliteDefault = mysqlSqliteColumnDefault(column.defaultDefinition, column, table.context);
+      const canAdd = !column.generated && !column.onUpdate && !column.autoIncrement && !primary.includes(column.name) &&
+        !!sqliteDefault && (column.nullable === true || !['none', 'null'].includes(sqliteDefault.kind));
+      return { name: column.name, declaredType: column.type, nullable: column.nullable, generated: !!column.generated,
+        hasDefault: column.hasDefault, primaryOrder: primary.indexOf(column.name) + 1,
+        sqliteType: sqliteNetworkStorageType[definition.kinds[index]], canAdd, ...(canAdd && sqliteDefault ? { sqliteDefault } : {}) };
+    }) };
   }
   const where = comparison?.filter ? crossEngineMysqlWhere(table, comparison.filter) : filter && transferRowsWhere(table, filter, filter.group);
   const source: TransferRowTable = { ...table, columns: columns.map(column =>

@@ -7,6 +7,7 @@ import { sqliteDataCompareLimits } from '../../shared/sqliteDataCompare';
 import type { SqliteNetworkCompareProjection } from '../../shared/sqliteNetworkCompare';
 import { sqliteNetworkStorageType } from '../../shared/sqliteNetworkStructure';
 import { readSqliteNetworkKeyScope, sqliteNetworkKeyPart } from '../sqliteNetworkCompareKeys';
+import { postgresSqliteColumnDefault } from '../sqliteNetworkColumnDefaults';
 import type { PostgresConnection } from './connection';
 import { readRelation } from './tableWorkspace';
 import { collectSqliteComparisonValues, emptySqliteTransferRows, openSqliteTransferSnapshot, sqliteTransferProjection,
@@ -42,9 +43,12 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
   try {
     check();
     await connection.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', undefined, budget());
+    // 固定目录反编译使用的会话参数，让字节和浮点常量可以按单一格式核对。
+    if (mode === 'structure') for (const setting of ['search_path = pg_catalog', 'standard_conforming_strings = on',
+      "bytea_output = 'hex'", 'extra_float_digits = 3']) await connection.query('SET LOCAL ' + setting, undefined, budget());
     const { schema, name } = postgresRelationName(source.table);
     await connection.query(`LOCK TABLE ${quote(schema)}.${quote(name)} IN ACCESS SHARE MODE`, undefined, budget());
-    const relation = await readRelation(connection, source.table);
+    const relation = await readRelation(connection, source.table, { readDefaults: mode === 'structure' });
     if (!['r', 'p'].includes(relation.kind) || !relation.canReadSystemColumns) throw Error('来源须为可读取全部列的 PostgreSQL 本地表');
     let partitions: unknown;
     if (relation.kind === 'p') {
@@ -61,14 +65,19 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
     const definition = { sourceColumns: names, kinds: fields.map(field => field.kind),
       schema: JSON.stringify([connection.serverIdentity, relation.fingerprint, partitions]) };
     if (mode === 'structure') {
+      const defaults = relation.defaultExpressions;
+      if (!defaults || defaults.length !== relation.columns.length) throw Error('网络库字段默认值目录不完整');
       await connection.query('ROLLBACK', undefined, budget());
       check();
-      return { ...emptySqliteTransferRows, ...definition, structure: relation.columns.map((column, index) => ({
-        name: column.name, declaredType: column.type, nullable: column.nullable, generated: column.generated,
-        hasDefault: column.defaultValue, primaryOrder: relation.keys.indexOf(column.name) + 1,
-        sqliteType: sqliteNetworkStorageType[definition.kinds[index]],
-        canAdd: column.nullable && !column.generated && !column.defaultValue && !relation.keys.includes(column.name),
-      })) };
+      return { ...emptySqliteTransferRows, ...definition, structure: relation.columns.map((column, index) => {
+        const sqliteDefault = postgresSqliteColumnDefault(defaults[index], relation.typeOids[index], column.type);
+        const primaryOrder = relation.keys.indexOf(column.name) + 1;
+        const canAdd = !column.generated && !column.sequenceDefault && !primaryOrder && !!sqliteDefault &&
+          (column.nullable || !['none', 'null'].includes(sqliteDefault.kind));
+        return { name: column.name, declaredType: column.type, nullable: column.nullable, generated: column.generated,
+          hasDefault: column.defaultValue, primaryOrder, sqliteType: sqliteNetworkStorageType[definition.kinds[index]],
+          canAdd, ...(canAdd && sqliteDefault ? { sqliteDefault } : {}) };
+      }) };
     }
     // 筛选按原表的完整目录解析，允许使用未参与比较的列。
     const namesSet = new Set(relation.columns.map(column => column.name));

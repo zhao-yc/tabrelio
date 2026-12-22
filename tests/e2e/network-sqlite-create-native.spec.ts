@@ -400,6 +400,16 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
 
     // 从同一表对带入异名字段，补列预览与来源复核均不改写目标文件。
     await query('ALTER TABLE draft_target ADD COLUMN spare VARCHAR(40)');
+    const hexDefault = pg ? "'\\x00ff80'::bytea" : dialect === 'mysql' ? "(X'00FF80')" : "X'00FF80'";
+    const stringDefault = dialect === 'mysql' ? "('预设''文字')" : "'预设''文字'";
+    await query(`ALTER TABLE draft_target
+      ADD COLUMN preset_count BIGINT NOT NULL DEFAULT -9223372036854775808,
+      ADD COLUMN preset_decimal DECIMAL(30,12) DEFAULT 1234567890123456.123456789012,
+      ADD COLUMN preset_real ${pg ? 'REAL' : 'FLOAT'} DEFAULT 0.1,
+      ADD COLUMN preset_whole ${pg ? 'REAL' : 'FLOAT'} DEFAULT 2,
+      ADD COLUMN preset_bytes ${pg ? 'BYTEA' : 'BLOB'} DEFAULT ${hexDefault},
+      ADD COLUMN preset_text TEXT NOT NULL DEFAULT ${stringDefault},
+      ADD COLUMN dynamic_default TIMESTAMP DEFAULT CURRENT_TIMESTAMP`);
     await direct.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
     const structure = page.getByRole('dialog', { name: structureText.title, exact: true });
     await expect(structure.getByText('主键顺序 · ref → id', { exact: true })).toBeVisible();
@@ -410,20 +420,23 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       try { return structureCompareReportSchema.parse(JSON.parse(readFileSync(reportPath, 'utf8'))); } catch { return undefined; }
     }).toMatchObject({ engine: 'sqlite-network', sqliteNetwork: { sqliteSide: 'target', networkDialect: dialect },
       differences: expect.arrayContaining([expect.objectContaining({ name: 'spare', status: 'added' })]) });
-    const spare = structure.getByRole('checkbox', { name: structureText.addField('spare'), exact: true });
+    const addToSqlite = (name: string) => structure.getByRole('checkbox', { name: structureText.addField(name), exact: true });
     const columns = page.getByRole('dialog', { name: columnText.title, exact: true });
     const carrier = () => read("SELECT type, [notnull] AS required FROM pragma_table_info('reverse_target') WHERE name = 'spare'");
     const prior = imported();
     async function previewSpare() {
-      await spare.check();
+      for (const name of ['spare', 'preset_count', 'preset_decimal', 'preset_real', 'preset_whole', 'preset_bytes', 'preset_text'])
+        await addToSqlite(name).check();
+      await expect(addToSqlite('dynamic_default')).toHaveCount(0);
       await structure.getByRole('button', { name: structureText.openDraft, exact: true }).click();
       await columns.getByRole('button', { name: columnText.preview, exact: true }).click();
       await expect(columns.getByText(/ADD COLUMN .*spare.*TEXT/)).toBeVisible();
+      await expect(columns.getByText(/ADD COLUMN .*preset_count.*NOT NULL DEFAULT -9223372036854775808/)).toBeVisible();
       await columns.getByLabel(columnText.confirmation, { exact: true }).fill('main.reverse_target');
       expect(carrier()).toEqual([]);
     }
     await previewSpare();
-    await query('ALTER TABLE draft_target ADD COLUMN changed_after_preview INT');
+    await query('ALTER TABLE draft_target ALTER COLUMN preset_decimal SET DEFAULT 0.500000000000');
     const applyColumns = columns.getByRole('button', { name: columnText.apply, exact: true });
     await applyColumns.click();
     await expect(columns.getByText(structureText.sourceChanged, { exact: false })).toBeVisible();
@@ -436,6 +449,16 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     expect(carrier()).toEqual([{ type: 'TEXT', required: 0 }]);
     expect(imported()).toEqual(prior);
     expect(read('SELECT COUNT(*) AS count FROM reverse_target WHERE spare IS NOT NULL')).toEqual([{ count: 0 }]);
+    const defaultProjection = `SELECT DISTINCT CAST(preset_count AS TEXT) AS count_text, preset_decimal AS decimal_text,
+      preset_real AS amount, typeof(preset_real) AS storage, preset_whole AS whole_amount, typeof(preset_whole) AS whole_storage,
+      hex(preset_bytes) AS bytes, preset_text AS label FROM reverse_target`;
+    const sqliteDefaults = [{ count_text: '-9223372036854775808', decimal_text: '0.500000000000',
+      amount: Math.fround(0.1), storage: 'real', whole_amount: 2, whole_storage: 'real', bytes: '00FF80', label: "预设'文字" }];
+    expect(read(defaultProjection)).toEqual(sqliteDefaults);
+    // 验证后续省略字段的记录也取得相同默认值，再删除验证用的临时行。
+    writeLocal(`INSERT INTO reverse_target(id,"备注",amount) VALUES (10,'新增默认值核对',0)`);
+    expect(read(defaultProjection + ' WHERE id=10')).toEqual(sqliteDefaults);
+    writeLocal('DELETE FROM reverse_target WHERE id=10');
 
     await columns.getByRole('button', { name: columnText.close, exact: true }).click();
     await structure.getByRole('button', { name: structureText.close, exact: true }).click();

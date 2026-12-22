@@ -8,7 +8,7 @@ export const sqliteNetworkStructureZh = {
   names: '字段名称', type: 'SQLite 声明与迁移类型', missing: '缺少配对字段', same: '已比较属性一致',
   noPrimary: '无显式主键', add: '选中补建', addField: (name: string) => '补建字段 ' + name,
   openDraft: '预览选中的 SQLite 补列',
-  addHint: 'SQLite 在右侧时可补建来源独有的普通可空字段，采用上方所列迁移类型。',
+  addHint: '可向右侧 SQLite 补建选中的普通字段。受支持的常量默认值也用于读取目标旧行。',
   networkAddHint: '可向右侧网络库补建所选普通字段，并保留受支持的常量默认值。',
   networkBackfill: '有常量默认值的新字段会用该默认值填充目标表已有记录。',
   openNetworkDraft: '预览选中的网络库补列', networkDraftTitle: '向网络库补建字段',

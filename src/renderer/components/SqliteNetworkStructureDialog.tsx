@@ -177,7 +177,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
               return <tr key={JSON.stringify([row.source?.name, row.target?.name])}>
               <td>{row.source ? `${row.source.name} · ${row.source.declaredType || '—'}` : '—'}</td>
               <td>{row.target ? `${row.target.name} · ${row.target.declaredType || '—'}` : '—'}</td>
-              <td>{row.network?.sqliteType ?? '—'}</td><td>{row.changes.join('、') || text.same}</td>
+              <td>{row.sqliteType ?? '—'}</td><td>{row.changes.join('、') || text.same}</td>
               {canAdd && <td>{addition && <input type="checkbox" aria-label={text.addField(addition)}
                 disabled={selected.length >= selectionLimit && !selected.includes(addition)}
                 checked={selected.includes(addition)} onChange={event => {

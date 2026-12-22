@@ -61,6 +61,7 @@ interface Relation {
   isPartition: boolean;
   columns: PostgresTableColumn[];
   typeOids: string[];
+  defaultExpressions?: (string | null)[];
   keys: string[];
   fingerprint: string;
   capabilities: Capabilities;
@@ -142,7 +143,7 @@ const pageScope = ({ filter, sort }: Snapshot['options']) =>
 /** 每次从实际库读取关系、主键顺序、列权限与结构；标识符及类型显示均来自目录。 */
 export async function readRelation(connection: PostgresConnection, table: string,
   { catalogueOnly = false, headerComments = false, referenceHints = false, enumHints = false,
-    partitionTransfer = false, partitionSync = false } = {}): Promise<Relation> {
+    partitionTransfer = false, partitionSync = false, readDefaults = false } = {}): Promise<Relation> {
   const { schema, name } = postgresRelationName(table);
   const header = await connection.query(`
     SELECT c.oid, pg_catalog.pg_relation_filenode(c.oid), c.relkind, c.relispartition, c.relhasrules,
@@ -247,6 +248,7 @@ export async function readRelation(connection: PostgresConnection, table: string
   return {
     oid: info.c0, sql: postgresIdentifier(schema) + '.' + postgresIdentifier(name), kind, isPartition, columns, keys,
     typeOids: fields.rows.map(field => String(field.c6)),
+    ...(readDefaults ? { defaultExpressions: fields.rows.map(field => typeof field.c10 === 'string' ? field.c10 : null) } : {}),
     fingerprint: digest([identity, fields.rows.map(({ c12: _comment, c13: _reference, c14: _enumType, ...field }) => field)]),
     syncColumns,
     syncCompatible: syncEligible &&
