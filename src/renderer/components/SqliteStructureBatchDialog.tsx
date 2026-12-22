@@ -670,7 +670,6 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     ? reviewed.data.requiredAcknowledgements : undefined;
   const acknowledged = requiredAcknowledgements?.every(item => acknowledgements.includes(item)) ?? true;
   const locked = busy || unknown;
-  const recheck = useStructureRecheck(scope);
   function captureBatch(fresh = rawDifferences) {
     return captureStructureCompareBatch('sqlite', comparable, row => {
       const pair = pairFor(row), diff = fresh?.get(row.source);
@@ -731,6 +730,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
       setPicked({ ...next, pairedAttributes: retainPairedAttributes(next, next.columns) });
       return undefined;
     }));
+  const recheck = useStructureRecheck(scope, browser, captureBatch);
   const swapBlocked = chosen.length !== selected.size || chosen.some(row => !row.target) ||
     selectedViews.size > 0 || rows.some(row => !!row.newTarget);
   const profileOptions = directory && !copyScopeError && chosen.length === selected.size && chosen.every(row => row.target || row.missing)

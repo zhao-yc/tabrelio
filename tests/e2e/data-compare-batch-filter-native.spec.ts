@@ -428,6 +428,7 @@ test('从结构差异明细加入和移出同步勾选，重新确认删除风�
     // 在提交后另外修改两端，复查必须重新读取结构，不能依据执行回执推算或重放 SQL。
     await left.exec('ALTER TABLE stage_a ADD COLUMN local_only TEXT');
     await right.exec('ALTER TABLE stage_b ADD COLUMN other_field INTEGER');
+    for (const table of tables) await left.exec('ALTER TABLE ' + table + ' ADD COLUMN next_added INTEGER');
     await parent(recheck.run).click();
     const check = page.getByRole('dialog', { name: recheck.title, exact: true });
     const items = check.getByRole('table', { name: recheck.rows }).locator('tbody tr');
@@ -450,6 +451,9 @@ test('从结构差异明细加入和移出同步勾选，重新确认删除风�
     await page.screenshot({ path: info.outputPath('结构同步复查.png') });
     await state.selectOption('gone');
     await expect(panel).toHaveCount(0);
+    const checkButton = (name: string) => check.getByRole('button', { name, exact: true });
+    await expect(items.getByRole('checkbox')).toHaveCount(0);
+    await expect(checkButton(browser.selectAll)).toBeDisabled();
     await check.getByLabel(browser.search, { exact: true }).fill('stage_b');
     await expect(items).toHaveCount(1);
     await expect(items).toContainText('shared_added');
@@ -466,6 +470,79 @@ test('从结构差异明细加入和移出同步勾选，重新确认删除风�
     await button(browser.back).click();
     expect(await right.read('SELECT * FROM stage_a')).toEqual([{ id: 1, local_only: 42, shared_added: null }]);
     expect(await right.read('SELECT * FROM stage_b')).toEqual([{ id: 1, local_only: 42, shared_added: null, other_field: null }]);
+
+    // 从复查中选两张表新增的同名字段，再临时选入目标端独有字段。隐藏项必须参加核对，删除确认不可复用。
+    await parent(recheck.open).click();
+    const find = check.getByLabel(browser.search, { exact: true });
+    await state.selectOption('fresh');
+    await find.fill('next_added');
+    await expect(items).toHaveCount(2);
+    await checkButton(browser.selectAll).click();
+    await find.fill('other_field');
+    await expect(check.getByText(recheck.hidden(2))).toBeVisible();
+    await expect(checkButton(recheck.export)).toBeDisabled();
+    await items.getByRole('checkbox').check();
+    await checkButton(browser.review).click();
+    await expect(items).toHaveCount(3);
+    await expect(checkButton(browser.addSync)).toBeDisabled();
+    const approve = check.getByLabel(browser.removalConfirm(1), { exact: true });
+    await approve.check();
+    await expect(checkButton(browser.addSync)).toBeEnabled();
+    await checkButton(browser.return).click();
+    await checkButton(browser.review).click();
+    await expect(approve).not.toBeChecked();
+    await items.filter({ hasText: 'other_field' }).getByRole('checkbox').click();
+    await expect(check.getByText(browser.syncSummary(2, 2, 0))).toBeVisible();
+    await expect(approve).toHaveCount(0);
+    const extract = await saveStructureExtract(check, info, recheck.export, true);
+    expect(extract.mode).toBe('selected');
+    expect(extract.objects.map(entry => entry.position)).toEqual([1, 2]);
+    for (const entry of extract.objects) {
+      expect(entry.differences).toHaveLength(1);
+      expect(entry.differences[0]).toMatchObject({ name: 'next_added', status: 'added' });
+    }
+    expect(JSON.stringify(extract)).not.toMatch(/other_field|local_only|shared_added|stage_view|snapshotId|previewId/);
+    await items.filter({ hasText: 'stage_a' }).getByRole('button').click();
+    await page.screenshot({ path: info.outputPath('复查勾选剩余差异.png') });
+    await checkButton(browser.addSync).click();
+    await expect(check).toBeHidden();
+    await parent(recheck.open).click();
+    await find.fill('next_added');
+    await expect(items.filter({ hasText: browser.syncStates.selected })).toHaveCount(2);
+    await items.filter({ hasText: 'stage_b' }).getByRole('checkbox').check();
+    await checkButton(browser.review).click();
+    await checkButton(browser.removeSync).click();
+    await parent(recheck.open).click();
+    await find.fill('next_added');
+    await expect(items.filter({ hasText: 'stage_a' })).toContainText(browser.syncStates.selected);
+    await expect(items.filter({ hasText: 'stage_b' })).toContainText(browser.syncStates.available);
+    await checkButton(browser.selectPage).click();
+    await checkButton(browser.review).click();
+    await expect(check.getByText(browser.syncSummary(2, 1, 1))).toBeVisible();
+    await checkButton(browser.addSync).click();
+    // 勾选只更新清单。第二批仍需预览和全新的目标确认，回读验证首批结果、用户数据与未勾选字段都保留。
+    await parent(sqlite ? sqliteStructure.previewColumns : network.batchPlan).click();
+    await expect(confirm).toHaveValue('');
+    await expect(apply).toBeDisabled();
+    const nextSql = (await sql.allTextContents()).join('\n');
+    expect(nextSql.match(/next_added/g)).toHaveLength(2);
+    expect(nextSql).not.toMatch(/DROP|other_field|MODIFY COLUMN/i);
+    for (const table of tables)
+      expect(await right.read('SELECT * FROM ' + table)).not.toMatchObject([{ next_added: null }]);
+    await confirm.fill(sqlite ? 'main' : targetDb);
+    if (mysqlFamily) {
+      await expect(apply).toBeDisabled();
+      await structure.getByRole('checkbox', { name: mysqlStructure.batchRisk, exact: true }).check();
+    }
+    await apply.click();
+    await expect(parent(recheck.run)).toBeEnabled();
+    expect(await right.read('SELECT * FROM stage_a')).toEqual([{ id: 1, local_only: 42, shared_added: null, next_added: null }]);
+    expect(await right.read('SELECT * FROM stage_b')).toEqual([{ id: 1, local_only: 42, shared_added: null, next_added: null, other_field: null }]);
+    await parent(recheck.run).click();
+    await expect(items.filter({ hasText: 'next_added' }).filter({ hasText: recheck.states.gone })).toHaveCount(2);
+    await expect(items.filter({ hasText: 'shared_added' })).toHaveCount(0);
+    await expect(items.filter({ hasText: 'other_field' })).toHaveCount(1);
+    await checkButton(browser.back).click();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
     if (postgres) {

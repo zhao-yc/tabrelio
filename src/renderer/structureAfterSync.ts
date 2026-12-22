@@ -5,6 +5,28 @@ type Pair = ReturnType<typeof indexStructureReport>['objects'][number];
 export type RecheckState = 'gone' | 'remaining' | 'changed' | 'fresh' | 'uncertain';
 export type RecheckRow = { state: RecheckState; before?: StructureDetail; after?: StructureDetail; item: StructureDetail };
 
+/** 连接身份由比较窗口核对。再按原顺序逐对核对两份投影，只返回当前结果，不将历史对象交给同步入口。 */
+export function currentRecheckDocument(after: StructureCompareBatchReport, capture: () => StructureCompareBatchReport) {
+  try {
+    const fresh = capture();
+    if (fresh.engine !== after.engine || fresh.comparisons.length !== after.comparisons.length) return;
+    for (const [i, entry] of fresh.comparisons.entries()) {
+      if (JSON.stringify(entry) !== JSON.stringify(after.comparisons[i])) return;
+    }
+    return fresh;
+  } catch {
+    // 目录已卸载或当前范围超过报告预算时仍可只读查看上次复查。
+    return undefined;
+  }
+}
+
+/** 核对清单始终按当前比较的原始顺序排列。复查列表沿用旧报告顺序，不能直接拿列表下标调整同步。 */
+export function selectableRecheckRows(rows: RecheckRow[]) {
+  return rows.filter((row): row is RecheckRow & { after: StructureDetail } =>
+    !!row.after && row.state !== 'gone' && row.state !== 'uncertain')
+    .sort((a, b) => a.after.ordinal - b.after.ordinal);
+}
+
 function group<T>(items: T[], key: (item: T) => string) {
   const groups = new Map<string, T[]>();
   for (const item of items) {
@@ -31,11 +53,11 @@ function reliable({ entry }: Pair) {
 }
 
 function byItem(document: StructureCompareBatchReport, ids: Map<string, number>) {
-  const { objects, rows } = indexStructureReport(document);
+  const index = indexStructureReport(document), { objects, rows } = index;
   // 名称可能很长。每对对象只编码一次，明细索引复用两次比较共享的短编号。
   const keys = objects.map(pairKey);
   for (const key of keys) if (!ids.has(key)) ids.set(key, ids.size);
-  return { objects, keys, pairs: group(objects, item => keys[item.pair - 1]),
+  return { index, keys, pairs: group(objects, item => keys[item.pair - 1]),
     items: group(rows, item => JSON.stringify([ids.get(keys[item.pair - 1]), item.row.category, item.row.name])) };
 }
 
@@ -74,5 +96,5 @@ export function compareAfterSync(before: StructureCompareBatchReport, after: Str
     else if (!a) add('fresh', undefined, b);
     else add(signature(a) === signature(b) ? 'remaining' : 'changed', a, b);
   }
-  return { rows, counts, before: left.objects, after: right.objects, incomplete: pairs.size - trusted.size };
+  return { rows, counts, before: left.index.objects, after: right.index.objects, current: right.index, incomplete: pairs.size - trusted.size };
 }

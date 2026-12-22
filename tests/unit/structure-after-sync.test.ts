@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { compareAfterSync } from '../../src/renderer/structureAfterSync';
+import { compareAfterSync, currentRecheckDocument, selectableRecheckRows } from '../../src/renderer/structureAfterSync';
+import { extractStructureRows } from '../../src/renderer/structureReportBrowser';
 import { captureStructureCompareBatch, sqliteStructureReportRow } from '../../src/renderer/structureCompareReport';
 import { structureCompareReportFormat, type StructureCompareBatchReport, type StructureCompareReport } from '../../src/shared/structureCompareReport';
 
@@ -15,6 +16,37 @@ function compared(changes: Partial<StructureCompareReport> = {}): Entry {
     scope: 'table', source, target, differences: [col], ...changes } };
 }
 const batch = (...entries: Entry[]) => captureStructureCompareBatch('sqlite', entries, entry => entry);
+
+it('只绑定从当前窗口重新投影的报告，任一对象换序、定义变化、失效或超限都降为只读', () => {
+  const second = compared({ target: { ...target, table: 'other' } });
+  const saved = batch(compared(), second);
+  const latest = structuredClone(saved);
+  expect(currentRecheckDocument(saved, () => latest)).toBe(latest);
+  for (const different of [
+    batch(compared()), batch(second, compared()), batch(compared(), { ...pair, status: 'stale' }),
+    batch(compared({ differences: [{ ...col, source: { definition: 'TEXT' } }] }), second),
+    batch(compared({ differences: [{ ...col, blocked: '受限' }] }), second),
+    batch(compared({ target: { ...target, database: '新库' } }), second),
+    { ...latest, engine: 'postgresql' as const },
+  ]) expect(currentRecheckDocument(saved, () => different)).toBeUndefined();
+  expect(currentRecheckDocument(saved, () => { throw Error('超过上限'); })).toBeUndefined();
+});
+
+it('只勾选可靠且仍存在的差异，按当前报告顺序跨对象导出，排除同名歧义和历史定义', () => {
+  const second = { target: { ...target, table: 'orders_2' } };
+  const gone = { ...col, name: '上次独有' }, added = { ...col, name: '本次独有' };
+  const previous = batch(compared({ differences: [gone, ix, col] }), compared(second));
+  const current = batch(compared({ ...second, differences: [added, col] }),
+    compared({ differences: [{ ...col, source: { definition: 'TEXT' } }, ix, ix] }));
+  const result = compareAfterSync(previous, current);
+  const selection = selectableRecheckRows(result.rows);
+  expect(selection.map(row => row.state)).toEqual(['fresh', 'remaining', 'changed']);
+  expect(selection.map(row => row.after.ordinal)).toEqual([0, 1, 2]);
+  const exportData = extractStructureRows(result.current, selection.map(row => row.after), 'selected');
+  expect(exportData.objects.map(object => object.target.table)).toEqual(['orders_2', 'orders']);
+  expect(exportData.objects[1].differences).toEqual([{ ...col, source: { definition: 'TEXT' }, position: 1 }]);
+  expect(JSON.stringify(exportData)).not.toMatch(/上次独有|CREATE INDEX/);
+});
 
 it('按双端和类别对照重排后的同名差异，保留新旧定义', () => {
   const other = { target: { ...target, table: 'Orders' } };

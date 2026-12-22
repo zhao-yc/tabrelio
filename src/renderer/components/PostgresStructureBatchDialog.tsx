@@ -269,7 +269,6 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     return choices.length ? [{ kind: 'view', plan: { ...item.pair, comparison: stamp, selected }, choices }] : [];
   }
   const bulkObjects = filteredCompared.flatMap(item => selectionFor(item));
-  const recheck = useStructureRecheck(JSON.stringify([source.connectionId, source.database, target.connectionId, target.database]));
   function captureBatch(fresh = results) {
     return captureStructureCompareBatch('postgresql', comparedPairs, ({ kind, pair }) => {
       const result = fresh.get(resultKey(kind, pair.source)), sides = endpoints(pair);
@@ -311,6 +310,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
       // 目标独有项已在明细核对页单次确认，不改变父窗口的批选开关。
       return changeDifferences(objects, include, true);
     }));
+  const recheck = useStructureRecheck(JSON.stringify([source.connectionId, source.database, target.connectionId, target.database]), browser, captureBatch);
   const bulkSelectedCount = bulkObjects.reduce((count, { plan, choices }) => {
     const selected = new Set<string>(plan.selected);
     return count + choices.filter(choice => selected.has(choice.key)).length;

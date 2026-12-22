@@ -1,6 +1,7 @@
 import { act } from 'react';
 import { expect, it, vi } from 'vitest';
 import { useStructureRecheck } from '../../src/renderer/components/StructureRecheck';
+import { bindStructureSelection } from '../../src/renderer/structureReportSelection';
 import { structureBrowserZh as common, structureRecheckZh as text } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
 import { captureStructureCompareBatch, sqliteStructureReportRow } from '../../src/renderer/structureCompareReport';
 import { structureCompareReportFormat } from '../../src/shared/structureCompareReport';
@@ -21,9 +22,14 @@ it('只保留当前连接最近一轮报告，切换、超限及中止后无过�
   document.body.appendChild(host);
   const { createRoot } = await import('react-dom/client');
   const root = createRoot(host as unknown as Element), compare = vi.fn();
-  let tool: ReturnType<typeof useStructureRecheck>;
+  let tool: ReturnType<typeof useStructureRecheck>, revision = 0;
+  const apply = vi.fn(() => undefined);
+  const fresh = vi.fn(() => capture());
   function Window({ scope }: { scope: string }) {
-    tool = useStructureRecheck(scope);
+    tool = useStructureRecheck(scope, { scope: [scope, revision], bind: document =>
+      bindStructureSelection(document, (_index, report) => report.differences.map(row => ({
+        key: row.name, selected: false, removal: false,
+      })), apply) }, fresh);
     return <>{tool.controls(false, compare)}{tool.dialog}</>;
   }
   async function click(name: string) {
@@ -49,6 +55,33 @@ it('只保留当前连接最近一轮报告，切换、超限及中止后无过�
     await click(common.nextPage);
     expect(host.textContent).toContain('字段_25');
     expect(compare).not.toHaveBeenCalled();
+    await click(common.selectPage);
+    await click(common.previousPage);
+    await click(common.selectPage);
+    await click(common.review);
+    expect(host.textContent).toContain(common.syncSummary(1, 26, 0));
+    expect(fresh).toHaveBeenCalledTimes(1);
+    // 核对期间原窗口更新了结果。恢复同一个版本号也不能恢复过期的勾选能力。
+    revision++;
+    await render('连接一');
+    expect(host.textContent).toContain(text.stale);
+    expect(host.textContent).not.toContain(common.addSync);
+    expect(host.textContent).not.toContain(text.export);
+    revision--;
+    await render('连接一');
+    expect(host.textContent).toContain(text.stale);
+    expect(apply).not.toHaveBeenCalled();
+    await click(common.back);
+    await click(text.open);
+    await click(common.selectAll);
+    await click(common.review);
+    await click(common.addSync);
+    expect(apply).toHaveBeenCalledWith([{ index: 0, keys: Array.from({ length: 26 }, (_, i) => '字段_' + i) }], true);
+    expect(host.textContent).not.toContain(text.title);
+    fresh.mockImplementationOnce(() => capture(1));
+    await click(text.open);
+    expect(host.textContent).toContain(text.stale);
+    expect(host.textContent).not.toContain(common.selectAll);
     await click(common.back);
     await act(async () => tool.start());
     expect(host.textContent).not.toContain(text.open);

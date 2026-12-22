@@ -182,7 +182,6 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   });
   const reviewSelectedCount = reviewScopes.reduce((count, scope) => count + scope.toClear.length, 0);
   const reviewCanSelect = reviewScopes.some(scope => scope.toSelect.length > 0);
-  const recheck = useStructureRecheck(JSON.stringify([source.connectionId, source.database, target.connectionId, target.database]));
   function captureBatch(fresh = results) {
     return captureStructureCompareBatch('mysql-family', pairs, pair => {
       const result = fresh.get(pair), sides = endpoints(pair);
@@ -222,6 +221,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
       if (changes.length !== groups.length) return browserText.staleSelection;
       return changeReviews(changes, include);
     }));
+  const recheck = useStructureRecheck(JSON.stringify([source.connectionId, source.database, target.connectionId, target.database]), browser, captureBatch);
   const profileOptions = schemaCompareBatchConfigurationSchema.safeParse({ ...profileScope,
     source: sourceScope.data, target: targetScope.data,
     pairs: pairs.map(pair => ({ ...pair, ...(savedColumns.has(pair) ? { columnPairs: savedColumns.get(pair) } : {}) })),

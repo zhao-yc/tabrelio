@@ -68,7 +68,7 @@ export function Definitions({ item }: { item: StructureDetail }) {
 }
 
 /** 删除确认只对当前核对清单有效。离开核对或取消任何一项后，都必须重新确认。 */
-function SyncReview({ items, sync, exclude, change }: {
+export function SyncReview({ items, sync, exclude, change }: {
   items: StructureDetail[]; sync: StructureSync; exclude(rows: StructureDetail[]): void;
   change(include: boolean, allowRemoval: boolean): void;
 }) {
@@ -259,6 +259,10 @@ function StructureReportBrowser({ document, sync, close }: { document: Structure
   </Modal>;
 }
 
+export function sameStructureScope(previous: readonly unknown[], current: readonly unknown[]) {
+  return previous.length === current.length && previous.every((value, i) => Object.is(value, current[i]));
+}
+
 /** 绑定打开时的表对、原始比较及同步清单。目录刷新或连接版本变化时不能将旧勾选套到新报告上。 */
 export function useStructureBrowser(scope: readonly unknown[], bind: (report: StructureCompareBatchReport) => StructureSync) {
   const [session, setSession] = useState<{ report: StructureCompareBatchReport; scope: readonly unknown[]; sync: StructureSync }>();
@@ -274,7 +278,7 @@ export function useStructureBrowser(scope: readonly unknown[], bind: (report: St
     trigger.current = opener;
     setSession({ report: snapshot, scope, sync });
   }
-  const current = session && session.scope.length === scope.length && scope.every((value, i) => Object.is(value, session.scope[i]));
-  return { browse, dialog: session && <StructureReportBrowser document={session.report} sync={current ? session.sync : undefined}
+  const current = session && sameStructureScope(session.scope, scope);
+  return { browse, scope, bind, dialog: session && <StructureReportBrowser document={session.report} sync={current ? session.sync : undefined}
     close={() => setSession(undefined)}/> };
 }
