@@ -154,6 +154,168 @@ async function compareStructurePairs(fixture: Awaited<ReturnType<typeof comparis
   return structure;
 }
 
+for (const operation of ['append', 'merge'] as const) {
+  test('直接传输按规则和清单配对已有表，重新预览后只对勾选的异名目标' + (operation === 'append' ? '追加' : '按键合并'),
+    async ({}, info) => transferPairedTables(info, operation));
+}
+
+test('传输草稿追加表对后仍按原比较的异名字段和来源筛选写入', async ({}, info) => transferPairedTables(info, 'draft'));
+
+/** 第一对带有异名列和来源条件，第二对使用默认映射。通过真实比较入口建立可继续编辑的传输草稿。 */
+async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixture>>, actual: (name: string) => string) {
+  const { command, page, text, names, databases, sqlite } = fixture;
+  await (await command(text.title)).click();
+  const single = page.getByRole('dialog', { name: text.title, exact: true });
+  for (const [i, side] of [text.source, text.target].entries()) {
+    await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[i] });
+    if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[i]);
+    await single.getByLabel(side + text.table, { exact: true }).selectOption(actual(i ? 'out_a' : 'route_a'));
+  }
+  await single.getByLabel(text.filterColumn, { exact: true }).fill('note');
+  await single.getByLabel(text.filterTargetColumn, { exact: true }).fill('label');
+  await single.getByLabel(text.filterValue, { exact: true }).fill('source0');
+  await single.getByText(mapping.title, { exact: true }).click();
+  for (const [source, target] of [['id', 'id'], ['note', 'label']]) {
+    await single.getByLabel(mapping.source, { exact: true }).selectOption(source);
+    await single.getByLabel(mapping.target, { exact: true }).selectOption(target);
+    await single.getByRole('button', { name: mapping.add, exact: true }).click();
+  }
+  await single.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+  await single.getByRole('button', { name: batch.open, exact: true }).click();
+  const multi = page.getByRole('dialog', { name: batch.title, exact: true });
+  await multi.getByLabel(batch.source, { exact: true }).selectOption(actual('route_b'));
+  await multi.getByLabel(batch.target, { exact: true }).selectOption(actual('out_b'));
+  await multi.getByRole('button', { name: batch.add, exact: true }).click();
+  await multi.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
+}
+
+/** 每例独享两端目录，保留原记录并逐表回读，核对未勾选项和上一轮确认都不会多写。 */
+async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft') {
+  const fixture = await comparisonFixture(info);
+  const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, command } = fixture;
+  const pairs = [['route_a', 'out_a'], ['route_b', 'out_b'], ['client_card', 'members'], ['hold_src', 'hold_dst']];
+  const previous = { id: 2, note: 'kept' };
+  const matches = (i: number) => operation === 'merge' && i !== 1;
+  const before = (i: number) => matches(i) ? [{ id: 1, note: 'old' }, previous] : [previous];
+  const actual = (name: string) => postgres ? '"public"."' + name + '"' : name;
+  const column = (table: string) => operation === 'draft' && table === 'out_a' ? 'label' : 'note';
+  const selectRows = (table: string) => 'SELECT id, ' + column(table) + ' AS note FROM ' + table + ' ORDER BY id';
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const [i, [source, target]] of pairs.entries()) {
+      const create = (table: string) => 'CREATE TABLE ' + table + ' (id INTEGER PRIMARY KEY, ' + column(table) + ' VARCHAR(32))' +
+        (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec(create(source));
+      await right.exec(create(target));
+      await left.exec("INSERT INTO " + source + " VALUES (1,'source" + i + "')");
+      await right.exec("INSERT INTO " + target + " VALUES (2,'kept')");
+      if (matches(i)) await right.exec("INSERT INTO " + target + " VALUES (1,'old')");
+    }
+    if (operation === 'draft') await left.exec("INSERT INTO route_a VALUES (3,'excluded')");
+    await connect();
+    const title = sqlite ? sqliteTransfer.title : postgres ? postgresBatchTransfer.title : mysqlDataTransferTitle;
+    const dialog = page.getByRole('dialog', { name: title, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const field = (name: string) => dialog.getByLabel(name, { exact: true });
+    const region = dialog.getByRole('region', { name: rules.transfer, exact: true });
+    const mode = dialog.getByRole('combobox', {
+      name: sqlite ? sqliteTransfer.scope : postgres ? postgresBatchTransfer.mode : mysqlTransfer.mode, exact: true,
+    });
+    const select = region.getByRole('button', { name: rules.select, exact: true });
+    const add = region.getByRole('button', { name: rules.apply, exact: true });
+    const paste = region.getByRole('button', { name: rules.paste, exact: true });
+    const list = region.getByLabel(rules.listInput, { exact: true });
+    async function openDirect(writeMode: 'append' | 'merge') {
+      await (await command(postgres ? postgresTransfer.title : title)).click();
+      if (postgres) await page.getByRole('button', { name: postgresBatchTransfer.open, exact: true }).click();
+      if (sqlite) {
+        // 同文件两行分别可选，合在一起会改写另一行的来源。搜索隐藏其中一行后仍须拒绝加入。
+        await field(sqliteTransfer.source).selectOption({ label: names[1] });
+        await field(sqliteTransfer.target).selectOption({ label: names[1] });
+        await paste.click();
+        await list.fill('out_a\tout_b\nout_b\tmembers');
+        await select.click();
+        await field(rules.search).fill('members');
+        await expect(region.getByRole('alert')).toHaveText(rules.overlap('out_b'));
+        await expect(add).toBeDisabled();
+        await field(sqliteTransfer.source).selectOption({ label: names[0] });
+        await expect(list).toHaveCount(0);
+      } else if (postgres) {
+        for (const [i, side] of [postgresBatchTransfer.source, postgresBatchTransfer.target].entries()) {
+          await field(side + postgresDataCompareZh.connection).selectOption({ label: names[i] });
+          await field(side + postgresDataCompareZh.database).selectOption(databases[i]);
+        }
+        await button(postgresBatchTransfer.load).click();
+      } else {
+        for (const [i, side] of [mysqlTransfer.source, mysqlTransfer.target].entries()) {
+          await field(side + ' ' + mysqlTransfer.connection).selectOption({ label: names[i] });
+          await expect(field(side + ' ' + mysqlTransfer.database)).toHaveValue(databases[i]);
+        }
+        await button(mysqlTransfer.load).click();
+      }
+      await mode.selectOption(writeMode === 'append' ? 'merge' : 'append');
+      if (mysqlFamily) await button(mysqlTransfer.loadTargets).click();
+      await paste.click();
+      await list.fill('hold_src\thold_dst');
+      await select.click();
+      await expect(add).toBeEnabled();
+      await mode.selectOption(writeMode);
+      await expect(list).toHaveCount(0);
+      await button(rules.open).click();
+      await field(rules.sourcePrefix).fill('route_');
+      await field(rules.targetPrefix).fill('out_');
+      await select.click();
+      for (const [source, target] of pairs.slice(0, 2)) await expect(field(rules.choose(actual(source), actual(target)))).toBeChecked();
+      await add.click();
+    }
+    if (operation === 'draft') await openMappedDraft(fixture, actual);
+    else await openDirect(operation);
+    const review = button(sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview);
+    const confirm = dialog.getByRole('textbox', {
+      name: sqlite ? sqliteTransfer.confirm : postgres ? postgresBatchTransfer.confirm : mysqlTransfer.targetHint, exact: true,
+    });
+    const write = button(sqlite ? sqliteTransfer.apply : postgres ? postgresBatchTransfer.applyBatchWrite : mysqlTransfer.apply);
+    const acknowledge = async () => {
+      await confirm.fill(sqlite ? 'main' : databases[1]);
+      if (mysqlFamily) await dialog.getByRole('checkbox', {
+        name: operation === 'merge' ? mysqlTransfer.mergeAcknowledge : mysqlTransfer.appendAcknowledge, exact: true,
+      }).check();
+      await expect(write).toBeEnabled();
+    };
+    await review.click();
+    await acknowledge();
+    await paste.click();
+    await field(rules.format).selectOption('csv');
+    await list.fill('route_a,members\nhold_src,out_a\nclient_card,members\nhold_src,hold_dst');
+    await expect(region.getByText(rules.unavailableSource, { exact: true })).toBeVisible();
+    await expect(region.getByText(rules.unavailableTarget, { exact: true })).toBeVisible();
+    await field(rules.choose(actual('client_card'), actual('members'))).check();
+    if (operation === 'append') await region.screenshot({ path: info.outputPath('传输清单配对.png') });
+    await add.click();
+    // 原预览及确认必须同时失效，新加入的映射不能沿用先前已确认的两表写入。
+    await expect(confirm).toHaveCount(0);
+    for (const [i, [, target]] of pairs.entries()) expect(await right.read(selectRows(target))).toEqual(before(i));
+    await review.click();
+    await expect(confirm).toHaveValue('');
+    await expect(write).toBeDisabled();
+    await acknowledge();
+    await write.click();
+    await expect(button(batch.openTransferScope)).toBeEnabled();
+    for (const [i, [, target]] of pairs.entries()) {
+      expect(await right.read(selectRows(target))).toEqual(i === 3 ? before(i) : [{ id: 1, note: 'source' + i }, previous]);
+    }
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    if (!sqlite) {
+      await left.exec('DROP TABLE ' + pairs.map(pair => pair[0]).join(', '));
+      await right.exec('DROP TABLE ' + pairs.map(pair => pair[1]).join(', '));
+    }
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+}
+
 test('粘贴表对清单核对冲突，按清单顺序比较异名表并带入结构比较追加表对', async ({}, info) => {
   const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, text, command } = await comparisonFixture(info);
   const actual = (name: string) => postgres ? '"public"."' + name + '"' : name;

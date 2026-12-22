@@ -18,6 +18,7 @@ import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.z
 import { postgresTransferReviewScope, postgresTransferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
+import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
 import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
@@ -409,6 +410,17 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
           <span>{text.entryLimit(entries.length, limit)}</span>
         </div>
         {creating && !directory.schemas.length && <p>{text.noWritableSchema}</p>}
+        {!fromComparison && !creating && !!directory.targets.length &&
+          <TransferTablePairPicker family="postgresql" modeLabel={text.modes[mode]} disabled={disabled}
+            sameScope={source.connectionId === target.connectionId && source.database === target.database}
+            allSources={directory.tables} allTargets={directory.targets} candidates={available} capacity={limit - entries.length}
+            reserved={[...entries.map(entry => ({ source: entry.table, target: qualifiedName(entry) })),
+              ...viewEntries.map(view => ({ source: view.source, target: qualifiedName(view) })),
+              ...(hasCreation ? parentPairs : []), ...(viewEntries.length ? viewReferencePairs : [])]}
+            append={pairs => edit(() => {
+              setEntries([...entries, ...pairs.map(pair => transferEntry(pair))]);
+              setSelection([]);
+            })}/>}
         {!creating && !directory.targets.length && <p>{text.noTargetTables}</p>}
       </>}
       {hasExisting && entries.length > 1 && <p>{replacing ? text.replaceOrder : text.writeOrder}</p>}

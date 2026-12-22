@@ -8,15 +8,17 @@ import '../tablePairPicker.css';
 
 type Props = {
   catalogue: object; sources: string[]; targets: string[]; capacity: number; disabled: boolean;
-  allSources: string[]; allTargets: string[];
+  allSources: readonly string[]; allTargets: readonly string[];
   sameScope: boolean; postgres?: boolean; schemas?: TablePair;
   targetOwners?: ReadonlyMap<string, string>;
   quick?: { label: string; pairs(): TablePair[] };
+  selectionError?(pairs: readonly TablePair[]): string | undefined;
   append(pairs: TablePair[]): void;
 };
-type Session = Omit<Props, 'disabled' | 'quick' | 'append'> & { exact?: TablePair[]; pasted: boolean };
+type Session = Omit<Props, 'disabled' | 'quick' | 'append' | 'selectionError'> & { exact?: TablePair[]; pasted: boolean };
 const pageSize = 10;
-const sameNames = (a: string[], b: string[]) => a.length === b.length && a.every((name, i) => name === b[i]);
+const sameNames = (a: readonly string[], b: readonly string[]) =>
+  a === b || a.length === b.length && a.every((name, i) => name === b[i]);
 
 /** 保留小批同名表的一键操作。超量时只展示原候选，让用户明确选择本批表对。 */
 export function TablePairPicker(props: Props) {
@@ -27,7 +29,7 @@ export function TablePairPicker(props: Props) {
   const stale = session && (session.catalogue !== catalogue || session.capacity !== capacity || session.sameScope !== sameScope ||
     session.postgres !== postgres || session.schemas?.source !== schemas?.source || session.schemas?.target !== schemas?.target ||
     !sameNames(session.sources, sources) || !sameNames(session.targets, targets) ||
-    session.pasted && (!sameNames(session.allSources, allSources) || !sameNames(session.allTargets, allTargets)) ||
+    !sameNames(session.allSources, allSources) || !sameNames(session.allTargets, allTargets) ||
     targets.some(name => targetOwners?.get(name) !== session.targetOwners?.get(name)));
   useEffect(() => { if (stale) setSession(undefined); }, [stale]);
   function open(exact?: TablePair[], pasted = false) {
@@ -41,7 +43,7 @@ export function TablePairPicker(props: Props) {
     <div className="table-pair-tools">
       {quick && <button type="button" disabled={disabled || sameScope || !!session} onClick={() => {
         const next = quick.pairs();
-        if (next.length > capacity) open(next);
+        if (next.length > capacity || props.selectionError?.(next)) open(next);
         else append(next);
       }}>{quick.label}</button>}
       <button ref={trigger} type="button" aria-expanded={!!session && !session.pasted} disabled={disabled || session?.pasted}
@@ -49,23 +51,23 @@ export function TablePairPicker(props: Props) {
       <button ref={listTrigger} type="button" aria-expanded={!!session?.pasted} disabled={disabled || !!session && !session.pasted}
         onClick={() => session ? close() : open(undefined, true)}>{text.paste}</button>
     </div>
-    {session && !stale && <PairPreview session={session} disabled={disabled} cancel={close} apply={pairs => {
-      if (disabled || !pairs.length || pairs.length > capacity) return;
+    {session && !stale && <PairPreview session={session} disabled={disabled} cancel={close} selectionError={props.selectionError} apply={pairs => {
+      if (disabled || !pairs.length || pairs.length > capacity || props.selectionError?.(pairs)) return;
       append(pairs); close();
     }}/>}
   </div>;
 }
 
 /** 规则变化后重新核对表对。搜索、查看已选和翻页只影响显示，不以当前行号记忆选择。 */
-function PairPreview({ session, disabled, apply, cancel }: {
-  session: Session; disabled: boolean; apply(pairs: TablePair[]): void; cancel(): void;
+function PairPreview({ session, disabled, apply, cancel, selectionError }: {
+  session: Session; disabled: boolean; apply(pairs: TablePair[]): void; cancel(): void; selectionError?: Props['selectionError'];
 }) {
   const { sameScope, postgres, schemas, exact, capacity, pasted } = session;
   const title = pasted ? text.listTitle : text.title;
-  const [source, target] = useMemo(() => pasted ? [
-    tablePairDirectory(session.allSources, !!postgres, session.sources),
+  const [source, target] = useMemo(() => [
+    pasted ? tablePairDirectory(session.allSources, !!postgres, session.sources) : tablePairDirectory(session.sources, !!postgres),
     tablePairDirectory(session.allTargets, !!postgres, session.targets),
-  ] : [session.sources, session.targets].map(names => tablePairDirectory(names, !!postgres)), [session, pasted, postgres]);
+  ], [session, pasted, postgres]);
   const [rules, setRules] = useState<TablePairRules>(() => ({ ...emptyTablePairRules,
     sourceSchema: schemas?.source ?? '', targetSchema: schemas?.target ?? '' }));
   const [list, setList] = useState(emptyPairList);
@@ -95,6 +97,7 @@ function PairPreview({ session, disabled, apply, cancel }: {
   const pending = filtered.filter(row => !row.issue && !selected.has(row.source));
   const slots = Math.max(0, capacity - selected.size);
   const additions = selectedTablePairs(rows, selected, capacity);
+  const conflict = additions.length ? selectionError?.(additions) : undefined;
   function change(update: Partial<TablePairRules>) {
     setRules({ ...rules, ...update }); setSelected(new Set()); setPage(0); setView('all');
   }
@@ -174,9 +177,10 @@ function PairPreview({ session, disabled, apply, cancel }: {
         <span>{text.page(active + 1, pages, filtered.length)}</span>
         <button type="button" disabled={active + 1 >= pages} onClick={() => setPage(active + 1)}>{text.next}</button>
       </div>}
+      {conflict && <p role="alert" className="warning-text">{conflict}</p>}
       <div className="table-pair-tools">
         <span role="status">{capacity > 0 ? text.summary(selected.size, capacity, hidden) : text.full}</span>
-        <button type="button" className="primary" disabled={!additions.length} onClick={() => apply(additions)}>{text.apply}</button>
+        <button type="button" className="primary" disabled={!additions.length || !!conflict} onClick={() => apply(additions)}>{text.apply}</button>
         <button type="button" onClick={cancel}>{text.cancel}</button>
       </div>
     </fieldset>

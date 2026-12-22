@@ -16,7 +16,7 @@ export const emptyTablePairRules: TablePairRules = {
 };
 
 export type TablePairEntry = { full: string; schema: string; name: string; unavailable?: boolean };
-/** 粘贴清单必须先按完整目录消除歧义，再检查配对资格。已用、筛掉的表仍参与短名冲突检查。 */
+/** 先按完整目录消除歧义，再检查配对资格。已用、筛掉的表仍参与短名冲突检查。 */
 export function tablePairDirectory(names: readonly string[], postgres: boolean, available?: readonly string[]) {
   const allowed = available && new Set(available);
   const entries = [...new Set(names)].map(full => ({
@@ -65,6 +65,7 @@ export function planTablePairs(sources: readonly TablePairEntry[], targets: read
     const target = local === undefined ? lookup(expected) : local;
     const candidate: PairCandidate = { source: entry.full, target: target?.full ?? expected };
     if (!target) candidate.issue = target === null ? 'ambiguous' : 'missing';
+    else if (target.unavailable) candidate.issue = 'unavailableTarget';
     else if (sameScope && entry.schema === target.schema && entry.name === target.name) candidate.issue = 'self';
     else if (targetOwners?.has(target.full) && targetOwners.get(target.full) !== entry.full) candidate.issue = 'occupied';
     else {

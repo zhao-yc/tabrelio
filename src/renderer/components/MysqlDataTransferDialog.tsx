@@ -17,6 +17,7 @@ import { mysqlComparedFields } from '../comparedTableTransfer';
 import { transferredTableComparison, transferFieldPairs, type TransferReview, type TransferReviewScope } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
+import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
 import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -117,7 +118,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [collationMappings, setCollationMappings] = useState<MysqlDataTransferCollationMapping[]>([]);
   const [collationChoices, setCollationChoices] = useState<MysqlDataTransferCollationChoices[]>([]);
   const [externalParents, setExternalParents] = useState<MysqlDataTransferTableReference[] | null>(null);
-  const [targetCatalogue, setTargetCatalogue] = useState<string[]>([]);
+  const [targetCatalogue, setTargetCatalogue] = useState<string[]>();
   const targetOptions = useId();
   const [mappingTable, setMappingTable] = useState('');
   const [fieldEditor, setFieldEditor] = useState<{
@@ -237,13 +238,14 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       setViewCatalogue(availableViews); setViews(configuration.views ?? []);
       setExternalViews([]); setViewMappings(configuration.viewMappings ?? []);
       setSourceFilters(configuration.sourceFilters ?? []); setTargetFilters(configuration.targetFilters ?? []); setFilterEditors({});
-      setMappings(configuration.mappings ?? []); setTableNames(configuration.tableNames ?? []); setTargetCatalogue([]); setFieldEditor(null);
+      setMappings(configuration.mappings ?? []); setTableNames(configuration.tableNames ?? []); setTargetCatalogue(undefined); setFieldEditor(null);
       setExternalParents(null); setParentMappings(configuration.parentMappings ?? []);
       setCollationChoices([]); setCollationMappings(configuration.collationMappings ?? []);
     }, taskId);
   }
   const currentTable = objects.includes(mappingTable) ? mappingTable : objects[0] ?? '';
   const currentTableWrites = isMysqlDataTransferExistingTableMode(contents.get(currentTable));
+  const pairMode = !initialStructure && catalogue?.length && isMysqlDataTransferExistingTableMode(content) ? content : undefined;
   const currentFilterTable = (side: FilterSide) => {
     const choices = side === 'target' ? rangeTables : dataTables;
     return choices.includes(filterTables[side]) ? filterTables[side] : choices[0] ?? '';
@@ -382,6 +384,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     if (!endpoint.success) { setError(text.invalid); return; }
     const taskId = uid();
     void run(async () => {
+      setTargetCatalogue(undefined);
       const names = await invoke('mysql.backup.tables', { ...endpoint.data, taskId });
       if (!alive.current || active.current?.cancelled) return false;
       setTargetCatalogue(names);
@@ -650,7 +653,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       })}
       {endpoint(text.target, target, value => {
         // 保留显式表名、列映射和筛选，由预览按新目录核对。缓存及跨库依赖仍绑定原目标。
-        invalidate(); setTarget(value); setTargetCatalogue([]); setFieldEditor(null); setParentMappings([]);
+        invalidate(); setTarget(value); setTargetCatalogue(undefined); setFieldEditor(null); setParentMappings([]);
         clearCollationChoices();
         setTriggerMappings([]); setViewMappings([]);
         setFilterEditors(items => ({ ...items, target: undefined }));
@@ -708,6 +711,20 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <option value="replace">{text.replace}</option>
       <option value="replaceRange">{text.replaceRange}</option>
     </select></Field>
+    {pairMode && <button type="button" disabled={busy || !target.connectionId || !target.database}
+      onClick={loadTargetTables}>{text.loadTargets}</button>}
+    {pairMode && catalogue && targetCatalogue &&
+      <TransferTablePairPicker family="mysql" modeLabel={modeLabel(pairMode)} disabled={busy}
+        sameScope={source.connectionId === target.connectionId && source.database.toLowerCase() === target.database.toLowerCase()}
+        allSources={catalogue} allTargets={targetCatalogue} capacity={mysqlDataTransferLimits.tables - objects.length}
+        candidates={catalogue.filter(name => name.toLocaleLowerCase().includes(tableSearch.trim().toLocaleLowerCase()))}
+        reserved={objects.map(name => ({ source: name, target: targetTableOf(name) }))}
+        append={pairs => {
+          if (active.current) return;
+          invalidate(); setExternalParents(null); setCollationChoices([]);
+          setTables([...tables, ...pairs.map(pair => pair.source)]);
+          setTableNames([...currentTableNames, ...pairs.filter(pair => pair.source !== pair.target)]);
+        }}/>}
     {!!objects.length && <fieldset disabled={busy} className="schema-compare-results">
       <legend>{text.tableMapping}</legend>
       <div className="inline-field">
@@ -717,8 +734,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         <Field label={text.targetTable}><input value={targetName} placeholder={currentTable} list={targetOptions}
           onChange={event => changeTargetName(event.target.value)}/></Field>
         {tables.includes(currentTable) && tableModeField(currentTable, mysqlDataTransferTableModes)}
-        {currentTableWrites && <button type="button" onClick={loadTargetTables}>{text.loadTargets}</button>}
-        <datalist id={targetOptions}>{targetCatalogue.map(name => <option key={name} value={name}/>)}</datalist>
+        {currentTableWrites && !pairMode && <button type="button" onClick={loadTargetTables}>{text.loadTargets}</button>}
+        <datalist id={targetOptions}>{targetCatalogue?.map(name => <option key={name} value={name}/>)}</datalist>
       </div>
       {!!currentTableNames.length && <ul>{currentTableNames.filter(item => item.source !== item.target).map(item =>
         <li key={item.source}>{text.tablePair(item.source, item.target)}</li>)}</ul>}

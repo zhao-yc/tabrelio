@@ -1,5 +1,12 @@
 export const tablePairRulesZh = {
   open: '按规则配对表',
+  transfer: '批量配对已有表',
+  transferHint: (mode: string) => `新表对沿用本批的「${mode}」。仅加入传输清单，执行前仍需预览和确认。`,
+  transferEmpty: '目标目录没有可配对的已有表。',
+  stalePair: '目录或传输选择已变化，请重新配对。',
+  overlap: (name: string) => `同文件传输不能同时读取和写入「${name}」，请分批传输。`,
+  repeated: (name: string) => `本批传输包含重名的「${name}」，请检查表名大小写或取消重复勾选。`,
+  sameTable: (name: string) => `同库传输不能将「${name}」写入自身，请改选目标。`,
   paste: '粘贴表对清单', listTitle: '清单配对预览', listInput: '表对清单',
   listHint: '每条记录填写来源表和目标表，保留名称中的空格。仅匹配当前目录内可用的表，修改清单或选项会清空勾选。',
   listPostgres: '可填唯一短名或 schema.table。含点号的名称请用原样制表符格式，例如 "业务.区"."订单"。',

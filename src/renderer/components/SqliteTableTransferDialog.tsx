@@ -16,6 +16,7 @@ import { useWorkspace } from '../store';
 import { ErrorBox, Field, Modal } from './ui';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
+import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
 import type { SqliteForeignKeyDraft } from './SqliteTransferForeignKeys';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
@@ -83,6 +84,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const [includeTriggers, setIncludeTriggers] = useState(false);
   const modes = new Set(tables.length ? tables.map(pair => pair.mode ?? mode) : [mode]);
   const hasWrites = [...modes].some(writesExistingSqliteTables);
+  const needsTargets = hasWrites || writesExistingSqliteTables(mode) || parentTables.length > 0;
   const hasCopies = modes.has('structure') || modes.has('data');
   const replacing = tables.length > 0 && modes.has('replace'), mixed = modes.size > 1;
   const [targets, setTargets] = useState<Catalogue>();
@@ -121,13 +123,13 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
 
   useEffect(() => {
     const version = versions[target] ?? 0;
-    if (!target || sameFile || !hasWrites && !parentTables.length) return;
+    if (!target || sameFile || !needsTargets) return;
     let current = true;
     void readCatalogue(target, version).then(result => {
       if (current) setTargets(result);
     }).catch(reason => { if (current) setError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [target, sameFile, hasWrites, parentTables.length > 0, versions[target]]);
+  }, [target, sameFile, needsTargets, versions[target]]);
 
   const validEndpoints = source && target && connections.some(item => item.id === source) &&
     connections.some(item => item.id === target && !item.sqlite.readOnly);
@@ -425,6 +427,15 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         <button type="button" disabled={!selected.length || objectCount + selected.length > sqliteTableCopyBatchLimit} onClick={() => edit(() => {
           setTables([...tables, ...selected.filter(name => available.includes(name)).map(name => ({ source: name, name: sameFile ? '' : name }))]); setSelected([]);
         })}>{text.add}</button>
+        {validEndpoints && catalogue && targetNames && writesExistingSqliteTables(mode) &&
+          <TransferTablePairPicker family="sqlite" sameScope={sameFile} modeLabel={transferModeLabels[mode]} disabled={disabled || loading}
+            allSources={names} allTargets={targetNames} candidates={available} capacity={sqliteTableCopyBatchLimit - objectCount}
+            reserved={[...[...tables, ...views].map(pair => ({ source: pair.source, target: pair.name })), ...pendingParents]}
+            sourceParents={tables.flatMap(pair => pair.foreignKeyRemaps?.map(link => link.source.table) ?? [])}
+            append={pairs => edit(() => {
+              setTables([...tables, ...pairs.map(pair => ({ source: pair.source, name: pair.target }))]);
+              setSelected([]);
+            })}/>}
         {tables.map(pair => {
           const tableMode = pair.mode ?? mode;
           const writesExisting = writesExistingSqliteTables(tableMode);
