@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compareSqliteSourceToNetwork, mysqlSqliteSyncCodec, postgresSqliteSyncCodec } from '../../src/engine/sqliteNetworkSync';
+import { compareSqliteSourceToNetwork, matchSqliteNetworkRows, mysqlSqliteSyncCodec, postgresSqliteSyncCodec, SqliteNetworkMatch } from '../../src/engine/sqliteNetworkSync';
 import type { SqliteValue } from '../../src/shared/sqliteInsertLiteral';
 
 const check = () => {};
@@ -41,5 +41,31 @@ describe('从 SQLite 比较结果同步到网络数据库', () => {
 
     expect(result?.output.differences[0]?.cells).toEqual([{ column: 1, source: '甲\0乙', target: '原值' }]);
     expect(result?.rows).toBeUndefined();
+  });
+
+  it('回传两侧命中键，并避免同键但未命中的记录被当作新增或删除', async () => {
+    const left = { type: 'integer', value: '9007199254740993' } as const, right = { type: 'integer', value: '-2' } as const;
+    const target = { keys: ['ref'], columns: [{ name: 'ref', type: 'bigint' }, { name: 'state', type: 'text' }], rows: [[right.value, '右侧命中']] };
+    const mapping = [{ source: 'id', target: 'ref', key: true }, { source: '状态', target: 'state', key: false }];
+    const codecs = [mysqlSqliteSyncCodec('bigint'), mysqlSqliteSyncCodec('text')];
+    const result = await matchSqliteNetworkRows([[left, '左侧命中']], target, mapping, codecs, check, async scope => {
+      expect([...scope.values()]).toEqual([[left.value], [right.value]]);
+      return { ...target, rows: [[left.value, '右侧未命中'], ...target.rows] };
+    }, async keys => {
+      expect(keys).toEqual([[left], [right]]);
+      return [[left, '左侧命中'], [right, '左侧未命中']];
+    });
+
+    expect(result && compareSqliteSourceToNetwork(result.source, result.target, mapping, codecs, check)?.output.counts)
+      .toEqual({ 'source-only': 0, 'target-only': 0, different: 2 });
+  });
+
+  it('取消会释放等待 SQLite 回读的事务，且迟到数据不能恢复比较', async () => {
+    const match = new SqliteNetworkMatch('filtered-task', 1);
+    const pending = match.readSource([['键']]);
+    expect(await match.readScope()).toEqual([['键']]);
+    match.close();
+    await expect(pending).rejects.toThrow('SQLite 筛选同步已取消或超时');
+    expect(() => match.receive([['键']])).toThrow('原读取已结束');
   });
 });

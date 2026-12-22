@@ -83,14 +83,24 @@ async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoi
 
 /** 供网络库比对和同步使用。SQLite 普通表的真实存储值在独立快照内完整读取。 */
 export async function readSqliteNetworkSourceRows(driver: SqliteDriverSession, input: SqliteNetworkCompareInput,
-  check: () => void): Promise<SqliteValue[][]> {
-  if (input.sqliteSide !== 'source' || !input.sync || input.filters) throw Error('SQLite 来源同步目前使用整表比较');
+  check: () => void, readScope: (rows: SqliteValue[][]) => Promise<SqliteNetworkCompareKey[] | undefined>) {
+  if (input.sqliteSide !== 'source' || !input.sync) throw Error('无效的 SQLite 来源同步比较');
   const control = { check, beginCleanup() {}, cleanupFailed() {} };
   const table = await describe(driver, input.sqlite.table, control, true);
   const columns = mappedColumns(table.columns, input.mapping, 'source').map(column => column.name);
-  const rows = await data(driver, input.sqlite, table, columns, mappedKeyNames(input.mapping, 'source'),
-    { taskId: input.taskId, filters: [], mode: 'and' }, control);
-  return [...rows.values()].map(row => row.values);
+  const keys = mappedKeyNames(input.mapping, 'source');
+  const filter = { taskId: input.taskId, filters: [], mode: 'and' as const, ...input.filters?.sqlite };
+  const candidates: IndexedRows = input.filters && !input.filters.sqlite ? new Map()
+    : await data(driver, input.sqlite, table, columns, keys, filter, control);
+  const rows = [...candidates.values()].map(row => row.values);
+  if (!input.filters) return rows;
+  const scope = await readScope(rows);
+  check();
+  if (!scope) return;
+  const complete = await data(driver, input.sqlite, table, columns, keys, filter, control,
+    new Map(scope.map(key => [JSON.stringify(key), key])));
+  if ([...candidates.keys()].some(id => !complete.has(id))) throw Error('SQLite 筛选范围内的已知记录未能按原键回读');
+  return [...complete.values()].map(row => row.values);
 }
 
 /** 同步领取映射列的来源值及全部可写目标列的原值，原值复查沿用已打开的目标读事务。 */

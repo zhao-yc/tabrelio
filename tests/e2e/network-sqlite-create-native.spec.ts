@@ -613,6 +613,49 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       { id: '9007199254740994', label: '新增', qty: pg ? 0.1 : 40, payload: '00ff80', note: '目标默认' },
       { id: '9007199254740997', label: '未选', qty: 70, payload: null, note: '保留' },
     ]);
+
+    // 两侧整表都超预算。网络侧命中 993、997，SQLite 侧命中 994、996。
+    writeLocal(`WITH RECURSIVE keys(n) AS (VALUES(20000) UNION ALL SELECT n+1 FROM keys WHERE n<30000)
+      INSERT INTO push_source(id,"备注",amount) SELECT n,'SQLite 范围外',40 FROM keys;
+      UPDATE push_source SET "备注"='筛选命中' WHERE id IN (9007199254740994,9007199254740996);`);
+    for (let start = 20000; start <= 30000; start += 500) {
+      const values = Array.from({ length: Math.min(500, 30001 - start) }, (_, index) => `(${start + index},'网络范围外',40)`);
+      await query('INSERT INTO push_target(ref,label,qty) VALUES ' + values.join(','));
+    }
+    await query("UPDATE push_target SET note='筛选命中' WHERE ref IN (9007199254740993,9007199254740997)");
+    await remoteSummary.click();
+    await serverScope.getByLabel(zh.table.text009).selectOption('note');
+    await serverScope.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+    await serverScope.getByLabel(zh.table.text011).fill('筛选命中');
+    await serverScope.getByRole('button', { name: zh.table.text013, exact: true }).click();
+    await direct.getByRole('checkbox', { name: batch.matchNetworkFilteredKeys, exact: true }).check();
+    await run.click();
+    await expect(scopedStatus).toContainText('左侧行数 1 · 右侧行数 2 · 相同 0 · 仅左侧 0 · 仅右侧 1 · 字段值不同 1');
+    await expect(direct.getByText(compareText.matchedScope, { exact: true })).toBeVisible();
+
+    await direct.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
+    await sqliteScope.getByRole('button', { name: sqliteFilters.addFilter, exact: true }).click();
+    await sqliteScope.getByLabel(sqliteFilters.filterColumn(1), { exact: true }).selectOption('备注');
+    await sqliteScope.getByLabel(sqliteFilters.filterOperator(1), { exact: true }).selectOption('eq');
+    await sqliteScope.getByLabel(sqliteFilters.filterKind(1), { exact: true }).selectOption('text');
+    await sqliteScope.getByLabel(sqliteFilters.filterValue(1), { exact: true }).fill('筛选命中');
+    await run.click();
+    await expect(scopedStatus).toContainText('左侧行数 3 · 右侧行数 3 · 相同 0 · 仅左侧 1 · 仅右侧 1 · 字段值不同 2');
+    for (const id of ['9007199254740994', '9007199254740996', '9007199254740997']) await rowChoice(id).check();
+    await previewSync.click();
+    const filteredReview = direct.getByRole('group', { name: sqliteDataSyncZh.preview, exact: true });
+    await expect(filteredReview.getByText('插入 1 · 更新 1 · 删除 1', { exact: true })).toBeVisible();
+    await filteredReview.getByLabel(sqliteDataSyncZh.confirm, { exact: true })
+      .fill(pg ? `${database}."public"."push_target"` : `\`${database}\`.\`push_target\``);
+    await applySync.click();
+    await expect(direct.getByRole('status').filter({ hasText: /已确认.*提交/ }).first()).toBeVisible();
+    const originalShape = await readPushTarget();
+    expect(originalShape.filter(row => BigInt(row.id) > 30000n)).toEqual([
+      { id: '9007199254740993', label: '更新后', qty: 30, payload: '0011', note: '筛选命中' },
+      { id: '9007199254740994', label: '筛选命中', qty: pg ? 0.1 : 40, payload: '00ff80', note: '目标默认' },
+      { id: '9007199254740996', label: '筛选命中', qty: 60, payload: null, note: '目标默认' },
+    ]);
+    expect(originalShape.filter(row => BigInt(row.id) <= 30000n && row.label === '网络范围外' && row.qty === 40)).toHaveLength(10001);
   } finally {
     await postgres?.end();
     await mysql?.end();

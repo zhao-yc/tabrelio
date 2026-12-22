@@ -1636,7 +1636,8 @@ export class SqliteRuntime {
       case 'sqlite.compareData': return this.compareData(input.source, input.signal, input.assertOwner, input.capture);
       case 'sqlite.compareNetworkData': return this.withSqliteNetworkComparison(input.source, input.signal, input.assertOwner,
         (driver, source, check) => compareSqliteNetworkRows(driver, source, input.readNetwork, check, input.capture));
-      case 'sqlite.compareNetworkSource': return this.withSqliteNetworkComparison(input.source, input.signal, input.assertOwner, readSqliteNetworkSourceRows);
+      case 'sqlite.compareNetworkSource': return this.withSqliteNetworkComparison(input.source, input.signal, input.assertOwner,
+        (driver, source, check) => readSqliteNetworkSourceRows(driver, source, check, input.readScope));
       case 'sqlite.compareSync.batchPreview': return this.previewBatchSync(input.source, input.signal, input.assertOwner, input.previous);
       case 'sqlite.compareSync.apply':
         if (!input.claim?.synchronization && !input.claim?.batch) throw Error('SQLite 同步缺少准确的比较预览');

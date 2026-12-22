@@ -13,8 +13,8 @@ import { postgresSequenceTargets, postgresSequenceVisibleSql, readPostgresSequen
 import { randomUUID } from 'node:crypto';
 import { readPostgresSqliteSnapshot } from './sqliteTransferSource';
 import type { SqliteTransferDestination, SqliteTransferReadMode } from '../sqliteTransferSnapshot';
-import { sqliteNetworkCompareProjectionSchema, sqliteNetworkSyncSourceSchema, type SqliteNetworkCompareProjection } from '../../shared/sqliteNetworkCompare';
-import { compareSqliteSourceToNetwork, postgresSqliteSyncCodec } from '../sqliteNetworkSync';
+import { sqliteNetworkCompareProjectionSchema, type SqliteNetworkCompareProjection, type SqliteNetworkSyncSource } from '../../shared/sqliteNetworkCompare';
+import { compareSqliteSourceToNetwork, matchSqliteNetworkRows, postgresSqliteSyncCodec, type SqliteNetworkMatch } from '../sqliteNetworkSync';
 import { postgresSqliteSourceSchema, type PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
 import type {
   ConnectionProfile,
@@ -1057,8 +1057,7 @@ export class PostgresEngine {
   }
 
   /** 目标版本在同一只读事务中读取；SQLite 行只进入冻结证据，不在比较期间写入目标。 */
-  private async compareSqliteSource(raw: Input) {
-    const { compare, rows } = sqliteNetworkSyncSourceSchema.parse(raw.snapshot);
+  async compareSqliteSource(raw: Input, { compare, rows }: SqliteNetworkSyncSource, match?: SqliteNetworkMatch) {
     const { connectionId, database, table } = compare.network;
     const profile = raw.targetProfile as PostgresConnectionProfile;
     if ('family' in compare.network || profile?.dialect !== 'postgresql' || profile.id !== connectionId ||
@@ -1068,12 +1067,17 @@ export class PostgresEngine {
     const previous = this.previousSyncSelection(previousSelection, raw.owner, raw.connectionRevision);
     const prepared = await this.withCompareTask(compare.taskId, profile, profile, { source: target, target },
       (_, readTarget) => readTarget(async (connection, check) => {
-        const { filtered: snapshot } = await readPostgresCompareTable(connection, target, undefined, check,
-          { capture: true, mapping: compare.mapping, side: 'target' });
+        const data = await readPostgresCompareTable(connection, target, undefined, check,
+          { capture: true, mapping: compare.mapping, side: 'target', range: match ? compare.filters?.network ?? 'keys' : undefined });
+        const codecs = data.typeOids.map(postgresSqliteSyncCodec);
+        const resolved = match ? await matchSqliteNetworkRows(rows, data.filtered, compare.mapping, codecs, check, data.readKeys,
+          keys => match.readSource(keys), (values, indexes) => canonicalizePostgresSqliteFloats(connection, values,
+            indexes.map(index => data.typeOids[index]), check)) : { source: rows, target: data.filtered };
+        if (!resolved) return;
+        const snapshot = resolved.target;
         const sync = snapshot.sync;
         if (!sync) return;
-        const codecs = snapshot.columns.map(({ name }) => postgresSqliteSyncCodec(sync.relation.typeOids[sync.relation.columns.findIndex(column => column.name === name)]));
-        const compared = compareSqliteSourceToNetwork(rows, snapshot, compare.mapping, codecs, check);
+        const compared = compareSqliteSourceToNetwork(resolved.source, snapshot, compare.mapping, codecs, check);
         if (!compared) return;
         const evidence: PostgresSyncEvidence | undefined = compared.rows && {
           relation: sync.relation, partition: sync.partition, columns: snapshot.columns.map(column => column.name), mappedKeys: snapshot.keys,
@@ -1082,12 +1086,12 @@ export class PostgresEngine {
             version: position === undefined ? undefined : sync.versions[position],
           })),
         };
-        if (evidence) await canonicalizePostgresSqliteFloats(connection, evidence, check);
-        return { output: compared.output, evidence };
+        if (evidence) await canonicalizePostgresSqliteFloats(connection, evidence.rows.flatMap(row => row.after ? [row.after] : []), data.typeOids, check);
+        return { output: { ...compared.output, ...(match && { filterScope: 'either-side' as const }) }, evidence };
       }));
     if (!prepared) return;
     return this.rememberSyncSnapshot(prepared.output, prepared.evidence, { source, target, owner: raw.owner, revision: raw.connectionRevision, previousSelection },
-      JSON.stringify([source, target, compare.mapping]), previous);
+      JSON.stringify([source, target, compare.mapping, compare.filters]), previous);
   }
 
   private previousSyncSelection(previous: Input['previousSelection'], owner: string, revision: number) {
@@ -2160,7 +2164,6 @@ export class PostgresEngine {
         return workspace.apply(input as Parameters<typeof workspace.apply>[0], connect);
       }
       case 'postgres.compareData': return this.compareData(input);
-      case 'postgres.compareData.sqliteSource': return this.compareSqliteSource(input);
       case 'postgres.compareData.batchPreview': return this.previewBatchSync(input);
       case 'postgres.compareData.batchApply': return this.applyBatchSync(input);
       case 'postgres.compareData.reviewSql': return this.reviewSyncSql(input);

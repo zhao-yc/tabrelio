@@ -198,7 +198,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     try {
       const networkFilters = networkConditions();
       const next = networkReview ? await invoke('sqlite.compareNetworkData', { ...networkReview, taskId, mapping, filters: networkFilters,
-        ...(allowNetworkSync && (!networkFilters || !networkTarget && matchFilteredKeys) ? { sync: true, previousSelection } : {}) }) :
+        ...(allowNetworkSync && (!networkFilters || matchFilteredKeys) ? { sync: true, previousSelection } : {}) }) :
         await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
         ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}),
         ...(fixedReview ? { transferScope, readOnly: true } : previousSelection ? { previousSelection } : {}) });
@@ -275,7 +275,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
       {networkReview && <SqliteNetworkCompareFilters scope={networkReview} sqlite={sqliteRange} network={serverRange} disabled={locked}
         changeSqlite={update => { if (canConfigure()) { setSqliteRange(update); clear(); } }}
         changeNetwork={next => { if (!canConfigure()) return false; setServerRange(next); clear(); return true; }}/>}
-      {allowNetworkSync && !networkTarget && (serverConditions || sqliteRange.filters.some(rule => rule.enabled !== false)) && <label>
+      {allowNetworkSync && (serverConditions || sqliteRange.filters.some(rule => rule.enabled !== false)) && <label>
         <input type="checkbox" checked={matchFilteredKeys} disabled={locked} onChange={event => {
           if (canConfigure()) { setMatchFilteredKeys(event.target.checked); clear(); }
         }}/>{batchText.matchNetworkFilteredKeys}

@@ -1,6 +1,6 @@
 # Navicat 全功能覆盖目标
 
-SQLite 向 PostgreSQL、MySQL 或 MariaDB 的整表比较可同步所选新增、删除或指定字段更新。网络目标沿用原生事务和行凭据复核，异名字段映射及精确整数和二进制值可带入同步预览。[使用说明](user-guide.md)
+SQLite 向 PostgreSQL、MySQL 或 MariaDB 的整表及按筛选命中键比较可同步所选新增、删除或指定字段更新。筛选范围内的匹配键会回查两侧原快照，网络目标沿用原生事务和行凭据复核。[使用说明](user-guide.md)
 
 从 PostgreSQL、MySQL 或 MariaDB 向 SQLite 同步所选差异时，可按任一侧命中筛选的匹配键核对两端原始记录。原筛选之外的同键行参与比较，单侧未筛选时仅回查另一侧命中的键。[使用说明](user-guide.md)
 

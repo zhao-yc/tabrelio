@@ -64,17 +64,18 @@ export const sqliteNetworkCompareSchema = sqliteNetworkCompareScopeSchema.extend
   filters: sqliteNetworkCompareFiltersSchema.optional(),
   sync: z.literal(true).optional(),
   previousSelection: sqliteDataCompareSchema.shape.previousSelection,
-}).refine(input => input.sync ? input.sqliteSide === 'target' || !input.filters : !input.previousSelection,
-  'SQLite 向网络数据库同步目前使用整表比较');
+}).refine(input => input.sync || !input.previousSelection, '恢复选中差异需要同步比较');
 export type SqliteNetworkCompareScope = z.infer<typeof sqliteNetworkCompareScopeSchema>;
 export type SqliteNetworkCompareInput = z.infer<typeof sqliteNetworkCompareSchema>;
 
 /** 只接收 Main 已读出的 SQLite 原值，不允许渲染进程提供待写入的数据行。 */
+export const sqliteNetworkSyncRowsSchema = z.array(z.array(keyValue.nullable()).max(dataCompareMappingLimit))
+  .max(sqliteDataCompareLimits.rows).refine(rows => new TextEncoder().encode(JSON.stringify(rows)).length <= sqliteDataCompareLimits.bytes,
+    'SQLite 来源比较快照超出字节预算');
 export const sqliteNetworkSyncSourceSchema = z.object({
-  compare: sqliteNetworkCompareSchema.refine(input => input.sqliteSide === 'source' && input.sync && !input.filters),
-  rows: z.array(z.array(keyValue.nullable()).max(dataCompareMappingLimit)).max(sqliteDataCompareLimits.rows),
-}).strict().refine(value => value.rows.every(row => row.length === value.compare.mapping.length) &&
-  new TextEncoder().encode(JSON.stringify(value.rows)).length <= sqliteDataCompareLimits.bytes, 'SQLite 来源比较快照不完整或超出预算');
+  compare: sqliteNetworkCompareSchema.refine(input => input.sqliteSide === 'source' && input.sync),
+  rows: sqliteNetworkSyncRowsSchema,
+}).strict().refine(value => value.rows.every(row => row.length === value.compare.mapping.length), 'SQLite 来源比较快照不完整');
 export type SqliteNetworkSyncSource = z.infer<typeof sqliteNetworkSyncSourceSchema>;
 
 const endpoints = sqliteNetworkCompareScopeSchema.shape;

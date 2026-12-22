@@ -1885,21 +1885,23 @@ async function compareSqliteNetworkData(input: SqliteNetworkCompareInput, owner:
     const capture = input.sync && input.sqliteSide === 'target' && profile.dialect === 'sqlite' && !profile.sqlite.readOnly
       ? (value: SqliteSyncEvidence) => { evidence = value; } : undefined;
     const fields = input.mapping.map(pair => input.sqliteSide === 'source' ? pair.target : pair.source);
-    const taskId = randomUUID();
+    let taskId = randomUUID();
     const cancel = () => { void broker.request('query.cancel', { taskId }).catch(() => undefined); };
     signal.addEventListener('abort', cancel, { once: true });
     try {
       if (input.sync && input.sqliteSide === 'source') {
-        const rows = await broker.request('sqlite.compareNetworkSource', { source: input, signal, assertOwner });
-        assertOwner();
-        const result = await compareSqliteSourceForNetworkSync(input, rows, taskId, owner!, revision, assertOwner);
+        const result = await compareSqliteSourceForNetworkSync(input, taskId, owner!, revision, signal, assertOwner);
         if (result) return result;
+        // 原网络引擎已登记完成，降级读取使用独立任务编号。
+        taskId = randomUUID();
       }
       let sourceSchema: string | undefined;
       const readNetwork = async (keys?: SqliteNetworkCompareKey[]) => {
         assertOwner();
         const snapshot = await readDatabaseSqliteSnapshot(input.network, taskId, randomBytes(32).toString('hex'), undefined, 'data',
-          { columns: fields, filter: input.filters?.network, ...(keys && { lookup: { columns: mappedKeyNames(input.mapping, 'source'), keys } }) });
+          { columns: fields, filter: input.filters?.network, ...(keys && { lookup: {
+            columns: mappedKeyNames(input.mapping, input.sqliteSide === 'source' ? 'target' : 'source'), keys,
+          } }) });
         assertOwner();
         if (!snapshot.comparisonValues || snapshot.records !== snapshot.comparisonValues.length || fields.length !== snapshot.sourceColumns.length ||
             fields.some((field, index) => field !== snapshot.sourceColumns[index]) || keys && !snapshot.comparisonKeyScopeVerified)
@@ -1916,29 +1918,47 @@ async function compareSqliteNetworkData(input: SqliteNetworkCompareInput, owner:
 }
 
 /** 使用原网络库预览令牌与目标事务，SQLite 原值只从 Main 的受控读取进入网络引擎。 */
-async function compareSqliteSourceForNetworkSync(input: SqliteNetworkCompareInput, rows: unknown, taskId: string,
-  owner: MainInvocation, revision: number, assertOwner: () => void): Promise<SqliteDataCompareOutput | undefined> {
-  if (networkDataComparison) throw Error('已有网络数据库比较正在运行');
+async function compareSqliteSourceForNetworkSync(input: SqliteNetworkCompareInput, taskId: string, owner: MainInvocation,
+  revision: number, signal: AbortSignal, assertOwner: () => void): Promise<SqliteDataCompareOutput | undefined> {
   const { connectionId, database, table } = input.network;
   const target = { connectionId, database, table };
   const targetProfile = store.resolveConnection(connectionId);
   const dialect = 'family' in input.network ? 'mysql' : 'postgres';
   if (dialect === 'postgres' ? targetProfile.dialect !== 'postgresql' : targetProfile.dialect !== 'mysql' && targetProfile.dialect !== 'mariadb')
     throw Error('网络库目标连接已变化');
-  networkSyncTarget = undefined;
-  networkBatchSyncTarget = undefined;
-  const done = broker.request(dialect + '.compareData.sqliteSource', { taskId, targetProfile, owner: networkCompareOwner(owner),
-    connectionRevision: revision, snapshot: { compare: { ...input, taskId }, rows } });
-  const record = { owner, id: taskId, cancelled: false, done };
-  networkDataComparison = record;
-  try {
-    const result: SqliteDataCompareOutput | undefined = await done;
+  let record: NonNullable<typeof networkDataComparison> | undefined;
+  const begin = (rows: unknown) => {
     assertOwner();
-    if (record.cancelled) throw Error(sqliteDataCompareZh.cancelled);
+    if (networkDataComparison) throw Error('已有网络数据库比较正在运行');
+    networkSyncTarget = undefined;
+    networkBatchSyncTarget = undefined;
+    const done = broker.request(dialect + '.compareData.sqliteSource', { taskId, targetProfile, owner: networkCompareOwner(owner),
+      connectionRevision: revision, snapshot: { compare: { ...input, taskId }, rows } });
+    void done.catch(() => undefined);
+    return networkDataComparison = record = { owner, id: taskId, cancelled: false, done };
+  };
+  try {
+    const rows = await broker.request('sqlite.compareNetworkSource', { source: input, signal, assertOwner, async readScope(rows: unknown) {
+      const started = begin(rows);
+      return Promise.race([broker.request('network.compareData.sqliteScope', { taskId }), started.done.then(() => undefined)]);
+    } });
+    assertOwner();
+    const started = input.filters ? record : begin(rows);
+    if (!started) throw Error('SQLite 筛选同步的原读取已结束');
+    if (input.filters && rows) await broker.request('network.compareData.sqliteRows', { taskId, rows });
+    const result = await started.done as SqliteDataCompareOutput | undefined;
+    assertOwner();
+    if (started.cancelled) throw Error(sqliteDataCompareZh.cancelled);
     if (result?.syncSnapshotId) networkSyncTarget = { dialect, snapshotId: result.syncSnapshotId, owner, revision,
       expires: Date.now() + postgresDataSyncLimits.lifetimeMs, sourceId: input.sqlite.connectionId, target };
     return result;
-  } finally { networkDataComparison = undefined; }
+  } catch (reason) {
+    if (record) {
+      await broker.request('query.cancel', { taskId }).catch(() => undefined);
+      await record.done.catch(() => undefined);
+    }
+    throw reason;
+  } finally { if (networkDataComparison === record) networkDataComparison = undefined; }
 }
 
 /** 复用传输的结构模式读取原列目录和存储投影，只交付摘要及字段属性。 */

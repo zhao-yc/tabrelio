@@ -2,7 +2,7 @@ import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataC
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { selectDataSyncRows } from '../shared/dataCompareSyncSelection';
 import type { SqliteNetworkSyncSource } from '../shared/sqliteNetworkCompare';
-import { compareSqliteSourceToNetwork, mysqlSqliteSyncCodec } from './sqliteNetworkSync';
+import { compareSqliteSourceToNetwork, matchSqliteNetworkRows, mysqlSqliteSyncCodec, type SqliteNetworkMatch } from './sqliteNetworkSync';
 import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
 import type { NetworkTransferCompareScope } from '../shared/transferCompareScope';
 import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from './dataCompareSelectionEvidence';
@@ -271,31 +271,35 @@ export class MysqlDataCompareTasks {
   }
 
   /** 目标原行由 InnoDB 快照读取，SQLite 来源只提供冻结的存储值。 */
-  async compareSqlite(input: SqliteNetworkSyncSource, scope: Scope) {
+  async compareSqlite(input: SqliteNetworkSyncSource, scope: Scope, match?: SqliteNetworkMatch) {
     const { compare, rows } = input;
     const { connectionId, database, table } = compare.network;
     const target = { connectionId, database, table }, source = compare.sqlite;
     const previous = this.previousSelection(compare.previousSelection, scope);
     const prepared = await this.withCompareTask({ source: target, target, taskId: compare.taskId }, (work, check) =>
       this.withCompareSnapshots(work, check, (_, read) => read(async context => {
-        const { filtered: snapshot } = await readTable(context, target, undefined, compare.mapping, 'target', true);
-        if (!snapshot.originals) return;
+        const readRange = match ? compare.filters?.network ?? 'keys' : undefined;
+        const data = await readTable(context, target, undefined, compare.mapping, 'target', true, readRange);
+        const codecs = data.filtered.columns.map(column => mysqlSqliteSyncCodec(column.type));
         const metadata = await readMysqlSyncTarget(context, target).catch(() => { context.checkCancelled(); check(); return undefined; });
-        const columns = snapshot.columns.map(column => column.name);
+        const columns = data.filtered.columns.map(column => column.name);
         if (!metadata || !mysqlMappedSyncSupported(metadata.source, columns)) return;
-        const compared = compareSqliteSourceToNetwork(rows, snapshot, compare.mapping,
-          snapshot.columns.map(column => mysqlSqliteSyncCodec(column.type)), check);
+        const resolved = match ? await matchSqliteNetworkRows(rows, data.filtered, compare.mapping, codecs, check, data.readKeys,
+          keys => match.readSource(keys)) : { source: rows, target: data.filtered };
+        if (!resolved?.target.originals) return;
+        const snapshot = resolved.target;
+        const compared = compareSqliteSourceToNetwork(resolved.source, snapshot, compare.mapping, codecs, check);
         if (!compared) return;
-        const original = snapshot.originals;
+        const original = resolved.target.originals;
         const evidence: MysqlSyncEvidence | undefined = compared.rows && { metadata, columns,
           mapped: { keys: snapshot.keys, originals: original.columns }, rows: compared.rows.map(({ position, after }) => ({
             before: position === undefined ? undefined : original.rows[position], after,
           })) };
-        return { output: compared.output, evidence };
+        return { output: { ...compared.output, ...(match && { filterScope: 'either-side' as const }) }, evidence };
       })));
     if (!prepared) return;
     return this.rememberSync(prepared.output, prepared.evidence, { source, target, previousSelection: compare.previousSelection },
-      JSON.stringify([source, target, compare.mapping]), previous, scope);
+      JSON.stringify([source, target, compare.mapping, compare.filters]), previous, scope);
   }
 
   private previousSelection(previousSelection: Input['previousSelection'], scope?: Scope) {

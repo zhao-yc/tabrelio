@@ -1,7 +1,7 @@
 import type { CellValue } from '../shared/contracts';
 import { mappedKeyNames, type DataCompareMapping } from '../shared/dataCompareMapping';
 import { sqliteDataCompareLimits, type SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
-import type { SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
+import { sqliteNetworkSyncRowsSchema, type SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
 import { convertSqliteImportValue, type SqliteTableImportSourceKind } from '../shared/sqliteTableImport';
 import type { SqliteValue } from '../shared/sqliteInsertLiteral';
 import { compareTypedRows } from './sqliteDataDifferences';
@@ -12,6 +12,47 @@ type CompareValueCodec = {
   bind(value: SqliteValue): CellValue | undefined;
 };
 type NativeDifference = { position?: number; after?: CellValue[] };
+type ReturnSourceRows = (keys: SqliteNetworkCompareKey[]) => Promise<SqliteValue[][]>;
+
+/** 主进程只用内部编号往返一次。两侧保持原只读快照，取消或到期会释放等待读取。 */
+export class SqliteNetworkMatch {
+  private publishScope!: (keys?: SqliteNetworkCompareKey[]) => void;
+  private provideSource!: (rows?: SqliteValue[][]) => void;
+  private readonly scope = new Promise<SqliteNetworkCompareKey[] | undefined>(resolve => { this.publishScope = resolve; });
+  private readonly source = new Promise<SqliteValue[][] | undefined>(resolve => { this.provideSource = resolve; });
+  private readonly timer = setTimeout(() => this.close(), sqliteDataCompareLimits.timeoutMs).unref();
+  private state: 'preparing' | 'waiting' | 'received' | 'closed' = 'preparing';
+
+  constructor(readonly taskId: string, private readonly width: number) {}
+
+  readScope() { return this.scope; }
+
+  receive(raw: unknown) {
+    if (this.state !== 'waiting') throw Error('SQLite 筛选同步的原读取已结束');
+    const rows = sqliteNetworkSyncRowsSchema.parse(raw);
+    if (rows.some(row => row.length !== this.width)) throw Error('SQLite 筛选回查的字段数不符');
+    this.state = 'received';
+    this.provideSource(rows);
+  }
+
+  async readSource(keys: SqliteNetworkCompareKey[]) {
+    if (this.state !== 'preparing') throw Error('SQLite 筛选同步的原读取已结束');
+    this.state = 'waiting';
+    this.publishScope(keys);
+    const rows = await this.source;
+    if (!rows || this.isClosed()) throw Error('SQLite 筛选同步已取消或超时');
+    return rows;
+  }
+
+  private isClosed() { return this.state === 'closed'; }
+
+  close() {
+    clearTimeout(this.timer);
+    this.state = 'closed';
+    this.publishScope();
+    this.provideSource();
+  }
+}
 
 function scalar(kind: SqliteTableImportSourceKind, bind: CompareValueCodec['bind']): CompareValueCodec {
   return {
@@ -63,6 +104,64 @@ export function postgresSqliteSyncCodec(oid: string): CompareValueCodec | undefi
     bind: value => value === null ? null : value && typeof value === 'object' && value.type === 'real' ? value.value : undefined,
   };
   if (['25', '1042', '1043', '1700', '1082', '1083', '1114', '1184', '114', '3802'].includes(oid)) return postgresText;
+}
+
+/** 候选键用 SQLite 存储类型判定，再使用目标原生键回查并核对筛选外的同键行。 */
+export async function matchSqliteNetworkRows<T extends TableDataSnapshot>(source: SqliteValue[][], filtered: T,
+  mapping: DataCompareMapping, codecs: (CompareValueCodec | undefined)[], check: () => void,
+  readKeys: (scope: ReadonlyMap<string, CellValue[]>, keys: readonly string[]) => Promise<T | undefined>,
+  readSource: ReturnSourceRows, normalize?: (rows: CellValue[][], positions: number[]) => Promise<void>,
+) {
+  const positions = mapping.flatMap((field, index) => field.key ? [index] : []);
+  const types = positions.map(index => filtered.columns[index].type);
+  const fields = positions.map(index => codecs[index]);
+  if (!fields.every(field => field !== undefined)) return;
+  const typed = (key: (SqliteValue | undefined)[]): SqliteNetworkCompareKey => {
+    if (!key.every(value => value != null)) throw Error('网络库匹配键为空或无法无损转换，请重新选择匹配键');
+    return key;
+  };
+  const union = new Map<string, SqliteNetworkCompareKey>();
+  const natives = new Map<string, CellValue[]>();
+  const aliases = new Map<string, string>();
+  function add(key: SqliteNetworkCompareKey, native: CellValue[]) {
+    const id = JSON.stringify(key), identity = tableDataKey(native, types), previous = aliases.get(identity);
+    if (previous !== undefined && previous !== id) return false;
+    union.set(id, key);
+    aliases.set(identity, id);
+    natives.set(identity, native);
+    return true;
+  }
+  const nativeOf = (row: CellValue[]) => positions.map(index => row[index]);
+  const project = (key: CellValue[]) => typed(key.map((value, index) => fields[index].project(value)));
+  const requested = source.map(row => typed(positions.map(index => row[index])));
+  const bound: CellValue[][] = [];
+  for (const key of requested) {
+    check();
+    const native = key.map((value, index) => fields[index].bind(value));
+    if (!native.every(value => value !== undefined)) return;
+    bound.push(native);
+  }
+  // 浮点键在 PostgreSQL 的文字协议中可能比 SQLite 的存储显示更短。
+  await normalize?.(bound, positions);
+  for (const [index, native] of bound.entries()) {
+    check();
+    if (JSON.stringify(project(native)) !== JSON.stringify(requested[index]) || !add(requested[index], native)) return;
+  }
+  const seen = new Set<string>();
+  for (const row of filtered.rows) {
+    check();
+    const native = nativeOf(row), key = project(native), id = JSON.stringify(key);
+    if (seen.has(id)) throw Error('网络库匹配键有重复值，请重新选择匹配键');
+    seen.add(id);
+    if (!add(key, native)) return;
+  }
+  if (union.size > sqliteDataCompareLimits.rows || Buffer.byteLength(JSON.stringify([...union.values()])) > sqliteDataCompareLimits.bytes)
+    throw Error('筛选命中的匹配键超过 10,000 个或 8 MiB，请缩小筛选范围');
+  const target = await readKeys(natives, filtered.keys);
+  if (!target || target.rows.some(row => !union.has(JSON.stringify(project(nativeOf(row)))))) return;
+  const rows = await readSource([...union.values()]);
+  check();
+  return { source: rows, target };
 }
 
 /** 同一个差异顺序既供界面展示，也索引真实目标原行；显示类型不能取代目标原值和行版本。 */

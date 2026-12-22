@@ -58,6 +58,7 @@ import { crossEngineCompareBatchSelectionSchema, crossEngineCompareFillSchema, c
   crossEngineTransferCompareCommandSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
 import { sqliteNetworkCompareProjectionSchema, sqliteNetworkSyncSourceSchema } from '../shared/sqliteNetworkCompare';
+import { SqliteNetworkMatch } from './sqliteNetworkSync';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
 import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
 import { MysqlStagedTableTasks } from './mysqlStagedTable';
@@ -261,6 +262,7 @@ export class Engine {
   private readonly tableDefaultEncodings: TableDefaultEncodingTasks;
   private readonly foreignKeyPatches: TableForeignKeyPatchTasks;
   private readonly mysqlDataComparisons: MysqlDataCompareTasks;
+  private sqliteNetworkMatch?: SqliteNetworkMatch;
   private readonly schemaComparisons: SchemaCompareTasks;
   private readonly structureCache = new StructurePatchCache();
   private readonly csvExportFields = new CsvExportFieldCatalogs(this.structureCache);
@@ -367,6 +369,35 @@ export class Engine {
 
   /** 主进程只注入可信 profile/filePath；其他字段按共享接口处理。 */
   async handle(command: EngineCommand, input: Input): Promise<any> {
+    if (command === 'mysql.compareData.sqliteSource' || command === 'postgres.compareData.sqliteSource') {
+      const { owner, connectionRevision, targetProfile } = input;
+      const snapshot = sqliteNetworkSyncSourceSchema.parse(input.snapshot);
+      const { compare } = snapshot;
+      if (this.closing || this.sqliteNetworkMatch || compare.taskId !== input.taskId || this.taskIdInUse(compare.taskId) ||
+          typeof owner !== 'string' || !Number.isSafeInteger(connectionRevision) || targetProfile?.id !== compare.network.connectionId)
+        throw Error('SQLite 同步缺少可信目标或原比较仍在运行');
+      const mysql = command === 'mysql.compareData.sqliteSource';
+      if (mysql !== ('family' in compare.network) || (mysql ? !['mysql', 'mariadb'].includes(targetProfile.dialect) : targetProfile.dialect !== 'postgresql'))
+        throw Error('SQLite 同步的原目标方言不符');
+      const match = compare.filters ? new SqliteNetworkMatch(compare.taskId, compare.mapping.length) : undefined;
+      this.sqliteNetworkMatch = match;
+      try {
+        if (!mysql) return await this.postgres.compareSqliteSource(input, snapshot, match);
+        return await this.withConnectionUse(targetProfile.id, () => {
+          this.copySourceProfile({ connectionId: targetProfile.id, profile: targetProfile });
+          return this.mysqlDataComparisons.compareSqlite(snapshot, { owner, connectionRevision }, match);
+        });
+      } finally { match?.close(); if (this.sqliteNetworkMatch === match) this.sqliteNetworkMatch = undefined; }
+    }
+    if (command === 'network.compareData.sqliteScope' || command === 'network.compareData.sqliteRows') {
+      const match = this.sqliteNetworkMatch;
+      if (!match || match.taskId !== input.taskId) {
+        if (command === 'network.compareData.sqliteScope') return;
+        throw Error('SQLite 筛选同步的原读取已结束');
+      }
+      return command === 'network.compareData.sqliteScope' ? match.readScope() : match.receive(input.rows);
+    }
+    if (command === 'query.cancel' && this.sqliteNetworkMatch?.taskId === input.taskId) this.sqliteNetworkMatch?.close();
     // 句柄属于共用目录，释放不需要重新解析或打开已删除的连接。
     if (command === 'search.release') return this.structureSearches.release(input);
     if (command === 'search.dataNext') return this.dataSearches.next(input);
@@ -387,7 +418,7 @@ export class Engine {
       // 各驱动共用任务事件和取消入口，必须在分流前保证编号唯一。
       if ((command === 'postgres.createTable.copy.apply' || command === 'postgres.createTable.staged.apply' || command === 'postgres.createTable.sqlite.apply')
         && input.taskId && this.taskIdInUse(input.taskId)) throw Error('任务编号已使用');
-      if ((postgresSessionSetting || command === 'postgres.roles.read' || command === 'postgres.workbookExport' || command === 'postgres.compareData' || command === 'postgres.compareData.sqliteSource' || command === 'postgres.compareData.syncApply' || command === 'postgres.compareData.batchPreview' || command === 'postgres.compareData.batchApply' || command.startsWith('postgres.tableTransfer.') || command.startsWith('postgres.structureCompare.') || command === 'query.execute' || command === 'query.executeParameterized' || command === 'postgres.explain' || command === 'postgres.analyze' || command === 'postgres.table.import' || command === 'postgres.table.sqliteTransferSnapshot' || command.startsWith('serverMonitor.') || command.startsWith('search.')) && this.taskIdInUse(input.taskId)) throw Error('任务编号已使用');
+      if ((postgresSessionSetting || command === 'postgres.roles.read' || command === 'postgres.workbookExport' || command === 'postgres.compareData' || command === 'postgres.compareData.syncApply' || command === 'postgres.compareData.batchPreview' || command === 'postgres.compareData.batchApply' || command.startsWith('postgres.tableTransfer.') || command.startsWith('postgres.structureCompare.') || command === 'query.execute' || command === 'query.executeParameterized' || command === 'postgres.explain' || command === 'postgres.analyze' || command === 'postgres.table.import' || command === 'postgres.table.sqliteTransferSnapshot' || command.startsWith('serverMonitor.') || command.startsWith('search.')) && this.taskIdInUse(input.taskId)) throw Error('任务编号已使用');
       return this.postgres.handle(command, input);
     }
     if (command.startsWith('sqlite.')) throw Error('SQLite专用接口不能进入MySQL网络引擎');
@@ -472,17 +503,6 @@ export class Engine {
         }
         const request = mysqlDataCompareSchema.parse(raw);
         return prepare(request, () => this.mysqlDataComparisons.compare(request, scope));
-      }
-      case 'mysql.compareData.sqliteSource': {
-        const { owner, connectionRevision, targetProfile } = input;
-        const request = sqliteNetworkSyncSourceSchema.parse(input.snapshot);
-        if (typeof owner !== 'string' || !Number.isSafeInteger(connectionRevision) || !('family' in request.compare.network) ||
-            (targetProfile?.dialect !== 'mysql' && targetProfile?.dialect !== 'mariadb') || targetProfile.id !== request.compare.network.connectionId ||
-            this.taskIdInUse(request.compare.taskId)) throw Error('SQLite 同步缺少可信 MySQL／MariaDB 目标或任务编号已使用');
-        return this.withConnectionUse(targetProfile.id, () => {
-          this.copySourceProfile({ connectionId: targetProfile.id, profile: targetProfile });
-          return this.mysqlDataComparisons.compareSqlite(request, { owner, connectionRevision });
-        });
       }
       case 'mysql.compareData.batchApply': {
         const { owner, connectionRevision, targetProfile, ...raw } = input;
@@ -1462,6 +1482,7 @@ export class Engine {
   /** 关闭前取消任务并释放固定会话，未提交事务由服务器在断开时回滚。 */
   async closeAll(): Promise<void> {
     this.closing = true;
+    this.sqliteNetworkMatch?.close();
     try {
     this.fileConnecting.forEach(task => task.controller.abort());
     this.conflictImports.forEach(task => { if (task.phase === 'connecting') task.controller.abort(); });

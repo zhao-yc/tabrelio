@@ -96,7 +96,7 @@ export type EngineCommand = Command | '__connections.prepareSave' | 'postgres.ta
   'postgres.table.importKeys' | 'postgres.table.sqliteTransferSnapshot' | 'mysql.table.sqliteTransferSnapshot' |
   'schema.compareScript' | 'mysql.compareData.reviewSql' | 'postgres.compareData.reviewSql' | 'mysql.dataTransfer.crossCompareReport' |
   'mysql.dataTransfer.crossStructureScript' | 'mysql.dataTransfer.crossReviewSql' |
-  'mysql.compareData.sqliteSource' | 'postgres.compareData.sqliteSource';
+  'mysql.compareData.sqliteSource' | 'postgres.compareData.sqliteSource' | 'network.compareData.sqliteScope' | 'network.compareData.sqliteRows';
 export interface DatabaseObjectDetails {
   storage?: string;
   schema?: string;

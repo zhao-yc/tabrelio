@@ -29,14 +29,13 @@ export function postgresSyncFieldLayout({ columns, relation, mappedKeys }: Postg
 }
 
 /** 预先取右侧浮点类型的标准输出，SQL 审阅和写后核对使用同一文本表示。 */
-export async function canonicalizePostgresSqliteFloats(connection: PostgresConnection, evidence: PostgresSyncEvidence, check: () => void) {
+export async function canonicalizePostgresSqliteFloats(connection: PostgresConnection, rows: CellValue[][], typeOids: string[], check: () => void) {
   for (const oid of ['700', '701']) {
-    const positions = evidence.columns.flatMap((name, position) =>
-      evidence.relation.typeOids[evidence.relation.columns.findIndex(column => column.name === name)] === oid ? [position] : []);
+    const positions = typeOids.flatMap((type, position) => type === oid ? [position] : []);
     if (!positions.length) continue;
     const keys = new Set<string>();
-    for (const { after } of evidence.rows) for (const position of positions) {
-      const value = after?.[position];
+    for (const row of rows) for (const position of positions) {
+      const value = row[position];
       if (typeof value === 'string') keys.add(value);
     }
     const values = [...keys], canonical = new Map<string, string>();
@@ -52,9 +51,9 @@ export async function canonicalizePostgresSqliteFloats(connection: PostgresConne
         canonical.set(batch[index], row.c0);
       });
     }
-    for (const { after } of evidence.rows) if (after) for (const position of positions) {
-      const value = after[position];
-      if (typeof value === 'string' && canonical.has(value)) after[position] = canonical.get(value)!;
+    for (const row of rows) for (const position of positions) {
+      const value = row[position];
+      if (typeof value === 'string' && canonical.has(value)) row[position] = canonical.get(value)!;
     }
   }
 }
@@ -62,6 +61,7 @@ interface Snapshot extends TableDataSnapshot {
   sync?: Pick<PostgresSyncEvidence, 'relation' | 'partition'> & { versions: PostgresCompareVersion[] };
 }
 export interface PostgresCompareRead extends TableDataRead<Snapshot> {
+  typeOids: string[];
   readKeys(scope: PostgresCompareKeyScope, keys: readonly string[]): Promise<Snapshot | undefined>;
 }
 const rowVersionSql = 'pg_catalog.json_build_array(ctid::text, xmin::text, tableoid::oid::text)::text';
@@ -159,7 +159,8 @@ export async function readPostgresCompareTable(connection: PostgresConnection, e
   if (!filtered && !condition && withVersion && (mapping || partition)) filtered = await read(false);
   if (!filtered) throw Error('PostgreSQL 比较超过每侧 10,000 行或 8 MiB，请缩小筛选范围');
   const original = filtered;
-  return { filtered, async readKeys(scope, lookupKeys) {
+  const typeOids = columns.map(column => relation.typeOids[relation.columns.findIndex(field => field.name === column.name)]);
+  return { filtered, typeOids, async readKeys(scope, lookupKeys) {
     // 仅成功结束但超限的查询可降级。SQL 错误会使当前事务失效，交给上层收尾。
     const raw = await readPostgresCompareKeys(connection, { relation: table, columns, keys: lookupKeys,
       scope, rowVersionSql: withVersion ? rowVersionSql : undefined }, check);
