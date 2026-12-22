@@ -72,10 +72,12 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
   </fieldset>;
 }
 
-export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderNetworkStructure, renderTransfer, transferScope, readOnly = false,
+export function SqliteDataCompareDialog({ connections, onClose, initialPair, allowBatch, renderStructure, renderNetworkStructure, renderTransfer, transferScope, readOnly = false,
   networkReview, selectedNetworkTables = false, initialNetworkProfile, transferReview, onApplyNetworkProfile, onNetworkSideChange }: {
   connections: readonly Connection[]; onClose(): void;
   initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
+  /** 只有工作台入口可以扩展为多表清单，清单中的单表复核不能递归打开。 */
+  allowBatch?: boolean;
   renderStructure?: RenderComparedStructure;
   renderNetworkStructure?: RenderSqliteNetworkStructure;
   renderTransfer?: RenderComparedTransfer;
@@ -421,7 +423,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
       </button>}
       <span className="grow"/>
-      {!initialPair && !networkReview && <button disabled={locked} onClick={() => {
+      {allowBatch && !fixedReview && <button disabled={locked} onClick={() => {
         if (!canConfigure()) return;
         if (hasFilter && !sqliteCompareFilterSchema.safeParse(filter).success) {
           setError(batchText.invalidFilter); return;

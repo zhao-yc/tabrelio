@@ -96,9 +96,11 @@ function keyLabel(row: PostgresDataCompareRow, dialect: Dialect) {
   return label.length <= 200 ? label : label.slice(0, 200) + '…';
 }
 
-export function ServerDataCompareDialog({ connections, onClose, initialPair, dialect, renderStructure, renderTransfer, transferScope, readOnly = false }: {
+export function ServerDataCompareDialog({ connections, onClose, initialPair, allowBatch, dialect, renderStructure, renderTransfer, transferScope, readOnly = false }: {
   connections: readonly Connection[]; onClose(): void; dialect: Dialect;
   initialPair?: { source: Endpoint; target: Endpoint; mapping?: Mapping; filter?: DataComparePairFilter };
+  /** 只有工作台入口可以扩展为多表清单，清单中的单表复核不能递归打开。 */
+  allowBatch?: boolean;
   renderStructure?: RenderComparedStructure;
   renderTransfer?: RenderComparedTransfer;
   transferScope?: NetworkTransferCompareScope;
@@ -331,7 +333,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
         {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
       </button>}
       <span className="grow"/>
-      {!initialPair && <button disabled={locked} onClick={() => {
+      {allowBatch && !fixedReview && <button disabled={locked} onClick={() => {
         if (!canConfigure()) return;
         if ((filter.column || filter.targetColumn || filter.text) && !networkCompareFilterSchema.safeParse(filter).success) {
           setError(batchText.invalidFilter); return;

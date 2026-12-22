@@ -1,4 +1,4 @@
-import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { batchKeysZh as keys, dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareBatchProfilesZh as batchProfiles, dataCompareProfilesZh as profiles } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
@@ -33,6 +33,9 @@ test('对象树标记来源表，中央列表打开比较和传输，关闭不�
     try {
       database.exec(`CREATE TABLE "${left}"(id INTEGER PRIMARY KEY, memo TEXT);
         INSERT INTO "${left}" VALUES (1, '相同'),(2,'${index}');
+        CREATE TABLE inventory(shop INTEGER, sku INTEGER, qty INTEGER);
+        CREATE UNIQUE INDEX "${index ? '仓库商品' : '商品库存'}" ON inventory(${index ? 'sku,shop' : 'shop,sku'});
+        INSERT INTO inventory VALUES (1, 21, ${index}),(1, 22, 5);
         CREATE TABLE "${right}"(id INTEGER PRIMARY KEY, memo TEXT);
         INSERT INTO "${right}" VALUES (3,'保留')`);
       if (!index) database.exec(`CREATE TABLE orders(shop INTEGER, sku INTEGER, note TEXT, PRIMARY KEY(sku, shop));
@@ -84,6 +87,59 @@ test('对象树标记来源表，中央列表打开比较和传输，关闭不�
     await expect(data.getByLabel(text.target + text.connection, { exact: true })).toHaveValue('right');
     await data.getByRole('button', { name: text.run, exact: true }).click();
     await expect(data.getByRole('status')).toContainText('相同 1 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await data.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    const row = (name: string) => overview.getByRole('table', { name: batch.result, exact: true })
+      .getByRole('row').filter({ has: page.getByRole('cell', { name, exact: true }) });
+    for (const [a, b] of [['inventory', 'inventory'], ['orders', 'records']]) {
+      await overview.getByLabel(batch.source, { exact: true }).selectOption(a);
+      await overview.getByLabel(batch.target, { exact: true }).selectOption(b);
+      await overview.getByRole('button', { name: batch.add, exact: true }).click();
+    }
+    const compareAll = overview.getByRole('button', { name: batch.run, exact: true });
+    const openKeys = overview.getByRole('button', { name: keys.open, exact: true });
+    const picker = overview.getByRole('region', { name: keys.open, exact: true });
+    const inventory = picker.getByRole('region', { name: 'inventory → inventory', exact: true });
+    const custom = picker.getByRole('region', { name: 'orders → records', exact: true });
+    const include = row('inventory').getByRole('checkbox', { name: batchSync.includePair('inventory', 'inventory'), exact: true });
+    await include.uncheck();
+    await compareAll.click();
+    await expect(row('inventory')).toContainText(batch.failed);
+    await expect(row('orders')).toContainText(batch.failed);
+    await openKeys.click();
+    await expect(picker.getByRole('status')).toHaveText(keys.summary(2, 3, 0));
+    await page.keyboard.press('Escape');
+    await expect(row('inventory')).toContainText(batch.failed);
+    await expect(row('inventory').getByRole('button', { name: batch.editFields, exact: true })).toBeVisible();
+    await openKeys.click();
+    await expect(inventory).toContainText(mapping.plan('sku → sku，shop → shop', 3));
+    await expect(custom).toContainText(keys.choose);
+    await picker.getByRole('button', { name: keys.deselect, exact: true }).click();
+    const applyKeys = picker.getByRole('button', { name: keys.apply, exact: true });
+    await expect(applyKeys).toBeDisabled();
+    await picker.getByRole('button', { name: keys.selectRecommended, exact: true }).click();
+    await picker.getByLabel(keys.choosePair(left, left), { exact: true }).uncheck();
+    await custom.getByLabel(mapping.sourceKey, { exact: true }).selectOption('0');
+    await expect(custom).toContainText(mapping.missing);
+    await custom.getByLabel(mapping.targetKey, { exact: true }).selectOption('0');
+    await expect(custom).toContainText(mapping.ordered);
+    await expect(custom.getByLabel(keys.choosePair('orders', 'records'), { exact: true })).not.toBeChecked();
+    await custom.getByLabel(keys.choosePair('orders', 'records'), { exact: true }).check();
+    await expect(picker.getByRole('status')).toHaveText(keys.summary(2, 3, 0));
+    await picker.screenshot({ path: info.outputPath('多表匹配键预览.png') });
+    await applyKeys.click();
+    await expect(row(left)).toContainText('相同 1 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await expect(row('inventory')).toContainText(batch.pending);
+    await expect(row('orders')).toContainText(batch.pending);
+    await expect(include).not.toBeChecked();
+    await compareAll.click();
+    await expect(row('inventory')).toContainText('相同 1 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await expect(row('orders')).toContainText('相同 0 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await openKeys.click();
+    await expect(picker.getByRole('status')).toHaveText(keys.summary(1, 1, 2));
+    await expect(custom).toHaveCount(0);
+    await picker.getByRole('button', { name: keys.cancel, exact: true }).click();
+    await overview.getByRole('button', { name: batch.return, exact: true }).click();
     await data.getByRole('button', { name: text.close, exact: true }).click();
     await other.action('compareStructure');
     const schema = page.getByRole('dialog', { name: structure.title, exact: true });
@@ -139,7 +195,11 @@ test('对象树标记来源表，中央列表打开比较和传输，关闭不�
     await expect(page.locator('.object-browser:visible')).toBeVisible();
     await expect(strip).toHaveCount(0);
     const actual = new DatabaseSync(paths[1], { readOnly: true });
-    try { expect(actual.prepare('SELECT * FROM "对照表"').all()).toEqual([{ id: 3, memo: '保留' }]); }
+    try {
+      expect(actual.prepare('SELECT * FROM "对照表"').all()).toEqual([{ id: 3, memo: '保留' }]);
+      expect(actual.prepare('SELECT qty FROM inventory ORDER BY sku').all()).toEqual([{ qty: 1 }, { qty: 5 }]);
+      expect(actual.prepare('SELECT note FROM records').all()).toEqual([{ note: '目标' }]);
+    }
     finally { actual.close(); }
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);

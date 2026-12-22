@@ -1807,11 +1807,11 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {explainSnapshot && <ExplainSnapshotDialog onClose={closeExplainSnapshot}/>}
     {tableTool?.kind === 'transfer' && renderComparedTransfer(tableTool.draft, closeTableTool, true)}
     {tableTool?.kind === 'structure' && renderStructureWorkspace(tableTool.family, closeTableTool, undefined, tableTool.pair)}
-    {serverDialect && <ServerDataCompareDialog dialect={serverDialect} initialPair={selectedData?.pair}
+    {serverDialect && <ServerDataCompareDialog dialect={serverDialect} initialPair={selectedData?.pair} allowBatch
       renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer} connections={connections.filter(profile => !profile.pendingFiles?.length &&
         (serverDialect === 'postgres' ? profile.dialect === 'postgresql' : profile.dialect === 'mysql' || profile.dialect === 'mariadb'))}
       onClose={selectedData ? closeTableTool : () => setServerDataCompare(undefined)}/>}
-    {(sqliteDataCompare || selectedData?.family === 'sqlite') && <SqliteDataCompareDialog initialPair={selectedData?.pair}
+    {(sqliteDataCompare || selectedData?.family === 'sqlite') && <SqliteDataCompareDialog initialPair={selectedData?.pair} allowBatch
       renderStructure={renderComparedStructure} renderTransfer={renderComparedTransfer}
       connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       onClose={selectedData ? closeTableTool : () => setSqliteDataCompare(false)}/>}

@@ -18,6 +18,9 @@ import { captureDataCompareReport, collectDataCompareBatchReport, useDataCompare
 import { dataCompareMappingLimit, mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
+import { DataCompareBatchKeyPicker } from './DataCompareBatchKeyPicker';
+import { applyBatchKeys } from '../dataCompareBatchKeys';
+import { batchKeysZh } from '../locales/dataCompareMapping.zh-CN';
 import { DataCompareUpdateFields, DataCompareValueFilter, dataCompareValueCondition, emptyDataCompareValueDraft,
   toggleDataCompareUpdateField, type DataCompareValueDraft } from './DataCompareResultControls';
 import { BatchUpdateFieldPicker } from './BatchUpdateFieldPicker';
@@ -137,6 +140,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [excludedSyncSources, setExcludedSyncSources] = useState<ReadonlySet<string>>(new Set());
   const [draft, setDraft] = useState<ComparePair>({ source: '', target: '' });
   const [editing, setEditing] = useState<PairEditor>();
+  const [choosingKeys, setChoosingKeys] = useState(false);
+  const keyTrigger = useRef<HTMLButtonElement>(null);
   const [review, setReview] = useState<ComparePair>();
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
@@ -179,7 +184,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const reportSave = useDataCompareReportSave();
   const hasOperation = () => active.current || applying.current || syncWork.current || reportSave.active.current;
   const busy = running || loadingProfile || !!syncPhase || reportSave.pending;
-  const locked = busy || !!syncPreview;
+  const locked = busy || !!syncPreview || choosingKeys;
   useEffect(() => { if (syncPreview) reviewSync.current?.scrollIntoView({ block: 'center' }); }, [syncPreview]);
   useEffect(() => { if (inspected !== undefined) reviewDetail.current?.scrollIntoView({ block: 'nearest' }); }, [inspected]);
 
@@ -291,7 +296,32 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     reportSave.clear();
     setPairs([...pairs, ...next]); setNotice(''); setRemainingPreview(undefined);
   };
-  const close = () => { if (!hasOperation()) onClose(); };
+  function closeKeys() {
+    setChoosingKeys(false);
+    requestAnimationFrame(() => keyTrigger.current?.focus());
+  }
+  const close = () => {
+    if (choosingKeys) closeKeys();
+    else if (!hasOperation()) onClose();
+  };
+
+  /** 批量只替换勾选表对的字段配置，不重置各表筛选、允许同步的动作或同步范围。 */
+  function acceptKeys(selected: Map<ComparePair, Mapping>) {
+    if (!mounted.current || !choosingKeys || generation.current !== version || hasOperation() || syncPreview) return;
+    const next = applyBatchKeys(pairs, selected);
+    const changed = pairs.filter((pair, index) => pair !== next[index]);
+    if (!changed.length) return;
+    generation.current++;
+    setPairs(next);
+    setResults(previous => {
+      const retained = new Map(previous);
+      for (const pair of changed) retained.delete(pair);
+      return retained;
+    });
+    if (editing?.kind === 'mapping' && changed.some(pair => pair.source === editing.table)) setEditing(undefined);
+    reportSave.clear(); setRemainingPreview(undefined);
+    setError(''); setNotice(batchKeysZh.applied(changed.length)); closeKeys();
+  }
 
   function openStructure(tablePairs: readonly ComparePair[]) {
     if (renderStructure && !syncPreview && !hasOperation()) setStructure(comparisonTableBatch(family, source, target, tablePairs));
@@ -629,6 +659,14 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           <button disabled={!canAdd || pairs.length >= batchPairLimit} onClick={() => { append([draft]); setDraft({ source: '', target: '' }); }}>{text.add}</button>
         </div>
       </fieldset>}
+      {pairs.length > 1 && <button ref={keyTrigger} type="button" className="batch-key-trigger"
+        disabled={locked || pairs.every(pair => pair.mapping?.some(field => field.key))}
+        aria-expanded={choosingKeys} onClick={() => {
+          if (hasOperation() || locked) return;
+          generation.current++; setChoosingKeys(true);
+        }}>{batchKeysZh.open}</button>}
+      {choosingKeys && <DataCompareBatchKeyPicker family={family} source={source} target={target} pairs={pairs}
+        apply={acceptKeys} cancel={closeKeys}/>}
       {!!pairs.length && <table aria-label={text.result}>
         <thead><tr>{!fixedReview && <th>{batchSyncText.includeTable}</th>}<th>{text.source}</th><th>{text.target}</th><th>{text.result}</th>
           {!fixedReview && <th>{text.syncActions}</th>}<th>{text.review}</th></tr></thead>
@@ -876,7 +914,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       <ErrorBox message={catalogueError || error}/>
       <ErrorBox message={reportSave.error}/>
     </div>
-    <footer className="modal-footer sqlite-data-sync-preview-choice">
+    {!choosingKeys && <footer className="modal-footer sqlite-data-sync-preview-choice">
       <button className="primary" disabled={locked || !configuration.success} onClick={() => void run()}>{text.run}</button>
       {!syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run(true)}>
         {reportSave.pending ? reportText.saving : text.runAndExport}
@@ -902,6 +940,6 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       <span className="grow"/>
       {!fixedReview && <button disabled={locked || !catalogues} onClick={swap}>{profileText.swap}</button>}
       <button disabled={busy} onClick={close}>{returnLabel}</button>
-    </footer>
+    </footer>}
   </Modal>;
 }

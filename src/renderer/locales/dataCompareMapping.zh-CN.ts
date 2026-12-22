@@ -42,3 +42,24 @@ export const dataCompareMappingZh = {
   clear: '清空字段配对',
   loading: '正在读取两侧字段目录…',
 };
+
+export const batchKeysZh = {
+  open: '批量选择匹配键',
+  hint: '只为未设匹配键的表对读取字段和索引。两侧键能明确对应、字段完整且有非键字段时默认勾选。调整后请重新勾选。',
+  reading: (done: number, total: number) => `正在读取字段与索引（${done} / ${total}）`,
+  summary: (selected: number, total: number, kept: number) => `已选 ${selected} / ${total} 对，保留原匹配键 ${kept} 对`,
+  choose: '未找到唯一的共同键，请手动选择。也可返回清单逐表设置字段。',
+  none: '两侧均无可用索引，请返回清单手动配对并标记匹配键。',
+  keysOnly: '只比较记录是否存在，无法核对其他字段的值。',
+  omitted: (left: number, right: number) => `未配对字段，左侧 ${left} 个，右侧 ${right} 个`,
+  otherFields: '查看全部字段对',
+  leftOut: '左侧未配对',
+  rightOut: '右侧未配对',
+  changed: '连接或表对已变化，请返回清单重新读取。',
+  choosePair: (source: string, target: string) => `应用到 ${source} → ${target}`,
+  selectRecommended: '只选完整建议',
+  deselect: '全部取消勾选',
+  apply: '应用到勾选的表对',
+  cancel: '返回清单',
+  applied: (count: number) => `已为 ${count} 对表设置匹配键，请重新比较。其他表对的结果已保留。`,
+};

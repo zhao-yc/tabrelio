@@ -11,6 +11,22 @@ import { ErrorBox, Field } from './ui';
 type Side = { family: DataCompareProfileFamily; endpoint: Endpoint; directory: CompareDirectory };
 type Choices = { left: CompareIndexKey[]; right: CompareIndexKey[]; errors: string[] };
 
+export function indexKeySelect(label: string, keys: CompareIndexKey[], value: string, change: (next: string) => void, transfer = false) {
+  return <Field label={label}><select aria-label={label} disabled={!keys.length} value={value} onChange={event => change(event.target.value)}>
+    <option value="">{keys.length ? transfer ? text.chooseTarget : text.automatic : text.noKey}</option>
+    {keys.map((key, i) => <option key={i} value={i}>{text.keyName(key.primary, key.name, key.columns)}</option>)}
+  </select></Field>;
+}
+
+export function KeyPlanSummary({ plan, transfer }: { plan: ReturnType<typeof compareKeyPlan>; transfer?: boolean }) {
+  if ('issue' in plan) return <div>{plan.issue === 'limit' ? text.limit(plan.count, dataCompareMappingLimit)
+    : plan.issue === 'choose' && transfer ? text.chooseTarget : text[plan.issue]}</div>;
+  return <>
+    <div>{text.plan(plan.mapping.filter(pair => pair.key).map(pair => pair.source + ' → ' + pair.target).join('，'), plan.mapping.length)}</div>
+    {plan.ordered && <strong>{text.ordered}</strong>}
+  </>;
+}
+
 /** 打开建议时读取一次。换表、连接版本变化或刷新字段时由上层卸载，旧目录回包不可重建选键状态。 */
 export function DataCompareKeyPicker({ source, target, mapping, transfer, apply, refresh }: {
   source: Side; target: Side; mapping: DataCompareMapping; transfer: boolean;
@@ -47,11 +63,6 @@ export function DataCompareKeyPicker({ source, target, mapping, transfer, apply,
   }, [choices, left, right, includeNames]);
   if (!choices) return <p role="status">{text.readingKeys}</p>;
 
-  const select = (label: string, keys: CompareIndexKey[], value: string, change: (next: string) => void) =>
-    <Field label={label}><select aria-label={label} disabled={!keys.length} value={value} onChange={event => change(event.target.value)}>
-      <option value="">{keys.length ? transfer ? text.chooseTarget : text.automatic : text.noKey}</option>
-      {keys.map((key, i) => <option key={i} value={i}>{text.keyName(key.primary, key.name, key.columns)}</option>)}
-    </select></Field>;
   const plan = compareKeyPlan(source.directory.names, target.directory.names, mapping,
     left ? choices.left[Number(left)] : undefined, right ? choices.right[Number(right)] : undefined, includeNames);
   const hasChoices = !!(choices.left.length || choices.right.length);
@@ -59,17 +70,13 @@ export function DataCompareKeyPicker({ source, target, mapping, transfer, apply,
     {choices.errors.map(message => <ErrorBox key={message} message={message}/>)}
     {hasChoices ? <>
       <div className="sqlite-data-compare-pair">
-        {!transfer && select(text.sourceKey, choices.left, left, setLeft)}
-        {select(text.targetKey, choices.right, right, setRight)}
+        {!transfer && indexKeySelect(text.sourceKey, choices.left, left, setLeft)}
+        {indexKeySelect(text.targetKey, choices.right, right, setRight, transfer)}
       </div>
       <label><input type="checkbox" checked={includeNames} onChange={event => setIncludeNames(event.target.checked)}/>{text.includeNames}</label>
       {transfer && <small>{text.transferCheck}</small>}
-      {'issue' in plan ? <div>{plan.issue === 'limit' ? text.limit(plan.count, dataCompareMappingLimit)
-        : plan.issue === 'choose' && transfer ? text.chooseTarget : text[plan.issue]}</div> : <>
-        <div>{text.plan(plan.mapping.filter(pair => pair.key).map(pair => pair.source + ' → ' + pair.target).join('，'), plan.mapping.length)}</div>
-        {plan.ordered && <strong>{text.ordered}</strong>}
-        {mapping.some(pair => pair.key) && <small>{text.replaceKey}</small>}
-      </>}
+      <KeyPlanSummary plan={plan} transfer={transfer}/>
+      {'mapping' in plan && mapping.some(pair => pair.key) && <small>{text.replaceKey}</small>}
     </> : !choices.errors.length && <div>{text.noKey}</div>}
     <div className="inline-field">
       {hasChoices && <button type="button" disabled={'issue' in plan}

@@ -15,7 +15,7 @@ import { sqliteColumnsMessages } from '../../src/shared/sqliteColumns';
 import { postgresTableTransferZh as postgresTransfer } from '../../src/shared/postgresTableTransfer';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
-import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { batchKeysZh as keys, dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mysqlBatchSyncZh, postgresBatchSyncZh, sqliteBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
@@ -231,6 +231,18 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await draftBatch.getByLabel(batch.source, { exact: true }).selectOption(relation('draft_aux'));
     await draftBatch.getByLabel(batch.target, { exact: true }).selectOption(relation('draft_aux_target'));
     await draftBatch.getByRole('button', { name: batch.add, exact: true }).click();
+    // 第一对已带入自定义键和异名字段，批量选键只补第二对；传输草稿须沿用两种映射和原筛选。
+    await draftBatch.getByRole('button', { name: keys.open, exact: true }).click();
+    const picker = draftBatch.getByRole('region', { name: keys.open, exact: true });
+    await expect(picker.getByRole('status')).toHaveText(keys.summary(1, 1, 1));
+    await expect(picker.getByLabel(keys.choosePair(relation('draft_aux'), relation('draft_aux_target')), { exact: true })).toBeChecked();
+    await expect(picker).toContainText(mapping.plan('id → id', 2));
+    await picker.getByRole('button', { name: keys.apply, exact: true }).click();
+    await expect(draftBatch.getByRole('button', { name: batch.customFields(2), exact: true })).toHaveCount(2);
+    await expect(draftBatch.getByRole('button', { name: keys.open, exact: true })).toBeDisabled();
+    await draftBatch.getByRole('button', { name: batch.run, exact: true }).click();
+    await expect(draftBatch.getByRole('row').filter({ hasText: 'draft_aux_target' })).toContainText('仅左侧 1 · 仅右侧 0 · 字段值不同 0');
+    expect(await right.read('SELECT id FROM draft_aux_target')).toEqual([]);
     await draftBatch.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
     const batchTransfer = page.getByRole('dialog', { name: sqlite ? sqliteTransfer.title : postgres ? postgresBatchTransfer.title : mysqlDataTransferTitle, exact: true });
     await batchTransfer.getByRole('button', { name: sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview, exact: true }).click();

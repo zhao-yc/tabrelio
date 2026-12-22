@@ -18,7 +18,7 @@ import { sqliteTableRebuildFactZh as rebuildFactText } from '../../src/renderer/
 import { sqliteNetworkIndexesZh as indexCompareText, sqliteNetworkStructureZh as structureText } from '../../src/renderer/locales/sqliteNetworkStructure.zh-CN';
 import { sqliteIndexesZh as indexText } from '../../src/renderer/locales/sqliteIndexes.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
-import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { batchKeysZh as keys, dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { sqliteNetworkCompareProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { sqliteMysqlTransferZh as mysqlTransfer } from '../../src/renderer/locales/sqliteMysqlTransfer.zh-CN';
@@ -109,6 +109,12 @@ test('从对象树双向打开 SQLite 与网络表的比较、结构和传输，
         (pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'));
     }
     await query('CREATE UNIQUE INDEX remote_memo ON tree_remote(memo)');
+    for (const [name, columns] of [['left', 'sku,shop'], ['right', 'shop,sku']]) {
+      await query('CREATE TABLE stock_' + name + '(shop INTEGER NOT NULL, sku INTEGER NOT NULL, amount INTEGER NOT NULL)' +
+        (pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'));
+      await query('CREATE UNIQUE INDEX stock_key_' + name + ' ON stock_' + name + '(' + columns + ')');
+      await query('INSERT INTO stock_' + name + ' VALUES(7, 23, 2),(7, 24, ' + (name === 'left' ? 5 : 6) + ')');
+    }
     await query("INSERT INTO tree_remote VALUES(2,'远程')");
     await query("INSERT INTO tree_second VALUES(2,'另一侧')");
     const { sourceId } = await bindNetworkCase(info, file);
@@ -194,6 +200,24 @@ test('从对象树双向打开 SQLite 与网络表的比较、结构和传输，
     await same.getByRole('button', { name: mapping.useKey, exact: true }).click();
     await same.getByRole('button', { name: labels.run, exact: true }).click();
     await expect(same.getByRole('status').filter({ hasText: labels.sourceRows })).toContainText('仅左侧 2 · 仅右侧 1 · 字段值不同 0');
+    await same.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    await overview.getByLabel(batch.source, { exact: true }).selectOption(table('stock_left'));
+    await overview.getByLabel(batch.target, { exact: true }).selectOption(table('stock_right'));
+    await overview.getByRole('button', { name: batch.add, exact: true }).click();
+    await overview.getByRole('button', { name: keys.open, exact: true }).click();
+    const panel = overview.getByRole('region', { name: keys.open, exact: true });
+    await expect(panel.getByRole('status')).toHaveText(keys.summary(1, 1, 1));
+    await expect(panel).toContainText(mapping.plan('shop → shop，sku → sku', 3));
+    await panel.getByRole('button', { name: keys.apply, exact: true }).click();
+    await overview.getByRole('button', { name: batch.run, exact: true }).click();
+    const stock = overview.getByRole('row').filter({ hasText: 'stock_left' });
+    await expect(stock).toContainText('相同 1 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await expect(overview.getByRole('row').filter({ hasText: 'tree_remote' })).toContainText('仅左侧 2 · 仅右侧 1 · 字段值不同 0');
+    await stock.getByRole('button', { name: batch.review, exact: true }).click();
+    await expect(same.getByRole('button', { name: batch.open, exact: true })).toHaveCount(0);
+    await same.getByRole('button', { name: labels.close, exact: true }).click();
+    await overview.getByRole('button', { name: batch.return, exact: true }).click();
     await page.keyboard.press('Escape');
     await expect(same).toBeHidden();
 
