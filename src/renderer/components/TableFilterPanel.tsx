@@ -23,6 +23,7 @@ interface Props {
   columnLabel?(key: string): string;
   applyShortcut?: true | ((rules: FilterRule[]) => boolean);
   applyOnInputEnter?: boolean;
+  onPendingChange?(pending: boolean): void;
   pause?: { active: boolean; available: boolean; onToggle(): boolean };
   columns: string[]; filters: FilterRule[]; mode: FilterMode; disabled: boolean;
   onFiltersChange: (filters: FilterRule[]) => boolean;
@@ -30,10 +31,13 @@ interface Props {
 }
 
 /** 编辑区只维护待应用条件；父组件确认草稿处理后，才替换已应用规则并重新读取服务器。 */
-export function TableFilterPanel({ columns, filters, mode, disabled, onFiltersChange, onModeChange, children, seed, columnRequest, onColumnRequestHandled, seedNotice, multilineScalar, pause, applyShortcut, applyOnInputEnter, columnLabel }: Props) {
+export function TableFilterPanel({ columns, filters, mode, disabled, onFiltersChange, onModeChange, children, seed, columnRequest, onColumnRequestHandled, seedNotice, multilineScalar, pause, applyShortcut, applyOnInputEnter, columnLabel, onPendingChange }: Props) {
   const [draft, setDraft] = useState(() => seed ? { ...seed } : emptyFilterDraft(columns[0] ?? ''));
   const [draftChanged, setDraftChanged] = useState(!!seed);
   const [editing, setEditing] = useState<number | null>(null); const [error, setError] = useState('');
+  // 批量复用只接受已加入的条件，输入框尚有修改时不能沿用上一次的勾选。
+  const pending = draftChanged || editing !== null;
+  useLayoutEffect(() => { onPendingChange?.(pending); }, [pending, onPendingChange]);
   const scalar = useRef<HTMLInputElement>(null);
   const handledColumn = useRef<typeof columnRequest>(undefined);
   const live = useRef<object | null>(null), ticket = {};

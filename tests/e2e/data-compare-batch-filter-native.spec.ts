@@ -11,6 +11,8 @@ import { dataCompareBatchReportSchema, dataCompareExtractSchema, dataCompareRepo
 import { batchDifferencesZh as browse } from '../../src/renderer/locales/dataCompareBatchDifferences.zh-CN';
 import { differenceSelectionZh as exact } from '../../src/shared/batchDifferenceSelection';
 import { batchFiltersZh as filters } from '../../src/renderer/locales/dataCompareBatchFilters.zh-CN';
+import { transferBatchFiltersZh as transferFilters } from '../../src/renderer/locales/transferBatchFilters.zh-CN';
+import { sqliteTableBrowseZh as sqliteBrowse } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { batchColumnsZh as columns } from '../../src/renderer/locales/dataCompareBatchColumns.zh-CN';
 import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
 import { syncPolicyZh as policy } from '../../src/renderer/locales/dataCompareBatchPolicy.zh-CN';
@@ -160,6 +162,84 @@ for (const operation of ['append', 'merge'] as const) {
 }
 
 test('传输草稿追加表对后仍按原比较的异名字段和来源筛选写入', async ({}, info) => transferPairedTables(info, 'draft'));
+test('批量传输来源筛选复用异名字段，覆盖和清除分别限制在所选表内', async ({}, info) => transferPairedTables(info, 'filtered'));
+
+/** 一份清单最终有覆盖、完整读取、按异名列筛选三种范围。原有预览和未选表都须单独验证。 */
+async function exerciseTransferFilters(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
+  dialog: Locator, actual: (name: string) => string, confirm: Locator) {
+  const { page, sqlite } = fixture;
+  const labels = transferFilters;
+  const picker = page.getByRole('dialog', { name: labels.open, exact: true });
+  const button = (name: string) => picker.getByRole('button', { name, exact: true });
+  const field = (name: string) => picker.getByLabel(name, { exact: true });
+  const choose = (name: string) => field(labels.choose(actual(name)));
+  const first = choose('route_a'), second = choose('route_b'), third = choose('client_card');
+  const apply = button(labels.apply);
+  async function open() {
+    await dialog.getByRole('button', { name: labels.open, exact: true }).click();
+    await expect(picker.getByText(labels.loading(3, 3), { exact: true })).toBeVisible();
+  }
+  async function addCondition(value: string) {
+    if (sqlite) {
+      await button(sqliteBrowse.addFilter).click();
+      await field(sqliteBrowse.filterColumn(1)).selectOption('note');
+      await field(sqliteBrowse.filterValue(1)).fill(value);
+    } else {
+      await field(zh.table.text009).selectOption('note');
+      await field(zh.table.text011).fill(value);
+      await expect(apply).toBeDisabled();
+      await button(zh.table.text013).click();
+    }
+  }
+  await open();
+  await addCondition('scope');
+  await first.check();
+  await button(labels.cancel).click();
+  await expect(confirm).toHaveValue(sqlite ? 'main' : fixture.databases[1]);
+  await open();
+  await expect(button(labels.copyFrom(actual('route_a')))).toHaveCount(0);
+  await addCondition('scope');
+  await first.check();
+  if (!sqlite) {
+    await field(zh.table.text011).fill('pending');
+    await expect(picker.getByText(labels.pending, { exact: true })).toBeVisible();
+    await expect(first).not.toBeChecked();
+    await expect(apply).toBeDisabled();
+    await button(labels.reset).click();
+    await addCondition('scope');
+    await first.check();
+  }
+  await apply.click();
+  await expect(confirm).toHaveCount(0);
+  await open();
+  await button(labels.copyFrom(actual('route_a'))).click();
+  await expect(first).toBeDisabled();
+  await expect(third).toBeDisabled();
+  const row = picker.getByRole('row').filter({ hasText: actual('client_card') });
+  await expect(row).toContainText(labels.missing('note'));
+  await row.getByText(labels.columns, { exact: true }).click();
+  await field(labels.change(actual('client_card'), 'note')).selectOption('description');
+  await button(labels.select).click();
+  await expect(second).toBeChecked();
+  await expect(third).toBeChecked();
+  await field(labels.search).fill('client_card');
+  await expect(picker).toContainText(labels.hidden(1));
+  await expect(apply).toBeDisabled();
+  await button(labels.show).click();
+  await expect(apply).toBeEnabled();
+  if (sqlite) await picker.screenshot({ path: info.outputPath('批量设置来源筛选.png') });
+  await apply.click();
+  await open();
+  await field(labels.action).selectOption('replace');
+  await addCondition('excluded');
+  await first.check();
+  await apply.click();
+  await open();
+  await field(labels.action).selectOption('clear');
+  await expect(picker).toContainText(labels.clearWarning);
+  await second.check();
+  await apply.click();
+}
 
 /** 第一对带有异名列和来源条件，第二对使用默认映射。通过真实比较入口建立可继续编辑的传输草稿。 */
 async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixture>>, actual: (name: string) => string) {
@@ -190,7 +270,7 @@ async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixt
 }
 
 /** 每例独享两端目录，保留原记录并逐表回读，核对未勾选项和上一轮确认都不会多写。 */
-async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft') {
+async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered') {
   const fixture = await comparisonFixture(info);
   const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, command } = fixture;
   const pairs = [['route_a', 'out_a'], ['route_b', 'out_b'], ['client_card', 'members'], ['hold_src', 'hold_dst']];
@@ -198,7 +278,8 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
   const matches = (i: number) => operation === 'merge' && i !== 1;
   const before = (i: number) => matches(i) ? [{ id: 1, note: 'old' }, previous] : [previous];
   const actual = (name: string) => postgres ? '"public"."' + name + '"' : name;
-  const column = (table: string) => operation === 'draft' && table === 'out_a' ? 'label' : 'note';
+  const column = (table: string) => operation === 'draft' && table === 'out_a' ? 'label'
+    : operation === 'filtered' && ['client_card', 'members'].includes(table) ? 'description' : 'note';
   const selectRows = (table: string) => 'SELECT id, ' + column(table) + ' AS note FROM ' + table + ' ORDER BY id';
   const left = await open(0);
   let right: FixtureConnection | undefined;
@@ -209,7 +290,8 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
         (mysqlFamily ? ' ENGINE=InnoDB' : '');
       await left.exec(create(source));
       await right.exec(create(target));
-      await left.exec("INSERT INTO " + source + " VALUES (1,'source" + i + "')");
+      if (operation === 'filtered') await left.exec("INSERT INTO " + source + " VALUES (1,'scope'),(3,'excluded')");
+      else await left.exec("INSERT INTO " + source + " VALUES (1,'source" + i + "')");
       await right.exec("INSERT INTO " + target + " VALUES (2,'kept')");
       if (matches(i)) await right.exec("INSERT INTO " + target + " VALUES (1,'old')");
     }
@@ -271,7 +353,7 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       await add.click();
     }
     if (operation === 'draft') await openMappedDraft(fixture, actual);
-    else await openDirect(operation);
+    else await openDirect(operation === 'filtered' ? 'append' : operation);
     const review = button(sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview);
     const confirm = dialog.getByRole('textbox', {
       name: sqlite ? sqliteTransfer.confirm : postgres ? postgresBatchTransfer.confirm : mysqlTransfer.targetHint, exact: true,
@@ -301,10 +383,20 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
     await expect(confirm).toHaveValue('');
     await expect(write).toBeDisabled();
     await acknowledge();
+    if (operation === 'filtered') {
+      await exerciseTransferFilters(info, fixture, dialog, actual, confirm);
+      await review.click();
+      await expect(confirm).toHaveValue('');
+      await expect(write).toBeDisabled();
+      await acknowledge();
+    }
     await write.click();
     await expect(button(batch.openTransferScope)).toBeEnabled();
     for (const [i, [, target]] of pairs.entries()) {
-      expect(await right.read(selectRows(target))).toEqual(i === 3 ? before(i) : [{ id: 1, note: 'source' + i }, previous]);
+      const kept = { id: 1, note: 'scope' }, excluded = { id: 3, note: 'excluded' };
+      const expected = operation === 'filtered' ? [[previous, excluded], [kept, previous, excluded], [kept, previous], [previous]][i]
+        : i === 3 ? before(i) : [{ id: 1, note: 'source' + i }, previous];
+      expect(await right.read(selectRows(target))).toEqual(expected);
     }
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);

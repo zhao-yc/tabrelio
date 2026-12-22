@@ -1,0 +1,19 @@
+.transfer-filter-intro,.transfer-batch-filters .transfer-filter-tools{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+.transfer-filter-intro{justify-content:space-between;color:var(--muted);font-size:11px;line-height:1.5}
+.transfer-batch-filters>fieldset,.transfer-batch-filters .expanded-filter-panel{border:1px solid var(--line-soft);border-radius:7px;margin:0 0 12px;padding:10px 12px;max-height:none;min-width:0}
+.transfer-batch-filters>fieldset>select{width:auto;min-width:80px}
+.transfer-batch-filters>fieldset>button,.transfer-batch-filters>fieldset>select{margin:0 6px 6px 0;vertical-align:middle}
+.transfer-batch-filters>fieldset>legend{padding:0 6px}
+.transfer-batch-filters .filter-mode-row,.transfer-filter-footer{flex-wrap:wrap}
+.transfer-filter-footer [role=status]{margin-right:auto}
+.transfer-batch-filters .transfer-filter-tools .field{flex:1 1 240px}
+.transfer-batch-filters table{width:100%;table-layout:fixed;border-collapse:collapse}
+.transfer-batch-filters th,.transfer-batch-filters td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line-soft);padding:8px;overflow-wrap:anywhere}
+.transfer-batch-filters td label,.transfer-filter-summary{white-space:pre-wrap}
+.transfer-batch-filters td input[type=checkbox]{vertical-align:middle;margin-right:6px}
+.transfer-batch-filters td select,.transfer-batch-filters .field{max-width:100%;min-width:0}
+.transfer-batch-filters summary{cursor:pointer;color:var(--accent);margin:5px 0}
+.transfer-batch-filters td button{margin-top:6px}
+.transfer-batch-filters .transfer-filter-summary{overflow:auto;max-height:9em}
+.transfer-batch-filters .sqlite-browse-rule select{width:auto;flex:1 1 96px;min-width:0;max-width:100%}
+.transfer-batch-filters .sqlite-browse-rule input:not([type=checkbox]){width:auto;flex:2 1 100px;min-width:0}

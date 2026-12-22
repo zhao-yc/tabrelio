@@ -18,6 +18,7 @@ import { transferredTableComparison, transferFieldPairs, type TransferReview, ty
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
+import { useTransferBatchFilters } from './TransferBatchFilters';
 import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
 import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -615,9 +616,23 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     ...preview.replacement?.deletes ?? [], ...preview.merge?.flatMap(item => item.updateSql ? [{ sql: item.updateSql }] : []) ?? [],
     ...preview.tables.filter(item => item.kind !== 'view' && (mixedCreation ? isMysqlDataTransferExistingTableMode(item.content) : existingTableMode)),
   ].filter(item => item.sql) : [];
+  const batchFilters = useTransferBatchFilters({
+    family: 'mysql', source, target, disabled: busy, rows: dataTables.flatMap(table => {
+      const action = contents.get(table), filter = sourceFilters.find(item => item.table === table);
+      return !action || action === 'syncViews' ? [] : [{ source: table, target: targetTableOf(table), policy: modeLabel(action),
+        replacing: isMysqlDataTransferReplacement(action), current: filter && { mode: filter.filterMode, filters: filter.filters } }];
+    }),
+    apply: changes => {
+      if (active.current) return;
+      invalidate();
+      setSourceFilters(previous => [...previous.filter(item => !changes.has(item.table)), ...[...changes].flatMap(([table, next]) =>
+        next ? [{ table, filterMode: next.mode, filters: next.filters }] : [])]);
+      setFilterEditors(previous => previous.source && changes.has(previous.source.table) ? { ...previous, source: undefined } : previous);
+    },
+  });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
+  return <Modal title={title} wide onClose={close} subdialog={batchFilters.dialog}><div className="modal-content schema-compare-content">
     {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.content === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -638,6 +653,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         <span>{targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</span>
         {!synchronizeViews && tableModeField(name, ['schema', 'all'])}</li>)}
         {views.map(name => <li key={name}>{text.view} {targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</li>)}</ul></fieldset>
+      {batchFilters.button}
       {filterOption && rowFilterFields('source')}
     </> : <>
     <div className="schema-compare-endpoints">
@@ -773,6 +789,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         <button type="button" onClick={saveMapping}>{text.saveMapping}</button>
       </>}
     </fieldset>}
+    {batchFilters.button}
     {filterOption && rowFilterFields('source')}
     {rangeReplace && !!tables.length && rowFilterFields('target')}
     <TransferNamedProfiles kind="mysql" options={configuration.data} disabled={busy} limits={mysqlDataTransferProfileLimits} text={profileText}

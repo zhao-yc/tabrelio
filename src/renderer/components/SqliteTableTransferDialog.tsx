@@ -17,6 +17,7 @@ import { ErrorBox, Field, Modal } from './ui';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
+import { useTransferBatchFilters } from './TransferBatchFilters';
 import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
 import type { SqliteForeignKeyDraft } from './SqliteTransferForeignKeys';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
@@ -375,9 +376,19 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const plan = currentPreview?.plan;
   const confirmationLabel = replacing ? text.confirmReplace : plan?.tables || (plan?.views?.length ?? 0) > 1 ? text.confirm :
     plan?.views ? text.confirmView : text.confirmTable;
+  const batchFilters = useTransferBatchFilters({
+    family: 'sqlite', source: { connectionId: source, database: 'main' }, target: { connectionId: target, database: 'main' },
+    disabled: disabled || loading || !catalogue, rows: tables.flatMap(pair => {
+      const action = pair.mode ?? mode;
+      return action === 'structure' ? [] : [{ source: pair.source, target: pair.name, current: pair.filter,
+        policy: transferModeLabels[action], replacing: action === 'replace' }];
+    }),
+    apply: changes => edit(() => setTables(previous => previous.map(pair => changes.has(pair.source)
+      ? { ...pair, filter: changes.get(pair.source) } : pair))),
+  });
   if (checkingData && receipt && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={text.title} wide onClose={close}>
+  return <Modal title={text.title} wide onClose={close} subdialog={batchFilters.dialog}>
     <div className="modal-content">
       {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.copy.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
       <TransferNamedProfiles kind="sqlite" options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
@@ -436,6 +447,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
               setTables([...tables, ...pairs.map(pair => ({ source: pair.source, name: pair.target }))]);
               setSelected([]);
             })}/>}
+        {batchFilters.button}
         {tables.map(pair => {
           const tableMode = pair.mode ?? mode;
           const writesExisting = writesExistingSqliteTables(tableMode);
