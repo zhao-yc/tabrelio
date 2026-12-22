@@ -7,7 +7,8 @@ import { sqlitePostgresCreateZh as text } from '../../src/renderer/locales/sqlit
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { formatText, zh } from '../../src/renderer/locales/zh-CN';
 import { clickSidebarAction } from './sidebar-menu';
-import { compareSqliteNetworkReceipt, reopenSqliteSourceReceiptProfile } from './sqlite-network-receipt-review-fixture';
+import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { compareSqliteNetworkReceipt, reopenSqliteSourceReceiptProfile, reviewCreatedTable } from './sqlite-network-receipt-review-fixture';
 
 type Runtime = typeof import('./desktop-fixture');
 const enabled = !process.argv.includes('--list') && process.env.DBARK_SQLITE_MYSQL_CREATE_NATIVE === '1';
@@ -130,7 +131,11 @@ test('SQLite 新建 InnoDB 表，核对筛选、完整主键、精确值及发�
     await expect(sql).toContainText('`doc_text` JSON');
     await expect(sql).toContainText('`doc_blob` JSON');
     await expect(sql).not.toContainText('`ignored`');
+    const reviewAfter = dialog.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true });
+    await expect(reviewAfter).not.toBeChecked();
+    await reviewAfter.check();
     await commit('selected_rows');
+    await reviewCreatedTable(page, 'mysql', 133);
     await created('selected_rows');
     const [rows] = await observer.query<RowDataPacket[]>(`SELECT CAST(source_id AS CHAR) AS id, label, memo, HEX(payload) AS bytes,
       reading, mixed, special, CAST(doc_text AS CHAR) AS doc_text, CAST(doc_blob AS CHAR) AS doc_blob FROM selected_rows ORDER BY source_id`);
@@ -152,6 +157,7 @@ test('SQLite 新建 InnoDB 表，核对筛选、完整主键、精确值及发�
     await dialog.getByLabel(text.mode, { exact: true }).selectOption('structure');
     await dialog.getByLabel(text.storage('doc_blob'), { exact: true }).selectOption('json');
     await preview('structure_rows', text.schemaOnly);
+    await expect(reviewAfter).toHaveCount(0);
     await expect(sql).toContainText('`payload` LONGBLOB');
     await expect(sql).toContainText('`doc_blob` JSON');
     await commit('structure_rows');
@@ -161,18 +167,23 @@ test('SQLite 新建 InnoDB 表，核对筛选、完整主键、精确值及发�
     await open('empty_rows');
     await filter('9');
     await preview('empty_rows', text.empty);
+    await reviewAfter.check();
     await commit('empty_rows');
+    await reviewCreatedTable(page, 'mysql', 0);
     await created('empty_rows');
     expect((await observer.query<RowDataPacket[]>('SELECT COUNT(*) AS n FROM empty_rows'))[0][0].n).toBe('0');
 
     await open('retry_rows');
     await preview('retry_rows', text.count(134));
+    await reviewAfter.check();
     sourceSql("UPDATE source_rows SET label='预览后变化' WHERE id=1");
     await commit('retry_rows');
     await expect(dialog.getByText(/SQLite 来源在预览后已变化/)).toBeVisible({ timeout: 25000 });
+    await expect(page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true })).toHaveCount(0);
     expect(await tables()).not.toContain('retry_rows');
     await dialog.getByLabel(text.primary('picked'), { exact: true }).check();
     await preview('retry_rows', text.count(134));
+    await expect(reviewAfter).not.toBeChecked();
     await commit('retry_rows');
     await expect(dialog.getByText(/ER_DUP_ENTRY/)).toBeVisible({ timeout: 25000 });
     expect(await tables()).not.toContain('retry_rows');

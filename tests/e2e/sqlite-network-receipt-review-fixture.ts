@@ -7,6 +7,43 @@ import { dataCompareProfilesZh } from '../../src/renderer/locales/dataComparePro
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
 
+/** 用本次创建的映射直接比较。来源多出一行，未保留来源条件时两侧行数会不一致。 */
+export async function reviewCreatedTable(page: Page, direction: 'inbound' | 'postgresql' | 'mysql', rows: 0 | 133) {
+  const dialog = page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true });
+  const inbound = direction === 'inbound';
+  const fields = inbound ? 7 : (direction === 'postgresql' ? 8 : 10) + (rows ? 0 : 1);
+  await expect(dialog.getByText(batch.creationSummary(rows, fields), { exact: true })).toBeVisible({ timeout: 25000 });
+  const run = dialog.getByRole('button', { name: compare.run, exact: true });
+  const key = (column: string) => dialog.getByRole('checkbox', { name: mapping.key + ' ' + column, exact: true });
+  const pairs = dialog.getByRole('row').filter({ has: page.getByRole('button', { name: mapping.remove, exact: true }) });
+  await expect(pairs).toHaveCount(fields);
+  if (inbound) {
+    await expect(pairs.filter({ hasText: '备注' })).toContainText('memo');
+    await expect(key('id')).toBeChecked();
+  } else if (rows) {
+    const first = direction === 'postgresql' ? 'picked' : 'label';
+    await expect(pairs.nth(0)).toContainText(first);
+    await expect(pairs.nth(1)).toContainText('source_id');
+    await expect(key(first)).toBeChecked();
+    await expect(key('id')).toBeChecked();
+  } else {
+    await expect(dialog.getByText(batch.creationNeedsKey, { exact: true })).toBeVisible();
+    await expect(run).toBeDisabled();
+    await key('id').check();
+  }
+  await run.click();
+  const summary = dialog.getByRole('status').filter({ hasText: mapping.keyLabel });
+  await expect(summary.or(dialog.getByRole('alert')).first()).toBeVisible({ timeout: 15000 });
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await expect(summary).toContainText(`左侧行数 ${rows} · 右侧行数 ${rows}`);
+  await expect(summary).toContainText('仅左侧 0 · 仅右侧 0');
+  for (const action of [dataCompareProfilesZh.swap, batch.openTransferDraft, sqliteDataSyncZh.preview]) {
+    await expect(dialog.getByRole('button', { name: action, exact: true })).toHaveCount(0);
+  }
+  await dialog.getByRole('button', { name: batch.finishCreationReview, exact: true }).click();
+  await expect(dialog).toBeHidden();
+}
+
 /** 重新加载后从任务中心绑定两端，历史记录本身不应预选匹配键或打开同步。 */
 export async function openSqliteNetworkReceipt(page: Page, table: string) {
   await page.reload();

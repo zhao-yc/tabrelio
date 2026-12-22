@@ -1,6 +1,6 @@
 import { test as base, expect, type TestInfo } from '@playwright/test';
 import { readFileSync } from 'node:fs';
-import { compareSqliteNetworkReceipt, openSqliteNetworkReceipt } from './sqlite-network-receipt-review-fixture';
+import { compareSqliteNetworkReceipt, openSqliteNetworkReceipt, reviewCreatedTable } from './sqlite-network-receipt-review-fixture';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 import { dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { structureCompareReportSchema, structureCompareReportZh as structureReport } from '../../src/shared/structureCompareReport';
@@ -341,6 +341,8 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await close(true);
 
     await preview('complete_copy', 'payloads');
+    const reviewAfter = dialog.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true });
+    await expect(reviewAfter).not.toBeChecked();
     expect(names()).toEqual(['seed']);
     await apply();
     await expectCreated('complete_copy');
@@ -352,19 +354,23 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     expect(rows[1]).toMatchObject({ id: '9007199254740994', storage: 'real', measure: 1, doc_storage: 'blob', doc: 'null' });
     expect(rows[2]).toMatchObject({ doc_storage: 'null', doc: null });
     expect(read("SELECT name FROM pragma_table_info('complete_copy')").map(row => row.name)).toEqual(['id', '备注', 'amount', 'payload', 'measure', 'doc', 'doc_text']);
-    await close();
+    await dialog.getByRole('button', { name: batch.reviewCreated, exact: true }).click();
+    await reviewCreatedTable(page, 'inbound', 133);
+    await expect(dialog).toBeHidden();
 
     await preview('structure_copy', 'empty_source', 'structure');
+    await expect(reviewAfter).toHaveCount(0);
     await apply();
     await expectCreated('structure_copy');
     expect(read('SELECT * FROM structure_copy')).toEqual([]);
     await close();
 
     await preview('empty_copy', 'empty_source');
+    await reviewAfter.check();
     await apply();
     await expectCreated('empty_copy');
     expect(read('SELECT * FROM empty_copy')).toEqual([]);
-    await close();
+    await reviewCreatedTable(page, 'inbound', 0);
 
     await preview('changed_copy', 'payloads');
     await query("UPDATE payloads SET memo='预览后变化' WHERE id=9007199254740993");
@@ -374,8 +380,10 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await close(true);
 
     await preview('duplicate_copy', 'duplicates');
+    await reviewAfter.check();
     await apply();
     await expect(dialog.getByText(/整批事务已确认回滚/)).toBeVisible({ timeout: 25000 });
+    await expect(page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true })).toHaveCount(0);
     expect(names()).not.toContain('duplicate_copy');
     await close(true);
     const comparison = await compareSqliteNetworkReceipt(page, 'complete_copy', [

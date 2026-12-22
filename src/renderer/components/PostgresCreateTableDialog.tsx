@@ -203,7 +203,7 @@ export function PostgresCreateTableDialog({ target, initialDesign, isParentCurre
   const fieldFind = useDesignerFieldFind(fields, !fromSqlite && !preview && !busy && !loading && !unknown && !invalidated && !!schemas.length);
   if (fromSqlite) return <SqliteNetworkCreateDialog target={target} schemas={schemas} initialSchema={schema}
     initialName={table} parentDirty={dirty} invalidated={invalidated} isParentCurrent={isParentCurrent} onCreated={onCreated}
-    onClose={onClose} onBack={() => setFromSqlite(false)}/>;
+    onDirtyChange={onDirtyChange} onClose={onClose} onBack={() => setFromSqlite(false)}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content pg-create-content">
       <strong>PostgreSQL / {database}</strong>

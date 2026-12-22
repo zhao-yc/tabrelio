@@ -1,4 +1,5 @@
 import { sqliteNetworkCompareTitle } from '../../shared/sqliteNetworkCompare';
+import { dataCompareMappingLimit } from '../../shared/dataCompareMapping';
 
 export const dataCompareBatchZh = {
   changedTargetField: '发生变化的目标字段',
@@ -14,6 +15,13 @@ export const dataCompareBatchZh = {
   sqliteNetworkTitle: sqliteNetworkCompareTitle,
   sqliteNetworkScope: '两侧分别读取快照。网络库的值按迁移到 SQLite 的类型表示，与 SQLite 实际存储的值比较。',
   sqliteNetworkReceipt: '按回执方向只读核对当前数据。可在「比较方案」载入此表对的字段配对和筛选。',
+  reviewAfterCreation: '提交成功后打开只读核对',
+  reviewCreated: '核对新表数据',
+  creationSummary: (rows: number, fields: number) => `新表已提交，共 ${rows} 行、${fields} 个字段。请核对字段配对和筛选，再比较两侧当前数据。JSON、二进制等存储格式转换也可能显示为差异。`,
+  creationWideTable: `一次最多比较 ${dataCompareMappingLimit} 个字段。初始只带入可用的主键，请分批添加其他字段核对。`,
+  creationNeedsKey: '请勾选两侧均唯一且非空的匹配键，再开始核对。',
+  creationChanged: '新表已提交，但原连接或预览信息已变化。请从任务中心重新绑定连接并核对。',
+  finishCreationReview: '完成核对',
   sqliteNetworkDirection: '比较方向',
   swappedNetwork: '已交换两侧，筛选仍跟随原表。请核对新的右侧目标并重新比较。',
   sqliteOnLeft: 'SQLite → 网络库',

@@ -5,6 +5,9 @@ import { sqlitePostgresCreatePreviewSchema, type SqlitePostgresCreateInput,
 import { sqliteMysqlCreatePreviewSchema } from '../../shared/sqliteMysqlTableCreate';
 import { sqliteTableImportAffinity } from '../../shared/sqliteTableImport';
 import { errorMessage, invoke } from '../lib';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
+import { confirmedNetworkCreation, createdReviewCurrent, networkCreatedReview, type SqliteCreatedTableReview } from '../sqliteCreatedTableReview';
+import { SqliteNetworkTransferReview } from './SqliteNetworkTransferReview';
 import { postgresCreateTableZh as pg } from '../locales/postgresCreateTable.zh-CN';
 import { sqlitePostgresCreateZh as text } from '../locales/sqlitePostgresCreate.zh-CN';
 import { sqliteTableDraft } from '../sqliteTableBrowser';
@@ -20,11 +23,11 @@ const emptyFilter = (): SqliteTransferFilterDraft => ({ mode: 'and', filters: []
 
 /** 来源修改后释放旧令牌。确认时仍使用预览绑定的连接版本，不将记录加载到界面。 */
 export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', schemas = [], initialSchema = '', initialName, parentDirty, invalidated, isParentCurrent,
-  onCreated, onClose, onBack }: {
+  onCreated, onClose, onBack, onDirtyChange }: {
   target: PostgresCreateTableTarget; dialect?: 'postgresql' | 'mysql' | 'mariadb'; schemas?: readonly string[];
   initialSchema?: string; initialName: string; parentDirty: boolean;
   invalidated: boolean; isParentCurrent?(): boolean; onCreated(table: string, version: number, message: string): void;
-  onClose(): void; onBack(): void;
+  onClose(): void; onBack(): void; onDirtyChange?(dirty: boolean): void;
 }) {
   const postgres = dialect === 'postgresql';
   const family = postgres ? 'postgres' : 'mysql';
@@ -37,7 +40,9 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
   const [filter, setFilter] = useState(emptyFilter);
   const [catalogue, setCatalogue] = useState<{ key: string; names: string[] }>();
   const [mapping, setMapping] = useState<{ key: string; fields: Mapping[]; keys: string[] }>();
-  const [preview, setPreview] = useState<SqlitePostgresCreatePreview & { scope: string }>();
+  const [preview, setPreview] = useState<SqlitePostgresCreatePreview & { scope: string; review?: SqliteCreatedTableReview }>();
+  const [reviewAfter, setReviewAfter] = useState(false);
+  const [review, setReview] = useState<SqliteCreatedTableReview>();
   const [confirmation, setConfirmation] = useState('');
   const [phase, setPhase] = useState<'preview' | 'apply'>();
   const [cancelling, setCancelling] = useState(false);
@@ -90,6 +95,7 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
     token.current = undefined;
     if (id) release(id);
     setPreview(undefined);
+    setReviewAfter(false);
     setConfirmation('');
   }
 
@@ -141,7 +147,8 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
         return;
       }
       token.current = result.token;
-      setPreview({ ...result, scope });
+      const review = networkCreatedReview(input.data, result, { sqlite: sourceVersion, network: targetVersion });
+      setPreview({ ...result, scope, review });
     } catch (reason) {
       if (!active.current || active.current === operation) setError(operation.cancelled ? text.cancelled : errorMessage(reason));
     } finally {
@@ -162,7 +169,19 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
         confirmed: true, confirmation });
       if (result.outcome === 'committed' && result.table) {
         onCreated(result.table, targetVersion, result.message + (result.copiedRows === undefined ? '' : `，共 ${result.copiedRows} 行`));
-        if (active.current === operation) onClose();
+        if (active.current !== operation) return;
+        // 成功后原令牌已消费。核对只继承预览配置，不能再次进入创建操作。
+        if (reviewAfter && preview.review && !operation.cancelled) {
+          const state = useWorkspace.getState();
+          if (latest.current === preview.scope && confirmedNetworkCreation(preview.review, result) &&
+              createdReviewCurrent(preview.review, state.connectionVersions) && isParentCurrent?.() !== false) {
+            onDirtyChange?.(false);
+            setReview(preview.review);
+            return;
+          }
+          state.notify(compareText.creationChanged, true);
+        }
+        onClose();
         return;
       }
       if (active.current === operation) {
@@ -199,6 +218,7 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
   }
 
   const label = postgres ? 'PostgreSQL' : dialect === 'mysql' ? 'MySQL' : 'MariaDB';
+  if (review) return <SqliteNetworkTransferReview created={review} back={onClose}/>;
   return <Modal title={postgres ? text.title : text.mysqlTitle(dialect)} wide onClose={() => leave(onClose, true)}>
     <div className="modal-content pg-create-content">
       <strong>{label} / {target.database}</strong>
@@ -209,6 +229,8 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
         <Field label={text.key}><input aria-label={text.key} value={confirmation} placeholder={preview.confirmation}
           disabled={disabled} onChange={event => setConfirmation(event.target.value)}/></Field>
         <code>{preview.confirmation}</code>
+        {preview.review && <label><input type="checkbox" checked={reviewAfter} disabled={disabled}
+          onChange={event => setReviewAfter(event.target.checked)}/>{compareText.reviewAfterCreation}</label>}
       </> : <fieldset disabled={disabled}>
         <div className="pg-create-target">
           {postgres && <Field label={pg.schema}><select value={currentSchema} aria-label={pg.schema} onChange={event => setSchema(event.target.value)}>

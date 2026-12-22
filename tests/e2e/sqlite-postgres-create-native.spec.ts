@@ -7,7 +7,8 @@ import { sqlitePostgresCreateZh as text } from '../../src/renderer/locales/sqlit
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { clickSidebarAction } from './sidebar-menu';
-import { compareSqliteNetworkReceipt, reopenSqliteSourceReceiptProfile } from './sqlite-network-receipt-review-fixture';
+import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { compareSqliteNetworkReceipt, reopenSqliteSourceReceiptProfile, reviewCreatedTable } from './sqlite-network-receipt-review-fixture';
 
 type Runtime = typeof import('./desktop-fixture');
 const enabled = !process.argv.includes('--list') && process.env.DBARK_SQLITE_POSTGRES_CREATE_NATIVE === '1';
@@ -128,7 +129,11 @@ test('SQLite 到 PostgreSQL 新表传输核对全量类型、筛选、仅结构�
     await expect(sql).toContainText('"doc_text" json');
     await expect(sql).toContainText('"doc_blob" jsonb');
     await expect(sql).not.toContainText('"ignored"');
+    const reviewAfter = dialog.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true });
+    await expect(reviewAfter).not.toBeChecked();
+    await reviewAfter.check();
     await commit('public.selected_rows');
+    await reviewCreatedTable(page, 'postgresql', 133);
     await expectCreated('selected_rows');
     const result = await observer.query(`SELECT source_id::text, memo::text, encode(payload, 'hex') AS bytes,
       reading, mixed::text, doc_text::text, doc_blob::text FROM public.selected_rows ORDER BY source_id`);
@@ -148,6 +153,7 @@ test('SQLite 到 PostgreSQL 新表传输核对全量类型、筛选、仅结构�
     await dialog.getByLabel(text.mode, { exact: true }).selectOption('structure');
     await dialog.getByLabel(text.storage('doc_blob'), { exact: true }).selectOption('jsonb');
     await preview('空.结构', text.schemaOnly);
+    await expect(reviewAfter).toHaveCount(0);
     await expect(sql).toContainText('"memo" text');
     await expect(sql).toContainText('"payload" bytea');
     await expect(sql).toContainText('"doc_blob" jsonb');
@@ -158,18 +164,23 @@ test('SQLite 到 PostgreSQL 新表传输核对全量类型、筛选、仅结构�
     await open('empty_rows');
     await filter('9');
     await preview('empty_rows', text.empty);
+    await reviewAfter.check();
     await commit('public.empty_rows');
+    await reviewCreatedTable(page, 'postgresql', 0);
     await expectCreated('empty_rows');
     expect((await observer.query('SELECT count(*) FROM public.empty_rows')).rows[0].count).toBe('0');
 
     await open('reinspect_rows');
     await preview('reinspect_rows', text.count(134));
+    await reviewAfter.check();
     sourceSql("UPDATE source_rows SET memo='预览后变化' WHERE id=1");
     await commit('public.reinspect_rows');
     await expect(dialog.getByText(/SQLite 来源在预览后已变化/)).toBeVisible({ timeout: 25000 });
+    await expect(page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true })).toHaveCount(0);
     expect(await exists('reinspect_rows')).toBe(false);
     await dialog.getByLabel(text.primary('picked'), { exact: true }).check();
     await preview('reinspect_rows', text.count(134));
+    await expect(reviewAfter).not.toBeChecked();
     await commit('public.reinspect_rows');
     await expect(dialog.getByText(/duplicate key/i)).toBeVisible({ timeout: 25000 });
     expect(await exists('reinspect_rows')).toBe(false);

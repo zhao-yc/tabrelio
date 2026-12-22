@@ -32,6 +32,7 @@ import { SqliteNetworkCompareProfiles } from './SqliteNetworkCompareProfiles';
 import { SqliteNetworkDirections } from './SqliteNetworkDirections';
 import type { RenderSqliteNetworkStructure } from './SqliteNetworkStructureDialog';
 import { resumeNetworkComparison } from '../sqliteNetworkStructure';
+import type { SqliteCreatedTableReview } from '../sqliteCreatedTableReview';
 import type { SqliteTransferFilterDraft } from './SqliteTransferFilter';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import '../sqliteDataCompare.css';
@@ -72,7 +73,7 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
 }
 
 export function SqliteDataCompareDialog({ connections, onClose, initialPair, renderStructure, renderNetworkStructure, renderTransfer, transferScope, readOnly = false,
-  networkReview, selectedNetworkTables = false, initialNetworkProfile, onApplyNetworkProfile, onNetworkSideChange }: {
+  networkReview, selectedNetworkTables = false, initialNetworkProfile, createdReview, onApplyNetworkProfile, onNetworkSideChange }: {
   connections: readonly Connection[]; onClose(): void;
   initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter };
   renderStructure?: RenderComparedStructure;
@@ -83,6 +84,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   networkReview?: SqliteNetworkCompareScope;
   selectedNetworkTables?: boolean;
   initialNetworkProfile?: SqliteNetworkCompareProfile;
+  createdReview?: SqliteCreatedTableReview;
   onNetworkSideChange?(side: SqliteNetworkCompareScope['sqliteSide']): void;
   onApplyNetworkProfile?(profile: SqliteNetworkCompareProfile): void;
 }) {
@@ -92,12 +94,13 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   // 跨库表对由选表页维护唯一方向，报告、传输和同步一律使用当前方向的端点。
   const [source, target] = !networkReview ? [localSource, localTarget] : networkReview.sqliteSide === 'source'
     ? [networkReview.sqlite, networkReview.network] : [networkReview.network, networkReview.sqlite];
-  const initialNetworkFilters = initialNetworkProfile?.filters;
+  const initialNetwork = initialNetworkProfile ?? createdReview;
+  const initialNetworkFilters = initialNetwork?.filters;
   const [batch, setBatch] = useState(false);
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [networkStructureOpen, setNetworkStructureOpen] = useState(false);
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
-  const [mapping, setMapping] = useState<Mapping>(initialNetworkProfile?.mapping ?? initialPair?.mapping ?? []);
+  const [mapping, setMapping] = useState<Mapping>(initialNetwork?.mapping ?? initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
   const [sqliteRange, setSqliteRange] = useState<SqliteTransferFilterDraft>(() => ({
     filters: sqliteFilterDrafts(initialNetworkFilters?.sqlite?.filters ?? [], uid), mode: initialNetworkFilters?.sqlite?.mode ?? 'and',
@@ -294,7 +297,13 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
     renderStructure={renderStructure} renderTransfer={renderTransfer} renderPair={(pair, back) => <SqliteDataCompareDialog connections={connections} onClose={back} initialPair={pair} renderTransfer={renderTransfer}/>}/>;
   return <Modal title={networkReview ? batchText.sqliteNetworkTitle : text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
-      <p>{networkReview ? [!selectedNetworkTables && batchText.sqliteNetworkReceipt, batchText.sqliteNetworkScope].filter(Boolean).join(' ')
+      {createdReview && <>
+        <p>{batchText.creationSummary(createdReview.rows, createdReview.fields)}</p>
+        {!initialNetworkProfile && createdReview.mapping.length < createdReview.fields &&
+          <p className="warning-text">{batchText.creationWideTable}</p>}
+        {!mapping.some(field => field.key) && <p className="warning-text">{batchText.creationNeedsKey}</p>}
+      </>}
+      <p>{networkReview ? [!selectedNetworkTables && !createdReview && batchText.sqliteNetworkReceipt, batchText.sqliteNetworkScope].filter(Boolean).join(' ')
         : readOnly ? batchText.fromTransferReceipt : text.intro}</p>
       {networkReview ? <SqliteNetworkDirections source={describe(source, 'source')} target={describe(target, 'target')}
         disabled={!swapReady || locked} onSwap={canSwap ? swap : undefined}/> : <div className="sqlite-data-compare-pair">
@@ -414,7 +423,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         clear(); setBatch(true);
       }}>{batchText.open}</button>}
       {!fixedReview && <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button>}
-      <button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{networkReview
+      <button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{createdReview ? batchText.finishCreationReview : networkReview
         ? selectedNetworkTables ? batchText.returnToNetworkTables : batchText.returnToReceiptBinding : text.close}</button></footer>
   </Modal>;
 }

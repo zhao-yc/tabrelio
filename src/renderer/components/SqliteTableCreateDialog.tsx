@@ -8,6 +8,9 @@ import { parsePostgresCatalogName } from '../../shared/postgresSql';
 import { acquireWorkspaceBusy, useWorkspace, type WorkspaceBusyLease } from '../store';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteTableCreateZh as text } from '../locales/sqliteTableCreate.zh-CN';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
+import { createdReviewCurrent, sqliteCreatedReview, type SqliteCreatedTableReview } from '../sqliteCreatedTableReview';
+import { SqliteNetworkTransferReview } from './SqliteNetworkTransferReview';
 import { sqliteTableImportZh as importText } from '../locales/sqliteTableImport.zh-CN';
 import { SqliteDatabaseImportSource } from './SqliteDatabaseImportSource';
 import { ErrorBox, Field, Modal, Spinner, UsageHelp } from './ui';
@@ -33,6 +36,7 @@ interface Props {
 type Operation = { kind: 'preview' | 'apply'; taskId: string; lifetime: object; draft: SqliteTableCreateDesign; lease?: WorkspaceBusyLease; acquiring: boolean; sent: boolean; cancelled: boolean; cancel?: Promise<void>; promise?: Promise<void> };
 type Column = SqliteTableCreateDesign['columns'][number];
 type NetworkColumn = { source: string; target: string; enabled: boolean; primary: boolean; jsonbAvailable: boolean; jsonb?: true };
+type CreatePreview = SqliteTableCreatePreviewOutput & { review?: SqliteCreatedTableReview };
 const jsonbSourceType = /^(?:jsonb?|(?:tiny|medium|long)?text|char|varchar|character(?: varying)?)(?:\s*\(\d+\))?$/i;
 const emptyDesign = (): SqliteTableCreateDesign => ({ name: '', columns: [{ name: 'id', declaredType: 'INTEGER', nullable: false, default: { kind: 'none' } }], primaryKey: ['id'], autoIncrement: false, indexes: [], foreignKeys: [], strict: false, withoutRowid: false });
 /** 只重排准确原列表，不借新数组里的相同位置重绑旧行。 */
@@ -62,7 +66,9 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   const sourceScope = JSON.stringify([sourceMode, sourceConnectionId, sourceDatabase, sourceTable, networkRevision]);
   const networkColumns = networkCatalogue?.scope === sourceScope ? networkCatalogue.columns : undefined;
   const initial = useRef(JSON.stringify(design)).current;
-  const [preview, setPreview] = useState<SqliteTableCreatePreviewOutput>(), accepted = useRef<SqliteTableCreatePreviewOutput | undefined>(undefined);
+  const [preview, setPreview] = useState<CreatePreview>(), accepted = useRef<CreatePreview | undefined>(undefined);
+  const [reviewAfter, setReviewAfter] = useState(false);
+  const [review, setReview] = useState<SqliteCreatedTableReview>();
   const [confirmation, setConfirmation] = useState(''), confirmationRef = useRef(confirmation); confirmationRef.current = confirmation;
   const [busy, setBusy] = useState(false), [closing, setClosing] = useState(false), closingRef = useRef(false);
   const [error, setError] = useState(''), [message, setMessage] = useState(''), [complete, setComplete] = useState(false), [unknown, setUnknown] = useState(false), [, tick] = useState(0);
@@ -170,7 +176,11 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
         const value = await fixed.services.preview({ ...parsed.data, taskId: op.taskId }); previews.current.add(value.previewId);
         if (!accepts(op) || op.cancelled) { await releaseOne(value.previewId); return; }
         if (value.target.connectionId !== fixed.connectionId || value.target.database !== 'main' || value.target.table !== op.draft.name || value.confirmation !== 'main.' + op.draft.name || !Number.isFinite(Date.parse(value.expiresAt)) || Date.parse(value.expiresAt) <= Date.now() || !value.sql.length) { await releaseOne(value.previewId); throw Error(text.response); }
-        accepted.current = value; setPreview(value); confirmationRef.current = ''; setConfirmation('');
+        // 保留送入这次预览的映射及筛选副本。后续目录刷新不能悄悄改变已提交表的核对范围。
+        const review = 'fromDatabase' in parsed.data ? sqliteCreatedReview(parsed.data.fromDatabase, value,
+          { sqlite: fixed.version, network: networkRevision }) : undefined;
+        const ready = review ? { ...value, review } : value;
+        accepted.current = ready; setPreview(ready); setReviewAfter(false); confirmationRef.current = ''; setConfirmation('');
       } catch (reason) { if (lifetime.current === op.lifetime) report(reason); }
       finally { await finish(op); }
     })();
@@ -190,6 +200,11 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
         if (result.target.connectionId !== fixed.connectionId || result.target.database !== 'main' || result.target.table !== op.draft.name || !['committed', 'rolled-back', 'not-sent', 'unknown'].includes(result.outcome) || result.outcome === 'committed' && !result.fact.commitAcknowledged) throw Error(text.response);
         if (result.outcome === 'committed') {
           completed.current = true; locked.current = true;
+          if (chosen.review && !op.cancelled && accepts(op)) {
+            if (result.definitionVerified && createdReviewCurrent(chosen.review, useWorkspace.getState().connectionVersions)) {
+              setReview(chosen.review);
+            } else if (reviewAfter) useWorkspace.getState().notify(compareText.creationChanged, true);
+          }
           if (lifetime.current === op.lifetime) { setComplete(true); setMessage(text.committed + ' ' + result.message); if (result.cleanupWarning || !result.definitionVerified) setError(result.message); }
           if (!notified.current) { notified.current = true; if (accepts(op)) { try { fixed.onCreated?.(result, fixed.version); } catch (reason) { report(reason); } } else useWorkspace.getState().notify(text.committedStale, true); }
         } else {
@@ -232,6 +247,9 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   const copying = fixed.copySource !== undefined;
   const readyToPreview = canEdit && (sourceMode === 'design' || !!networkSource && !!networkColumns?.some(field => field.enabled));
   const fieldFind = useDesignerFieldFind(design.columns, sourceMode === 'design' && !copying && !fixed.staged && canEdit && !preview);
+  // 等原提交释放预览和工作区占用后再开放核对。关闭仍由原表单负责清理。
+  // 清理或目录刷新出错时保留原结果与告警，不能让核对窗口遮住它们。
+  if (review && reviewAfter && !error && (!busy || closingRef.current)) return <SqliteNetworkTransferReview created={review} back={() => close()}/>;
   return <Modal title={fixed.staged ? text.stagedTitle : copying ? text.copyTitle : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-create" aria-busy={busy}>
     {fixed.staged ? <><p>{fixed.staged.label} → {fixed.profile?.name}</p><p>{text.stagedScope(fixed.staged.rows.length)}</p></> :
       copying ? <><p>{text.copySource} · {copyDestination?.sourceLabel ?? fixed.profile?.name} / {fixed.database} / {fixed.copySource}</p><p>{text.copyHint}</p></> : <><p>{fixed.profile?.name ?? fixed.connectionId} / {fixed.database}</p><UsageHelp><p>{text.affinity}</p><p>{text.defaultHint}</p></UsageHelp></>}
@@ -316,7 +334,10 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
     </fieldset>)}<button type="button" disabled={!canEdit} onClick={() => change({ ...design, foreignKeys: [...design.foreignKeys, { name: 'fk_' + (design.foreignKeys.length + 1), columns: [design.columns[0]?.name ?? ''], referencedTable: '', referencedColumns: [''], onDelete: 'NO ACTION', onUpdate: 'NO ACTION', deferred: false }] })}>{text.addForeignKey}</button></section>
     </>}
     {preview && <section aria-label={text.sql}><h3>{preview.target.database}.{preview.target.table}</h3><p>{preview.databaseTransfer?.insertSql ? text.databasePreviewHint : fixed.staged ? text.stagedPreviewHint : text.previewHint}</p><pre className="sqlite-create-sql" tabIndex={0} aria-label={text.sql}>{[...preview.sql, ...(preview.databaseTransfer?.insertSql ? [preview.databaseTransfer.insertSql] : [])].join('\n\n')}</pre>{preview.warnings.map((warning, index) => <p className="warning-text" key={index}>{warning}</p>)}<Field label={text.confirmHint(preview.confirmation)}><input aria-label={text.confirmation} value={confirmation} disabled={!canEdit || expired} onChange={event => { if (editable() && accepted.current === preview) { confirmationRef.current = event.target.value; setConfirmation(event.target.value); } }}/></Field>{expired && <ErrorBox message={text.expired}/>}</section>}
+    {preview?.review && <label><input type="checkbox" checked={reviewAfter} disabled={!canEdit || expired}
+      onChange={event => { if (editable() && accepted.current === preview) setReviewAfter(event.target.checked); }}/>{compareText.reviewAfterCreation}</label>}
     {busy && <Spinner text={text.working}/>}<ErrorBox message={error}/>{message && <p role="status" className={complete ? 'success-box' : 'warning-text'}>{message}</p>}{closing && <p className="warning-text">{copying ? text.copyDiscard : text.discard}</p>}
+    {review && !busy && !error && <button type="button" onClick={() => { if (localCurrent() && !operation.current) setReviewAfter(true); }}>{compareText.reviewCreated}</button>}
   </div><footer className="modal-footer">{closing ? <><button type="button" disabled={busy} onClick={() => { if (localCurrent() && !operation.current) setClosing(false); }}>{text.keep}</button><button type="button" disabled={busy} onClick={() => close(true)}>{text.discardClose}</button></> : <><button type="button" disabled={busy} onClick={() => close()}>{text.close}</button><span className="grow"/>{busy && !complete && renderedOperation && <button type="button" onClick={() => { if (localCurrent() && operation.current === renderedOperation) cancel(renderedOperation); }}>{text.stop}</button>}<button type="button" disabled={!readyToPreview} onClick={prepare}>{copying ? text.copyPreview : text.preview}</button><button type="button" className="primary" disabled={!canEdit || !preview || expired || readOnly || confirmation !== preview.confirmation || consumed.current.has(preview.previewId)} onClick={apply}>{copying ? text.copyApply : text.apply}</button></>}</footer></Modal>;
 }
 
