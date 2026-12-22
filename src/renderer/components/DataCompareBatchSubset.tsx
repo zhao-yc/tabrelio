@@ -4,6 +4,7 @@ import { batchPairLimit, dataCompareBatchConfigurationSchema, type ComparePair, 
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
 import { orderedSubset, subsetLimit, subsetMatches, subsetStatus, syncSubsetViews, type BatchPairResult, type SubsetAction, type SubsetView } from '../dataCompareBatchSubset';
 import { subsetZh as text } from '../locales/dataCompareBatchSubset.zh-CN';
+import { batchDifferencesZh } from '../locales/dataCompareBatchDifferences.zh-CN';
 import { dataCompareBatchZh as batch, keyedTransferZh } from '../locales/dataCompareBatch.zh-CN';
 import { temporarySyncPairs, type SyncPolicyRule } from '../dataCompareBatchPolicy';
 import { syncPolicyZh as policy } from '../locales/dataCompareBatchPolicy.zh-CN';
@@ -124,6 +125,7 @@ export function DataCompareBatchSubset({ family, source, target, pairs, results,
       {!!selected.length && !valid && <p className="warning-text">{text.invalid}</p>}
       <div className="batch-key-tools">
         <button type="button" className="primary" disabled={disabled || !valid} onClick={() => submit('compare')}>{text.compare}</button>
+        <button type="button" disabled={disabled || !valid} onClick={() => submit('browse')}>{batchDifferencesZh.subset}</button>
         <button type="button" disabled={disabled || !valid} onClick={() => submit('export')}>{text.export}</button>
         {structure && <button type="button" disabled={disabled || selected.length > structureLimit} onClick={() => submit('structure')}>{text.structure}</button>}
         {transfer && <button type="button" disabled={disabled || !valid || selected.length > transferLimit}

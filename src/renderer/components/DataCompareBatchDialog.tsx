@@ -6,7 +6,9 @@ import { dataCompareFilterScopeZh } from '../../shared/dataCompareFilterScope';
 import { compareFilterColumn, networkCompareFilterSchema, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import type { DataCompareDifferenceValue } from '../../shared/dataCompareDifferenceFilter';
 import { dataCompareKeySearchLimit, displayServerCompareValue, displaySqliteCompareValue } from '../../shared/dataCompareValues';
-import { dataCompareReportZh as reportText } from '../../shared/dataCompareReport';
+import { dataCompareReportZh as reportText, type DataCompareBatchReport } from '../../shared/dataCompareReport';
+import { batchDifferencesZh as differenceText } from '../locales/dataCompareBatchDifferences.zh-CN';
+import { DataCompareBatchDifferences } from './DataCompareBatchDifferences';
 import { sqliteBatchSyncZh, postgresBatchSyncZh, mysqlBatchSyncZh } from '../locales/sqliteBatchSync.zh-CN';
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
 import { postgresDataCompareZh } from '../../shared/postgresDataCompare';
@@ -159,6 +161,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const filterTrigger = useRef<HTMLButtonElement>(null);
   const subsetTrigger = useRef<HTMLButtonElement>(null);
   const [review, setReview] = useState<ComparePair>();
+  const [differences, setDifferences] = useState<{ document: DataCompareBatchReport; versions: string; direction: string }>();
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
   const keyedTransfer = useComparedTransferKeys(setTransferDraft);
@@ -168,7 +171,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [catalogueError, setCatalogueError] = useState('');
-  const [running, setRunning] = useState(false);
+  const [running, setRunning] = useState<readonly ComparePair[]>();
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [actions, setActions] = useState<BatchSyncAction[]>(['insert', 'update']);
   const [syncPreview, setSyncPreview] = useState<SyncPreview>();
@@ -208,7 +211,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const version = generation.current;
   const reportSave = useDataCompareReportSave();
   const hasOperation = () => active.current || applying.current || syncWork.current || reportSave.active.current;
-  const busy = running || loadingProfile || !!syncPhase || reportSave.pending;
+  const busy = !!running || loadingProfile || !!syncPhase || reportSave.pending;
   const locked = busy || !!syncPreview || !!picker;
   useEffect(() => { if (syncPreview) reviewSync.current?.scrollIntoView({ block: 'center' }); }, [syncPreview]);
   useEffect(() => { if (inspected !== undefined) reviewDetail.current?.scrollIntoView({ block: 'nearest' }); }, [inspected]);
@@ -373,7 +376,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   /** 仅本次选择参与操作，原清单、表对顺序和未选表的配置均保留。回执核对仍然只能比较和导出。 */
   function applySubset(action: SubsetAction, checked: ReadonlySet<ComparePair>, rule?: SyncPolicyRule) {
     if (!mounted.current || picker !== 'subset' || generation.current !== version || hasOperation() || syncPreview) return;
-    if (fixedReview && action !== 'compare' && action !== 'export') return;
+    if (fixedReview && action !== 'compare' && action !== 'export' && action !== 'browse') return;
     const selected = orderedSubset(pairs, checked, subsetLimit(family, action));
     if (!selected.length) return;
     if (action === 'policy') {
@@ -404,7 +407,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       generation.current++;
       setExcludedSyncSources(new Set(pairs.filter(pair => !checked.has(pair)).map(pair => pair.source)));
       setRemainingPreview(undefined); setError(''); setNotice(subsetZh.applied(selected.length));
-    } else void run(action === 'export', selected);
+    } else void run(action, selected);
   }
 
   /** 返回比较时保留设置并确认两侧表仍存在，旧差异不能用于新预览。 */
@@ -424,25 +427,35 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   }
 
   /** 每对复用既有只读任务。单对失败保留错误并继续，停止只取消当前任务并阻止后续派发。 */
-  async function run(exportDetails = false, selected = pairs) {
+  /** 明细浏览与整批报告共用只读比较和大小限制。中断、连接变化或超额时均不展示拼接的部分明细。 */
+  async function run(mode: 'compare' | 'export' | 'browse' = 'compare', selected = pairs) {
     if (hasOperation() || syncPreview || !dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs: selected }).success) return;
     generation.current++;
+    const details = mode !== 'compare';
     const work: Active = { stopped: false };
-    const report = exportDetails ? collectDataCompareBatchReport(undefined, !!transferScopes) : undefined;
+    const report = details ? collectDataCompareBatchReport(undefined, !!transferScopes) : undefined;
+    const checkConnections = () => {
+      if (versions !== connectionVersion(useWorkspace.getState().connectionVersions)) {
+        setResults(new Map());
+        throw Error(differenceText.changed);
+      }
+    };
     active.current = work;
-    setRunning(true); setNotice(''); setError(''); reportSave.clear();
+    setRunning(selected); setNotice(''); setError(''); reportSave.clear();
     // 结果以原表对对象为键。校验后的副本仅用于传输，比较必须使用清单中原对象。
     setResults(previous => resetSubsetResults(previous, selected));
     try {
       for (const pair of selected) {
-        if (work.stopped) break;
+        if (work.stopped || !mounted.current) break;
+        checkConnections();
         work.taskId = uid();
         const targets = endpoints({ source, target }, pair);
         const verification = transferScopes?.get(pair.source);
         if (transferScopes && !verification) throw Error(text.missing(pair.source, pair.target));
-        const compared = await compare(family, targets, work.taskId, exportDetails, fixedReview, verification)
+        const compared = await compare(family, targets, work.taskId, details, fixedReview, verification)
           .then(output => ({ output }), reason => ({ error: errorMessage(reason) }));
         if (work.stopped || !mounted.current) break;
+        checkConnections();
         const result: Result = 'error' in compared ? compared : {
           counts: compared.output.counts, equal: compared.output.equal, filterScope: compared.output.filterScope,
         };
@@ -462,16 +475,18 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         });
       }
     } catch (reason) {
-      if (mounted.current) setError(errorMessage(reason));
+      const message = errorMessage(reason);
+      if (mounted.current) setError(mode === 'browse' && message === reportText.batchBudget ? differenceText.budget : message);
       return;
     } finally {
       if (work.stopped) setNotice(text.cancelled);
       active.current = undefined;
-      setRunning(false);
+      setRunning(undefined);
     }
     if (!work.stopped && mounted.current) {
       if (selected.length < pairs.length) setNotice(subsetZh.refreshed(selected.length, pairs.length - selected.length));
-      if (report) await reportSave.save(report.document);
+      if (mode === 'browse' && report) setDifferences({ document: report.document, versions, direction: label(source) + ' → ' + label(target) });
+      else if (report) await reportSave.save(report.document);
     }
   }
 
@@ -723,6 +738,11 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (work?.phase === 'preview') void invoke(family === 'sqlite' ? 'sqlite.compareData.cancel' : `${networkDialect}.compareData.cancel`, { taskId: work.taskId }).catch(reason => setError(errorMessage(reason)));
   }
 
+  if (differences) return <DataCompareBatchDifferences document={differences.document} display={displayValue}
+    direction={differences.direction} stale={versions !== differences.versions} close={() => {
+      if (versions !== differences.versions) { setResults(new Map()); setNotice(differenceText.changed); }
+      setDifferences(undefined);
+    }}/>;
   if (structure && renderStructure) return renderStructure(structure, () => void backToComparison(text.returnedFromStructure));
   if (keyedTransfer.review) return keyedTransfer.review;
   if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => void backToComparison(text.returnedFromTransfer));
@@ -1016,7 +1036,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       </fieldset>}
       {syncPhase && <p role="status">{syncPhase === 'preview' ? batchSyncText.prepare : batchSyncText.working}</p>}
       {catalogues && !pairs.length && <p>{text.noPairs}</p>}
-      {running && <p role="status">{text.progress(results.size, pairs.length)}</p>}
+      {running && <p role="status">{text.progress(running.filter(pair => results.has(pair)).length, running.length)}</p>}
       {notice && <p role="status">{notice}</p>}
       {!syncPreview && <DataSyncReceiptSummary receipt={receipt}/>}
       {reportSave.status && <p role="status">{reportSave.status}</p>}
@@ -1025,7 +1045,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     </div>
     {!picker && <footer className="modal-footer sqlite-data-sync-preview-choice">
       <button className="primary" disabled={locked || !configuration.success} onClick={() => void run()}>{text.run}</button>
-      {!syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run(true)}>
+      {!syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run('browse')}>{differenceText.open}</button>}
+      {!syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run('export')}>
         {reportSave.pending ? reportText.saving : text.runAndExport}
       </button>}
       {renderStructure && !syncPreview && <button type="button" disabled={locked || !configuration.success}

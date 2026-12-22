@@ -9,7 +9,8 @@ import { dataCompareBatchZh as comparison } from '../../src/renderer/locales/dat
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { sqliteDataCompareZh as compareText, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
-import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
+import { dataCompareBatchReportSchema, dataCompareExtractSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
+import { batchDifferencesZh as browse } from '../../src/renderer/locales/dataCompareBatchDifferences.zh-CN';
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { dataTransferReceiptZh as receiptText } from '../../src/shared/dataTransferReceipt';
@@ -251,6 +252,20 @@ test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交
     expect(dataCompareReportSchema.parse(JSON.parse(readFileSync(singlePath, 'utf8')))).toMatchObject({ version: 2, transferScope,
       scope: { mode: 'selected' }, differences: [{ kind: 'different', cells: [{ source: '选中', target: '目标改动' }] }] });
     await detail.getByRole('button', { name: '关闭', exact: true }).click();
+    // 仅原筛选中的同键行发生变化。表外另两条记录不得经明细浏览或导出带入回执核对。
+    await compare.getByRole('button', { name: browse.open, exact: true }).click();
+    const differences = page.getByRole('dialog', { name: browse.title, exact: true });
+    await expect(differences).toContainText(browse.transfer);
+    await expect(differences).toContainText(browse.summary(1, 1));
+    await differences.getByRole('button', { name: resultText.selectMatches, exact: true }).click();
+    const extractPath = await setDataCompareReportPath(desktop, info, '按传输范围选摘.json', reportText.transferExtractName);
+    await differences.getByRole('button', { name: browse.exportSelected, exact: true }).click();
+    await expect(differences.getByText(reportText.extractSaved(1, 1), { exact: true })).toBeVisible();
+    expect(dataCompareExtractSchema.parse(JSON.parse(readFileSync(extractPath, 'utf8')))).toMatchObject({
+      version: 2, mode: 'selected', reports: [{ version: 2, transferScope, target: { table: 'orders_archive' },
+        totals: { sourceRows: 1, targetRows: 1 }, differences: [{ kind: 'different', cells: [{ source: '选中', target: '目标改动' }] }] }],
+    });
+    await differences.getByRole('button', { name: browse.back, exact: true }).click();
     await compare.getByRole('button', { name: comparison.returnToTransfer, exact: true }).click();
     const renamed = new DatabaseSync(alternatePath);
     try { renamed.exec('ALTER TABLE orders_archive RENAME TO orders_renamed'); } finally { renamed.close(); }

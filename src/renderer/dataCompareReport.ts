@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { mappedKeyNames, type DataCompareMapping } from '../shared/dataCompareMapping';
-import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportFormat, dataCompareReportZh as text, encodeDataCompareReport, transferDataCompareReportVersion,
+import { dataCompareBatchReportFormat, dataCompareExtractFormat, dataCompareReportBytes, dataCompareReportFormat, dataCompareReportZh as text, encodeDataCompareReport, transferDataCompareReportVersion,
   type DataCompareBatchReport, type DataCompareReport, type DataCompareReportDocument } from '../shared/dataCompareReport';
 import type { PostgresDataCompareOutput } from '../shared/postgresDataCompare';
 import type { SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
@@ -63,7 +63,9 @@ export function useDataCompareReportSave() {
     active.current = true; setPending(true); clear();
     try {
       const saved = await invoke('dataCompare.report.save', { report });
-      if (saved && mounted.current) setStatus(report.format === dataCompareBatchReportFormat
+      if (saved && mounted.current) setStatus(report.format === dataCompareExtractFormat
+        ? text.extractSaved(report.reports.length, report.reports.reduce((total, item) => total + item.differences.length, 0))
+        : report.format === dataCompareBatchReportFormat
         ? text.batchSaved(report.comparisons.length, report.comparisons.filter(pair => pair.status === 'failed').length)
         : text.saved(report.differences.length));
     } catch (reason) { if (mounted.current) setError(errorMessage(reason)); }

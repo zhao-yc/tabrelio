@@ -6,7 +6,7 @@ import { postgresTableTransferBatchLimits } from '../shared/postgresTableTransfe
 import { sqliteTableCopyBatchLimit } from '../shared/sqliteTableCreate';
 
 export type BatchPairResult = Pick<PostgresDataCompareOutput, 'counts' | 'equal' | 'filterScope'> | { error: string };
-export type SubsetAction = 'compare' | 'export' | 'structure' | 'transfer' | 'keyed' | 'sync' | 'policy' | 'preview';
+export type SubsetAction = 'compare' | 'browse' | 'export' | 'structure' | 'transfer' | 'keyed' | 'sync' | 'policy' | 'preview';
 export type SubsetStatus = 'pending' | 'failed' | 'incomplete' | 'different' | 'same';
 export const syncSubsetViews = ['included', 'excluded', 'inherit', 'custom', 'inactive', 'insert', 'update', 'delete'] as const;
 export type SubsetView = 'all' | SubsetStatus | 'source-only' | 'target-only' | 'changed' | 'checked' | typeof syncSubsetViews[number];

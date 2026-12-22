@@ -7,7 +7,8 @@ import { Client } from 'pg';
 import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../src/shared/contracts';
 import { dataSyncReceiptZh as receiptText } from '../../src/shared/dataSyncReceipt';
 import { dataSyncSqlReviewZh as reviewText } from '../../src/shared/dataSyncSqlReview';
-import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
+import { dataCompareBatchReportSchema, dataCompareExtractSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
+import { batchDifferencesZh as browse } from '../../src/renderer/locales/dataCompareBatchDifferences.zh-CN';
 import { batchFiltersZh as filters } from '../../src/renderer/locales/dataCompareBatchFilters.zh-CN';
 import { batchColumnsZh as columns } from '../../src/renderer/locales/dataCompareBatchColumns.zh-CN';
 import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
@@ -35,6 +36,7 @@ import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { roundTripCompareProfile } from './compare-profile-file-fixture';
+import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 
 const dialect = process.env.DBARK_BATCH_FILTER_DIALECT;
 test.skip(!dialect, '需要显式启用隔离的多表筛选实库专项');
@@ -118,6 +120,142 @@ async function comparisonFixture(info: TestInfo) {
   }
   return { sqlite, postgres, mysqlFamily, user, targetDb, text, sync, page, application, command, names, databases, open, connect };
 }
+
+test('跨表差异明细按同键、原值和表对筛选，分页勾选后导出原快照，重读只刷新指定表', async ({}, info) => {
+  const { sqlite, postgres, mysqlFamily, text, page, application, command, names, databases, open, connect } = await comparisonFixture(info);
+  const table = (suffix: string) => postgres ? '"public"."browse_' + suffix + '"' : 'browse_' + suffix;
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const suffix of ['a', 'b', 'c']) {
+      const sql = 'CREATE TABLE browse_' + suffix + ' (id INTEGER PRIMARY KEY, note VARCHAR(40))' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec(sql); await right.exec(sql);
+    }
+    await left.exec('INSERT INTO browse_a VALUES ' + Array.from({ length: 25 }, (_, id) => '(' + (id + 1) + ",'仅在来源')").join(','));
+    await left.exec('INSERT INTO browse_a VALUES (424242,NULL)');
+    await right.exec("INSERT INTO browse_a VALUES (424242,'')");
+    await left.exec("INSERT INTO browse_b VALUES (424242,'订单已出库')");
+    await right.exec("INSERT INTO browse_b VALUES (424242,'正在备货'),(88888,'仅在目标')");
+    await connect();
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [index, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(table('a'));
+    }
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    const start = (name: string) => overview.getByRole('button', { name, exact: true });
+    const view = page.getByRole('dialog', { name: browse.title, exact: true });
+    const button = (name: string) => view.getByRole('button', { name, exact: true });
+    const rows = view.getByRole('table', { name: browse.rows, exact: true }).locator('tbody tr');
+    const row = (suffix: string) => rows.filter({ hasText: 'browse_' + suffix });
+    const values = view.getByRole('table', { name: browse.values, exact: true });
+    const field = (name: string) => view.getByLabel(name, { exact: true });
+    async function save(action: string, fileName: string, status: string, defaultPath: string = reportText.extractName) {
+      const filePath = await setDataCompareReportPath(application, info, fileName, defaultPath);
+      await button(action).click();
+      await expect(view.getByText(status, { exact: true })).toBeVisible();
+      return JSON.parse(await readFile(filePath, 'utf8')) as unknown;
+    }
+    await start(batch.match).click();
+    await expect(overview.getByRole('table', { name: batch.result, exact: true })).toContainText('browse_c');
+    // 目录读取后删除独占测试库的一张空表，验证失败项在整批与选摘中的表示。
+    await right.exec('DROP TABLE browse_c');
+    await start(browse.open).click();
+    await expect(view).toContainText(browse.summary(2, 28));
+    await expect(view).toContainText(browse.failed(1));
+    await expect(rows).toHaveCount(25);
+    await rows.first().getByRole('checkbox').check();
+    await field(browse.jump).fill('2'); await button(browse.go).click();
+    await expect(rows).toHaveCount(3);
+    await rows.last().getByRole('checkbox').check();
+    await button(resultText.review).click();
+    await expect(rows).toHaveCount(2);
+    await expect(row('a')).toHaveCount(1); await expect(row('b')).toHaveCount(1);
+    await button(resultText.clearSelection).click();
+    await field(resultText.key).fill('424242');
+    await field(batch.changedTargetField).fill('note');
+    await expect(rows).toHaveCount(2);
+    await button(resultText.selectMatches).click();
+    await row('a').getByRole('button').click();
+    await expect(values).toContainText('NULL');
+    await expect(values).toContainText('""');
+    await button(browse.nextRow).click();
+    await expect(values).toContainText('订单已出库');
+    await expect(values).toContainText('正在备货');
+    if (sqlite) await view.screenshot({ path: info.outputPath('跨表差异明细.png') });
+    await right.exec("UPDATE browse_b SET note='已变更' WHERE id=424242");
+    await field(browse.pair).selectOption(table('b'));
+    await expect(rows).toHaveCount(1);
+    await expect(view).toContainText(resultText.hidden(1));
+    await expect(button(browse.exportSelected)).toBeDisabled();
+    const filtered = dataCompareExtractSchema.parse(await save(browse.exportMatches, 'filtered-batch.json', reportText.extractSaved(1, 1)));
+    expect(filtered).toMatchObject({ mode: 'filtered', failedPairs: 1, comparedPairs: 2, reports: [{
+      source: { table: table('b') }, scope: { mode: 'filtered', key: '424242', kind: 'different', changedColumn: 1 },
+      differences: [{ cells: [{ source: '订单已出库', target: '正在备货' }] }],
+    }] });
+    await button(resultText.review).click();
+    const checked = dataCompareExtractSchema.parse(await save(browse.exportSelected, 'selected-batch.json', reportText.extractSaved(2, 2)));
+    expect(checked.mode).toBe('selected');
+    expect(checked.reports.map(item => item.target.table)).toEqual([table('a'), table('b')]);
+    expect(checked.reports[0].differences[0].cells).toEqual([{ column: 1, source: null, target: '' }]);
+    expect(checked.reports[1].differences).toEqual(filtered.reports[0].differences);
+    const full = dataCompareBatchReportSchema.parse(await save(browse.exportAll, 'full-batch.json', reportText.batchSaved(3, 1), reportText.batchName));
+    expect(full.comparisons.map(entry => entry.status === 'compared' ? entry.report.differences.length : entry.status)).toEqual([26, 2, 'failed']);
+    await button(resultText.returnToMatches).click();
+    await button(resultText.clearFilter).click();
+    await view.locator('summary').filter({ hasText: resultText.valueFilter }).click();
+    await field(batch.valueTargetField).fill('note');
+    await expect(button(browse.exportMatches)).toBeDisabled();
+    await field(resultText.valueSide).selectOption('source');
+    await field(resultText.valueMode).selectOption('null');
+    await expect(rows).toHaveCount(1);
+    await expect(row('a')).toHaveCount(1);
+    await field(resultText.valueMode).selectOption('empty');
+    await expect(rows).toHaveCount(0);
+    await field(resultText.valueSide).selectOption('target');
+    await expect(row('a')).toHaveCount(1);
+    await button(browse.back).click();
+    const browseSecond = async () => {
+      await start(subset.open).click();
+      await overview.getByLabel(subset.choose(table('b'), table('b')), { exact: true }).check();
+      await start(browse.subset).click();
+    };
+    if (postgres) {
+      // 明确等到本例独占库内的读取被锁阻塞。停止后须释放等待者，且不得打开空明细。
+      await left.exec('BEGIN; LOCK TABLE browse_b IN ACCESS EXCLUSIVE MODE');
+      try {
+        const waiters = async () => {
+          await left.exec('SELECT pg_stat_clear_snapshot()');
+          return (await left.read("SELECT count(*)::integer AS total FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'") as { total: number }[])[0].total;
+        };
+        await browseSecond();
+        await expect(overview.getByText(batch.progress(0, 1), { exact: true })).toBeVisible();
+        await expect.poll(waiters).toBe(1);
+        await start(batch.cancel).click();
+        await expect(overview.getByText(batch.cancelled, { exact: true })).toBeVisible();
+        await expect.poll(waiters).toBe(0);
+        await expect(view).toHaveCount(0);
+      } finally { await left.exec('ROLLBACK'); }
+    }
+    await browseSecond();
+    await expect(view).toContainText(browse.summary(1, 2));
+    await expect(row('a')).toHaveCount(0);
+    await row('b').filter({ hasText: '424242' }).getByRole('button').click();
+    await expect(values).toContainText('已变更');
+    await button(browse.back).click();
+    const list = overview.getByRole('table', { name: batch.result, exact: true });
+    await expect(list.getByRole('row').filter({ hasText: 'browse_a' })).toContainText(batch.leftOnly + ' 25');
+    await expect(list.getByRole('row').filter({ hasText: 'browse_c' })).toContainText(batch.failed);
+    expect(await right.read('SELECT note FROM browse_b WHERE id=424242')).toEqual([{ note: '已变更' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
 
 test('批量调整同步操作保留结果，临时选区只处理勾选表并沿用到剩余预览及跨段查找', async ({}, info) => {
   const { sqlite, postgres, mysqlFamily, targetDb, text, sync, page, command, names, databases, open, connect } = await comparisonFixture(info);

@@ -7,12 +7,15 @@ import { sqliteNetworkCompareReportFiltersSchema, sqliteNetworkKeyRangeSchema } 
 
 export const dataCompareReportFormat = 'tabrelio.data-comparison';
 export const dataCompareBatchReportFormat = 'tabrelio.data-comparison-batch';
+export const dataCompareExtractFormat = 'tabrelio.data-comparison-extract';
 export const transferDataCompareReportVersion = 2;
 export const dataCompareReportBytes = 20 * 1024 * 1024;
 export const dataCompareReportZh = {
   save: '导出差异报告', saveSelected: '导出已选差异报告', saving: '正在保存差异报告…',
   defaultName: '表数据差异.json', fileType: 'JSON 差异报告', extension: '请选择 .json 格式的目标文件',
   batchName: '多表数据差异.json',
+  extractName: '多表差异明细选摘.json', transferExtractName: '传输核对差异明细选摘.json',
+  extractSaved: (pairs: number, rows: number) => `已保存 ${pairs} 对表中的 ${rows} 条差异明细`,
   transferName: '传输范围核对报告.json', transferBatchName: '多表传输范围核对报告.json', selection: '选择导出的差异',
   budget: '差异报告超过 20 MiB，请缩小筛选范围后再导出', failed: '保存差异报告失败',
   batchBudget: '多表差异报告超过 20 MiB，请缩小各表的比较范围或分批导出',
@@ -105,8 +108,29 @@ export const dataCompareBatchReportSchema = z.object({
 }).strict().refine(({ version, comparisons }) => comparisons.every(entry => entry.status === 'compared'
   ? entry.report.version === version : !!entry.transferScope === (version === transferDataCompareReportVersion)),
 '同一批报告须来自相同的比较方式');
-export const dataCompareReportDocumentSchema = z.union([dataCompareReportSchema, dataCompareBatchReportSchema]);
 
+/** 选摘单独标记，避免把筛选或勾选的部分记录当成整批比较结果。每张表保留原统计与实际列序号。 */
+export const dataCompareExtractSchema = z.object({
+  format: z.literal(dataCompareExtractFormat), version: reportVersion, mode: z.enum(['selected', 'filtered']),
+  comparedPairs: z.number().int().min(1).max(batchPairLimit), failedPairs: z.number().int().min(0).max(batchPairLimit),
+  reports: z.array(dataCompareReportSchema).min(1).max(batchPairLimit),
+}).strict().refine(({ version, mode, reports, comparedPairs, failedPairs }) => {
+  if (reports.length > comparedPairs || comparedPairs + failedPairs > batchPairLimit) return false;
+  if (new Set(reports.map(item => item.source.table)).size !== reports.length ||
+      new Set(reports.map(item => item.target.table)).size !== reports.length) return false;
+  return reports.every(({ engine, version: current, scope, differences, totals }) => {
+    if (current !== version || scope.mode !== mode || engine === 'sqlite-network' || engine !== reports[0].engine || !differences.length) return false;
+    const remaining = { ...totals.differences };
+    return differences.every(row => --remaining[row.kind] >= 0 && (scope.mode === 'selected' ||
+      (scope.kind === 'all' || scope.kind === row.kind) &&
+      (scope.changedColumn === undefined || row.cells.some(cell => cell.column === scope.changedColumn))));
+  });
+}, '多表差异选摘须与原表对、比较方式和差异范围一致');
+export const dataCompareReportDocumentSchema = z.discriminatedUnion('format', [
+  dataCompareReportSchema, dataCompareBatchReportSchema, dataCompareExtractSchema,
+]);
+
+export type DataCompareExtract = z.infer<typeof dataCompareExtractSchema>;
 export type DataCompareBatchReport = z.infer<typeof dataCompareBatchReportSchema>;
 export type DataCompareReportDocument = z.infer<typeof dataCompareReportDocumentSchema>;
 

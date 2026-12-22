@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { captureDataCompareReport, collectDataCompareBatchReport } from '../../src/renderer/dataCompareReport';
+import { allDifferences, extractBatchDifferences, indexBatchDifferences, matchBatchDifferences, selectedBatchDifferences } from '../../src/renderer/dataCompareBatchDifferences';
 import { planSingleCompareFieldSelection } from '../../src/renderer/components/DataCompareResultControls';
 import { createDataCompareDifferenceMatcher, type DataCompareDifferenceFilter, type DataCompareResultRow } from '../../src/shared/dataCompareDifferenceFilter';
 import { displaySqliteCompareValue } from '../../src/shared/dataCompareValues';
@@ -154,6 +155,78 @@ describe('表数据比较报告', () => {
     expect(validateCommand('dataCompare.report.save', { report: batch.document })).toEqual({ report: batch.document });
     expect(dataCompareBatchReportSchema.safeParse({ ...batch.document, comparisons: [{ ...failure, transferScope: undefined }] }).success).toBe(false);
     expect(() => collectDataCompareBatchReport().append(failure)).toThrow('相同的比较方式');
+  });
+});
+
+describe('跨表差异明细和选摘', () => {
+  function fixture(transfer = false) {
+    const transferScope: TransferReviewScope | undefined = transfer
+      ? { family: 'sqlite', range: { targetRange: 'keys' } } : undefined;
+    const batch = collectDataCompareBatchReport(undefined, transfer);
+    const first = captureDataCompareReport({ ...output, filterScope: undefined }, mapping, output.differences,
+      { ...context, transferScope, scope: { mode: 'filtered', key: '', kind: 'all' } });
+    batch.append({ status: 'compared', report: first });
+    if (!transfer) batch.append({ status: 'failed', source: { ...context.source, table: '缺少来源' }, target: { ...context.target, table: '缺少目标' } });
+    const second = { ...first, source: { ...first.source, table: 'c' }, target: { ...first.target, table: 'd' },
+      columns: [first.columns[2], ...first.columns.slice(0, 2)], differences: first.differences.map(row =>
+        ({ ...row, cells: row.cells.map(cell => ({ ...cell, column: 0 })) })) };
+    batch.append({ status: 'compared', report: second });
+    return indexBatchDifferences(batch.document);
+  }
+
+  it('同一个异名字段分别定位目标列序号，完整匹配联合键、二进制值和原始类型', () => {
+    const index = fixture();
+    const matches = matchBatchDifferences(index.groups, {
+      ...allDifferences, kind: 'different', changedField: 'value', key: '9223372036854775808',
+      value: { side: 'target', field: 'value', mode: 'contains', query: 'AAH/' },
+    }, JSON.stringify);
+    const report = extractBatchDifferences(index, matches);
+    expect(index.total).toBe(4);
+    expect(index.failed).toEqual([{ source: '缺少来源', target: '缺少目标' }]);
+    expect(report).toMatchObject({ mode: 'filtered', comparedPairs: 2, failedPairs: 1 });
+    expect(report.reports.map(item => item.scope)).toMatchObject([
+      { changedColumn: 2, valueSearch: { column: 2 } }, { changedColumn: 0, valueSearch: { column: 0 } },
+    ]);
+    expect(report.reports.map(item => item.differences.length)).toEqual([1, 1]);
+    expect(report.reports[0].differences[0]).toEqual(output.differences[1]);
+    expect(report.reports[0].totals.differences['source-only']).toBe(1);
+    expect(validateCommand('dataCompare.report.save', { report })).toEqual({ report });
+    expect(dataCompareBatchReportSchema.safeParse(report).success).toBe(false);
+  });
+
+  it('字段缺失时不回退到任意列，缺行与 SQL NULL 区分匹配，命中范围保留目标表', () => {
+    const { groups } = fixture();
+    const value = { field: 'value', mode: 'null', side: 'source' } as const;
+    expect(matchBatchDifferences(groups, { ...allDifferences, value, source: 'c' }, String).map(item => item.report.target.table)).toEqual(['d']);
+    expect(matchBatchDifferences(groups, { ...allDifferences, value: { ...value, field: 'data' } }, String)).toEqual([]);
+    expect(matchBatchDifferences(groups, { ...allDifferences, value: { ...value, side: 'target' } }, String)).toEqual([]);
+    expect(matchBatchDifferences(groups, { ...allDifferences, kind: 'different', changedField: 'VALUE' }, String)).toEqual([]);
+    expect(matchBatchDifferences(groups, { ...allDifferences, changedField: 'value' }, String)).toEqual([]);
+  });
+
+  it.each([true, false])('同键记录只按勾选序号提取，保持表对原顺序和传输范围 %s', transfer => {
+    const index = fixture(transfer);
+    const selected = selectedBatchDifferences(index.groups, new Set([3, 0]));
+    const report = extractBatchDifferences(index, selected);
+    expect(report.version).toBe(transfer ? 2 : 1);
+    expect(report.reports.map(item => item.source.table)).toEqual(['a', 'c']);
+    expect(report.reports.map(item => item.differences.map(row => row.kind))).toEqual([['source-only'], ['different']]);
+    expect(report.reports.every(item => !!item.transferScope === transfer)).toBe(true);
+    expect(report.reports[0].scope).toEqual({ mode: 'selected' });
+    expect(validateCommand('dataCompare.report.save', { report: JSON.parse(encodeDataCompareReport(report)) })).toEqual({ report });
+    expect(index.groups.map(group => group.rows.length)).toEqual([2, 2]);
+  });
+
+  it('拒绝伪造的选摘范围、额外路径、重复表对、混用版本及超出原计数的差异', () => {
+    const index = fixture();
+    const report = extractBatchDifferences(index, selectedBatchDifferences(index.groups, new Set([0])));
+    const first = report.reports[0];
+    for (const patch of [{ reports: [] }, { mode: 'filtered' }, { version: 2 }, { comparedPairs: 0 }, { failedPairs: 32 },
+      { reports: [first, first] }, { reports: [{ ...first, differences: [] }] }, { reports: [{ ...first, path: 'tmp.json' }] },
+      { reports: [{ ...first, differences: [...first.differences, ...first.differences] }] },
+      { reports: [{ ...first, source: { ...first.source, password: 'test' } }] }]) {
+      expect(() => validateCommand('dataCompare.report.save', { report: { ...report, ...patch } })).toThrow();
+    }
   });
 });
 
