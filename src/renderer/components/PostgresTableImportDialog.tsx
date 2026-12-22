@@ -16,6 +16,8 @@ import { fileImportConflictZh as conflictText } from '../locales/fileImportConfl
 import { csvImportHeaderZh } from '../locales/csvImportHeader.zh-CN';
 import { xmlImportOptionsSchema, xmlImportZh, type RecordImportFormat, type XmlImportOptions } from '../../shared/xmlImport';
 import { importNewTableZh as newTableText } from '../locales/importNewTable.zh-CN';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
+import { committedTransferReview, existingTransferReview, type SqliteTransferReview } from '../sqliteTransferReview';
 import { acquireWorkspaceBusy, useWorkspace } from '../store';
 import { sqliteOutboundTransferConfigurationSchema, type SqliteOutboundTransferConfiguration } from '../../shared/sqliteOutboundTransferProfiles';
 import { SqliteOutboundTransferProfiles } from './SqliteOutboundTransferProfiles';
@@ -38,8 +40,8 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
   target: PostgresTableTarget; page: PostgresTablePage; isCurrent(): boolean; onClose(): void;
   initialSource?: { file: PostgresTableImportChoice; mapping: Record<string, string>; format: RecordImportFormat; xmlOptions?: XmlImportOptions;
     sqliteSnapshot?: true; conflict?: PostgresImportConflict;
-    transferSource?: { source: SqliteOutboundTransferConfiguration['source']; version: number } };
-  onOutcome(message: string, committed: boolean): void;
+    transferSource?: { source: SqliteOutboundTransferConfiguration['source']; version: number; targetVersion: number } };
+  onOutcome(message: string, committed: boolean, review?: SqliteTransferReview): void;
 }) {
   const [format, setFormat] = useState<RecordImportFormat>(initialSource?.format ?? 'csv');
   const [xmlOptions, setXmlOptions] = useState<XmlImportOptions>(initialSource?.xmlOptions ?? { rowTag: 'RECORD', attributes: true, binaryBase64: false });
@@ -63,6 +65,7 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
     return () => { void invoke('files.releaseImportBatch', { token: workbooks.token }).catch(() => undefined); };
   }, [workbooks?.token]);
   const [file, setFile] = useState<PostgresTableImportChoice | null>(initialSource?.file ?? null);
+  const [reviewAfter, setReviewAfter] = useState(false);
   const transferSource = initialSource?.transferSource;
   const sourceVersion = useWorkspace(state => state.connectionVersions[transferSource?.source.connectionId ?? ''] ?? 0);
   const candidates = page.columns.filter(isPostgresSqlExportColumn);
@@ -253,6 +256,7 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
     occupied.current = true; cancelRequested.current = false;
     setTaskId(id); setError('');
     let message: string, committed = false;
+    let review: SqliteTransferReview | undefined;
     try {
       const selection = records ? { format: initialSource?.sqliteSnapshot ? 'sqlite' as const : format, columns: mapping.map(key => key || null) } : { columns: mapping };
       const conflict = mode === 'insert' || !key ? undefined : { mode, keyId: key.id };
@@ -260,9 +264,14 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
         ...(conflict ? { conflict } : {}) });
       committed = outcome.outcome === 'committed';
       message = outcome.message;
+      if (committed && reviewAfter && reviewDraft && !cancelRequested.current && !outcome.cancelled && isCurrent()) {
+        review = committedTransferReview(reviewDraft, outcome.affected, outcome.conflictCounts);
+        if (!review) message += ' ' + compareText.transferChanged;
+      }
     } catch (reason) { message = text.unknown + ' ' + errorMessage(reason); }
     finally { occupied.current = false; lease.release(); }
-    onOutcome(message, committed);
+    if (review) onOutcome(message, committed, review);
+    else onOutcome(message, committed);
   }
 
   /** 取消只请求一次，仍由正在运行的事务给出最终回执。 */
@@ -288,6 +297,10 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
         columns: key.columns.map(column => columns.get(column) ?? '') } } } : {}) });
     if (configuration.success) transferOptions = configuration.data;
   }
+  // 预览后还可调整目标列和冲突策略，核对必须使用本次确认时的完整配置。
+  const reviewDraft = transferOptions && transferSource && file?.records !== undefined
+    ? existingTransferReview(transferOptions, file.records, { sqlite: transferSource.version, network: transferSource.targetVersion }, page.primaryKey)
+    : undefined;
   const nativeCsv = format === 'csv' && !recordCsv;
   const encodingField = <Field label={text.encoding}><select aria-label={text.encoding} value={nativeCsv ? 'utf8' : encoding}
     disabled={locked || nativeCsv} onChange={event => { setEncoding(event.target.value as typeof encoding); editSource(); }}>
@@ -422,6 +435,8 @@ export function PostgresTableImportDialog({ target, page, initialSource, isCurre
       </>}
       {taskId && <p role="status">{cancelling ? text.cancelling : text.running}</p>}
       {checkId && <p role="status">{cancelling ? text.checkCancelling : text.checking}</p>}
+      {reviewDraft && <label><input type="checkbox" checked={reviewAfter} disabled={locked}
+        onChange={event => setReviewAfter(event.target.checked)}/>{compareText.reviewAfterCreation}</label>}
       {checkStatus !== 'failed' && <ErrorBox message={error}/>}
     </div>
     <footer className="modal-footer">

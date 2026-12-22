@@ -29,6 +29,8 @@ import { ResultsGrid, type GridFindTarget } from './ResultsGrid';
 import { PostgresTableExportDialog } from './PostgresTableExportDialog';
 import { postgresTableExportZh } from '../locales/postgresTableExport.zh-CN';
 import { PostgresTableImportDialog } from './PostgresTableImportDialog';
+import type { SqliteTransferReview } from '../sqliteTransferReview';
+import { SqliteNetworkTransferReview } from './SqliteNetworkTransferReview';
 import { PostgresSqliteImportDialog } from './PostgresSqliteImportDialog';
 import { PostgresTableFilterPanel } from './PostgresTableFilterPanel';
 import type { ColumnFilterRequest } from './TableFilterPanel';
@@ -224,6 +226,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
   }
   const [collectedDialog, setCollectedDialog] = useState<{ result: ResultExportData; scope: 'collected' | 'rectangle' }>();
   const [exportPage, setExportPage] = useState<PostgresTablePage>();
+  const [importReview, setImportReview] = useState<SqliteTransferReview>();
   const [importPage, setImportPage] = useState<PostgresTablePage>();
   const [importFromSqlite, setImportFromSqlite] = useState(false);
   const ImportDialog = importFromSqlite ? PostgresSqliteImportDialog : PostgresTableImportDialog;
@@ -600,7 +603,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
 
   const layoutOpen = layoutDialog === layoutKey;
   // 字段弹窗关闭后，原只读请求收尾前继续阻止表页发起另一个作业。
-  const modalBlocked = busy || workspaceBusy || !!form || !!inlineEdit || !!pasteAppend || !!transferIntent || !!preview || !!filteredUpdate || !!exportPage || !!collectedDialog || !!importPage || !!sortPageToken || !!presetPage || !!columnDialog || !!batch || !!checkedDelete || !!checkedUpdate || !!checkedDuplicate || !!templateDialog || !!draftFile || !!queryTemplate || !!browsedReference || !!gridReference || layoutOpen;
+  const modalBlocked = busy || workspaceBusy || !!form || !!inlineEdit || !!pasteAppend || !!transferIntent || !!preview || !!filteredUpdate || !!exportPage || !!collectedDialog || !!importPage || !!importReview || !!sortPageToken || !!presetPage || !!columnDialog || !!batch || !!checkedDelete || !!checkedUpdate || !!checkedDuplicate || !!templateDialog || !!draftFile || !!queryTemplate || !!browsedReference || !!gridReference || layoutOpen;
   const blocked = modalBlocked || recordInputDirty;
   const headerDetails = useMemo(() => ({ showType: showFieldType, showComment: showFieldComment,
     onShowTypeChange: blocked ? undefined : setShowFieldType, onShowCommentChange: blocked ? undefined : setShowFieldComment,
@@ -2309,14 +2312,15 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
           beforeApply={presetIsCurrent} onApply={applyPreset}/>
       </div>
     </Modal>}
+    {importReview && <SqliteNetworkTransferReview transfer={importReview} back={() => setImportReview(undefined)}/>}
     {importPage && <ImportDialog target={target} page={importPage}
       isCurrent={() => !!lifetime.current && !!importPage.exportToken && issued.current === importPage.exportToken &&
         !recordDirty.current} onClose={() => setImportPage(undefined)}
-      onOutcome={(outcome, committed) => {
+      onOutcome={(outcome, committed, review) => {
         if (!lifetime.current || issued.current !== importPage.exportToken) return;
         checkedExport.clear();
         history.reset(draftRef.current);
-        setImportPage(undefined); setRequiresRefresh(true); setMessage(outcome);
+        setImportPage(undefined); setImportReview(review); setRequiresRefresh(true); setMessage(outcome);
         if (committed) void run(isCurrent => read(options, isCurrent));
       }}/>}
     {gridReference && <Modal title={referenceText.title} onClose={() => closeGridReference(gridReference)} wide>

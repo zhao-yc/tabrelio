@@ -34,6 +34,9 @@ import { sqliteNetworkImportConfigurationSchema, verifySqliteNetworkImportConfig
   type SqliteNetworkImportConfiguration, type SqliteNetworkImportDraft } from '../../shared/sqliteNetworkImportProfiles';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
+import { committedTransferReview, existingTransferReview, type ExistingTransferReview, type SqliteTransferReview } from '../sqliteTransferReview';
+import { SqliteNetworkTransferReview } from './SqliteNetworkTransferReview';
 import { useWorkspace } from '../store';
 
 const listNetworkProfiles = () => invoke('sqliteNetworkImportProfiles.list', {});
@@ -101,7 +104,7 @@ type Mapping = { id: string; source: string | null; target: string; kind: Sqlite
 type Draft = {
   networkProfile?: { selected: DataTransferProfileSummary; configuration: SqliteNetworkImportConfiguration };
   networkSourceVersion?: number;
-  preset?: SqliteImportPresetConfiguration; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; delimiter: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; header: boolean; csvRowRange?: ImportRecordRange; xmlOptions: SqliteXmlImportOptions; txtOptions: TxtImportOptions; excelOptions: ExcelImportOptions; workbooks?: ImportBatchChoice; sheetIds?: Record<string, string>; file?: FileChoice; inspection?: SqliteTableImportInspectOutput; mapping: Mapping[]; matchMode?: SqliteImportConflictSelection['mode']; matchKeyId?: string; preview?: SqliteTableImportPreviewOutput; confirmation: string; outcome?: SqliteTableImportOutcome; locked: boolean;
+  preset?: SqliteImportPresetConfiguration; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; delimiter: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; header: boolean; csvRowRange?: ImportRecordRange; xmlOptions: SqliteXmlImportOptions; txtOptions: TxtImportOptions; excelOptions: ExcelImportOptions; workbooks?: ImportBatchChoice; sheetIds?: Record<string, string>; file?: FileChoice; inspection?: SqliteTableImportInspectOutput; mapping: Mapping[]; matchMode?: SqliteImportConflictSelection['mode']; matchKeyId?: string; preview?: SqliteTableImportPreviewOutput & { review?: ExistingTransferReview }; confirmation: string; outcome?: SqliteTableImportOutcome; locked: boolean;
 };
 type Operation = { kind: 'choose' | 'inspect' | 'preview' | 'apply'; id?: string; draft: Draft; generation: number; readonly expectedRows?: number; cancelled: boolean; sent: boolean; resultReceived?: boolean; receivedOutcome?: SqliteTableImportOutcome; commitBoundary: boolean; fact?: SqliteImportWriteFact; cancel?: Promise<void>; promise?: Promise<void>; committed?: SqliteTableImportOutcome; committedNotified?: boolean; };
 
@@ -112,6 +115,9 @@ export function SqliteTableImportDialog({ source, initialSource, initialDatabase
   const [databaseSource, setDatabaseSource] = useState<PostgresSqliteSource | MysqlSqliteSource | undefined>(initialDatabase?.source);
   const [databaseSeed, setDatabaseSeed] = useState<{ id: string; source: NonNullable<typeof databaseSource> } | undefined>(() =>
     initialDatabase && { id: source.id, source: initialDatabase.source });
+  const [reviewAfter, setReviewAfter] = useState(false);
+  const [review, setReview] = useState<SqliteTransferReview>();
+  const targetVersion = useWorkspace(state => state.connectionVersions[owner.source.target.connectionId] ?? 0);
   const databaseVersion = useWorkspace(state => state.connectionVersions[databaseSource?.connectionId ?? ''] ?? 0);
   // 只固定同一检查能力及原文件选项；仍需用户对真实新表重新检查、映射和预检。
   const seed = useRef(initialSource ? sqliteTableImportInspectSchema.safeParse({ ...source.target, sourceId: initialSource.sourceId, fileToken: initialSource.file.token, format: initialSource.format, encoding: initialSource.encoding, ...(initialSource.format === 'csv' ? { csvDelimiter: initialSource.csvDelimiter ?? ',', csvHasHeader: initialSource.csvHasHeader ?? true, ...csvRangeOption(initialSource.csvRowRange) } : {}), ...(initialSource.format === 'xml' ? { xmlOptions: initialSource.xmlOptions } : {}), ...(initialSource.format === 'txt' ? { txtOptions: initialSource.txtOptions } : {}), ...(initialSource.format === 'xlsx' ? { excelOptions: initialSource.excelOptions } : {}), taskId: 'initial-source-validation' }) : undefined).current;
@@ -424,7 +430,12 @@ export function SqliteTableImportDialog({ source, initialSource, initialDatabase
         if (!accepts(op)) { if (value.ok) await releaseOne('previewId', value.previewId); return; }
         const original = op.draft.inspection!;
         if (!sameTarget(value.target) || value.inspectionId !== original.inspectionId || value.source.sha256 !== original.source.sha256 || value.source.bytes !== original.source.bytes || value.records !== original.records || value.ok && Date.parse(value.expiresAt) <= Date.now()) { if (value.ok) await releaseOne('previewId', value.previewId); throw Error(text.invalid); }
-        replace({ ...op.draft, preview: value, confirmation: '', outcome: undefined }); if (!value.ok) setMessage(text.invalidRows);
+        // 将来源条件和匹配键绑定到这次通过预检的映射，重新预检须重新选择是否打开核对。
+        const review = value.ok && networkOptions ? existingTransferReview(networkOptions, value.records,
+          { sqlite: targetVersion, network: databaseVersion }, original.matchKeys?.find(key => key.id === 'primary')?.parts.map(part => part.name)) : undefined;
+        setReviewAfter(false);
+        replace({ ...op.draft, preview: review ? { ...value, review } : value, confirmation: '', outcome: undefined });
+        if (!value.ok) setMessage(text.invalidRows);
       } catch (reason) { if (mounted.current && generation.current === op.generation && !op.cancelled) { replace({ ...op.draft, preview: undefined, confirmation: '' }); report(reason); } }
       finally { await finish(op); }
     })();
@@ -465,6 +476,9 @@ export function SqliteTableImportDialog({ source, initialSource, initialDatabase
         op.fact = value.fact; op.receivedOutcome = value; op.resultReceived = true;
         if (value.fact.commitMayHaveBeenSent || value.fact.phase === 'unknown') op.commitBoundary = true;
         if (value.fact.commitAcknowledged) op.committed = value;
+        if (chosen.review && value.outcome === 'committed' && !value.cleanupWarning && accepts(op)) {
+          setReview(committedTransferReview(chosen.review, value.counts.insert + value.counts.update, value.fact.conflict?.counts));
+        }
         if (mounted.current && generation.current === op.generation) { replace({ ...op.draft, preview: undefined, confirmation: '', outcome: value, locked: value.fact.commitAcknowledged || value.outcome === 'unknown' }); setMessage(value.fact.commitAcknowledged ? sqliteImportCommittedMessage(value.fact) : value.outcome === 'unknown' ? text.unknown : value.message); }
       } catch (reason) {
         const confirmed = confirmedFailureOutcome(op);
@@ -549,6 +563,7 @@ export function SqliteTableImportDialog({ source, initialSource, initialDatabase
       excelImportOptionsSchema.safeParse({ ...draft.excelOptions, sheetId: draft.sheetIds?.[draft.workbooks.files[0]?.token] }).success
     : excelImportOptionsSchema.safeParse(draft.excelOptions).success);
   const validCsv = draft.format !== 'csv' || validCsvRange({ csvHasHeader: draft.header, ...csvRangeOption(draft.csvRowRange) });
+  if (review && reviewAfter && !busy && !error) return <SqliteNetworkTransferReview transfer={review} back={() => close()}/>;
   return <Modal title={owner.databaseFamily ? databaseText.title : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-import" aria-busy={busy || closing || presetBusy}>
     <p>{owner.source.target.connectionId} / {owner.source.target.database} / {owner.source.target.table}</p><UsageHelp><p>{owner.databaseFamily ? databaseText.note : text.inspectHint}</p>{owner.databaseFamily && <p>{databaseText.jsonb}</p>}<p>{text.mappingHint}</p><p>{draft.format === 'xml' ? draft.xmlOptions?.documentResult === undefined ? xmlImportZh.hint : xmlImportZh.documentHint : text.nullHint}</p><p>{text.triggerHint}</p></UsageHelp>{owner.source.readOnly && <p className="warning-text">{text.readonly}</p>}{(!valid || stale) && !draft.outcome?.fact.commitAcknowledged && <ErrorBox message={text.stale}/>}
     {owner.databaseFamily ? <>
@@ -643,6 +658,10 @@ export function SqliteTableImportDialog({ source, initialSource, initialDatabase
       <details><summary>{text.sample}</summary>{inspection.sampleOmitted && <p>{inspection.transferKinds ? databaseText.sample : text.sampleLimit}</p>}<div className="sqlite-import-scroll"><table aria-label={text.sample}><thead><tr>{inspection.sourceColumns.map(name => <th key={name}>{name}</th>)}</tr></thead><tbody>{inspection.sample.map((row, index) => <tr key={index}>{inspection.sourceColumns.map(name => <td key={name}>{!Object.hasOwn(row, name) ? draft.format === 'xml' ? text.null : text.missing : row[name] === null ? text.null : row[name] === '' ? text.empty : typeof row[name] === 'object' ? JSON.stringify(row[name]) : String(row[name])}</td>)}</tr>)}</tbody></table></div></details>
     </>}
     {draft.preview && <section aria-label={text.report}><h3>{text.report}</h3><p>{text.reportSummary(draft.preview.report.checkedRecords, draft.preview.records, draft.preview.report.invalidRecords, draft.preview.report.issueCount)}</p>{draft.preview.report.truncated && <p className="warning-text">{text.reportTruncated(draft.preview.report.issues.length, draft.preview.report.issueCount)}</p>}{!draft.preview.report.complete && <p className="warning-text">{text.reportPartial}</p>}<div className="sqlite-import-scroll"><table><thead><tr><th>{text.reportRow}</th><th>{text.reportColumn}</th><th>{text.reportReason}</th></tr></thead><tbody>{draft.preview.report.issues.map((issue, index) => <tr key={index}><td>{issue.record ?? ''}</td><td>{[issue.source, issue.target].filter(Boolean).join(' → ')}</td><td>{issue.code} · {issue.message}</td></tr>)}</tbody></table></div>{draft.preview.warnings.map((warning, index) => <p key={index} className="warning-text">{warning}</p>)}{selected && <><p>{draft.matchMode ? text.conflictPreviewHint : text.previewHint}</p><pre aria-label={draft.matchMode ? text.conflictPreviewTitle : text.previewTitle}>{selected.sql}</pre><Field label={text.confirmationHint(selected.confirmation)}><input aria-label={text.confirmation} value={draft.confirmation} disabled={disabled || previewExpired} onChange={event => { if (editable() && draft.preview === selected) replace({ ...draft, confirmation: event.target.value }); }}/></Field></>}</section>}
+    {selected?.review && !previewExpired && !owner.source.readOnly && !inspection?.readOnly &&
+      <label><input type="checkbox" disabled={disabled} checked={reviewAfter}
+        onChange={event => { if (editable()) setReviewAfter(event.target.checked); }}/>{compareText.reviewAfterCreation}</label>}
+    {review && !error && <button type="button" disabled={busy || closing} onClick={() => setReviewAfter(true)}>{compareText.reviewExisting}</button>}
     {draft.outcome && <details aria-label={text.factTitle}><summary>{text.phases[draft.outcome.fact.phase]}</summary><dl><dt>{text.factOperation}</dt><dd>{draft.outcome.operationId}</dd><dt>{text.factTarget}</dt><dd>{draft.outcome.target.connectionId} / {draft.outcome.target.database} / {draft.outcome.target.table}</dd><dt>{text.factRequested}</dt><dd>{draft.outcome.fact.requestedRows}</dd><dt>{text.factApplied}</dt><dd>{draft.outcome.fact.appliedRows}</dd></dl></details>}
     {draft.outcome?.failure && <table aria-label={text.failure}><thead><tr><th>{text.reportRow}</th><th>{text.reportColumn}</th><th>{text.reportReason}</th></tr></thead><tbody><tr><td>{draft.outcome.failure.record ?? ''}</td><td>{[draft.outcome.failure.source, draft.outcome.failure.target].filter(Boolean).join(' → ')}</td><td>{draft.outcome.failure.code} · {draft.outcome.failure.message}</td></tr></tbody></table>}
     {(previewExpired || !selected && inspectionExpired) && <ErrorBox message={text.expired}/>} {selected && !previewExpired && inspectionExpired && <p className="info-strip">{text.inspectionExpiredPreviewValid}</p>}<ErrorBox message={error}/>{message && <p role="status">{message}</p>}{progress && <p role="status">{progress.message}{progress.rows === undefined ? '' : ' · ' + progress.rows}<progress max={100} value={progress.progress}/></p>}{busy && <Spinner text={text.working}/>} {discard && <p className="warning-text">{text.discard}</p>}

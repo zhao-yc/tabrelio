@@ -11,6 +11,8 @@ import { mysqlSqliteImportZh, postgresSqliteImportZh, sqliteNetworkImportProfile
 import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
 import { acquireWorkspaceBusy, useWorkspace, type WorkspaceBusyLease } from '../store';
 import { tableDropTabMatches } from '../tableDropUi';
+import type { SqliteTransferReview } from '../sqliteTransferReview';
+import { SqliteNetworkTransferReview } from './SqliteNetworkTransferReview';
 import { PostgresSqliteImportDialog } from './PostgresSqliteImportDialog';
 import { SqliteMysqlTransferDialog } from './SqliteMysqlTransferDialog';
 import { SqliteTableImportDialog, SqliteTableImportSource } from './SqliteTableImportDialog';
@@ -47,6 +49,7 @@ function ComparedSqliteOutboundTransfer({ draft, target, current, onCommitted, o
   draft: SqliteOutboundTransferConfiguration; target: PostgresTableTarget;
   current(): boolean; onCommitted(): void; onClose(): void;
 }) {
+  const [review, setReview] = useState<SqliteTransferReview>();
   const [page, setPage] = useState<PostgresTablePage>();
   const [error, setError] = useState('');
 
@@ -75,11 +78,13 @@ function ComparedSqliteOutboundTransfer({ draft, target, current, onCommitted, o
   if (draft.dialect === 'mysql') return <SqliteMysqlTransferDialog target={{ connectionId: target.connectionId, database: target.database }}
     table={target.table} tabId={target.tabId} isCurrent={current} initialDraft={draft} onClose={onClose} onCommitted={onCommitted}/>;
 
+  if (review) return <SqliteNetworkTransferReview transfer={review} back={onClose}/>;
   if (page) return <PostgresSqliteImportDialog target={target} page={page} isCurrent={current} initialDraft={draft} onClose={onClose}
-    onOutcome={(message, committed) => {
+    onOutcome={(message, committed, nextReview) => {
       if (committed) onCommitted();
       useWorkspace.getState().notify(message, !committed);
-      onClose();
+      if (nextReview) setReview(nextReview);
+      else onClose();
     }}/>;
 
   return <TargetCheck title={postgresText.title} loading={postgresText.targetLoading} error={error} onClose={onClose}/>;

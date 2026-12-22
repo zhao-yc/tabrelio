@@ -8,6 +8,7 @@ import { sqlitePostgresImportZh as text } from '../locales/postgresTableImport.z
 import { sqliteOutboundTransferProfilesZh as profileText } from '../locales/sqliteOutboundTransferProfiles.zh-CN';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { acquireWorkspaceBusy, useWorkspace } from '../store';
+import type { SqliteTransferReview } from '../sqliteTransferReview';
 import { PostgresTableImportDialog } from './PostgresTableImportDialog';
 import { readSqliteOutboundProfile, SqliteOutboundTransferProfiles } from './SqliteOutboundTransferProfiles';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
@@ -18,7 +19,7 @@ const emptyFilter = (): SqliteTransferFilterDraft => ({ mode: 'and', filters: []
 /** 来源目录来自保存的 SQLite 连接。预览完成后沿用 PostgreSQL 的映射、匹配键和确认界面。 */
 export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, onOutcome, initialDraft }: {
   target: PostgresTableTarget; page: PostgresTablePage; isCurrent(): boolean; onClose(): void;
-  onOutcome(message: string, committed: boolean): void;
+  onOutcome(message: string, committed: boolean, review?: SqliteTransferReview): void;
   initialDraft?: Extract<SqliteOutboundTransferConfiguration, { dialect: 'postgresql' }>;
 }) {
   const connections = useWorkspace(state => state.connections);
@@ -28,7 +29,7 @@ export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, o
   const [filter, setFilter] = useState(() => initialDraft
     ? { mode: initialDraft.source.mode, filters: sqliteFilterDrafts(initialDraft.source.filters, uid) } : emptyFilter());
   const [prepared, setPrepared] = useState<{ choice: PostgresTableImportChoice; mapping: Record<string, string>;
-    conflict?: PostgresImportConflict; source: SqliteOutboundTransferConfiguration['source']; version: number }>();
+    conflict?: PostgresImportConflict; source: SqliteOutboundTransferConfiguration['source']; version: number; targetVersion: number }>();
   const [loaded, setLoaded] = useState<{ selected: DataTransferProfileSummary; configuration: SqliteOutboundTransferConfiguration }>();
   const [error, setError] = useState('');
   const [previewing, setPreviewing] = useState(false);
@@ -36,6 +37,7 @@ export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, o
   const readingProfile = useRef<object>(undefined), [profileBusy, setProfileBusy] = useState(false);
   const source = connections.find(connection => connection.id === connectionId && connection.dialect === 'sqlite');
   const version = useWorkspace(state => state.connectionVersions[connectionId] ?? 0);
+  const targetVersion = useWorkspace(state => state.connectionVersions[target.connectionId] ?? 0);
   const names = catalogue?.connectionId === connectionId && catalogue.version === version ? catalogue.names : undefined;
 
   useEffect(() => {
@@ -111,7 +113,7 @@ export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, o
         }
         mapping = Object.fromEntries(savedMapping.map(item => [item.source, item.target]));
       } else mapping = Object.fromEntries(result.header.map(name => [name, name]));
-      setPrepared({ choice: result, mapping, conflict, source: currentSource, version });
+      setPrepared({ choice: result, mapping, conflict, source: currentSource, version, targetVersion });
     } catch (reason) {
       if (operation.current === active) setError(active.cancelled ? text.cancelled : errorMessage(reason));
     } finally {
@@ -132,7 +134,7 @@ export function PostgresSqliteImportDialog({ target, page, isCurrent, onClose, o
 
   if (prepared) return <PostgresTableImportDialog target={target} page={page} isCurrent={isCurrent} onClose={onClose} onOutcome={onOutcome}
     initialSource={{ file: prepared.choice, mapping: prepared.mapping, format: 'json', sqliteSnapshot: true, conflict: prepared.conflict,
-      transferSource: { source: prepared.source, version: prepared.version } }}/>;
+      transferSource: { source: prepared.source, version: prepared.version, targetVersion: prepared.targetVersion } }}/>;
   const locked = previewing || profileBusy;
   return <Modal title={text.title} wide onClose={() => { if (!operation.current && !readingProfile.current) onClose(); }}>
     <div className="modal-content">

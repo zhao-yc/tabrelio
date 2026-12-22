@@ -9,6 +9,9 @@ import { errorMessage, invoke, uid } from '../lib';
 import { sqliteMysqlTransferZh as text } from '../locales/sqliteMysqlTransfer.zh-CN';
 import { sqliteOutboundTransferProfilesZh as profileText } from '../locales/sqliteOutboundTransferProfiles.zh-CN';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
+import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
+import { committedTransferReview, existingTransferReview, type ExistingTransferReview, type SqliteTransferReview } from '../sqliteTransferReview';
+import { SqliteNetworkTransferReview } from './SqliteNetworkTransferReview';
 import { acquireWorkspaceBusy, useWorkspace } from '../store';
 import { readSqliteOutboundProfile, SqliteOutboundTransferProfiles } from './SqliteOutboundTransferProfiles';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
@@ -40,7 +43,9 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
   const [mapping, setMapping] = useState<Record<string, string>>(() =>
     Object.fromEntries(initialDraft?.mapping.map(pair => [pair.target, pair.source]) ?? []));
   const [mode, setMode] = useState<SqliteMysqlTransferPreviewInput['mode']>('append'), [keyName, setKeyName] = useState('');
-  const [preview, setPreview] = useState<PostgresMysqlTransferPreview>();
+  const [reviewAfter, setReviewAfter] = useState(false);
+  const [review, setReview] = useState<SqliteTransferReview>();
+  const [preview, setPreview] = useState<PostgresMysqlTransferPreview & { review?: ExistingTransferReview }>();
   const [busy, setBusy] = useState<'preview' | 'apply'>(), [error, setError] = useState(''), [receipt, setReceipt] = useState('');
   const active = useRef<{ id: string; sent: boolean; cancelled: boolean }>(undefined);
   const currentPreview = useRef<PostgresMysqlTransferPreview>(undefined);
@@ -167,7 +172,16 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
         const result = await invoke('mysql.dataTransfer.sqlitePreview', { taskId, source: { ...source, table: sourceTable,
           mode: draft.mode, filters: draft.filters }, target, table, mode, fields, ...(mode === 'append' ? {} : { key }) });
         if (active.current !== operation || operation.cancelled || !isCurrent()) release(result);
-        else { currentPreview.current = result; setPreview(result); }
+        else {
+          const pair = result.tables[0];
+          const review = profileOptions && result.tables.length === 1 && pair.source === sourceTable &&
+            pair.target === table && pair.records === result.records
+            ? existingTransferReview(profileOptions, result.records, { sqlite: sourceVersion, network: targetVersion },
+              keys.find(candidate => candidate.name === 'PRIMARY')?.columns) : undefined;
+          currentPreview.current = result;
+          setReviewAfter(false);
+          setPreview({ ...result, review });
+        }
       } else {
         operation.sent = true;
         const result = await invoke('mysql.dataTransfer.sqliteApply', { taskId, source, target, previewId: preview!.previewId, confirmed: true });
@@ -175,6 +189,14 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
         if (result.status === 'committed') {
           setReceipt([text.committed(result.tables[0].records), result.tables[0].counts && text.counts(result.tables[0].counts),
             result.message].filter(Boolean).join(' '));
+          const written = result.tables[0], prepared = preview?.review;
+          if (prepared && !operation.cancelled && isCurrent()) {
+            const verified = result.tables.length === 1 && written.target === prepared.pair.network.table &&
+              written.source === prepared.pair.sqlite.table && !written.created && !written.deleted && written.dataIncluded !== false
+              ? committedTransferReview(prepared, written.records, written.counts) : undefined;
+            setReview(verified);
+            if (!verified && reviewAfter) setError(compareText.transferChanged);
+          }
           onCommitted();
         } else setError(result.message);
       }
@@ -199,6 +221,7 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
     });
   }
 
+  if (review && reviewAfter && !busy && !error) return <SqliteNetworkTransferReview transfer={review} back={onClose}/>;
   const frozen = !!busy || !!preview || !!receipt || profileBusy;
   return <Modal title={text.entry} wide onClose={() => { if (!active.current && !readingProfile.current) onClose(); }}>
     <div className="modal-content">
@@ -246,6 +269,8 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
       </select></Field> : <p>{text.missingKey}</p>)}
       {preview && <div role="status">
         <p>{text.previewed(preview.records)}</p>
+        {preview.review && <label><input type="checkbox" checked={reviewAfter} disabled={!!busy}
+          onChange={event => setReviewAfter(event.target.checked)}/>{compareText.reviewAfterCreation}</label>}
         {preview.tables[0].matching && <p>{text.counts(preview.tables[0].matching.counts)}</p>}
         {!!preview.tables[0].defaultFields.length && <p>{text.defaults(preview.tables[0].defaultFields)}</p>}
       </div>}
@@ -254,6 +279,7 @@ export function SqliteMysqlTransferDialog({ target, table, tabId, isCurrent, onC
       {busy && <p role="status">{busy === 'preview' ? text.previewing : text.applying}</p>}
       <div className="dialog-actions">
         {busy ? <button type="button" onClick={cancel}>{text.cancel}</button> : <button type="button" disabled={profileBusy} onClick={onClose}>{text.close}</button>}
+        {receipt && review && !error && <button type="button" disabled={!!busy} onClick={() => setReviewAfter(true)}>{compareText.reviewExisting}</button>}
         {!receipt && (preview ? <>
           <button type="button" disabled={!!busy} onClick={forgetPreview}>{text.reconfigure}</button>
           <button type="button" className="primary" disabled={!!busy} onClick={() => void run('apply')}>{text.apply}</button>

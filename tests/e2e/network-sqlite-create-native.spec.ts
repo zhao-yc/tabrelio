@@ -742,6 +742,20 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await serverScope.getByLabel(zh.table.text011).fill('123');
     await serverScope.getByRole('button', { name: zh.table.text013, exact: true }).click();
     await direct.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
+    // 已有表按传输方向取来源键。只读核对不继承父比较页另一侧的筛选，也不开放写入。
+    async function verifyExisting(rows: number, side: 'network' | 'sqlite') {
+      await expect(direct.getByText(batch.existingSummary(rows, rows, 2), { exact: true })).toBeVisible();
+      await expect(direct.getByLabel(batch.networkKeyRange, { exact: true })).toHaveValue(side);
+      await expect(direct.getByRole('checkbox', { name: mapping.key + (side === 'sqlite' ? ' id' : ' ref'), exact: true })).toBeChecked();
+      await direct.getByRole('button', { name: compareText.run, exact: true }).click();
+      await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel }))
+        .toContainText(`左侧行数 ${rows} · 右侧行数 ${rows} · 相同 ${rows} · 仅左侧 0 · 仅右侧 0 · 字段值不同 0`);
+      for (const name of [sqliteDataSyncZh.preview, profileText.swap, batch.openTransferDraft]) {
+        await expect(direct.getByRole('button', { name, exact: true })).toHaveCount(0);
+      }
+      await direct.getByRole('button', { name: batch.finishCreationReview, exact: true }).click();
+      await expect(direct.getByRole('button', { name: batch.openTransferDraft, exact: true })).toBeEnabled();
+    }
     const draft = page.getByRole('dialog', { name: mysqlTransfer.entry, exact: true });
     await expect(draft.getByLabel(pg ? pgTransfer.table : mysqlTransfer.sourceTable, { exact: true })).toHaveValue('complete_copy');
     if (!pg) {
@@ -753,12 +767,12 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     if (pg) await expect(draft.getByText(pgImport.records(1), { exact: false })).toBeVisible();
     else await expect(draft.getByText(mysqlTransfer.previewed(1), { exact: true })).toBeVisible();
     expect(await transferred()).toEqual([]);
+    const reviewChoice = draft.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true });
+    await expect(reviewChoice).not.toBeChecked();
+    await reviewChoice.check();
     await draft.getByRole('button', { name: pg ? pgImport.confirm : mysqlTransfer.apply, exact: true }).click();
     await expect.poll(transferred).toEqual([{ ref: '9007199254740993', label: '来源 1', amount: 42 }]);
-    if (!pg) {
-      await expect(draft.getByText(mysqlTransfer.committed(1), { exact: false })).toBeVisible();
-      await draft.getByRole('button', { name: mysqlTransfer.close, exact: true }).click();
-    }
+    await verifyExisting(1, 'sqlite');
     await expect(key).toBeChecked();
     await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toHaveCount(0);
 
@@ -811,13 +825,19 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await intoSqlite.getByRole('button', { name: sqliteImport.preview, exact: true }).click();
     await intoSqlite.getByLabel(sqliteImport.confirmation, { exact: true }).fill('main.reverse_target');
     expect(imported()).toEqual([sentinel]);
+    const reviewIncoming = intoSqlite.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true });
+    await expect(reviewIncoming).not.toBeChecked();
+    if (pg) await reviewIncoming.check();
     await intoSqlite.getByRole('button', { name: sqliteImport.apply, exact: true }).click();
-    await expect(intoSqlite.getByText(sqliteImport.committed(2), { exact: true })).toBeVisible();
+    if (!pg) {
+      await expect(intoSqlite.getByText(sqliteImport.committed(2), { exact: true })).toBeVisible();
+      await intoSqlite.getByRole('button', { name: batch.reviewExisting, exact: true }).click();
+    }
+    await verifyExisting(2, 'network');
     expect(imported()).toEqual([sentinel, { id: '9007199254740993', label: '来源 1', amount: 73 },
       { id: '9007199254740994', label: '另一条组内记录', amount: 73 }]);
-    await intoSqlite.getByRole('button', { name: sqliteImport.close, exact: true }).click();
-    await expect(direct.getByRole('button', { name: batch.openTransferDraft, exact: true })).toBeEnabled();
     const refKey = direct.getByRole('checkbox', { name: mapping.key + ' ref', exact: true });
+    await expect(refKey).not.toBeChecked();
     await refKey.check();
     await direct.getByText(profileText.title, { exact: true }).click();
     await direct.getByLabel(profileText.name, { exact: true }).fill('改名前核对');

@@ -1,5 +1,7 @@
 import { test as base, expect } from '@playwright/test';
 import { DatabaseSync } from 'node:sqlite';
+import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { reviewKeyedTransfer } from './sqlite-network-receipt-review-fixture';
 import { join } from 'node:path';
 import { createConnection } from 'mysql2/promise';
 import { mysqlSqliteImportZh as sourceText, sqliteTableImportZh as text } from '../../src/renderer/locales/sqliteTableImport.zh-CN';
@@ -152,7 +154,8 @@ test('MySQL／MariaDB 向 SQLite 直传筛选的整批记录并核对实际存�
     await expect(dialog.getByText(/新增 1 行，匹配更新 0 行，跳过已有 133 行/)).toBeVisible({ timeout: 25000 });
     expect(readTarget()).toHaveLength(135);
     expect(readTarget()[1]?.memo).toBe('按键更新');
-    await close();
+    await dialog.getByRole('button', { name: batch.reviewExisting, exact: true }).click();
+    await reviewKeyedTransfer(page, 'network', 10, 1);
 
     await mysql.query("UPDATE payloads SET memo='合并更新' WHERE id=9007199254740993");
     await mysql.query("INSERT INTO payloads(id,memo,picked) VALUES(9007199254741127,'合并新增',1)");
@@ -176,8 +179,10 @@ test('MySQL／MariaDB 向 SQLite 直传筛选的整批记录并核对实际存�
     await mysql.query('CREATE TABLE duplicate_keys LIKE payloads');
     await mysql.query("INSERT INTO duplicate_keys(id,memo,picked) VALUES(9007199254741128,'Dupe',1),(9007199254741129,'dupe',1)");
     await configure(2, 'duplicate_keys', 'upsert', '(memo)');
+    await dialog.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true }).check();
     await submit();
     await expect(dialog.getByText(text.phases['rolled-back'], { exact: true })).toBeVisible({ timeout: 25000 });
+    await expect(dialog.getByRole('button', { name: batch.reviewExisting, exact: true })).toHaveCount(0);
     expect(readTarget()).toEqual(merged);
     await close(true);
 
@@ -189,6 +194,7 @@ test('MySQL／MariaDB 向 SQLite 直传筛选的整批记录并核对实际存�
     await configure(2, 'only_new');
     await submit();
     await expect(dialog.getByText(text.phases['rolled-back'], { exact: true })).toBeVisible({ timeout: 25000 });
+    await expect(dialog.getByRole('button', { name: batch.reviewExisting, exact: true })).toHaveCount(0);
     expect(readTarget()).toEqual(merged);
   } finally { await mysql.end(); }
 });

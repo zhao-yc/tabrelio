@@ -1,5 +1,7 @@
 import { test as base, expect } from '@playwright/test';
 import { DatabaseSync } from 'node:sqlite';
+import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { reviewKeyedTransfer } from './sqlite-network-receipt-review-fixture';
 import { join } from 'node:path';
 import { Client } from 'pg';
 import { postgresSqliteImportZh as sourceText, sqliteTableImportZh as text } from '../../src/renderer/locales/sqliteTableImport.zh-CN';
@@ -168,7 +170,8 @@ test('PostgreSQL 向 SQLite 直传筛选的整批记录并核对实际存储值'
     await expect(dialog.getByText(/新增 1 行，匹配更新 0 行，跳过已有 133 行/)).toBeVisible({ timeout: 25000 });
     expect(readTarget()).toHaveLength(135);
     expect(readTarget()[1]?.memo).toBe('按键更新');
-    await close();
+    await dialog.getByRole('button', { name: batch.reviewExisting, exact: true }).click();
+    await reviewKeyedTransfer(page, 'network', 9, 1);
 
     await pg.query(`UPDATE public.payloads SET memo='合并更新' WHERE id=9007199254740993;
       INSERT INTO public.payloads(id,memo,picked) VALUES(9007199254741127,'合并新增',1)`);
@@ -192,8 +195,10 @@ test('PostgreSQL 向 SQLite 直传筛选的整批记录并核对实际存储值'
     await pg.query(`CREATE TABLE public.duplicate_keys(LIKE public.payloads INCLUDING ALL);
       INSERT INTO public.duplicate_keys(id,memo,picked) VALUES(9007199254741128,'Dupe',1),(9007199254741129,'dupe',1)`);
     await configure(2, 'duplicate_keys', 'upsert', '(memo)');
+    await dialog.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true }).check();
     await submit();
     await expect(dialog.getByText(text.phases['rolled-back'], { exact: true })).toBeVisible({ timeout: 25000 });
+    await expect(dialog.getByRole('button', { name: batch.reviewExisting, exact: true })).toHaveCount(0);
     expect(readTarget()).toEqual(merged);
     await close(true);
 
@@ -205,6 +210,7 @@ test('PostgreSQL 向 SQLite 直传筛选的整批记录并核对实际存储值'
     await configure(1, 'only_new');
     await submit();
     await expect(dialog.getByText(text.phases['rolled-back'], { exact: true })).toBeVisible({ timeout: 25000 });
+    await expect(dialog.getByRole('button', { name: batch.reviewExisting, exact: true })).toHaveCount(0);
     expect(readTarget()).toEqual(merged);
   } finally { await pg.end(); }
 });

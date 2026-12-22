@@ -7,6 +7,23 @@ import { dataCompareProfilesZh } from '../../src/renderer/locales/dataComparePro
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
 
+/** 已有表含一条无关记录。仅更新时缺少一条目标，补入后应按全部来源键核对。 */
+export async function reviewKeyedTransfer(page: Page, side: 'sqlite' | 'network', fields: number, affected: 1 | 133) {
+  const dialog = page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true });
+  await expect(dialog.getByText(batch.existingSummary(134, affected, fields), { exact: true })).toBeVisible({ timeout: 25000 });
+  await expect(dialog.getByLabel(batch.networkKeyRange, { exact: true })).toHaveValue(side);
+  await expect(dialog.getByRole('checkbox', { name: mapping.key + ' id', exact: true })).toBeChecked();
+  await expect(dialog.getByRole('button', { name: mapping.remove, exact: true })).toHaveCount(fields);
+  await dialog.getByRole('button', { name: compare.run, exact: true }).click();
+  const summary = dialog.getByRole('status').filter({ hasText: mapping.keyLabel });
+  const missing = affected === 133 ? 1 : 0;
+  await expect(summary).toContainText(`左侧行数 134 · 右侧行数 ${134 - missing}`, { timeout: 15000 });
+  await expect(summary).toContainText(`仅左侧 ${missing} · 仅右侧 0`);
+  await expect(dialog.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true })).toHaveCount(0);
+  await dialog.getByRole('button', { name: batch.finishCreationReview, exact: true }).click();
+  await expect(dialog).toBeHidden();
+}
+
 /** 用本次创建的映射直接比较。来源多出一行，未保留来源条件时两侧行数会不一致。 */
 export async function reviewCreatedTable(page: Page, direction: 'inbound' | 'postgresql' | 'mysql', rows: 0 | 133) {
   const dialog = page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true });

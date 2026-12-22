@@ -1,6 +1,8 @@
 import { test as base, expect } from '@playwright/test';
 import { reloadSqliteOutboundProfile } from './sqlite-outbound-profile-fixture';
 import { DatabaseSync } from 'node:sqlite';
+import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { reviewKeyedTransfer } from './sqlite-network-receipt-review-fixture';
 import { join } from 'node:path';
 import { createConnection, type RowDataPacket } from 'mysql2/promise';
 import { sqliteMysqlTransferZh as text } from '../../src/renderer/locales/sqliteMysqlTransfer.zh-CN';
@@ -120,10 +122,13 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
         await modal.getByRole('button', { name: text.close, exact: true }).click();
       } else await expect(modal.getByText(text.previewed(count), { exact: true })).toBeVisible({ timeout: 25000 });
     }
-    async function apply(count: number) {
+    async function apply(count: number, review = false) {
       await modal.getByRole('button', { name: text.apply, exact: true }).click();
       await expect(modal.getByText(text.committed(count), { exact: false })).toBeVisible({ timeout: 25000 });
-      await modal.getByRole('button', { name: text.close, exact: true }).click();
+      if (review) {
+        await modal.getByRole('button', { name: batch.reviewExisting, exact: true }).click();
+        await reviewKeyedTransfer(page, 'sqlite', 6, 133);
+      } else await modal.getByRole('button', { name: text.close, exact: true }).click();
       await expect(modal).toBeHidden();
     }
 
@@ -156,7 +161,7 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
     sourceSql(`UPDATE payloads SET source_label='更新', doc=jsonb('{"n":18446744073709551615}') WHERE id=9007199254740993;
       INSERT INTO payloads VALUES(9007199254741126,'补入',NULL,NULL,67.0,1,NULL)`);
     await preview('update-existing', 134);
-    await apply(133);
+    await apply(133, true);
     expect(await read()).toHaveLength(134);
     expect((await read())[1].memo).toBe('更新');
     expect((await readJson())[0].doc).toContain('18446744073709551615');
@@ -191,8 +196,10 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
 
     // 唯一键拒绝发生在追加事务内，验证整个目标仍与原回执一致。
     await preview('append', 135);
+    await modal.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true }).check();
     await modal.getByRole('button', { name: text.apply, exact: true }).click();
     await expect(modal.getByText(/本批记录均已回滚/)).toBeVisible({ timeout: 25000 });
+    await expect(modal.getByRole('button', { name: batch.reviewExisting, exact: true })).toHaveCount(0);
     expect(await read()).toEqual(changedTarget);
 
     if (mysqlMode1) {

@@ -1,6 +1,8 @@
 import { test as base, expect } from '@playwright/test';
 import { reloadSqliteOutboundProfile } from './sqlite-outbound-profile-fixture';
 import { DatabaseSync } from 'node:sqlite';
+import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { reviewKeyedTransfer } from './sqlite-network-receipt-review-fixture';
 import { join } from 'node:path';
 import { Client } from 'pg';
 import { postgresTableImportZh as importText, sqlitePostgresImportZh as text } from '../../src/renderer/locales/postgresTableImport.zh-CN';
@@ -146,8 +148,10 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
     await expect(update.getByLabel(importText.target(2), { exact: true })).toHaveValue('');
     await expect(update.getByLabel(conflictText.mode, { exact: true })).toHaveValue('update-existing');
     await expect(update.getByLabel(conflictText.key, { exact: true }).locator('option:checked')).toHaveText('sqlite_import_rows_pkey (id)');
+    await update.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true }).check();
     await update.getByRole('button', { name: importText.confirmConflict, exact: true }).click();
     await expect(update).toBeHidden({ timeout: 25000 });
+    await reviewKeyedTransfer(page, 'sqlite', 6, 133);
     const updated = await readTarget();
     expect(updated).toHaveLength(134);
     expect(updated[1].memo).toBe('按键更新');
@@ -169,9 +173,11 @@ test('SQLite 直接传输超过 100 行，按键回读并拒绝预览后的漂�
     expect(merged.at(-1)?.memo).toBe('合并新行');
 
     const stale = await preview(135);
+    await stale.getByRole('checkbox', { name: batch.reviewAfterCreation, exact: true }).check();
     sourceSql("UPDATE payloads SET memo='预览后变化' WHERE id=9007199254740993");
     await stale.getByRole('button', { name: importText.confirm, exact: true }).click();
     await expect(table.getByText(/SQLite 来源在预览后已变化/)).toBeVisible({ timeout: 25000 });
+    await expect(page.getByRole('dialog', { name: batch.sqliteNetworkTitle, exact: true })).toHaveCount(0);
     expect(await readTarget()).toEqual(merged);
 
     // 目标约束拒绝其中一行时，整批须保留此前已提交的数据。

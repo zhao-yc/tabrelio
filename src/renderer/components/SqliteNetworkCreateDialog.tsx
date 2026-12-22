@@ -6,7 +6,7 @@ import { sqliteMysqlCreatePreviewSchema } from '../../shared/sqliteMysqlTableCre
 import { sqliteTableImportAffinity } from '../../shared/sqliteTableImport';
 import { errorMessage, invoke } from '../lib';
 import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
-import { confirmedNetworkCreation, createdReviewCurrent, networkCreatedReview, type SqliteCreatedTableReview } from '../sqliteCreatedTableReview';
+import { confirmedNetworkCreation, transferReviewCurrent, networkCreatedReview, type SqliteTransferReview } from '../sqliteTransferReview';
 import { SqliteNetworkTransferReview } from './SqliteNetworkTransferReview';
 import { postgresCreateTableZh as pg } from '../locales/postgresCreateTable.zh-CN';
 import { sqlitePostgresCreateZh as text } from '../locales/sqlitePostgresCreate.zh-CN';
@@ -40,9 +40,9 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
   const [filter, setFilter] = useState(emptyFilter);
   const [catalogue, setCatalogue] = useState<{ key: string; names: string[] }>();
   const [mapping, setMapping] = useState<{ key: string; fields: Mapping[]; keys: string[] }>();
-  const [preview, setPreview] = useState<SqlitePostgresCreatePreview & { scope: string; review?: SqliteCreatedTableReview }>();
+  const [preview, setPreview] = useState<SqlitePostgresCreatePreview & { scope: string; review?: SqliteTransferReview }>();
   const [reviewAfter, setReviewAfter] = useState(false);
-  const [review, setReview] = useState<SqliteCreatedTableReview>();
+  const [review, setReview] = useState<SqliteTransferReview>();
   const [confirmation, setConfirmation] = useState('');
   const [phase, setPhase] = useState<'preview' | 'apply'>();
   const [cancelling, setCancelling] = useState(false);
@@ -174,7 +174,7 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
         if (reviewAfter && preview.review && !operation.cancelled) {
           const state = useWorkspace.getState();
           if (latest.current === preview.scope && confirmedNetworkCreation(preview.review, result) &&
-              createdReviewCurrent(preview.review, state.connectionVersions) && isParentCurrent?.() !== false) {
+              transferReviewCurrent(preview.review, state.connectionVersions) && isParentCurrent?.() !== false) {
             onDirtyChange?.(false);
             setReview(preview.review);
             return;
@@ -218,7 +218,7 @@ export function SqliteNetworkCreateDialog({ target, dialect = 'postgresql', sche
   }
 
   const label = postgres ? 'PostgreSQL' : dialect === 'mysql' ? 'MySQL' : 'MariaDB';
-  if (review) return <SqliteNetworkTransferReview created={review} back={onClose}/>;
+  if (review) return <SqliteNetworkTransferReview transfer={review} back={onClose}/>;
   return <Modal title={postgres ? text.title : text.mysqlTitle(dialect)} wide onClose={() => leave(onClose, true)}>
     <div className="modal-content pg-create-content">
       <strong>{label} / {target.database}</strong>
