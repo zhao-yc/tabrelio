@@ -8,8 +8,8 @@ import { sqliteViewDependenciesSchema } from '../shared/viewDependencies';
 import { importBatchFormats, importBatchLimit } from '../shared/fileImportBatch';
 import { buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
 import type { BatchSyncRetainedSelection } from '../engine/batchSyncRetainedSelection';
-import { compareSqliteNetworkRows, compareSqliteTables } from './sqliteDataCompare';
-import { sqliteNetworkCompareSchema, type SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
+import { compareSqliteNetworkRows, compareSqliteTables, readSqliteNetworkSourceRows } from './sqliteDataCompare';
+import { sqliteNetworkCompareSchema, type SqliteNetworkCompareInput } from '../shared/sqliteNetworkCompare';
 import { sqliteDataCompareSchema, type SqliteDataCompareInput, type SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { sqliteBatchSyncPreviewSchema } from '../shared/sqliteBatchSync';
 import { parseSqliteTableDraft, type SqliteTableDraftDocument, type SqliteDraftRestored } from '../shared/sqliteTableDraft';
@@ -319,13 +319,13 @@ export class SqliteRuntime {
     return this.withCompareSnapshots(input, signal, owner, compare => compare(input, capture));
   }
 
-  private compareNetworkData(raw: unknown, readNetwork: (keys?: SqliteNetworkCompareKey[]) => Promise<SqliteValue[][]>,
-    signal: AbortSignal, owner: () => void, capture?: (value: SqliteSyncEvidence) => void) {
+  private withSqliteNetworkComparison<T>(raw: unknown, signal: AbortSignal, owner: () => void,
+    read: (driver: SqliteDriverSession, input: SqliteNetworkCompareInput, check: () => void) => Promise<T>) {
     const input = sqliteNetworkCompareSchema.parse(raw);
     return this.metadata(input.sqlite, (driver, checkLocal) => this.watchCompareRead(driver, signal, async () => {
       const check = () => { signal.throwIfAborted(); owner(); checkLocal(); };
       check(); await driver.execute('BEGIN'); check();
-      return compareSqliteNetworkRows(driver, input, readNetwork, check, capture);
+      return read(driver, input, check);
     }));
   }
 
@@ -1634,7 +1634,9 @@ export class SqliteRuntime {
         return;
       }
       case 'sqlite.compareData': return this.compareData(input.source, input.signal, input.assertOwner, input.capture);
-      case 'sqlite.compareNetworkData': return this.compareNetworkData(input.source, input.readNetwork, input.signal, input.assertOwner, input.capture);
+      case 'sqlite.compareNetworkData': return this.withSqliteNetworkComparison(input.source, input.signal, input.assertOwner,
+        (driver, source, check) => compareSqliteNetworkRows(driver, source, input.readNetwork, check, input.capture));
+      case 'sqlite.compareNetworkSource': return this.withSqliteNetworkComparison(input.source, input.signal, input.assertOwner, readSqliteNetworkSourceRows);
       case 'sqlite.compareSync.batchPreview': return this.previewBatchSync(input.source, input.signal, input.assertOwner, input.previous);
       case 'sqlite.compareSync.apply':
         if (!input.claim?.synchronization && !input.claim?.batch) throw Error('SQLite 同步缺少准确的比较预览');

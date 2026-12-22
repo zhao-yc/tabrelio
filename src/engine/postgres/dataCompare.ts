@@ -27,6 +27,37 @@ export function postgresSyncFieldLayout({ columns, relation, mappedKeys }: Postg
     ? columns.flatMap((name, index) => !keys.includes(name) && relation.columns.some(column => column.name === name && !column.generated) ? [index] : [])
     : [] };
 }
+
+/** 预先取右侧浮点类型的标准输出，SQL 审阅和写后核对使用同一文本表示。 */
+export async function canonicalizePostgresSqliteFloats(connection: PostgresConnection, evidence: PostgresSyncEvidence, check: () => void) {
+  for (const oid of ['700', '701']) {
+    const positions = evidence.columns.flatMap((name, position) =>
+      evidence.relation.typeOids[evidence.relation.columns.findIndex(column => column.name === name)] === oid ? [position] : []);
+    if (!positions.length) continue;
+    const keys = new Set<string>();
+    for (const { after } of evidence.rows) for (const position of positions) {
+      const value = after?.[position];
+      if (typeof value === 'string') keys.add(value);
+    }
+    const values = [...keys], canonical = new Map<string, string>();
+    for (let offset = 0; offset < values.length; offset += 512) {
+      check();
+      const batch = values.slice(offset, offset + 512), type = oid === '700' ? 'float4' : 'float8';
+      const result = await connection.query(`SELECT value::pg_catalog.${type}::pg_catalog.text
+        FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS input(value, position) ORDER BY position`,
+      [batch], { rows: batch.length, bytes: 64 * 1024 });
+      if (result.truncated || result.rows.length !== batch.length) throw Error('未确认 SQLite 来源浮点值在 PostgreSQL 的表示');
+      result.rows.forEach((row, index) => {
+        if (typeof row.c0 !== 'string') throw Error('PostgreSQL 浮点表示回包无效');
+        canonical.set(batch[index], row.c0);
+      });
+    }
+    for (const { after } of evidence.rows) if (after) for (const position of positions) {
+      const value = after[position];
+      if (typeof value === 'string' && canonical.has(value)) after[position] = canonical.get(value)!;
+    }
+  }
+}
 interface Snapshot extends TableDataSnapshot {
   sync?: Pick<PostgresSyncEvidence, 'relation' | 'partition'> & { versions: PostgresCompareVersion[] };
 }

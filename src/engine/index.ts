@@ -57,7 +57,7 @@ import { crossEngineCompareReportInputSchema } from '../shared/crossEngineCompar
 import { crossEngineCompareBatchSelectionSchema, crossEngineCompareFillSchema, crossEngineComparePageSchema, crossEngineCompareRecordSchema, crossEngineCompareReleaseSchema, crossEngineCompareSelectionPageSchema, crossEngineStructureApplySchema, crossEngineStructureBatchApplySchema, crossEngineStructureCompareSchema, crossEngineStructureExportSchema, crossEngineSyncPreviewSchema,
   crossEngineTransferCompareCommandSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
-import { sqliteNetworkCompareProjectionSchema } from '../shared/sqliteNetworkCompare';
+import { sqliteNetworkCompareProjectionSchema, sqliteNetworkSyncSourceSchema } from '../shared/sqliteNetworkCompare';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
 import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
 import { MysqlStagedTableTasks } from './mysqlStagedTable';
@@ -387,7 +387,7 @@ export class Engine {
       // 各驱动共用任务事件和取消入口，必须在分流前保证编号唯一。
       if ((command === 'postgres.createTable.copy.apply' || command === 'postgres.createTable.staged.apply' || command === 'postgres.createTable.sqlite.apply')
         && input.taskId && this.taskIdInUse(input.taskId)) throw Error('任务编号已使用');
-      if ((postgresSessionSetting || command === 'postgres.roles.read' || command === 'postgres.workbookExport' || command === 'postgres.compareData' || command === 'postgres.compareData.syncApply' || command === 'postgres.compareData.batchPreview' || command === 'postgres.compareData.batchApply' || command.startsWith('postgres.tableTransfer.') || command.startsWith('postgres.structureCompare.') || command === 'query.execute' || command === 'query.executeParameterized' || command === 'postgres.explain' || command === 'postgres.analyze' || command === 'postgres.table.import' || command === 'postgres.table.sqliteTransferSnapshot' || command.startsWith('serverMonitor.') || command.startsWith('search.')) && this.taskIdInUse(input.taskId)) throw Error('任务编号已使用');
+      if ((postgresSessionSetting || command === 'postgres.roles.read' || command === 'postgres.workbookExport' || command === 'postgres.compareData' || command === 'postgres.compareData.sqliteSource' || command === 'postgres.compareData.syncApply' || command === 'postgres.compareData.batchPreview' || command === 'postgres.compareData.batchApply' || command.startsWith('postgres.tableTransfer.') || command.startsWith('postgres.structureCompare.') || command === 'query.execute' || command === 'query.executeParameterized' || command === 'postgres.explain' || command === 'postgres.analyze' || command === 'postgres.table.import' || command === 'postgres.table.sqliteTransferSnapshot' || command.startsWith('serverMonitor.') || command.startsWith('search.')) && this.taskIdInUse(input.taskId)) throw Error('任务编号已使用');
       return this.postgres.handle(command, input);
     }
     if (command.startsWith('sqlite.')) throw Error('SQLite专用接口不能进入MySQL网络引擎');
@@ -472,6 +472,17 @@ export class Engine {
         }
         const request = mysqlDataCompareSchema.parse(raw);
         return prepare(request, () => this.mysqlDataComparisons.compare(request, scope));
+      }
+      case 'mysql.compareData.sqliteSource': {
+        const { owner, connectionRevision, targetProfile } = input;
+        const request = sqliteNetworkSyncSourceSchema.parse(input.snapshot);
+        if (typeof owner !== 'string' || !Number.isSafeInteger(connectionRevision) || !('family' in request.compare.network) ||
+            (targetProfile?.dialect !== 'mysql' && targetProfile?.dialect !== 'mariadb') || targetProfile.id !== request.compare.network.connectionId ||
+            this.taskIdInUse(request.compare.taskId)) throw Error('SQLite 同步缺少可信 MySQL／MariaDB 目标或任务编号已使用');
+        return this.withConnectionUse(targetProfile.id, () => {
+          this.copySourceProfile({ connectionId: targetProfile.id, profile: targetProfile });
+          return this.mysqlDataComparisons.compareSqlite(request, { owner, connectionRevision });
+        });
       }
       case 'mysql.compareData.batchApply': {
         const { owner, connectionRevision, targetProfile, ...raw } = input;

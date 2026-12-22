@@ -554,6 +554,65 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await run.click();
     await expect(direct.getByRole('alert')).toContainText('网络库匹配键有重复值');
     await expect(previewSync).toHaveCount(0);
+
+    // 反向同步使用网络库原行凭据。修改未映射字段会阻止整个批次提交。
+    await query(`CREATE TABLE push_target(ref BIGINT PRIMARY KEY, label VARCHAR(40) NOT NULL, qty ${pg ? 'REAL' : 'INT'},
+      payload ${pg ? 'BYTEA' : 'VARBINARY(16)'}, note VARCHAR(40) DEFAULT '目标默认')${pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'}`);
+    const blob = (hex: string) => pg ? `decode('${hex}','hex')` : `X'${hex}'`;
+    await query(`INSERT INTO push_target VALUES (-2, '删除', 20, ${blob('ff')}, '原值'),
+      (9007199254740993, '更新前', 30, ${blob('0011')}, '原值'), (9007199254740997, '未选', 70, NULL, '保留')`);
+    // PostgreSQL REAL 的最短文本为 0.1，SQLite 保留同一单精度值展开后的双精度表示。
+    writeLocal(`CREATE TABLE push_source(id INTEGER PRIMARY KEY, "备注" TEXT NOT NULL, amount ${pg ? 'REAL' : 'INTEGER'}, bytes BLOB);
+      INSERT INTO push_source VALUES (9007199254740993, '更新后', 31, X'0022'),
+        (9007199254740994, '新增', ${pg ? '0.10000000149011612' : '40'}, X'00FF80'), (9007199254740996, '未选', 60, NULL)`);
+    async function readPushTarget() {
+      const sql = `SELECT CAST(ref AS ${pg ? 'TEXT' : 'CHAR'}) AS id, label, qty, ${pg ? "encode(payload,'hex')" : 'LOWER(HEX(payload))'} AS payload, note
+        FROM push_target ORDER BY ref`;
+      return pg ? (await postgres!.query(sql)).rows : (await mysql!.query<RowDataPacket[]>(sql))[0];
+    }
+    await direct.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+    await direct.getByLabel(batch.sqliteNetworkDirection, { exact: true }).selectOption('source');
+    await direct.getByLabel(compareText.source + compareText.table, { exact: true }).selectOption('push_source');
+    await direct.getByLabel(compareText.target + compareText.table, { exact: true }).selectOption(pg ? '"public"."push_target"' : 'push_target');
+    await direct.getByRole('button', { name: batch.openNetworkComparison, exact: true }).click();
+    for (const [source, target] of [['id', 'ref'], ['备注', 'label'], ['amount', 'qty'], ['bytes', 'payload']]) {
+      await direct.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await direct.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await direct.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await direct.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    async function previewPush() {
+      await run.click();
+      await expect(scopedStatus.or(direct.getByRole('alert')).first()).toBeVisible();
+      await expect(direct.getByRole('alert')).toHaveCount(0);
+      await expect(scopedStatus).toContainText('仅左侧 2 · 仅右侧 2 · 字段值不同 1');
+      for (const id of ['-2', '9007199254740993', '9007199254740994']) await rowChoice(id).check();
+      await direct.getByRole('row').filter({ hasText: compareText.different }).getByRole('button', { name: compareText.detail }).click();
+      await direct.getByRole('checkbox', { name: resultText.updateField('qty'), exact: true }).uncheck();
+      await direct.getByRole('checkbox', { name: resultText.updateField('payload'), exact: true }).uncheck();
+      await previewSync.click();
+      const review = direct.getByRole('group', { name: sqliteDataSyncZh.preview, exact: true });
+      await expect(review.getByText('插入 1 · 更新 1 · 删除 1', { exact: true })).toBeVisible();
+      await expect(review.getByText(resultText.updateFieldSummary(['label']), { exact: true })).toBeVisible();
+      const confirmation = pg ? `${database}."public"."push_target"` : `\`${database}\`.\`push_target\``;
+      await review.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill(confirmation);
+    }
+    const beforePush = await readPushTarget();
+    await previewPush();
+    expect(await readPushTarget()).toEqual(beforePush);
+    await query("UPDATE push_target SET note='预览后编辑' WHERE ref=9007199254740993");
+    const changedPush = await readPushTarget();
+    await applySync.click();
+    await expect(direct.getByRole('alert')).toContainText(pg ? '原记录已被修改、删除或替换，整批未写入' : /原值已变化|原行已变化/);
+    expect(await readPushTarget()).toEqual(changedPush);
+    await previewPush();
+    await applySync.click();
+    await expect(direct.getByRole('status').filter({ hasText: /已确认.*提交/ }).first()).toBeVisible();
+    expect(await readPushTarget()).toEqual([
+      { id: '9007199254740993', label: '更新后', qty: 30, payload: '0011', note: '预览后编辑' },
+      { id: '9007199254740994', label: '新增', qty: pg ? 0.1 : 40, payload: '00ff80', note: '目标默认' },
+      { id: '9007199254740997', label: '未选', qty: 70, payload: null, note: '保留' },
+    ]);
   } finally {
     await postgres?.end();
     await mysql?.end();

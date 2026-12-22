@@ -1,6 +1,8 @@
 import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataCompareMapping';
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { selectDataSyncRows } from '../shared/dataCompareSyncSelection';
+import type { SqliteNetworkSyncSource } from '../shared/sqliteNetworkCompare';
+import { compareSqliteSourceToNetwork, mysqlSqliteSyncCodec } from './sqliteNetworkSync';
 import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
 import type { NetworkTransferCompareScope } from '../shared/transferCompareScope';
 import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from './dataCompareSelectionEvidence';
@@ -185,7 +187,7 @@ export class MysqlDataCompareTasks {
 
   /** 两侧各使用一次 InnoDB 一致读。同一连接的两个库也可以共享原快照。 */
   private withCompareSnapshots<T>(work: Work, check: () => void,
-    run: (compare: (input: Input, capture: boolean) => ReturnType<MysqlDataCompareTasks['readPair']>) => Promise<T>) {
+    run: (compare: (input: Input, capture: boolean) => ReturnType<MysqlDataCompareTasks['readPair']>, target: SnapshotRead) => Promise<T>) {
     const shared = work.input.source.connectionId === work.input.target.connectionId;
     const onChild = async <T>(childId: string, action: () => Promise<T>) => {
       check();
@@ -207,7 +209,7 @@ export class MysqlDataCompareTasks {
       }));
     };
     return open(work.input.source, source => {
-      const read = (target: SnapshotRead) => run((input, capture) => this.readPair(input, check, capture, source, target, shared));
+      const read = (target: SnapshotRead) => run((input, capture) => this.readPair(input, check, capture, source, target, shared), target);
       return shared ? read(source) : open(work.input.target, read);
     });
   }
@@ -261,23 +263,60 @@ export class MysqlDataCompareTasks {
   async compare(raw: Input, scope?: Scope) {
     const input = mysqlDataCompareSchema.parse(raw);
     const { previousSelection } = input;
-    const prior = this.sync;
-    const previous = previousSelection && prior && scope && prior.id === previousSelection.snapshotId &&
-      prior.owner === scope.owner && prior.connectionRevision === scope.connectionRevision && prior.expires > Date.now()
-      ? captureDataCompareSelection(previousSelection, prior.selectionStamp, prior.evidence.rows, mysqlSyncFieldLayout(prior.evidence)) : undefined;
+    const previous = this.previousSelection(previousSelection, scope);
     const { result, evidence } = await this.withCompareTask(input, (work, check) =>
       this.withCompareSnapshots(work, check, compare => compare(input, !!scope && !input.readOnly)));
     if (input.summaryOnly) return { ...result, differences: [] };
+    return this.rememberSync(result, evidence, input, JSON.stringify([input.source, input.target, input.filter, input.mapping]), previous, scope);
+  }
+
+  /** 目标原行由 InnoDB 快照读取，SQLite 来源只提供冻结的存储值。 */
+  async compareSqlite(input: SqliteNetworkSyncSource, scope: Scope) {
+    const { compare, rows } = input;
+    const { connectionId, database, table } = compare.network;
+    const target = { connectionId, database, table }, source = compare.sqlite;
+    const previous = this.previousSelection(compare.previousSelection, scope);
+    const prepared = await this.withCompareTask({ source: target, target, taskId: compare.taskId }, (work, check) =>
+      this.withCompareSnapshots(work, check, (_, read) => read(async context => {
+        const { filtered: snapshot } = await readTable(context, target, undefined, compare.mapping, 'target', true);
+        if (!snapshot.originals) return;
+        const metadata = await readMysqlSyncTarget(context, target).catch(() => { context.checkCancelled(); check(); return undefined; });
+        const columns = snapshot.columns.map(column => column.name);
+        if (!metadata || !mysqlMappedSyncSupported(metadata.source, columns)) return;
+        const compared = compareSqliteSourceToNetwork(rows, snapshot, compare.mapping,
+          snapshot.columns.map(column => mysqlSqliteSyncCodec(column.type)), check);
+        if (!compared) return;
+        const original = snapshot.originals;
+        const evidence: MysqlSyncEvidence | undefined = compared.rows && { metadata, columns,
+          mapped: { keys: snapshot.keys, originals: original.columns }, rows: compared.rows.map(({ position, after }) => ({
+            before: position === undefined ? undefined : original.rows[position], after,
+          })) };
+        return { output: compared.output, evidence };
+      })));
+    if (!prepared) return;
+    return this.rememberSync(prepared.output, prepared.evidence, { source, target, previousSelection: compare.previousSelection },
+      JSON.stringify([source, target, compare.mapping]), previous, scope);
+  }
+
+  private previousSelection(previousSelection: Input['previousSelection'], scope?: Scope) {
+    const prior = this.sync;
+    return previousSelection && prior && scope && prior.id === previousSelection.snapshotId &&
+      prior.owner === scope.owner && prior.connectionRevision === scope.connectionRevision && prior.expires > Date.now()
+      ? captureDataCompareSelection(previousSelection, prior.selectionStamp, prior.evidence.rows, mysqlSyncFieldLayout(prior.evidence)) : undefined;
+  }
+
+  private rememberSync<T>(result: T, evidence: MysqlSyncEvidence | undefined, input: Pick<Input, 'source' | 'target' | 'previousSelection'>,
+    configuration: string, previous: ReturnType<MysqlDataCompareTasks['previousSelection']>, scope?: Scope) {
     if (!scope || !evidence) return result;
     const id = randomUUID();
     const layout = mysqlSyncFieldLayout(evidence);
     const { metadata } = evidence;
-    const selectionStamp = dataCompareSelectionStamp(JSON.stringify([input.source, input.target, input.filter, input.mapping]), layout,
+    const selectionStamp = dataCompareSelectionStamp(configuration, layout,
       [metadata.serverIdentity, metadata.definitionDigest]);
     this.sync = { ...scope, id, expires: Date.now() + syncLimits.lifetimeMs, source: input.source, target: input.target, evidence, selectionStamp };
     setTimeout(() => { if (this.sync?.id === id) this.sync = undefined; }, syncLimits.lifetimeMs).unref();
     return { ...result, syncSnapshotId: id, syncUpdateFields: layout.writableFields,
-      ...(previousSelection ? { restoredSelection: restoreDataCompareSelection(previous, selectionStamp, evidence.rows) } : {}) };
+      ...(input.previousSelection ? { restoredSelection: restoreDataCompareSelection(previous, selectionStamp, evidence.rows) } : {}) };
   }
 
   async previewBatch(raw: unknown, scope: Scope): Promise<BatchSyncPreview<CellValue> | null> {

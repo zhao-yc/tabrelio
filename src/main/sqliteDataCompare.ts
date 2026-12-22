@@ -2,9 +2,10 @@ import { mappedColumns, mappedKeyNames } from '../shared/dataCompareMapping';
 import type { SqliteSyncEvidence } from './sqliteDataSync';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
 import type { SqliteColumn, SqliteValue } from '../engine/sqlite/protocol';
-import { sqliteDataCompareLimits as limits, type SqliteDataCompareInput, type SqliteDataCompareOutput, type SqliteDataCompareRow, type SqliteDataCompareEndpoint } from '../shared/sqliteDataCompare';
+import { sqliteDataCompareLimits as limits, type SqliteDataCompareInput, type SqliteDataCompareOutput, type SqliteDataCompareEndpoint } from '../shared/sqliteDataCompare';
 import { sqliteTableBrowseLimits } from '../shared/sqliteTableBrowse';
 import type { SqliteNetworkCompareInput, SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
+import { compareTypedRows } from '../engine/sqliteDataDifferences';
 import { sqliteQueryRecordKey } from './sqliteQueryRecord';
 import { buildSqliteTableSelect, readSqliteTableCatalogue, readSqliteTableRows, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 
@@ -26,13 +27,6 @@ async function describe(driver: SqliteDriverSession, table: string, control: Sql
     .filter(column => column.order > 0).sort((left, right) => left.order - right.order);
   if (!custom && (!key.length || key.some((column, index) => column.order !== index + 1))) throw Error('两侧普通表均须有完整的显式主键');
   return { ...catalogue, key: key.map(column => column.name) };
-}
-
-/** 主键和值按原生存储类型比较。文本、二进制和64位整数不经隐式数值转换。 */
-function sameValue(left: SqliteValue, right: SqliteValue): boolean {
-  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return left === right;
-  if (left.type === 'binary') return right.type === 'binary' && left.base64 === right.base64;
-  return right.type !== 'binary' && left.type === right.type && left.value === right.value;
 }
 
 async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoint, catalogue: Awaited<ReturnType<typeof describe>>,
@@ -87,26 +81,16 @@ async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoi
   return indexed;
 }
 
-function compareTypedRows(a: IndexedRows, b: IndexedRows, onDifference?: (row: SqliteDataCompareRow, before?: SqliteValue[], after?: SqliteValue[]) => void) {
-  const differences: SqliteDataCompareRow[] = [], counts = { 'source-only': 0, 'target-only': 0, different: 0 };
-  let equal = 0, bytes = 0;
-  function add(row: SqliteDataCompareRow, before?: SqliteValue[], after?: SqliteValue[]) {
-    bytes += Buffer.byteLength(JSON.stringify(row));
-    if (bytes > limits.bytes) throw Error('SQLite 比较差异超过 8 MiB，请缩小筛选范围');
-    differences.push(row); counts[row.kind]++;
-    onDifference?.(row, before, after);
-  }
-  for (const id of [...new Set([...a.keys(), ...b.keys()])].sort()) {
-    const before = a.get(id), after = b.get(id);
-    if (!before && after) add({ kind: 'target-only', key: after.key, cells: after.values.map((target, column) => ({ column, target })) }, undefined, after.values);
-    else if (before && !after) add({ kind: 'source-only', key: before.key, cells: before.values.map((source, column) => ({ column, source })) }, before.values);
-    else if (before && after) {
-      const cells = before.values.flatMap((source, column) => sameValue(source, after.values[column]) ? [] : [{ column, source, target: after.values[column] }]);
-      if (cells.length) add({ kind: 'different', key: before.key, cells }, before.values, after.values);
-      else equal++;
-    }
-  }
-  return { sourceRows: a.size, targetRows: b.size, equal, counts, differences };
+/** 供网络库比对和同步使用。SQLite 普通表的真实存储值在独立快照内完整读取。 */
+export async function readSqliteNetworkSourceRows(driver: SqliteDriverSession, input: SqliteNetworkCompareInput,
+  check: () => void): Promise<SqliteValue[][]> {
+  if (input.sqliteSide !== 'source' || !input.sync || input.filters) throw Error('SQLite 来源同步目前使用整表比较');
+  const control = { check, beginCleanup() {}, cleanupFailed() {} };
+  const table = await describe(driver, input.sqlite.table, control, true);
+  const columns = mappedColumns(table.columns, input.mapping, 'source').map(column => column.name);
+  const rows = await data(driver, input.sqlite, table, columns, mappedKeyNames(input.mapping, 'source'),
+    { taskId: input.taskId, filters: [], mode: 'and' }, control);
+  return [...rows.values()].map(row => row.values);
 }
 
 /** 同步领取映射列的来源值及全部可写目标列的原值，原值复查沿用已打开的目标读事务。 */

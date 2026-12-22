@@ -95,7 +95,8 @@ export type ConnectionStatus = NetworkConnectionStatus | { version: string; dial
 export type EngineCommand = Command | '__connections.prepareSave' | 'postgres.table.draft.capture' | 'postgres.table.draft.restoreVerified' |
   'postgres.table.importKeys' | 'postgres.table.sqliteTransferSnapshot' | 'mysql.table.sqliteTransferSnapshot' |
   'schema.compareScript' | 'mysql.compareData.reviewSql' | 'postgres.compareData.reviewSql' | 'mysql.dataTransfer.crossCompareReport' |
-  'mysql.dataTransfer.crossStructureScript' | 'mysql.dataTransfer.crossReviewSql';
+  'mysql.dataTransfer.crossStructureScript' | 'mysql.dataTransfer.crossReviewSql' |
+  'mysql.compareData.sqliteSource' | 'postgres.compareData.sqliteSource';
 export interface DatabaseObjectDetails {
   storage?: string;
   schema?: string;

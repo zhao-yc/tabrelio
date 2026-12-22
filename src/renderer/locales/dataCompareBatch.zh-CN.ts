@@ -24,6 +24,8 @@ export const dataCompareBatchZh = {
   networkCompareIndependent: '两侧分别应用筛选。某个匹配键被一侧筛选排除时，记录会列为仅另一侧存在。',
   matchNetworkFilteredKeys: '按筛选命中的匹配键核对，可同步所选差异',
   networkSyncSnapshot: '同步写入本次比较读取的网络库值，提交时逐条复核 SQLite 目标的完整原值。',
+  sqliteSourceSyncSnapshot: '同步写入本次比较读取的 SQLite 值，提交时在右侧数据库的事务内复核目标原行。',
+  sqliteSourceSyncUnavailable: '从 SQLite 同步到网络库需要整表比较，所选字段须支持无损写入且右侧表须可写。',
   openNetworkComparison: '打开表对比较',
   returnToNetworkTables: '返回表选择',
   returnToReceiptBinding: '返回连接选择',

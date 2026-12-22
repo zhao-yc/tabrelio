@@ -13,7 +13,8 @@ import { postgresSequenceTargets, postgresSequenceVisibleSql, readPostgresSequen
 import { randomUUID } from 'node:crypto';
 import { readPostgresSqliteSnapshot } from './sqliteTransferSource';
 import type { SqliteTransferDestination, SqliteTransferReadMode } from '../sqliteTransferSnapshot';
-import { sqliteNetworkCompareProjectionSchema, type SqliteNetworkCompareProjection } from '../../shared/sqliteNetworkCompare';
+import { sqliteNetworkCompareProjectionSchema, sqliteNetworkSyncSourceSchema, type SqliteNetworkCompareProjection } from '../../shared/sqliteNetworkCompare';
+import { compareSqliteSourceToNetwork, postgresSqliteSyncCodec } from '../sqliteNetworkSync';
 import { postgresSqliteSourceSchema, type PostgresSqliteSource } from '../../shared/postgresSqliteTransfer';
 import type {
   ConnectionProfile,
@@ -83,7 +84,7 @@ import { postgresRestoreDatabaseName, type PostgresSqlFileResult } from '../../s
 import { readPostgresRestoreTarget, type PostgresRestoreTargetFacts } from './restoreTarget';
 import type { PostgresCompletionInput, PostgresCompletionResult } from '../../shared/postgresCompletion';
 import { parsePostgresAnalyze, parsePostgresExplain, postgresAnalyzeSql, postgresExplainSql } from '../../shared/postgresExplain';
-import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, postgresSyncFieldLayout, readPostgresCompareTable,
+import { canonicalizePostgresSqliteFloats, comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, postgresSyncFieldLayout, readPostgresCompareTable,
   type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
 import { selectDataSyncRows } from '../../shared/dataCompareSyncSelection';
 import { captureDataCompareSelection, dataCompareSelectionStamp, restoreDataCompareSelection } from '../dataCompareSelectionEvidence';
@@ -103,7 +104,7 @@ import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema,
   type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
 import { postgresDataCompareLimits, postgresDataCompareSchema, postgresDataCompareZh,
   postgresDataSyncApplySchema, postgresDataSyncLimits, postgresDataSyncPreviewSchema, postgresDataSyncZh,
-  type PostgresDataCompareEndpoint, type PostgresDataSyncPreview } from '../../shared/postgresDataCompare';
+  type PostgresDataCompareEndpoint, type PostgresDataCompareInput, type PostgresDataSyncPreview } from '../../shared/postgresDataCompare';
 import { explainLimits } from '../../shared/explain';
 import { serverMonitorSignalSchema, validateServerMonitorInput, type ServerMonitorInput, type ServerMonitorSignalInput,
   type ServerMonitorSignalResult } from '../../shared/serverMonitor';
@@ -961,7 +962,8 @@ export class PostgresEngine {
   private async withCompareTask<T>(taskId: string, left: PostgresConnectionProfile, right: PostgresConnectionProfile,
     scope: { source: { database: string }; target: { database: string } },
     run: (compare: (input: Pick<import('../../shared/postgresDataCompare').PostgresDataCompareInput, 'source' | 'target' | 'filter' | 'mapping' | 'transferScope'>,
-      capture: boolean) => Promise<{ report: import('../../shared/postgresDataCompare').PostgresDataCompareOutput; evidence?: PostgresSyncEvidence }>) => Promise<T>): Promise<T> {
+      capture: boolean) => Promise<{ report: import('../../shared/postgresDataCompare').PostgresDataCompareOutput; evidence?: PostgresSyncEvidence }>,
+    readTarget: <V>(read: (connection: PostgresConnection, check: () => void) => Promise<V>) => Promise<V>) => Promise<T>): Promise<T> {
     if (this.stopping || this.closing.has(left.id) || this.closing.has(right.id) || this.ownsTask(taskId) || this.transfers.size >= 32)
       throw Error('PostgreSQL 比较任务已存在、连接关闭中或已达并发上限');
     this.syncSnapshot = undefined;
@@ -1018,7 +1020,7 @@ export class PostgresEngine {
         let evidence: PostgresSyncEvidence | undefined;
         const report = comparePostgresSnapshots(a, b, shared, capture ? value => { evidence = value; } : undefined, mapping, !!filter?.text);
         return { report, evidence };
-      });
+      }, read => onConnection(targetConnection, () => read(targetConnection, check)));
     const done = Promise.resolve().then(() => open(left, scope.source.database, sourceConnection => shared
       ? compareInSnapshots(sourceConnection, sourceConnection)
       : open(right, scope.target.database, targetConnection => compareInSnapshots(sourceConnection, targetConnection))));
@@ -1045,20 +1047,66 @@ export class PostgresEngine {
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== source.connectionId || right.id !== target.connectionId)
       throw Error('比较需要两条准确的已保存 PostgreSQL 连接配置');
     const capture = typeof raw.owner === 'string' && Number.isSafeInteger(raw.connectionRevision) && !summaryOnly && !readOnly;
-    const prior = this.syncSnapshot;
-    const previous = capture && previousSelection && prior && prior.id === previousSelection.snapshotId && prior.owner === raw.owner &&
-      prior.revision === raw.connectionRevision && prior.expires > Date.now()
-      ? captureDataCompareSelection(previousSelection, prior.selectionStamp, prior.evidence.rows, postgresSyncFieldLayout(prior.evidence)) : undefined;
+    const previous = capture ? this.previousSyncSelection(previousSelection, raw.owner, raw.connectionRevision) : undefined;
     const { report, evidence } = await this.withCompareTask(taskId, left, right, { source, target }, compare =>
       compare({ source, target, filter, mapping, transferScope }, capture));
     // 两侧只读事务均已正常结束，才能发布同步证据。
     if (summaryOnly) return { ...report, differences: [] };
+    return this.rememberSyncSnapshot(report, evidence, { source, target, owner: raw.owner, revision: raw.connectionRevision, previousSelection },
+      JSON.stringify([source, target, filter, mapping]), previous);
+  }
+
+  /** 目标版本在同一只读事务中读取；SQLite 行只进入冻结证据，不在比较期间写入目标。 */
+  private async compareSqliteSource(raw: Input) {
+    const { compare, rows } = sqliteNetworkSyncSourceSchema.parse(raw.snapshot);
+    const { connectionId, database, table } = compare.network;
+    const profile = raw.targetProfile as PostgresConnectionProfile;
+    if ('family' in compare.network || profile?.dialect !== 'postgresql' || profile.id !== connectionId ||
+        typeof raw.owner !== 'string' || !Number.isSafeInteger(raw.connectionRevision)) throw Error(postgresDataSyncZh.stale);
+    const target = { connectionId, database, table }, source = compare.sqlite;
+    const previousSelection = compare.previousSelection;
+    const previous = this.previousSyncSelection(previousSelection, raw.owner, raw.connectionRevision);
+    const prepared = await this.withCompareTask(compare.taskId, profile, profile, { source: target, target },
+      (_, readTarget) => readTarget(async (connection, check) => {
+        const { filtered: snapshot } = await readPostgresCompareTable(connection, target, undefined, check,
+          { capture: true, mapping: compare.mapping, side: 'target' });
+        const sync = snapshot.sync;
+        if (!sync) return;
+        const codecs = snapshot.columns.map(({ name }) => postgresSqliteSyncCodec(sync.relation.typeOids[sync.relation.columns.findIndex(column => column.name === name)]));
+        const compared = compareSqliteSourceToNetwork(rows, snapshot, compare.mapping, codecs, check);
+        if (!compared) return;
+        const evidence: PostgresSyncEvidence | undefined = compared.rows && {
+          relation: sync.relation, partition: sync.partition, columns: snapshot.columns.map(column => column.name), mappedKeys: snapshot.keys,
+          rows: compared.rows.map(({ position, after }) => ({
+            before: position === undefined ? undefined : snapshot.rows[position], after,
+            version: position === undefined ? undefined : sync.versions[position],
+          })),
+        };
+        if (evidence) await canonicalizePostgresSqliteFloats(connection, evidence, check);
+        return { output: compared.output, evidence };
+      }));
+    if (!prepared) return;
+    return this.rememberSyncSnapshot(prepared.output, prepared.evidence, { source, target, owner: raw.owner, revision: raw.connectionRevision, previousSelection },
+      JSON.stringify([source, target, compare.mapping]), previous);
+  }
+
+  private previousSyncSelection(previous: Input['previousSelection'], owner: string, revision: number) {
+    const prior = this.syncSnapshot;
+    return previous && prior && prior.id === previous.snapshotId && prior.owner === owner && prior.revision === revision && prior.expires > Date.now()
+      ? captureDataCompareSelection(previous, prior.selectionStamp, prior.evidence.rows, postgresSyncFieldLayout(prior.evidence)) : undefined;
+  }
+
+  private rememberSyncSnapshot<T>(report: T, evidence: PostgresSyncEvidence | undefined,
+    context: { source: PostgresDataCompareInput['source']; target: PostgresDataCompareInput['target']; owner: string; revision: number;
+      previousSelection: PostgresDataCompareInput['previousSelection'] }, configuration: string,
+    previous: ReturnType<PostgresEngine['previousSyncSelection']>) {
     if (!evidence) return report;
+    const { source, target, owner, revision, previousSelection } = context;
     const id = randomUUID(), expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
     const layout = postgresSyncFieldLayout(evidence);
-    const selectionStamp = dataCompareSelectionStamp(JSON.stringify([source, target, filter, mapping]), layout,
+    const selectionStamp = dataCompareSelectionStamp(configuration, layout,
       [evidence.relation.fingerprint, evidence.relation.syncCapabilities, evidence.partition?.stamp]);
-    this.syncSnapshot = { id, owner: raw.owner, revision: raw.connectionRevision, source, target, evidence, expires, selectionStamp };
+    this.syncSnapshot = { id, owner, revision, source, target, evidence, expires, selectionStamp };
     setTimeout(() => { if (this.syncSnapshot?.id === id) this.syncSnapshot = undefined; }, postgresDataSyncLimits.lifetimeMs).unref();
     return { ...report, syncSnapshotId: id, syncUpdateFields: layout.writableFields,
       ...(previousSelection ? { restoredSelection: restoreDataCompareSelection(previous, selectionStamp, evidence.rows) } : {}) };
@@ -2112,6 +2160,7 @@ export class PostgresEngine {
         return workspace.apply(input as Parameters<typeof workspace.apply>[0], connect);
       }
       case 'postgres.compareData': return this.compareData(input);
+      case 'postgres.compareData.sqliteSource': return this.compareSqliteSource(input);
       case 'postgres.compareData.batchPreview': return this.previewBatchSync(input);
       case 'postgres.compareData.batchApply': return this.applyBatchSync(input);
       case 'postgres.compareData.reviewSql': return this.reviewSyncSql(input);
