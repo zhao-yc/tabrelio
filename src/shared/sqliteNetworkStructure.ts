@@ -24,13 +24,15 @@ const indexName = z.string().min(1).max(512).refine(value => !value.includes('\0
   !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value));
 const networkIndex = z.object({
   name: indexName, unique: z.boolean(), plain: z.boolean(), method: z.string().min(1).max(512),
+  replacementProtected: z.literal(true).optional(),
   definition: z.string().min(1).max(256 * 1024),
   parts: z.array(z.object({ name: indexName.nullable(), order: z.enum(['asc', 'desc']) }).strict()).max(128),
 }).strict().refine(index => !index.plain || !index.unique && index.method.toUpperCase() === 'BTREE' &&
   index.parts.length > 0 && index.parts.every(part => part.name !== null));
 export type SqliteNetworkIndex = z.infer<typeof networkIndex>;
 export const sqliteNetworkIndexCatalogueSchema = z.object({
-  fingerprint: z.string().regex(/^[a-f0-9]{64}$/), columns: z.array(indexName).min(1).max(1024),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/), editStamp: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  columns: z.array(indexName).min(1).max(1024),
   indexes: z.array(networkIndex).max(512),
 }).strict().refine(value => new Set(value.columns).size === value.columns.length &&
   new Set(value.indexes.map(index => index.name)).size === value.indexes.length &&

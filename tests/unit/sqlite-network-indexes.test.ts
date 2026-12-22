@@ -36,3 +36,19 @@ test('换向比较仍沿用异名字段，在只读或网络库目标上不签�
   expect(compareSqliteNetworkIndexes(next, remote, 'source', [{ source: '备注', target: 'label', key: true }])[0].status).toBe('same');
   expect(compareSqliteNetworkIndexes({ ...local, readOnly: true }, remote, 'target', mapping).every(row => !row.actions)).toBe(true);
 });
+
+test('SQLite 来源按异名键列生成网络目标动作，并保留受保护的同名索引', () => {
+  const named = (name: string): SqliteIndexesInspectOutput['indexes'][number] => ({ name, unique: false, origin: 'c', partial: false,
+    sql: `CREATE INDEX "${name}" ON "items"("备注" DESC)`,
+    keys: [{ seqno: 0, cid: 0, name: '备注', desc: true, collation: 'BINARY', key: true }] });
+  const source = { ...local, readOnly: true, indexes: ['to_add', 'to_replace', 'to_keep'].map(named) };
+  const destination = { ...remote, editStamp: 'f'.repeat(64), indexes: [index('to_replace', 'amount'),
+    { ...index('to_keep', 'amount'), replacementProtected: true as const }] };
+  const rows = compareSqliteNetworkIndexes(source, destination, 'source', [{ source: '备注', target: 'label', key: true }], 'postgresql');
+  expect(rows.map(row => row.networkChange)).toEqual([
+    { name: 'to_replace', replace: true, keys: [{ name: 'label', order: 'desc' }] },
+    undefined,
+    { name: 'to_add', replace: false, keys: [{ name: 'label', order: 'desc' }] },
+  ]);
+  expect(rows.every(row => row.actions === undefined)).toBe(true);
+});

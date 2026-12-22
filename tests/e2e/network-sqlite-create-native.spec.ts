@@ -595,7 +595,8 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await query("INSERT INTO sync_source(ref,label,amount) VALUES (9007199254740993, '更新后', 55), (9007199254740995, '新增行', 66), (9007199254740996, '未选新增', 77)");
     function writeLocal(sql: string) {
       const local = new DatabaseSync(file);
-      try { local.exec(sql); } finally { local.close(); }
+      // 已确认提交后，应用可能仍在回读。测试连接允许正常的短暂锁等待，持续占用仍会失败。
+      try { local.exec('PRAGMA busy_timeout=5000'); local.exec(sql); } finally { local.close(); }
     }
     writeLocal(`CREATE TABLE sync_target(id INTEGER PRIMARY KEY, "备注" TEXT, amount INTEGER, local_note TEXT DEFAULT '本地默认', tag TEXT DEFAULT '键''甲');
       INSERT INTO sync_target(id,"备注",amount,local_note) VALUES (-1, '待删除', 1, '原备注'), (9007199254740993, '更新前', 11, '原备注'),
@@ -980,11 +981,82 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     const syncedLabel = structure.getByRole('row').filter({ hasText: 'remote_label ·' });
     await expect(syncedLabel).toBeVisible();
     await expect(syncedLabel).not.toContainText(structureText.defaultValue);
-    writeLocal('CREATE INDEX compare_direction ON existing_source("本地标签" DESC)');
+    writeLocal(`CREATE INDEX compare_direction ON existing_source("本地标签" DESC);
+      CREATE INDEX compare_out_order ON existing_source("本地标签", qty DESC);
+      CREATE INDEX compare_out_replace ON existing_source("本地标签" DESC, qty);
+      CREATE INDEX compare_out_protected ON existing_source("本地标签");
+      CREATE INDEX compare_out_partial ON existing_source(qty) WHERE qty > 0;`);
     await query('CREATE INDEX compare_direction ON existing_target(remote_label DESC)');
+    await query('CREATE INDEX compare_out_replace ON existing_target(qty)' + (pg ? '' : " COMMENT '保留说明'"));
+    await query('CREATE INDEX compare_out_keep ON existing_target(qty DESC)');
+    await query(pg ? 'CREATE INDEX compare_out_protected ON existing_target(qty)' : 'CREATE UNIQUE INDEX compare_out_protected ON existing_target(ref)');
+    if (pg) await query("COMMENT ON INDEX compare_out_protected IS '专有属性'");
+    const readOutboundIndexes = async () => pg ? (await postgres!.query(`SELECT i.relname AS name, a.attname AS field,
+      CASE WHEN (x.indoption[(k.pos - 1)::int] & 1) = 1 THEN 'D' ELSE 'A' END AS direction,
+      COALESCE(pg_catalog.obj_description(i.oid, 'pg_class'), '') AS comment
+      FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+      JOIN pg_catalog.unnest(x.indkey) WITH ORDINALITY AS k(attnum, pos) ON true
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum
+      WHERE x.indrelid = 'public.existing_target'::pg_catalog.regclass AND i.relname LIKE 'compare_out_%'
+      ORDER BY i.relname, k.pos`)).rows : (await mysql!.query<RowDataPacket[]>(`SELECT INDEX_NAME AS name,
+      COLUMN_NAME AS field, COLLATION AS direction, INDEX_COMMENT AS comment FROM information_schema.STATISTICS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'existing_target' AND INDEX_NAME LIKE 'compare_out_%'
+      ORDER BY INDEX_NAME, SEQ_IN_INDEX`))[0];
+    const originalOutbound = await readOutboundIndexes();
+    const originalRows = await readExisting();
     await structure.getByRole('button', { name: indexCompareText.open, exact: true }).click();
     await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_direction' })).toContainText(indexCompareText.same);
-    await expect(indexCompare.getByRole('button', { name: indexCompareText.preview, exact: true })).toHaveCount(0);
+    const networkIndexDraft = page.getByRole('dialog', { name: indexCompareText.networkPreviewTitle, exact: true });
+    const networkIndexApply = networkIndexDraft.getByRole('button', { name: indexCompareText.networkApply, exact: true });
+    async function previewNetworkIndexes() {
+      await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_out_protected' })).toContainText(indexCompareText.manual);
+      for (const name of ['compare_out_partial', 'compare_out_protected', 'compare_out_keep']) await expect(chooseIndex(name)).toHaveCount(0);
+      await chooseIndex('compare_out_order').check();
+      await chooseIndex('compare_out_replace').check();
+      await indexCompare.getByRole('button', { name: indexCompareText.preview, exact: true }).click();
+      const sql = networkIndexDraft.getByLabel(indexCompareText.networkSql, { exact: true });
+      const previewError = networkIndexDraft.getByRole('alert');
+      await expect(sql.or(previewError).first()).toBeVisible();
+      if (await previewError.isVisible()) throw Error(await previewError.innerText());
+      await expect(sql).toContainText(/remote_label["`](?: ASC)?, ["`]qty["`] DESC/);
+      await expect(sql).toContainText('DROP INDEX');
+      await expect(sql).not.toContainText('compare_out_protected');
+      for (const ack of await networkIndexDraft.getByRole('checkbox').all()) await ack.check();
+      await networkIndexDraft.getByLabel(indexCompareText.networkConfirm, { exact: true })
+        .fill(database + (pg ? '."public"."existing_target"' : '.existing_target'));
+    }
+    await previewNetworkIndexes();
+    writeLocal('CREATE INDEX compare_out_late ON existing_source(qty)');
+    await networkIndexApply.click();
+    await expect(networkIndexDraft.getByRole('alert')).toContainText(indexCompareText.sqliteSourceChanged);
+    expect(await readOutboundIndexes()).toEqual(originalOutbound);
+    await networkIndexDraft.getByRole('button', { name: structureText.networkBack, exact: true }).click();
+    await previewNetworkIndexes();
+    await query('CREATE INDEX compare_out_target_edit ON existing_target(ref, remote_label)');
+    await networkIndexApply.click();
+    await expect(networkIndexDraft.getByRole('alert')).toContainText(indexCompareText.networkTargetChanged);
+    expect((await readOutboundIndexes()).filter(row => row.name !== 'compare_out_target_edit')).toEqual(originalOutbound);
+    await networkIndexDraft.getByRole('button', { name: structureText.networkBack, exact: true }).click();
+    await previewNetworkIndexes();
+    await networkIndexApply.click();
+    const indexSuccess = networkIndexDraft.getByText(indexCompareText.networkCommitted, { exact: true });
+    const indexError = networkIndexDraft.getByRole('alert');
+    await expect(indexSuccess.or(indexError).first()).toBeVisible();
+    if (await indexError.isVisible()) throw Error(await indexError.innerText());
+    const appliedIndexes = await readOutboundIndexes();
+    expect(appliedIndexes.filter(row => row.name === 'compare_out_order')).toEqual([
+      { name: 'compare_out_order', field: 'remote_label', direction: 'A', comment: '' },
+      { name: 'compare_out_order', field: 'qty', direction: 'D', comment: '' },
+    ]);
+    expect(appliedIndexes.filter(row => row.name === 'compare_out_replace')).toEqual([
+      { name: 'compare_out_replace', field: 'remote_label', direction: 'D', comment: pg ? '' : '保留说明' },
+      { name: 'compare_out_replace', field: 'qty', direction: 'A', comment: pg ? '' : '保留说明' },
+    ]);
+    expect(appliedIndexes.filter(row => !['compare_out_order', 'compare_out_replace', 'compare_out_target_edit'].includes(row.name)))
+      .toEqual(originalOutbound.filter(row => row.name !== 'compare_out_replace'));
+    expect(await readExisting()).toEqual(originalRows);
+    await networkIndexDraft.getByRole('button', { name: structureText.networkBack, exact: true }).click();
+    await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_out_order' })).toContainText(indexCompareText.same);
   } finally {
     await postgres?.end();
     await mysql?.end();

@@ -37,12 +37,12 @@ function sourceColumn(name: string, oid: string) {
   return { sql: `pg_catalog.encode(${content}, 'hex')`, kind, convert: (hex: string) => decoder.decode(Buffer.from(hex, 'hex')) } as const;
 }
 
-/** 通过 pg_index 证明普通全列键。原始 DDL 只供审阅，绝不作为 SQLite SQL 执行。 */
-async function readPostgresSqliteIndexes(connection: PostgresConnection, table: string, check: () => void): Promise<SqliteTransferSnapshot> {
-  const { output, oid, indexIds } = await readPostgresStructureFacts(connection, table);
-  if (output.kind !== 'r' && output.kind !== 'p') throw Error('请选择 PostgreSQL 普通表或分区表');
-  check();
-  const plain = await connection.query(`SELECT x.indexrelid FROM pg_catalog.pg_index x
+/** 目录中保留注释、表空间、存储参数或聚簇标记的索引可以比较，但不能作为跨库替换目标。 */
+export async function readPostgresOrdinaryIndexFacts(connection: PostgresConnection, oid: string) {
+  const plain = await connection.query(`SELECT x.indexrelid, CASE WHEN x.indisclustered OR i.reltablespace <> 0 OR i.reloptions IS NOT NULL
+    OR pg_catalog.obj_description(i.oid, 'pg_class') IS NOT NULL THEN 'protected' ELSE 'replaceable' END
+    FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+    JOIN pg_catalog.pg_am m ON m.oid = i.relam AND m.amname = 'btree'
     WHERE x.indrelid = $1::pg_catalog.oid AND x.indislive AND x.indisvalid AND x.indisready
       AND NOT x.indisunique AND NOT x.indisreplident AND x.indpred IS NULL AND x.indexprs IS NULL AND x.indnatts = x.indnkeyatts
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(x.indkey) WITH ORDINALITY AS k(attnum, pos)
@@ -50,19 +50,31 @@ async function readPostgresSqliteIndexes(connection: PostgresConnection, table: 
         LEFT JOIN pg_catalog.pg_opclass o ON o.oid = x.indclass[(k.pos - 1)::int]
         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace
         WHERE a.attnum IS NULL OR n.nspname IS DISTINCT FROM 'pg_catalog' OR o.opcdefault IS DISTINCT FROM true
-          OR a.attcollation IS DISTINCT FROM x.indcollation[(k.pos - 1)::int])
+          OR a.attcollation IS DISTINCT FROM x.indcollation[(k.pos - 1)::int]
+          OR x.indoption[(k.pos - 1)::int] NOT IN (0, 3))
     ORDER BY x.indexrelid`, [oid], { rows: 512, bytes: 64 * 1024 });
-  if (plain.truncated) throw Error('PostgreSQL 索引目录超过读取上限');
-  const supported = new Set(plain.rows.map(row => String(row.c0)));
+  if (plain.truncated || plain.rows.some(row => !/^\d+$/.test(String(row.c0)) ||
+    (row.c1 !== 'protected' && row.c1 !== 'replaceable'))) throw Error('PostgreSQL 索引目录超限或回包不完整');
+  return new Map(plain.rows.map(row => [String(row.c0), row.c1 === 'replaceable']));
+}
+
+/** 通过 pg_index 证明普通全列键。原始 DDL 只供审阅，绝不作为 SQLite SQL 执行。 */
+async function readPostgresSqliteIndexes(connection: PostgresConnection, table: string, check: () => void): Promise<SqliteTransferSnapshot> {
+  const { output, oid, indexIds } = await readPostgresStructureFacts(connection, table);
+  if (output.kind !== 'r' && output.kind !== 'p') throw Error('请选择 PostgreSQL 普通表或分区表');
+  check();
+  const supported = await readPostgresOrdinaryIndexFacts(connection, oid);
   const indexes: SqliteNetworkIndex[] = output.indexes.filter(index => !index.primary).map(index => ({
     name: index.name, unique: index.unique, method: index.method, definition: index.definition,
     plain: index.method === 'btree' && !index.constraint && supported.has(indexIds.get(index.name)!) &&
       !!index.parts?.length && index.parts.every(part => part.key && !!part.column && part.nullsFirst === part.descending),
+    ...(supported.get(indexIds.get(index.name)!) === false ? { replacementProtected: true as const } : {}),
     parts: (index.parts ?? []).filter(part => part.key).map(part => ({ name: part.column ?? null, order: part.descending ? 'desc' : 'asc' })),
   }));
   await connection.query('ROLLBACK', undefined, budget());
   check();
   return { ...emptySqliteTransferRows, sourceColumns: output.columns.map(column => column.name), kinds: [], indexes,
+    ...(output.kind === 'r' && output.editStamp ? { indexEditStamp: output.editStamp } : {}),
     schema: JSON.stringify([connection.serverIdentity, oid, [...indexIds], output.columns, indexes]) };
 }
 
@@ -80,6 +92,7 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
     await connection.query(`LOCK TABLE ${quote(schema)}.${quote(name)} IN ACCESS SHARE MODE`, undefined, budget());
     if (mode === 'indexes') {
       await connection.query('SET LOCAL search_path = pg_catalog', undefined, budget());
+      await connection.query('SET LOCAL standard_conforming_strings = on', undefined, budget());
       return await readPostgresSqliteIndexes(connection, source.table, check);
     }
     const relation = await readRelation(connection, source.table, { readDefaults: mode === 'structure' });

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import type { DataRow } from '../shared/contracts';
 import type { MysqlSqliteSource } from '../shared/mysqlSqliteTransfer';
@@ -54,6 +55,7 @@ async function readMysqlSqliteIndexes(context: TransferContext, target: MysqlSql
   await structureTaskQuery(context, 'ROLLBACK');
   context.checkCancelled();
   return { ...emptySqliteTransferRows, sourceColumns: document.columns.map(column => column.name), kinds: [], indexes,
+    ...(innodb ? { indexEditStamp: createHash('sha256').update(read.source).digest('hex') } : {}),
     schema: JSON.stringify([read.identity, read.source, read.encodings, read.normalizedMode, read.serverVersion]) };
 }
 

@@ -4,27 +4,33 @@ import type { DataCompareMapping } from '../../shared/dataCompareMapping';
 import { sqliteIndexesLimits, type SqliteIndexesInspectOutput, type SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import type { SqliteNetworkCompareScope } from '../../shared/sqliteNetworkCompare';
 import type { SqliteNetworkIndexCatalogue } from '../../shared/sqliteNetworkStructure';
+import { tableIndexPatchLimits } from '../../shared/tableIndexPatches';
+import type { TableIndexPatchTarget } from '../../shared/tableIndexTasks';
 import { postgresDataCompareZh } from '../../shared/postgresDataCompare';
 import { structureCompareReportFormat, type StructureCompareReport } from '../../shared/structureCompareReport';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteNetworkIndexesZh as text, sqliteNetworkStructureZh as structureText } from '../locales/sqliteNetworkStructure.zh-CN';
 import { assertSqliteIndexesTargetAvailable } from '../sqliteIndexesAvailability';
-import { compareSqliteNetworkIndexes, sqliteIndexCatalogueKey } from '../sqliteNetworkIndexes';
+import { compareSqliteNetworkIndexes, sqliteIndexCatalogueKey, type SqliteNetworkIndexChange, type SqliteNetworkIndexRow } from '../sqliteNetworkIndexes';
 import { useWorkspace } from '../store';
 import { structureReportEndpoint } from '../structureCompareReport';
 import { SqliteIndexesDialog, sqliteIndexesServices, type SqliteIndexesSelection, type SqliteIndexesServices } from './SqliteIndexesDialog';
+import { SqliteNetworkIndexSyncDialog } from './SqliteNetworkIndexSyncDialog';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { ErrorBox, Modal } from './ui';
 
 type Result = { local: SqliteIndexesInspectOutput; network: SqliteNetworkIndexCatalogue; versions: string };
-type Draft = { target: SqliteIndexesTarget; version: number; selection: SqliteIndexesSelection; services: SqliteIndexesServices };
+type Draft = { kind: 'sqlite'; target: SqliteIndexesTarget; version: number; selection: SqliteIndexesSelection; services: SqliteIndexesServices }
+  | { kind: 'network'; target: TableIndexPatchTarget; changes: SqliteNetworkIndexChange[]; editStamp: string };
 
-export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, onClose, onDirtyChange, onIndexFinished }: {
+export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, onClose, onDirtyChange, onIndexFinished, onNetworkApplied }: {
   scope: SqliteNetworkCompareScope; mapping: DataCompareMapping; connections: readonly ConnectionProfile[];
   onClose(): void; onDirtyChange(dirty: boolean): void;
   onIndexFinished(target: SqliteIndexesTarget, version: number, verified: boolean): void;
+  onNetworkApplied(target: TableIndexPatchTarget, verified: boolean): void;
 }) {
   const { sqlite, network, sqliteSide } = scope, inbound = sqliteSide === 'target';
+  const family = 'family' in network ? 'mysql' : 'postgresql';
   const [result, setResult] = useState<Result>(), [draft, setDraft] = useState<Draft>();
   const [selected, setSelected] = useState<string[]>([]), [busy, setBusy] = useState(false), [error, setError] = useState('');
   const alive = useRef(false), active = useRef<{ local: string; network: string; cancelled: boolean }>(undefined);
@@ -34,10 +40,15 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
   const stale = !!result && result.versions !== versions;
   const [left, right] = (inbound ? [network, sqlite] : [sqlite, network]).map(endpoint => structureReportEndpoint(endpoint, connections));
   const { rows, mappingError } = useMemo(() => {
-    try { return { rows: result && !stale ? compareSqliteNetworkIndexes(result.local, result.network, sqliteSide, mapping) : [], mappingError: '' }; }
+    try { return { rows: result && !stale ? compareSqliteNetworkIndexes(result.local, result.network, sqliteSide, mapping, family) : [], mappingError: '' }; }
     catch (reason) { return { rows: [], mappingError: errorMessage(reason) }; }
-  }, [result, stale, sqliteSide, mapping]);
-  const usedActions = rows.reduce((count, row) => count + (row.network && selected.includes(row.network.name) ? row.actions?.length ?? 0 : 0), 0);
+  }, [result, stale, sqliteSide, mapping, family]);
+  const selectionName = (row: SqliteNetworkIndexRow) => inbound ? row.network?.name : row.sqlite?.name;
+  const actionCount = (row: SqliteNetworkIndexRow) => inbound ? row.actions?.length ?? 0
+    : row.networkChange ? family === 'postgresql' && row.networkChange.replace ? 2 : 1 : 0;
+  const actionLimit = inbound ? sqliteIndexesLimits.actions : family === 'postgresql' ? 16 : tableIndexPatchLimits.patches;
+  const selectedRows = rows.filter(row => selected.includes(selectionName(row) ?? ''));
+  const usedActions = selectedRows.reduce((count, row) => count + actionCount(row), 0);
 
   async function read() {
     if (active.current) return;
@@ -90,15 +101,22 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
   }
 
   function prepare() {
-    if (!result || stale || busy || !inbound || !usedActions || usedActions > sqliteIndexesLimits.actions) return;
+    if (!result || result.versions !== currentVersions() || busy || !usedActions || usedActions > actionLimit) return;
+    if (!inbound) {
+      if (!result.network.editStamp) return;
+      const changes = selectedRows.flatMap(row => row.networkChange ? [row.networkChange] : []);
+      const { connectionId, database, table } = network;
+      setDraft({ kind: 'network', target: { connectionId, database, table }, changes, editStamp: result.network.editStamp });
+      return;
+    }
     try {
       const workspace = useWorkspace.getState();
       assertSqliteIndexesTargetAvailable(sqlite, workspace);
       const baseline = sqliteIndexCatalogueKey(result.local);
-      const selection = rows.flatMap(row => row.network && row.actions && selected.includes(row.network.name) ? [{
+      const selection = selectedRows.flatMap(row => row.network && row.actions ? [{
         label: row.sqlite ? text.replace(row.sqlite.name) : text.addition(row.network.name), actions: row.actions,
       }] : []);
-      setDraft({ target: { ...sqlite }, version: workspace.connectionVersions[sqlite.connectionId] ?? 0, selection,
+      setDraft({ kind: 'sqlite', target: { ...sqlite }, version: workspace.connectionVersions[sqlite.connectionId] ?? 0, selection,
         services: { ...sqliteIndexesServices,
           async inspect(input) {
             const latest = await sqliteIndexesServices.inspect({ ...input, includeStructure: true });
@@ -114,7 +132,20 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
     } catch (reason) { setError(errorMessage(reason)); }
   }
 
-  if (draft && result) return <SqliteIndexesDialog target={draft.target} targetVersion={draft.version} services={draft.services}
+  if (draft?.kind === 'network' && result) return <SqliteNetworkIndexSyncDialog target={draft.target} family={family}
+    editStamp={draft.editStamp} changes={draft.changes}
+    assertCurrent={() => { if (result.versions !== currentVersions()) throw Error(structureText.routesChanged); }}
+    verifySource={async () => {
+      const latest = await sqliteIndexesServices.inspect({ ...sqlite, includeStructure: true, taskId: uid() });
+      await sqliteIndexesServices.release({ catalogueId: latest.catalogueId });
+      if (sqliteIndexCatalogueKey(latest) !== sqliteIndexCatalogueKey(result.local)) throw Error(text.sqliteSourceChanged);
+    }} verifyTarget={async () => {
+      const latest = await invoke('sqlite.networkIndexes.inspect', { ...scope, taskId: uid() });
+      if (latest.fingerprint !== result.network.fingerprint || latest.editStamp !== draft.editStamp) throw Error(text.networkTargetChanged);
+    }} onDirtyChange={onDirtyChange} onApplied={verified => onNetworkApplied(draft.target, verified && result.versions === currentVersions())}
+    onClose={() => { setDraft(undefined); void read(); }}/>;
+
+  if (draft?.kind === 'sqlite' && result) return <SqliteIndexesDialog target={draft.target} targetVersion={draft.version} services={draft.services}
     selection={draft.selection} beforeWriteCheck={async taskId => {
       if (result.versions !== currentVersions()) throw Error(structureText.routesChanged);
       assertSqliteIndexesTargetAvailable(sqlite, useWorkspace.getState());
@@ -130,26 +161,27 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
     <div className="modal-content sqlite-data-compare">
       <div className="sqlite-data-compare-pair"><strong>{postgresDataCompareZh.source} · {left.connection} / {left.database} / {left.table}</strong>
         <strong>{postgresDataCompareZh.target} · {right.connection} / {right.database} / {right.table}</strong></div>
-      <p>{text.coverage}</p><p>{inbound ? result?.local.readOnly ? text.readOnly : text.localTarget : text.networkTarget}</p>
+      <p>{text.coverage}</p><p>{inbound && result?.local.readOnly ? text.readOnly : !inbound && result && !result.network.editStamp ? text.networkReadOnly : text.scope}</p>
       {busy && <p role="status">{text.loading}</p>}
       <ErrorBox message={error || mappingError || (stale ? structureText.routesChanged : '')}/>
       {result && !stale && !mappingError && (rows.length ? <table aria-label={text.index}>
-        <thead><tr><th>{text.index}</th><th>{text.status}</th>{inbound && <th>{text.select}</th>}</tr></thead>
+        <thead><tr><th>{text.index}</th><th>{text.status}</th><th>{text.select}</th></tr></thead>
         <tbody>{rows.map(row => {
           const name = (inbound ? row.network?.name ?? row.sqlite?.name : row.sqlite?.name ?? row.network?.name)!;
           const onlySource = row.status === (inbound ? 'networkOnly' : 'sqliteOnly');
           const status = row.status === 'same' ? text.same : row.status === 'changed' ? text.changed : row.status === 'review' ? text.manual
             : onlySource ? text.sourceOnly : text.targetOnly;
-          const checked = !!row.network && selected.includes(row.network.name);
+          const eligible = actionCount(row), choice = selectionName(row);
+          const checked = !!choice && selected.includes(choice);
           return <tr key={JSON.stringify([row.sqlite?.name, row.network?.name])}>
             <td><strong>{name}</strong><details><summary>{text.definition}</summary>
               {row.network && <pre>{row.network.definition}</pre>}
               {row.sqlite && <pre>{row.sqlite.sql ?? text.automatic}</pre>}
             </details></td>
-            <td>{status}{row.status === 'networkOnly' && (!row.network?.plain || inbound && !result.local.readOnly && !row.actions) && ` · ${text.manual}`}</td>
-            {inbound && <td>{row.actions && row.network && <input type="checkbox" checked={checked} aria-label={text.selected(row.network.name)}
-              disabled={!checked && usedActions + row.actions.length > sqliteIndexesLimits.actions}
-              onChange={event => setSelected(event.target.checked ? [...selected, row.network!.name] : selected.filter(value => value !== row.network!.name))}/>}</td>}
+            <td>{status}{!eligible && (onlySource || row.status === 'changed') && ` · ${text.manual}`}</td>
+            <td>{!!eligible && choice && <input type="checkbox" checked={checked} aria-label={text.selected(choice)}
+              disabled={!checked && usedActions + eligible > actionLimit}
+              onChange={event => setSelected(event.target.checked ? [...selected, choice] : selected.filter(value => value !== choice))}/>}</td>
           </tr>;
         })}</tbody>
       </table> : <p>{text.none}</p>)}
@@ -158,7 +190,7 @@ export function SqliteNetworkIndexCompareDialog({ scope, mapping, connections, o
     <footer className="modal-footer">
       <button disabled={busy} onClick={() => void read()}>{text.read}</button>
       {busy && <button onClick={cancel}>{structureText.cancel}</button>}
-      {inbound && <button className="primary" disabled={busy || stale || !usedActions} onClick={prepare}>{text.preview}</button>}
+      <button className="primary" disabled={busy || stale || !usedActions} onClick={prepare}>{text.preview}</button>
       <button disabled={busy} onClick={onClose}>{text.back}</button>
     </footer>
   </Modal>;

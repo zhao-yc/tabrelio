@@ -18,6 +18,7 @@ export interface SqliteTransferSnapshot {
   comparisonKeyScopeVerified?: true;
   structure?: SqliteNetworkStructureColumn[];
   indexes?: SqliteNetworkIndex[];
+  indexEditStamp?: string;
 }
 
 /** 跨引擎核对使用迁移本就采用的 SQLite 类型投影，仅在引擎内保留选定列的有界原值。 */

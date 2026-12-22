@@ -195,7 +195,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
   function closeDraft() { setDraft(undefined); void read(); }
 
   if (showIndexes) return <SqliteNetworkIndexCompareDialog scope={scope} mapping={mapping} connections={connections}
-    onClose={() => setShowIndexes(false)} onDirtyChange={onDirtyChange} onIndexFinished={onIndexFinished}/>;
+    onClose={() => setShowIndexes(false)} onDirtyChange={onDirtyChange} onIndexFinished={onIndexFinished} onNetworkApplied={onNetworkApplied}/>;
 
   if (draft?.kind === 'rebuild') return <SqliteTableRebuildDialog target={sqlite} targetVersion={draft.targetVersion}
     selection={draft.selection} services={draft.services} beforeWriteCheck={verifySource} onDirtyChange={onDirtyChange}

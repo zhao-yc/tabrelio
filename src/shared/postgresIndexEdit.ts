@@ -21,6 +21,7 @@ const change = z.discriminatedUnion('kind', [
 ]);
 export const postgresIndexPreviewSchema = postgresStructureInputSchema.extend({
   editStamp: z.string().regex(/^[a-f0-9]{64}$/), changes: z.array(change).min(1).max(16),
+  ordinaryOnly: z.literal(true).optional(),
 }).strict();
 export const postgresIndexApplySchema = postgresStructureInputSchema.extend({ token: z.uuid() }).strict();
 export type PostgresIndexPreviewInput = z.infer<typeof postgresIndexPreviewSchema>;

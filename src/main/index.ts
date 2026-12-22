@@ -1974,7 +1974,8 @@ async function inspectSqliteNetworkCatalogue(input: SqliteNetworkStructureInspec
       const snapshot = await readDatabaseSqliteSnapshot(input.network, taskId, randomBytes(32).toString('hex'), undefined, mode);
       assertOwner();
       const fingerprint = createHash('sha256').update(snapshot.schema).digest('hex');
-      return mode === 'indexes' ? sqliteNetworkIndexCatalogueSchema.parse({ fingerprint, columns: snapshot.sourceColumns, indexes: snapshot.indexes })
+      return mode === 'indexes' ? sqliteNetworkIndexCatalogueSchema.parse({ fingerprint, columns: snapshot.sourceColumns, indexes: snapshot.indexes,
+        ...(snapshot.indexEditStamp ? { editStamp: snapshot.indexEditStamp } : {}) })
         : sqliteNetworkStructureCatalogueSchema.parse({ fingerprint, columns: snapshot.structure });
     } finally { signal.removeEventListener('abort', cancel); }
   });

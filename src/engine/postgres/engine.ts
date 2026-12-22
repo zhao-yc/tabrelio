@@ -11,7 +11,7 @@ import { dataSyncSqlReviewSchema } from '../../shared/dataSyncSqlReview';
 import { dataSyncSqlReviewText } from '../../shared/dataSyncSqlReviewText';
 import { postgresSequenceTargets, postgresSequenceVisibleSql, readPostgresSequence } from './sequence';
 import { randomUUID } from 'node:crypto';
-import { readPostgresSqliteSnapshot } from './sqliteTransferSource';
+import { readPostgresOrdinaryIndexFacts, readPostgresSqliteSnapshot } from './sqliteTransferSource';
 import type { SqliteTransferDestination, SqliteTransferReadMode } from '../sqliteTransferSnapshot';
 import { sqliteNetworkCompareProjectionSchema, type SqliteNetworkCompareProjection, type SqliteNetworkSyncSource } from '../../shared/sqliteNetworkCompare';
 import { compareSqliteSourceToNetwork, matchSqliteNetworkRows, postgresSqliteSyncCodec, type SqliteNetworkMatch } from '../sqliteNetworkSync';
@@ -201,11 +201,23 @@ export class PostgresEngine {
         added.every(field => matchesPostgresAddedLiteral(field, final.output.columns.find(column => column.name === field.name))) &&
         plan.verifiedDefaults.every(field => matchesPostgresExistingLiteral(field, final.output.columns.find(column => column.name === field.name))) };
   });
-  private readonly indexEdits = new PostgresStructureEditWorkspace('索引', ({ output, indexIds }, input: PostgresIndexPreviewInput) => {
-    const { connectionId, database, table, editStamp, changes } = input;
+  private readonly indexEdits = new PostgresStructureEditWorkspace('索引', async ({ output, indexIds, oid }, input: PostgresIndexPreviewInput, connection) => {
+    const { connectionId, database, table, editStamp, changes, ordinaryOnly } = input;
     const plan = postgresIndexPlan(output, { connectionId, database, table, editStamp, changes });
+    const drops = changes.flatMap(change => change.kind === 'drop' ? [change.from] : []);
+    const creates = new Set(changes.flatMap(change => change.kind === 'create' ? [change.name] : []));
+    if (ordinaryOnly && (output.kind !== 'r' || changes.some(change => change.kind === 'rename' || change.kind === 'create' &&
+      (change.method !== 'btree' || change.unique || change.include.length || change.keys.some(key => key.nulls !== 'default'))) ||
+      drops.some(name => !creates.has(name)))) throw Error('跨库同步只能新增普通全列索引或替换同名普通索引');
+    // 原生结构摘要之外的注释、聚簇标记等属性也在写锁内复核，防止重建时清除目标专有属性。
+    const checkReplacements = ordinaryOnly && drops.length ? async (current: PostgresConnection) => {
+      const candidates = await readPostgresOrdinaryIndexFacts(current, oid);
+      if (drops.some(name => candidates.get(indexIds.get(name)!) !== true))
+        throw Error('目标索引已变化或带有需要保留的属性，请重新比较');
+    } : undefined;
+    await checkReplacements?.(connection);
     const originals = new Set(indexIds.values());
-    return { ...plan, ...(output.kind === 'm' ? {
+    return { ...plan, before: checkReplacements, ...(output.kind === 'm' ? {
       // 同 schema DDL 只锁原物化视图及其结构，支持目录核对后的整批索引提交。
       materializedGuard: 'ALTER MATERIALIZED VIEW ' + plan.table + ' SET SCHEMA ' + postgresIdentifier(output.schema),
     } : {}), verify: final => final.output.indexes.length === plan.indexes.size && final.output.indexes.every(index => {
