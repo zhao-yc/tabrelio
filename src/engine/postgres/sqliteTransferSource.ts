@@ -72,11 +72,11 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
       return { ...emptySqliteTransferRows, ...definition, structure: relation.columns.map((column, index) => {
         const sqliteDefault = postgresSqliteColumnDefault(defaults[index], relation.typeOids[index], column.type);
         const primaryOrder = relation.keys.indexOf(column.name) + 1;
-        const canAdd = !column.generated && !column.sequenceDefault && !primaryOrder && !!sqliteDefault &&
-          (column.nullable || !['none', 'null'].includes(sqliteDefault.kind));
+        const canAlter = !column.generated && !column.sequenceDefault && !primaryOrder;
+        const canAdd = canAlter && !!sqliteDefault && (column.nullable || !['none', 'null'].includes(sqliteDefault.kind));
         return { name: column.name, declaredType: column.type, nullable: column.nullable, generated: column.generated,
           hasDefault: column.defaultValue, primaryOrder, sqliteType: sqliteNetworkStorageType[definition.kinds[index]],
-          canAdd, ...(canAdd && sqliteDefault ? { sqliteDefault } : {}) };
+          canAlter, canAdd, ...(canAlter && sqliteDefault ? { sqliteDefault } : {}) };
       }) };
     }
     // 筛选按原表的完整目录解析，允许使用未参与比较的列。

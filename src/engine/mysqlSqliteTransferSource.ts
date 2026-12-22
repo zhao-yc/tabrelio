@@ -54,11 +54,12 @@ export async function readMysqlSqliteSnapshot(context: TransferContext, request:
       if (column.nullable === undefined || column.hasDefault === undefined || !column.defaultDefinition)
         throw Error('网络库字段的可空性或默认值目录不完整');
       const sqliteDefault = mysqlSqliteColumnDefault(column.defaultDefinition, column, table.context);
-      const canAdd = !column.generated && !column.onUpdate && !column.autoIncrement && !primary.includes(column.name) &&
-        !!sqliteDefault && (column.nullable === true || !['none', 'null'].includes(sqliteDefault.kind));
+      const primaryOrder = primary.indexOf(column.name) + 1;
+      const canAlter = !column.generated && !column.onUpdate && !column.autoIncrement && !primaryOrder;
+      const canAdd = canAlter && !!sqliteDefault && (column.nullable || !['none', 'null'].includes(sqliteDefault.kind));
       return { name: column.name, declaredType: column.type, nullable: column.nullable, generated: !!column.generated,
-        hasDefault: column.hasDefault, primaryOrder: primary.indexOf(column.name) + 1,
-        sqliteType: sqliteNetworkStorageType[definition.kinds[index]], canAdd, ...(canAdd && sqliteDefault ? { sqliteDefault } : {}) };
+        hasDefault: column.hasDefault, primaryOrder, sqliteType: sqliteNetworkStorageType[definition.kinds[index]],
+        canAlter, canAdd, ...(canAlter && sqliteDefault ? { sqliteDefault } : {}) };
     }) };
   }
   const where = comparison?.filter ? crossEngineMysqlWhere(table, comparison.filter) : filter && transferRowsWhere(table, filter, filter.group);

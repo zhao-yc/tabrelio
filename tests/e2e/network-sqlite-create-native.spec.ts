@@ -13,6 +13,8 @@ import { Client } from 'pg';
 import { mysqlSqliteImportZh, postgresSqliteImportZh, sqliteTableImportZh as sqliteImport } from '../../src/renderer/locales/sqliteTableImport.zh-CN';
 import { sqliteTableCreateZh as text } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
 import { sqliteColumnsZh as columnText } from '../../src/renderer/locales/sqliteColumns.zh-CN';
+import { sqliteTableRebuildZh as rebuildText } from '../../src/renderer/locales/sqliteTableRebuild.zh-CN';
+import { sqliteTableRebuildFactZh as rebuildFactText } from '../../src/renderer/locales/sqliteTableRebuildFact.zh-CN';
 import { sqliteNetworkStructureZh as structureText } from '../../src/renderer/locales/sqliteNetworkStructure.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
@@ -460,7 +462,71 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     expect(read(defaultProjection + ' WHERE id=10')).toEqual(sqliteDefaults);
     writeLocal('DELETE FROM reverse_target WHERE id=10');
 
+    if (pg) {
+      await query("ALTER TABLE draft_target ALTER COLUMN label DROP NOT NULL, ALTER COLUMN label SET DEFAULT '同步备注'");
+    } else {
+      await query("ALTER TABLE draft_target MODIFY COLUMN label VARCHAR(64) NULL DEFAULT '同步备注'");
+    }
+    await query("UPDATE draft_target SET spare='来源已填'");
+    await query(pg ? 'ALTER TABLE draft_target ALTER COLUMN spare SET NOT NULL' : 'ALTER TABLE draft_target MODIFY COLUMN spare VARCHAR(40) NOT NULL');
+    await query('ALTER TABLE draft_target ALTER COLUMN preset_decimal DROP DEFAULT');
+    await query('ALTER TABLE draft_target ADD COLUMN sync_added INTEGER NOT NULL DEFAULT 91');
+    writeLocal('CREATE INDEX reverse_target_amount ON reverse_target(amount)');
+    const keptIndexes = () => read("SELECT name, sql FROM sqlite_schema WHERE type='index' AND tbl_name='reverse_target'");
+    const previousIndexes = keptIndexes();
     await columns.getByRole('button', { name: columnText.close, exact: true }).click();
+    const rebuild = page.getByRole('dialog', { name: rebuildText.title, exact: true });
+    const rebuildSql = rebuild.getByLabel(rebuildText.previewTitle, { exact: true });
+    const rebuildApply = rebuild.getByRole('button', { name: rebuildText.apply, exact: true });
+    async function previewRebuild(defaultAmount: number, makeSpareRequired = false) {
+      await expect(structure.getByRole('row').filter({ hasText: 'amount ·' })).toContainText(structureText.defaultValue);
+      await expect(structure.getByRole('row').filter({ hasText: 'preset_bytes ·' })).toContainText(structureText.same);
+      for (const name of ['amount', '备注', 'preset_decimal'])
+        await structure.getByRole('checkbox', { name: structureText.changeField(name), exact: true }).check();
+      if (makeSpareRequired) await structure.getByRole('checkbox', { name: structureText.changeField('spare'), exact: true }).check();
+      await addToSqlite('sync_added').check();
+      await structure.getByRole('button', { name: structureText.openRebuildDraft, exact: true }).click();
+      await rebuild.getByRole('button', { name: rebuildText.preview, exact: true }).click();
+      await expect(rebuildSql).toContainText('DEFAULT ' + defaultAmount);
+      await expect(rebuildSql).toContainText("DEFAULT '同步备注'");
+      await expect(rebuildSql).toContainText('DEFAULT 91');
+      for (const label of [...Object.values(rebuildText.riskLabels), rebuildText.notNullRisk])
+        await rebuild.getByRole('checkbox', { name: label, exact: true }).check();
+      await rebuild.getByLabel(rebuildText.confirmation, { exact: true }).fill('main.reverse_target');
+    }
+    await previewRebuild(42);
+    await query('ALTER TABLE draft_target ALTER COLUMN amount SET DEFAULT 84');
+    await rebuildApply.click();
+    await expect(rebuild.getByRole('alert')).toContainText(structureText.sourceChanged);
+    expect(read("SELECT name FROM pragma_table_info('reverse_target') WHERE name='sync_added'")).toEqual([]);
+    expect(imported()).toEqual(prior);
+    await rebuild.getByRole('button', { name: rebuildText.close, exact: true }).click();
+    await rebuild.getByRole('button', { name: rebuildText.discardClose, exact: true }).click();
+
+    // 来源要求非空而旧 SQLite 行实际为 NULL 时，补列及其它属性应一起回滚。
+    await previewRebuild(84, true);
+    await rebuildApply.click();
+    await expect(rebuild.getByText(rebuildFactText.phases['rolled-back'], { exact: true })).toBeVisible();
+    expect(read("SELECT name FROM pragma_table_info('reverse_target') WHERE name='sync_added'")).toEqual([]);
+    expect(read('SELECT COUNT(*) AS count FROM reverse_target WHERE spare IS NOT NULL')).toEqual([{ count: 0 }]);
+    expect(imported()).toEqual(prior);
+    await rebuild.getByRole('button', { name: rebuildText.close, exact: true }).click();
+    await rebuild.getByRole('button', { name: rebuildText.discardClose, exact: true }).click();
+
+    await previewRebuild(84);
+    await rebuildApply.click();
+    await expect(rebuild.getByRole('status').filter({ hasText: rebuildText.committed })).toBeVisible();
+    expect(imported()).toEqual(prior);
+    expect(read(defaultProjection)).toEqual(sqliteDefaults);
+    expect(read('SELECT DISTINCT sync_added FROM reverse_target')).toEqual([{ sync_added: 91 }]);
+    expect(keptIndexes()).toEqual(previousIndexes);
+    expect(read(`SELECT [notnull] AS required FROM pragma_table_info('reverse_target') WHERE name='备注'`)).toEqual([{ required: 0 }]);
+    writeLocal('INSERT INTO reverse_target(id) VALUES (10)');
+    expect(read(`SELECT "备注" AS label, amount, preset_decimal AS decimal_text, sync_added FROM reverse_target WHERE id=10`))
+      .toEqual([{ label: '同步备注', amount: 84, decimal_text: null, sync_added: 91 }]);
+    writeLocal('DELETE FROM reverse_target WHERE id=10');
+    await rebuild.getByRole('button', { name: rebuildText.close, exact: true }).click();
+    await expect(structure.getByRole('checkbox', { name: structureText.changeField('amount'), exact: true })).toHaveCount(0);
     await structure.getByRole('button', { name: structureText.close, exact: true }).click();
     await direct.getByRole('checkbox', { name: mapping.key + ' ref', exact: true }).check();
     await run.click();

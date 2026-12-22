@@ -9,7 +9,7 @@ const column = z.object({
   name: z.string().min(1).max(512), declaredType: z.string().min(1).max(4096),
   nullable: z.boolean(), generated: z.boolean(), hasDefault: z.boolean(),
   primaryOrder: z.number().int().min(0).max(1024),
-  sqliteType: z.enum(['TEXT', 'INTEGER', 'ANY', 'BLOB']), canAdd: z.boolean(),
+  sqliteType: z.enum(['TEXT', 'INTEGER', 'ANY', 'BLOB']), canAdd: z.boolean(), canAlter: z.boolean(),
   sqliteDefault: sqliteTableCreateDefaultSchema.refine(value => !value.kind.startsWith('current-') &&
     (value.kind !== 'text' || !value.value.includes('\0'))).optional(),
 }).strict();

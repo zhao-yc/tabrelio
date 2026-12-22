@@ -4,7 +4,8 @@ import { mappedColumns } from '../shared/dataCompareMapping';
 import type { SqliteNetworkStructureCatalogue, SqliteNetworkStructureColumn } from '../shared/sqliteNetworkStructure';
 import type { CompareSide } from '../shared/dataCompareMapping';
 import type { StructureCompareReport } from '../shared/structureCompareReport';
-import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema } from '../shared/sqliteTableCreate';
+import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema, type SqliteTableCreateDefault } from '../shared/sqliteTableCreate';
+import { sqliteTableRebuildChangesSchema, type SqliteTableRebuildChange } from '../shared/sqliteTableRebuild';
 import { inspectSqliteColumnDefault, inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
 import { postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { sqliteNetworkStructureZh as text } from './locales/sqliteNetworkStructure.zh-CN';
@@ -14,7 +15,8 @@ export type SqliteNetworkColumnAddition = { name: string; storage: 'integer' | '
 export interface SqliteNetworkStructureRow {
   source?: Column; target?: Column; network: SqliteNetworkStructureColumn | undefined;
   sqliteType?: SqliteNetworkStructureColumn['sqliteType'] | 'REAL';
-  changes: string[]; add?: Extract<SqliteColumnsAction, { kind: 'add' }>; networkAdd?: SqliteNetworkColumnAddition;
+  changes: string[]; add?: Extract<SqliteColumnsAction, { kind: 'add' }>; rebuild?: SqliteTableRebuildChange;
+  networkAdd?: SqliteNetworkColumnAddition;
 }
 const fold = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
 
@@ -31,6 +33,35 @@ function networkStorage(declared: string): SqliteNetworkColumnAddition['storage'
   if (type === 'BLOB') return 'blob';
 }
 
+function sqliteConstant(defaultSql: string | null): SqliteTableCreateDefault | undefined {
+  try {
+    const parsed = sqliteTableCreateDefaultSchema.safeParse(inspectSqliteColumnDefault(defaultSql));
+    if (parsed.success) return parsed.data;
+  } catch { /* 保留原定义，比较端不猜测 SQLite 表达式的值。 */ }
+}
+
+/** 使用声明亲和性判断可保真的默认值，STRICT ANY 必须保留原数值种类。 */
+function sameDefault(source: SqliteTableCreateDefault, target: SqliteTableCreateDefault, realAffinity: boolean): boolean {
+  if (source.kind === 'none' || source.kind === 'null') return target.kind === 'none' || target.kind === 'null';
+  if (source.kind === 'real' && (target.kind === 'real' || realAffinity && target.kind === 'integer'))
+    return Object.is(Number(source.value), Number(target.value));
+  if (source.kind === 'blob' && target.kind === 'blob') return source.value.toUpperCase() === target.value.toUpperCase();
+  return source.kind === target.kind && 'value' in source && 'value' in target && source.value === target.value;
+}
+
+/** 按实际配对修改 SQLite 原字段。默认值使用与目标亲和性相容的存储类型。 */
+function existingSqliteChange(network: SqliteNetworkStructureColumn, target: Column, storage: string | undefined,
+  strictAny: boolean, simple: boolean | undefined, defaultChanged: boolean): SqliteTableRebuildChange | undefined {
+  if (!network.canAlter || !simple || target.generated || target.primaryOrder) return;
+  const change: SqliteTableRebuildChange = { column: target.name };
+  if (network.nullable !== target.nullable) change.notNull = !network.nullable;
+  if (defaultChanged && network.sqliteDefault) {
+    const value = network.sqliteDefault;
+    if (value.kind === 'none' || value.kind === 'null' || value.kind === storage || strictAny) change.default = value;
+  }
+  if (sqliteTableRebuildChangesSchema.safeParse([change]).success) return change;
+}
+
 /** 只转移可证明与源字段存储类别一致的常量。保留整数文字和 BLOB 字节。 */
 function networkAddition(column: SqliteColumnsInspectOutput['columns'][number], family: 'mysql' | 'postgresql'): SqliteNetworkColumnAddition | undefined {
   const { name, notNull } = column;
@@ -38,11 +69,8 @@ function networkAddition(column: SqliteColumnsInspectOutput['columns'][number], 
   if (!storage || (family === 'postgresql' ? !postgresNewIdentifier.safeParse(name).success
     : !/^[\u0020-\u007e\u0080-\ud7ff\ue000-\uffff]{1,64}$/u.test(name) || name.trimEnd() !== name)) return;
   const result = { name, storage, nullable: !notNull };
-  let parsed: ReturnType<typeof sqliteTableCreateDefaultSchema.safeParse>;
-  try { parsed = sqliteTableCreateDefaultSchema.safeParse(inspectSqliteColumnDefault(column.defaultSql)); }
-  catch { return; }
-  if (!parsed.success) return;
-  const value = parsed.data;
+  const value = sqliteConstant(column.defaultSql);
+  if (!value) return;
   if (value.kind === 'none' || value.kind === 'null') return result.nullable ? result : undefined;
   if (storage === 'real' && (value.kind === 'real' || value.kind === 'integer')) {
     const number = Number(value.value);
@@ -69,17 +97,21 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
   const serverNames = new Map<string, number>();
   for (const column of server.columns) serverNames.set(fold(column.name), (serverNames.get(fold(column.name)) ?? 0) + 1);
   const remote = new Map(server.columns.map(column => [column.name, column]));
+  const localDefaults = new Map(sqlite.columns.map(column => [column.name, sqliteConstant(column.defaultSql)]));
+  const definitions = new Map<string, ReturnType<typeof inspectSqliteTableColumnDefinitions>[number]>();
+  try {
+    for (const definition of inspectSqliteTableColumnDefinitions({ table: sqlite.target.table, tableSql: sqlite.tableSql, columns: sqlite.columns }))
+      definitions.set(definition.name, definition);
+  } catch { /* 声明无法解析时，保留字段目录和比较结果。 */ }
   const outbound = new Map<string, SqliteNetworkColumnAddition>();
-  if (sqliteSide === 'source' && family) try {
-    const definitions = new Map(inspectSqliteTableColumnDefinitions({ table: sqlite.target.table, tableSql: sqlite.tableSql, columns: sqlite.columns })
-      .map(definition => [definition.name, definition]));
+  if (sqliteSide === 'source' && family) {
     for (const column of sqlite.columns) {
       const definition = definitions.get(column.name);
       if (!definition?.simple || definition.collation !== 'BINARY' || column.primaryKey || serverNames.has(fold(column.name))) continue;
       const addition = networkAddition(column, family);
       if (addition) outbound.set(column.name, addition);
     }
-  } catch { /* 目录仍可比较，无法确认的声明不生成目标补列。 */ }
+  }
 
   function row(source?: Column, target?: Column): SqliteNetworkStructureRow {
     const sqliteColumn = sqliteSide === 'source' ? source : target;
@@ -88,13 +120,21 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     // 普通 SQLite 表中的 ANY 有数值亲和性。带 REAL 默认值的列使用 REAL，保持整数形浮点数的存储类别。
     const projectedType = network?.sqliteType === 'ANY' && network.sqliteDefault?.kind === 'real' && !sqlite.strict ? 'REAL' : network?.sqliteType;
     const changes: string[] = [];
+    let rebuild: SqliteTableRebuildChange | undefined;
     if (!source || !target) changes.push(text.missing);
     else if (network && sqliteColumn) {
       if (source.name !== target.name) changes.push(text.names);
       if (sqliteColumn.declaredType.trim().toUpperCase() !== projectedType) changes.push(text.type);
       if (source.nullable !== target.nullable) changes.push(text.nullable);
       if (source.generated !== target.generated) changes.push(text.generated);
-      if (source.hasDefault !== target.hasDefault) changes.push(text.defaultValue);
+      const localDefault = localDefaults.get(sqliteColumn.name), storage = networkStorage(sqliteColumn.declaredType);
+      const strictAny = sqlite.strict && sqliteColumn.declaredType.trim().toUpperCase() === 'ANY';
+      const defaultChanged = network.sqliteDefault && localDefault
+        ? !sameDefault(network.sqliteDefault, localDefault, storage === 'real')
+        : source.hasDefault !== target.hasDefault || !!network.sqliteDefault && !localDefault;
+      if (defaultChanged) changes.push(text.defaultValue);
+      if (sqliteSide === 'target' && !sqlite.readOnly) rebuild = existingSqliteChange(network, sqliteColumn, storage,
+        strictAny, definitions.get(sqliteColumn.name)?.simple, defaultChanged);
     }
     const mayAdd = sqliteSide === 'target' && !target && !sqlite.readOnly && network?.canAdd &&
       !names.has(fold(network.name)) && serverNames.get(fold(network.name)) === 1;
@@ -102,7 +142,7 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
       name: network.name, declaredType: projectedType ?? network.sqliteType, nullable: network.nullable, default: network.sqliteDefault ?? { kind: 'none' },
     }) : undefined;
     const networkAdd = source && !target ? outbound.get(source.name) : undefined;
-    return { source, target, network, sqliteType: projectedType, changes, ...(column?.success ? { add: { kind: 'add', column: column.data } } : {}),
+    return { source, target, network, sqliteType: projectedType, changes, ...(column?.success ? { add: { kind: 'add', column: column.data } } : {}), ...(rebuild ? { rebuild } : {}),
       ...(networkAdd ? { networkAdd } : {}) };
   }
 

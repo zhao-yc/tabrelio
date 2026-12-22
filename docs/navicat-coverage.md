@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+从 PostgreSQL、MySQL 或 MariaDB 向 SQLite 同步已有普通列时，可选择常量默认值及可空性差异，并同批补建新列。源结构在预览和提交时复核，事务逐行保留已有值并核对重建后的定义。[使用说明](user-guide.md)
+
 SQLite 作为目标的跨库结构同步支持补建带常量默认值的普通列。有非空常量默认值的列可保留 `NOT NULL`，精确定点数默认值按声明小数位保存为 TEXT。[使用说明](user-guide.md)
 
 SQLite 为来源的跨库结构比较支持向 PostgreSQL、MySQL 或 MariaDB 补建选定的普通字段。受支持的同类型常量默认值和带常量默认值的 `NOT NULL` 可一同补建。预览展示目标引擎原生 SQL，提交前重新核对来源结构，目标引擎复核原表并读取实际字段定义。[使用说明](user-guide.md)
