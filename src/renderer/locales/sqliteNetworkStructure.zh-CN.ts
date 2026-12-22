@@ -9,5 +9,13 @@ export const sqliteNetworkStructureZh = {
   noPrimary: '无显式主键', add: '选中补建', addField: (name: string) => '补建字段 ' + name,
   openDraft: '预览选中的 SQLite 补列',
   addHint: 'SQLite 在右侧时可补建来源独有的普通可空字段，采用上方所列迁移类型。',
+  networkAddHint: '可向右侧网络库补建选中的普通可空字段。目标表原有记录的新字段值为 NULL。',
+  openNetworkDraft: '预览选中的网络库补列', networkDraftTitle: '向网络库补建字段',
+  sqliteSourceChanged: 'SQLite 来源结构已变化，请重新比较。', networkTargetChanged: '网络库目标结构已变化，请重新比较。',
+  networkTargetUnavailable: '网络库目标表无法生成字段修改预览。', networkWorking: '正在核对补列计划…',
+  networkConfirmationUnavailable: '无法识别目标引擎返回的补列确认项，请重新读取结构。',
+  networkPreview: '补列预览', networkSql: '补列 SQL', networkConfirm: '确认目标表',
+  networkConfirmHint: (target: string) => '输入 ' + target + ' 确认补列。', networkApply: '执行补列', networkBack: '返回结构比较',
+  networkCommitted: '网络库补列已确认完成', networkUncertain: '补列结果待核对，请重新读取目标结构。',
   ignored: ['索引', '外键', 'CHECK', '触发器', '默认值和生成列表达式的语义'],
 } as const;

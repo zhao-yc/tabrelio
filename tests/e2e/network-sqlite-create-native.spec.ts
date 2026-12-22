@@ -656,6 +656,56 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       { id: '9007199254740996', label: '筛选命中', qty: 60, payload: null, note: '目标默认' },
     ]);
     expect(originalShape.filter(row => BigInt(row.id) <= 30000n && row.label === '网络范围外' && row.qty === 40)).toHaveLength(10001);
+
+    // 反向补列沿用表对的异名配对，普通字段类型单独映射，来源改表使旧预览失效。
+    writeLocal(`ALTER TABLE push_source ADD COLUMN "补建说明" TEXT;
+      ALTER TABLE push_source ADD COLUMN extra_bytes BLOB;
+      ALTER TABLE push_source ADD COLUMN extra_value REAL;
+      ALTER TABLE push_source ADD COLUMN extra_count INTEGER;
+      ALTER TABLE push_source ADD COLUMN required_value TEXT DEFAULT '常量';
+      ALTER TABLE push_source ADD COLUMN mixed_value ANY;
+      ALTER TABLE push_source ADD COLUMN QTY INT;`);
+    await direct.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
+    const outboundStructure = page.getByRole('dialog', { name: structureText.networkDraftTitle, exact: true });
+    const additions = ['补建说明', 'extra_bytes', 'extra_value', 'extra_count'];
+    const addField = (name: string) => structure.getByRole('checkbox', { name: structureText.addField(name), exact: true });
+    async function addedFields() {
+      const predicate = pg ? "table_schema='public'" : 'table_schema=DATABASE()';
+      const sql = `SELECT column_name AS name, data_type AS type, is_nullable AS nullable
+        FROM information_schema.columns WHERE ${predicate} AND table_name='push_target'
+        AND column_name IN ('补建说明','extra_bytes','extra_value','extra_count') ORDER BY ordinal_position`;
+      return pg ? (await postgres!.query(sql)).rows : (await mysql!.query<RowDataPacket[]>(sql))[0];
+    }
+    async function previewNetworkColumns() {
+      for (const name of additions) await addField(name).check();
+      for (const name of ['QTY', 'required_value', 'mixed_value']) await expect(addField(name)).toHaveCount(0);
+      await structure.getByRole('button', { name: structureText.openNetworkDraft, exact: true }).click();
+      const sql = outboundStructure.getByLabel(structureText.networkSql, { exact: true });
+      const alert = outboundStructure.getByRole('alert');
+      await expect(sql.or(alert).first()).toBeVisible();
+      if (await alert.isVisible()) throw Error(await alert.innerText());
+      await expect(sql).toContainText(/ADD COLUMN.*补建说明/i);
+      for (const acknowledgement of await outboundStructure.getByRole('checkbox').all()) await acknowledgement.check();
+      await outboundStructure.getByRole('textbox', { name: structureText.networkConfirm, exact: true })
+        .fill(database + (pg ? '."public"."push_target"' : '.push_target'));
+      expect(await addedFields()).toEqual([]);
+    }
+    const applyNetworkColumns = outboundStructure.getByRole('button', { name: structureText.networkApply, exact: true });
+    await previewNetworkColumns();
+    writeLocal('ALTER TABLE push_source ADD COLUMN after_preview TEXT');
+    await applyNetworkColumns.click();
+    await expect(outboundStructure.getByRole('alert')).toContainText(structureText.sqliteSourceChanged);
+    expect(await addedFields()).toEqual([]);
+    await outboundStructure.getByRole('button', { name: structureText.networkBack, exact: true }).click();
+    await previewNetworkColumns();
+    await applyNetworkColumns.click();
+    await expect(outboundStructure.getByRole('status')).toHaveText(structureText.networkCommitted);
+    const types = pg ? ['text', 'bytea', 'double precision', 'bigint'] : ['longtext', 'longblob', 'double', 'bigint'];
+    expect(await addedFields()).toEqual(additions.map((name, index) => ({ name, type: types[index], nullable: 'YES' })));
+    const nonNull = `SELECT 1 FROM push_target WHERE ${pg ? '"补建说明"' : '`补建说明`'} IS NOT NULL
+      OR extra_bytes IS NOT NULL OR extra_value IS NOT NULL OR extra_count IS NOT NULL LIMIT 1`;
+    expect(pg ? (await postgres!.query(nonNull)).rows : (await mysql!.query<RowDataPacket[]>(nonNull))[0]).toEqual([]);
+    expect(await readPushTarget()).toEqual(originalShape);
   } finally {
     await postgres?.end();
     await mysql?.end();

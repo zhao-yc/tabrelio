@@ -5,12 +5,15 @@ import type { SqliteNetworkStructureCatalogue, SqliteNetworkStructureColumn } fr
 import type { CompareSide } from '../shared/dataCompareMapping';
 import type { StructureCompareReport } from '../shared/structureCompareReport';
 import { sqliteTableCreateColumnSchema } from '../shared/sqliteTableCreate';
+import { inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
+import { postgresNewIdentifier } from '../shared/postgresCreateTable';
 import { sqliteNetworkStructureZh as text } from './locales/sqliteNetworkStructure.zh-CN';
 
 type Column = Pick<SqliteNetworkStructureColumn, 'name' | 'declaredType' | 'nullable' | 'generated' | 'hasDefault' | 'primaryOrder'>;
+export type SqliteNetworkColumnAddition = { name: string; storage: 'integer' | 'real' | 'text' | 'blob' };
 export interface SqliteNetworkStructureRow {
   source?: Column; target?: Column; network: SqliteNetworkStructureColumn | undefined;
-  changes: string[]; add?: Extract<SqliteColumnsAction, { kind: 'add' }>;
+  changes: string[]; add?: Extract<SqliteColumnsAction, { kind: 'add' }>; networkAdd?: SqliteNetworkColumnAddition;
 }
 const fold = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
 
@@ -18,9 +21,18 @@ function targetsByName(columns: readonly Column[]) {
   return new Map(columns.map(column => [column.name, column]));
 }
 
+/** SQLite 的整数用有符号 64 位类型，文本和二进制声明中的长度不作为目标上限。 */
+function networkStorage(declared: string): SqliteNetworkColumnAddition['storage'] | undefined {
+  const type = declared.trim().toUpperCase().replace(/\s+/g, ' ');
+  if (/^(?:INT|INTEGER|TINYINT|SMALLINT|MEDIUMINT|BIGINT|INT2|INT8)$/.test(type)) return 'integer';
+  if (/^(?:REAL|DOUBLE(?: PRECISION)?|FLOAT)$/.test(type)) return 'real';
+  if (/^(?:TEXT|CLOB|(?:VAR)?CHAR(?:ACTER)?|NCHAR|NVARCHAR|VARYING CHARACTER|NATIVE CHARACTER)(?:\s*\(\s*\d+\s*\))?$/.test(type)) return 'text';
+  if (type === 'BLOB') return 'blob';
+}
+
 /** 显式配对优先，同名字段只补未占用的位置。原生类型和存储投影分别显示。 */
 export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput, server: SqliteNetworkStructureCatalogue,
-  sqliteSide: CompareSide, mapping: DataCompareMapping): SqliteNetworkStructureRow[] {
+  sqliteSide: CompareSide, mapping: DataCompareMapping, family?: 'mysql' | 'postgresql'): SqliteNetworkStructureRow[] {
   const local: Column[] = sqlite.columns.filter(column => column.hidden !== 1).map(column => ({
     name: column.name, declaredType: column.declaredType, nullable: !column.notNull, generated: column.hidden > 1,
     hasDefault: column.defaultSql !== null && !/^\s*\(*\s*null\s*\)*\s*$/i.test(column.defaultSql), primaryOrder: column.primaryKey,
@@ -33,6 +45,11 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
   const serverNames = new Map<string, number>();
   for (const column of server.columns) serverNames.set(fold(column.name), (serverNames.get(fold(column.name)) ?? 0) + 1);
   const remote = new Map(server.columns.map(column => [column.name, column]));
+  const ordinary = new Set<string>();
+  if (sqliteSide === 'source' && family) try {
+    for (const column of inspectSqliteTableColumnDefinitions({ table: sqlite.target.table, tableSql: sqlite.tableSql, columns: sqlite.columns }))
+      if (column.simple && column.collation === 'BINARY') ordinary.add(column.name);
+  } catch { /* 目录仍可比较，无法确认的声明不生成目标补列。 */ }
 
   function row(source?: Column, target?: Column): SqliteNetworkStructureRow {
     const sqliteColumn = sqliteSide === 'source' ? source : target;
@@ -52,7 +69,13 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     const column = mayAdd && network ? sqliteTableCreateColumnSchema.safeParse({
       name: network.name, declaredType: network.sqliteType, nullable: true, default: { kind: 'none' },
     }) : undefined;
-    return { source, target, network, changes, ...(column?.success ? { add: { kind: 'add', column: column.data } } : {}) };
+    const name = source?.name;
+    const canAddToServer = sqliteSide === 'source' && !!source && !target && source.nullable && !source.generated && !source.hasDefault &&
+      source.primaryOrder === 0 && ordinary.has(source.name) && !serverNames.has(fold(source.name)) &&
+      (family === 'postgresql' ? postgresNewIdentifier.safeParse(source.name).success : /^[^\u0000-\u001f\u007f\uD800-\uDFFF]{1,64}$/u.test(source.name) && source.name.trimEnd() === source.name);
+    const storage = canAddToServer && source && networkStorage(source.declaredType);
+    return { source, target, network, changes, ...(column?.success ? { add: { kind: 'add', column: column.data } } : {}),
+      ...(storage && name ? { networkAdd: { name, storage } } : {}) };
   }
 
   const pairs = left.map(source => {
