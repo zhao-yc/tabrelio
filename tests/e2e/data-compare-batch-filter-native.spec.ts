@@ -30,7 +30,7 @@ import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { sqliteTableTransferZh as sqliteTransfer } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
 import { postgresTableTransferBatchZh as postgresBatchTransfer } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
 import { mysqlDataTransferZh as mysqlTransfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
-import { sqliteStructureBatchZh as sqliteStructure } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { sqliteStructureBatchZh as sqliteStructure, sqliteStructureCompareZh } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { postgresStructureBatchZh as postgresStructure } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { schemaCompareBatchZh as mysqlStructure } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -124,8 +124,39 @@ async function comparisonFixture(info: TestInfo) {
   return { sqlite, postgres, mysqlFamily, user, targetDb, text, sync, page, application, command, names, databases, open, connect };
 }
 
+/** 通过多表数据比较带入两侧配对，不修改结构工具的默认同步选项。 */
+async function compareStructurePairs(fixture: Awaited<ReturnType<typeof comparisonFixture>>, first: string, view?: string) {
+  const { sqlite, postgres, text, page, command, names, databases, connect } = fixture;
+  await connect();
+  await (await command(text.title)).click();
+  const single = page.getByRole('dialog', { name: text.title, exact: true });
+  for (const [index, side] of [text.source, text.target].entries()) {
+    await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
+    if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
+    await single.getByLabel(side + text.table, { exact: true }).selectOption(first);
+  }
+  await single.getByRole('button', { name: batch.open, exact: true }).click();
+  const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+  await overview.getByRole('button', { name: batch.match, exact: true }).click();
+  await overview.getByRole('button', { name: batch.comparePairedStructures, exact: true }).click();
+  const structure = page.getByRole('dialog', {
+    name: sqlite ? sqliteStructure.title : postgres ? postgresStructure.title : mysqlStructure.title, exact: true,
+  });
+  if (view) {
+    await structure.locator('summary').filter({ hasText: postgresStructure.objectCatalogue }).click();
+    await structure.getByRole('checkbox', { name: view + ' · ' + postgresStructure.objectKind.view, exact: true }).check();
+    await structure.getByRole('button', { name: postgresStructure.addCatalogueObjects, exact: true }).click();
+    await expect(structure.getByText(postgresStructure.catalogueObjectsAdded(1), { exact: true })).toBeVisible();
+  }
+  await structure.getByRole('button', { name: sqlite ? sqliteStructure.compare : postgres ? postgresStructure.run : mysqlStructure.run, exact: true }).click();
+  if (!sqlite) await expect(structure.getByText(postgres ? postgresStructure.finished : mysqlStructure.finished, { exact: true })).toBeVisible();
+  await expect(structure.getByRole('button', { name: browser.open, exact: true })).toBeEnabled();
+  return structure;
+}
+
 test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字段互不干扰且保留同步勾选', async ({}, info) => {
-  const { sqlite, postgres, mysqlFamily, text, page, command, names, databases, open, connect } = await comparisonFixture(info);
+  const fixture = await comparisonFixture(info);
+  const { sqlite, postgres, mysqlFamily, page, open } = fixture;
   const table = (suffix: string) => postgres ? '"public"."report_' + suffix + '"' : 'report_' + suffix;
   const left = await open(0);
   let right: FixtureConnection | undefined;
@@ -139,27 +170,12 @@ test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字�
       await right.exec(prefix + "30) DEFAULT 'old_label', local_only INTEGER)" + engine);
     }
     await right.exec('INSERT INTO report_a (id,local_only) VALUES (1,42)');
-    await connect();
-    await (await command(text.title)).click();
-    const single = page.getByRole('dialog', { name: text.title, exact: true });
-    for (const [index, side] of [text.source, text.target].entries()) {
-      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
-      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
-      await single.getByLabel(side + text.table, { exact: true }).selectOption(table('a'));
-    }
-    await single.getByRole('button', { name: batch.open, exact: true }).click();
-    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
-    await overview.getByRole('button', { name: batch.match, exact: true }).click();
-    await overview.getByRole('button', { name: batch.comparePairedStructures, exact: true }).click();
-    const structure = page.getByRole('dialog', {
-      name: sqlite ? sqliteStructure.title : postgres ? postgresStructure.title : mysqlStructure.title, exact: true,
-    });
-    await structure.getByRole('button', { name: sqlite ? sqliteStructure.compare : postgres ? postgresStructure.run : mysqlStructure.run, exact: true }).click();
+    const structure = await compareStructurePairs(fixture, table('a'));
     const syncChoice = structure.getByRole('checkbox', { name: sqliteStructure.selectColumn('report_a', 'shared_added'), exact: true });
     if (sqlite) {
       await structure.getByText(sqliteStructure.columnChanges, { exact: true }).first().click();
       await syncChoice.check();
-    } else await expect(structure.getByText(postgres ? postgresStructure.finished : mysqlStructure.finished, { exact: true })).toBeVisible();
+    }
     await structure.getByRole('button', { name: browser.open, exact: true }).click();
     const dialog = page.getByRole('dialog', { name: browser.title, exact: true });
     const field = (name: string) => dialog.getByLabel(name, { exact: true });
@@ -219,6 +235,39 @@ test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字�
       await expect(syncChoice).toBeVisible();
       await expect(syncChoice).toBeChecked();
       await expect(structure.getByRole('checkbox', { name: sqliteStructure.selectColumn('report_a', 'field_0'), exact: true })).not.toBeChecked();
+      const parent = (name: string) => structure.getByRole('button', { name, exact: true });
+      // 原来源连接为只读，换向后所有差异都只能浏览。再次换回后核对一次异名字段配对。
+      await parent(sqliteStructureCompareZh.swap).click();
+      await parent(sqliteStructure.compare).click();
+      await parent(browser.open).click();
+      await field(browser.search).fill('shared_added');
+      await expect(rows).toHaveCount(2);
+      await rows.first().getByRole('button').click();
+      await expect(dialog.getByText(browser.readOnly, { exact: true })).toBeVisible();
+      await button(browser.selectAll).click();
+      await button(browser.review).click();
+      await expect(button(browser.addSync)).toBeDisabled();
+      await expect(button(browser.exportChecked)).toBeEnabled();
+      await button(browser.back).click();
+      await parent(sqliteStructureCompareZh.swap).click();
+      await parent(sqliteStructure.compare).click();
+      const pair = parent(sqliteStructure.openColumnPair('report_a', 'shared_added'));
+      if (!await pair.isVisible()) await structure.getByText(sqliteStructure.columnChanges, { exact: true }).first().click();
+      await pair.click();
+      await structure.getByLabel(sqliteStructure.pairColumn('report_a', 'shared_added'), { exact: true }).selectOption('local_only');
+      await parent(browser.open).click();
+      await field(browser.search).fill('shared_added');
+      await button(browser.selectAll).click();
+      await button(browser.review).click();
+      await expect(dialog.getByText(browser.blockedSync(1))).toBeVisible();
+      await expect(button(browser.addSync)).toBeDisabled();
+      await rows.first().getByRole('button').click();
+      await expect(dialog.getByText(browser.paired)).toBeVisible();
+      await button(browser.uncheckBlocked).click();
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first()).toContainText('report_b');
+      await expect(button(browser.addSync)).toBeEnabled();
+      await button(browser.back).click();
     }
     expect(await right.read('SELECT * FROM report_a')).toEqual([{ id: 1, note: 'old_label', local_only: 42 }]);
     expect(pageErrors).toEqual([]);
@@ -227,6 +276,163 @@ test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字�
     if (!sqlite) {
       await left.exec('DROP TABLE report_a, report_b');
       await right.exec('DROP TABLE report_a, report_b');
+    }
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
+
+test('从结构差异明细加入和移出同步勾选，重新确认删除风险，预览并提交两张表的同名新增字段', async ({}, info) => {
+  const fixture = await comparisonFixture(info);
+  const { sqlite, postgres, mysqlFamily, targetDb, page, open } = fixture;
+  const tables = ['stage_a', 'stage_b'];
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const table of tables) {
+      const prefix = 'CREATE TABLE ' + table + ' (id INTEGER PRIMARY KEY, ';
+      const suffix = ' INTEGER)' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec(prefix + 'shared_added' + suffix);
+      await right.exec(prefix + 'local_only' + suffix);
+      await left.exec('INSERT INTO ' + table + ' VALUES (1,87)');
+      await right.exec('INSERT INTO ' + table + ' VALUES (1,42)');
+    }
+    const view = '"public"."stage_view"';
+    if (postgres) {
+      for (const side of [left, right]) await side.exec('CREATE VIEW ' + view + ' AS SELECT id FROM stage_a');
+      await right.exec('COMMENT ON VIEW ' + view + " IS '待清空的备注'");
+    }
+    const structure = await compareStructurePairs(fixture, postgres ? '"public"."stage_a"' : 'stage_a', postgres ? view : undefined);
+    const parent = (name: string) => structure.getByRole('button', { name, exact: true });
+    const dialog = page.getByRole('dialog', { name: browser.title, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const field = (name: string) => dialog.getByLabel(name, { exact: true });
+    const rows = dialog.getByRole('table', { name: browser.rows }).locator('tbody tr');
+    const review = async () => {
+      await button(browser.selectAll).click();
+      await button(browser.review).click();
+    };
+    // 只变更勾选。删除确认在选择变动时失效，且不会开启原工具的批量删除开关。
+    await parent(browser.open).click();
+    await field(browser.sync).selectOption('removal');
+    await field(browser.search).fill('local_only');
+    await expect(rows).toHaveCount(2);
+    await review();
+    await expect(button(browser.addSync)).toBeDisabled();
+    await field(browser.removalConfirm(2)).check();
+    await expect(button(browser.addSync)).toBeEnabled();
+    // 取消后该行立即离开核对清单，不能让 uncheck 重试时重新定位到剩下的最后一行。
+    await rows.filter({ hasText: 'stage_b' }).getByRole('checkbox').click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('stage_a');
+    await expect(field(browser.removalConfirm(1))).not.toBeChecked();
+    await expect(button(browser.addSync)).toBeDisabled();
+    await field(browser.removalConfirm(1)).check();
+    await button(browser.addSync).click();
+    await expect(structure.getByRole('checkbox', { name: sqlite ? sqliteStructure.includeRemoval :
+      postgres ? postgresStructure.includeTargetOnly : mysqlStructure.reviewIncludeTargetOnly, exact: true })).not.toBeChecked();
+    await parent(browser.open).click();
+    await field(browser.sync).selectOption('selected');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('local_only');
+    await review();
+    await expect(button(browser.addSync)).toBeDisabled();
+    await button(browser.removeSync).click();
+    // 先选第一张表，再补入第二张。SQLite 先产生旧预览，后续选择必须使其失效。
+    await parent(browser.open).click();
+    await field(browser.sync).selectOption('selected');
+    await expect(dialog.getByText(browser.noRows)).toBeVisible();
+    await button(browser.reset).click();
+    await field(browser.search).fill('shared_added');
+    await field(browser.object).selectOption('1');
+    await review();
+    await button(browser.addSync).click();
+    if (sqlite) {
+      await parent(sqliteStructure.previewColumns).click();
+      await structure.getByLabel(sqliteStructure.columnConfirmation, { exact: true }).fill('main.stage_a');
+      await expect(parent(sqliteStructure.applyColumns)).toBeEnabled();
+    }
+    await parent(browser.open).click();
+    await field(browser.search).fill('shared_added');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.first()).toContainText(browser.syncStates.selected);
+    await expect(rows.last()).toContainText(browser.syncStates.available);
+    await review();
+    await expect(dialog.getByText(browser.syncSummary(2, 1, 1))).toBeVisible();
+    await rows.last().getByRole('button').click();
+    await page.screenshot({ path: info.outputPath('结构差异同步勾选.png') });
+    await button(browser.addSync).click();
+    if (sqlite) await expect(parent(sqliteStructure.applyColumns)).toHaveCount(0);
+    if (postgres) {
+      // 视图备注在两侧都存在对象，清空仍是破坏性操作，不能只按差异状态判断。
+      await parent(browser.open).click();
+      await field(browser.category).selectOption('view');
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first()).toContainText(browser.views.comment);
+      await expect(rows.first()).toContainText(browser.syncStates.removal);
+      await review();
+      await expect(button(browser.addSync)).toBeDisabled();
+      await field(browser.removalConfirm(1)).check();
+      await button(browser.addSync).click();
+    }
+    const network = postgres ? postgresStructure : mysqlStructure;
+    await parent(sqlite ? sqliteStructure.previewColumns : network.batchPlan).click();
+    const confirm = structure.getByLabel(sqlite ? sqliteStructure.columnConfirmation : network.batchConfirm, { exact: true });
+    await expect(confirm).toHaveValue('');
+    const sql = structure.locator(mysqlFamily ? '.schema-compare-preview pre' : '.pg-create-sql');
+    const statements = (await sql.allTextContents()).join('\n');
+    for (const table of tables) {
+      expect(statements).toContain(table);
+      expect(await right.read('SELECT * FROM ' + table)).toEqual([{ id: 1, local_only: 42 }]);
+    }
+    expect(statements.match(/shared_added/g)).toHaveLength(2);
+    expect(statements).not.toMatch(/DROP|local_only/i);
+    const viewComment = "SELECT obj_description('public.stage_view'::regclass) AS note";
+    if (postgres) {
+      expect(statements).toContain('COMMENT ON VIEW ' + view + ' IS NULL');
+      expect(await right.read(viewComment)).toEqual([{ note: '待清空的备注' }]);
+    }
+    if (mysqlFamily) {
+      // 暂存的 SQL 和目标表已绑定，浏览窗口不能穿透到原始选择或使已核对的预览失效。
+      await parent(browser.open).click();
+      await field(browser.search).fill('shared_added');
+      await expect(rows).toHaveCount(2);
+      await review();
+      await expect(dialog.getByText(browser.blockedSync(2))).toBeVisible();
+      await expect(button(browser.addSync)).toBeDisabled();
+      await expect(button(browser.removeSync)).toBeDisabled();
+      await button(browser.uncheckBlocked).click();
+      await expect(button(browser.review)).toBeDisabled();
+      await button(browser.back).click();
+      expect((await sql.allTextContents()).join('\n')).toBe(statements);
+    }
+    const apply = parent(sqlite ? sqliteStructure.applyColumns : network.batchApply);
+    await expect(apply).toBeDisabled();
+    await confirm.fill(sqlite ? 'main' : targetDb);
+    if (mysqlFamily) {
+      await expect(apply).toBeDisabled();
+      await structure.getByRole('checkbox', { name: mysqlStructure.batchRisk, exact: true }).check();
+    }
+    await apply.click();
+    if (mysqlFamily) await expect(structure.getByRole('region', { name: mysqlStructure.batchReceipt })).toContainText(mysqlStructure.batchDone);
+    else await expect(structure.getByRole('status').filter({ hasText: sqlite ? sqliteColumnsMessages.committed : '已同步并核对 3 项' })).toBeVisible();
+    if (postgres) {
+      expect(await right.read(viewComment)).toEqual([{ note: null }]);
+      expect(await right.read('SELECT * FROM ' + view)).toEqual([{ id: 1 }]);
+    }
+    for (const table of tables) {
+      expect(await right.read('SELECT * FROM ' + table)).toEqual([{ id: 1, local_only: 42, shared_added: null }]);
+      expect(await left.read('SELECT * FROM ' + table)).toEqual([{ id: 1, shared_added: 87 }]);
+    }
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    if (postgres) {
+      await left.exec('DROP VIEW ' + view);
+      await right.exec('DROP VIEW ' + view);
+    }
+    if (!sqlite) {
+      await left.exec('DROP TABLE stage_a, stage_b');
+      await right.exec('DROP TABLE stage_a, stage_b');
     }
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
   finally { await right?.close(); await left.close(); }

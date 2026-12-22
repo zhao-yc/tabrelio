@@ -42,6 +42,8 @@ import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { bindStructureSelection } from '../structureReportSelection';
+import { structureBrowserZh as browserText } from '../locales/structureReportBrowser.zh-CN';
 import { structureCompareReportFormat } from '../../shared/structureCompareReport';
 import { captureStructureCompareBatch, sqliteStructureReportRow, structureReportEndpoint } from '../structureCompareReport';
 import { SqliteStructureColumnPair } from './SqliteStructureColumnPair';
@@ -63,6 +65,7 @@ type Difference = { tableChanged: boolean; columns: readonly SqliteColumnDiffere
 type TableWriter = 'indexes' | 'columns' | 'rebuild';
 type Writer = TableWriter | 'triggers';
 type SelectionWriter = typeof differenceWriters[number];
+type BrowserChoice = { writer: Exclude<SelectionWriter, 'order'>; id: string };
 type DifferenceFilter = SelectionWriter | 'all';
 type DifferenceSelection = Partial<Record<SelectionWriter, Map<string, Set<string>>>> & {
   pairedAttributes?: ReadonlyMap<string, SqlitePairedColumnSelection>;
@@ -501,7 +504,6 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [findingDependencies, setFindingDependencies] = useState(false);
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
-  const browser = useStructureBrowser();
   const [dataCheck, setDataCheck] = useState<ReturnType<typeof structureDataComparison>>();
   const [checkingData, setCheckingData] = useState(false);
   const dataSource = { connectionId: source, database: 'main' } as const;
@@ -667,6 +669,49 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     ? reviewed.data.requiredAcknowledgements : undefined;
   const acknowledged = requiredAcknowledgements?.every(item => acknowledgements.includes(item)) ?? true;
   const locked = busy || unknown;
+  const browser = useStructureBrowser([scope, directory, revision, overrides, selected, differences, picked, locked, targetProfile?.sqlite.readOnly], document =>
+    bindStructureSelection<BrowserChoice>(document, (index, report) => {
+      if (targetProfile?.sqlite.readOnly) return browserText.readOnly;
+      const row = comparable[index], raw = rawDifferences?.get(row?.source), current = differences?.get(row?.source);
+      if (!raw || !current || row.source !== report.source.table || row.target !== report.target.table) return browserText.staleSelection;
+      // 匿名约束的显示名不是选择键。按报告投影顺序绑定原始条目，已合并为改名动作的两端都不接受单独增删。
+      let position = 0;
+      return differenceWriters.flatMap(writer => {
+        if (writer === 'order') return [];
+        const available = new Set<object>(selectableItems(writer, current, true));
+        const safe = new Set<object>(selectableItems(writer, current, false));
+        const original = new Set<object>(current[writer]);
+        return raw[writer].map(item => {
+          const exported = report.differences[position++];
+          if (exported?.category !== writer || exported.name !== item.name) return browserText.staleSelection;
+          if (!original.has(item)) return browserText.paired;
+          if (!available.has(item)) return browserText.unavailable;
+          const id = differenceKey(item);
+          return { key: { writer, id }, selected: !!picked[writer]?.get(row.source)?.has(id), removal: !safe.has(item) };
+        });
+      });
+    }, (groups, include) => {
+      if (!live.current || running.current || locked || targetProfile?.sqlite.readOnly ||
+          currentState.current.scope !== scope || currentState.current.revision !== revision) return browserText.staleSelection;
+      const next = { ...picked };
+      for (const { index, keys } of groups) {
+        const table = comparable[index].source;
+        const changes = new Map<SelectionWriter, Set<string>>();
+        for (const { writer, id } of keys) {
+          const values = changes.get(writer) ?? new Set(picked[writer]?.get(table));
+          if (include) values.add(id); else values.delete(id);
+          changes.set(writer, values);
+        }
+        for (const [writer, values] of changes) {
+          const byTable = new Map(next[writer]);
+          if (values.size) byTable.set(table, values); else byTable.delete(table);
+          next[writer] = byTable;
+        }
+      }
+      clearPlan(); setReceipt(''); setError('');
+      setPicked({ ...next, pairedAttributes: retainPairedAttributes(next, next.columns) });
+      return undefined;
+    }));
   const swapBlocked = chosen.length !== selected.size || chosen.some(row => !row.target) ||
     selectedViews.size > 0 || rows.some(row => !!row.newTarget);
   const profileOptions = directory && !copyScopeError && chosen.length === selected.size && chosen.every(row => row.target || row.missing)

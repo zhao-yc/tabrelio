@@ -28,6 +28,8 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { bindStructureSelection } from '../structureReportSelection';
+import { structureBrowserZh as browserText } from '../locales/structureReportBrowser.zh-CN';
 import { capturePostgresStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
 import { postgresViewCompareZh } from '../locales/postgresViewCompare.zh-CN';
 import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
@@ -193,7 +195,6 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
   const [viewPairs, setViewPairs] = useState<PostgresViewPair[]>([]);
   const [stagedViews, setStagedViews] = useState<PostgresViewStaged[]>([]);
   const [notice, setNotice] = useState('');
-  const browser = useStructureBrowser();
   const [dataCheck, setDataCheck] = useState<ReturnType<typeof structureDataComparison>>();
   const [checkingData, setCheckingData] = useState(false);
   const [error, setError] = useState('');
@@ -245,12 +246,13 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     return result.kind === 'table' ? result.report.differences.some(matchesTableDifference) :
       result.report.differences.some(row => matchesViewDifference(pair, row.action));
   });
-  const bulkObjects = filteredCompared.flatMap((item): BulkObject[] => {
+  /** 明细窗口传入原始报告的位置，独立于父窗口的名称和类别筛选。两种入口沿用同一套允许的操作。 */
+  function selectionFor(item: ComparedPair, positions?: ReadonlySet<number>): BulkObject[] {
     const result = results.get(resultKey(item.kind, item.pair.source));
     if (!result || 'error' in result) return [];
     if (item.kind === 'table' && result.kind === 'table') {
       const { stamp, differences } = result.report;
-      const choices = differences.filter(row => !row.blocked && matchesTableDifference(row))
+      const choices = differences.filter((row, index) => !row.blocked && (positions ? positions.has(index) : matchesTableDifference(row)))
         .map(row => ({ key: row.id, targetOnly: row.source === undefined }));
       const plan = staged.find(plan => plan.source === item.pair.source && plan.target === item.pair.target && plan.comparison === stamp) ??
         { source: item.pair.source, target: item.pair.target, comparison: stamp, selected: [] };
@@ -259,12 +261,46 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     }
     if (item.kind !== 'view' || result.kind !== 'view') return [];
     const { stamp, differences, source } = result.report;
-    const choices = differences.filter(row => !row.blocked && matchesViewDifference(item.pair, row.action))
+    const choices = differences.filter((row, index) => !row.blocked && (positions ? positions.has(index) : matchesViewDifference(item.pair, row.action)))
       .map(row => ({ key: row.action, targetOnly: row.action === 'comment' && source.comment === null }));
     const selected = stagedViews.find(plan => plan.source === item.pair.source && plan.target === item.pair.target &&
       plan.create === item.pair.create && plan.comparison === stamp)?.selected ?? [];
     return choices.length ? [{ kind: 'view', plan: { ...item.pair, comparison: stamp, selected }, choices }] : [];
-  });
+  }
+  const bulkObjects = filteredCompared.flatMap(item => selectionFor(item));
+  const browser = useStructureBrowser([sides, pairs, viewPairs, results, staged, stagedViews, createTables, catalogue, busy, unknown], document =>
+    bindStructureSelection<number>(document, (index, report) => {
+      const item = comparedPairs[index];
+      if (!item || item.pair.source !== report.source.table || item.pair.target !== report.target.table ||
+          (item.kind === 'view') !== (report.scope === 'view')) return browserText.staleSelection;
+      const result = results.get(resultKey(item.kind, item.pair.source));
+      if (!result || 'error' in result || result.kind !== item.kind) return browserText.staleSelection;
+      const plan = (item.kind === 'table' ? staged : stagedViews).find(plan => plan.source === item.pair.source);
+      if (plan && (plan.comparison !== result.report.stamp || plan.target !== item.pair.target)) return browserText.staleSelection;
+      if (plan && 'columnPairs' in plan && plan.columnPairs?.length) return browserText.paired;
+      const selected = new Set<string>(plan?.selected);
+      if (result.kind === 'table') return result.report.differences.map((row, key) => {
+        const exported = report.differences[key];
+        if (!exported || row.category !== exported.category || row.name !== exported.name) return browserText.staleSelection;
+        return row.blocked || { key, selected: selected.has(row.id), removal: row.source === undefined || !!row.removal };
+      });
+      const view = result.report;
+      return view.differences.map((row, key) => {
+        if (row.action !== report.differences[key]?.name) return browserText.staleSelection;
+        const removal = row.action === 'comment' && view.source.comment === null ||
+          row.action === 'options' && !!view.target?.options.length && !view.source.options.length;
+        return row.blocked || { key, selected: selected.has(row.action), removal };
+      });
+    }, (groups, include) => {
+      const objects: BulkObject[] = [];
+      for (const { index, keys } of groups) {
+        const [object] = selectionFor(comparedPairs[index], new Set(keys));
+        if (object?.choices.length !== keys.length) return browserText.staleSelection;
+        objects.push(object);
+      }
+      // 目标独有项已在明细核对页单次确认，不改变父窗口的批选开关。
+      return changeDifferences(objects, include, true);
+    }));
   const bulkSelectedCount = bulkObjects.reduce((count, { plan, choices }) => {
     const selected = new Set<string>(plan.selected);
     return count + choices.filter(choice => selected.has(choice.key)).length;
@@ -694,23 +730,27 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
 
   /** 筛选只决定批选范围。先验整批预算，超限时保留勾选和现有预览。 */
   function chooseFilteredDifferences(checked: boolean) {
-    if (active.current || unknown) return;
+    const issue = changeDifferences(bulkObjects, checked, includeTargetOnly);
+    if (issue) setError(issue);
+  }
+
+  function changeDifferences(objects: BulkObject[], checked: boolean, allowRemoval: boolean) {
+    if (active.current || unknown) return browserText.staleSelection;
     const tables = new Map(staged.map(plan => [plan.source, plan]));
     const views = new Map(stagedViews.map(plan => [plan.source, plan]));
     let changed = false;
-    for (const item of bulkObjects) {
+    for (const item of objects) {
       const { plan } = item;
       if (item.kind === 'table') {
-        const selected = updateChoices(item.plan.selected, item.choices, checked, includeTargetOnly);
+        const selected = updateChoices(item.plan.selected, item.choices, checked, allowRemoval);
         if (selected.length > postgresStructureSelectionLimit) {
-          setError(text.bulkSelectionLimit(plan.target, postgresStructureSelectionLimit));
-          return;
+          return text.bulkSelectionLimit(plan.target, postgresStructureSelectionLimit);
         }
         if (selected.length === plan.selected.length) continue;
         if (selected.length) tables.set(plan.source, updateTableSelection(item.plan, selected));
         else tables.delete(plan.source);
       } else {
-        const selected = updateChoices(item.plan.selected, item.choices, checked, includeTargetOnly);
+        const selected = updateChoices(item.plan.selected, item.choices, checked, allowRemoval);
         if (selected.length === plan.selected.length) continue;
         if (selected.length) views.set(plan.source, { ...item.plan, selected });
         else views.delete(plan.source);
@@ -718,8 +758,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
       changed = true;
     }
     if (views.size > postgresViewBatchLimits.views || tables.size + views.size + createTables.length > batchPairLimit) {
-      setError(views.size > postgresViewBatchLimits.views ? text.viewLimit(postgresViewBatchLimits.views) : text.objectLimit(batchPairLimit));
-      return;
+      return views.size > postgresViewBatchLimits.views ? text.viewLimit(postgresViewBatchLimits.views) : text.objectLimit(batchPairLimit);
     }
     if (!changed) return;
     clearPreview(); setNotice(''); setError('');

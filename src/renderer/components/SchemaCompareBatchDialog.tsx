@@ -24,6 +24,8 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { bindStructureSelection } from '../structureReportSelection';
+import { structureBrowserZh as browserText } from '../locales/structureReportBrowser.zh-CN';
 import { captureMysqlStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
 import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
 import { structureDifferenceSearchZh as searchText } from '../locales/structureDifferenceSearch.zh-CN';
@@ -143,7 +145,6 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   const [confirmation, setConfirmation] = useState('');
   const [acknowledge, setAcknowledge] = useState(false);
   const [receipt, setReceipt] = useState<SchemaCompareBatchApplyResult>();
-  const browser = useStructureBrowser();
   const [dataCheck, setDataCheck] = useState<ReturnType<typeof structureDataComparison>>();
   const [checkingData, setCheckingData] = useState(false);
   const alive = useRef(true);
@@ -180,6 +181,34 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   });
   const reviewSelectedCount = reviewScopes.reduce((count, scope) => count + scope.toClear.length, 0);
   const reviewCanSelect = reviewScopes.some(scope => scope.toSelect.length > 0);
+  const browser = useStructureBrowser([results, pairs, staged, source, target, catalogue, services, busy], document =>
+    bindStructureSelection<string>(document, (index, report) => {
+      const pair = pairs[index], result = results.get(pair);
+      if (!pair || pair.source !== report.source.table || pair.target !== report.target.table ||
+          !result || !('counts' in result) || !result.review) return browserText.staleSelection;
+      if (!services.planBatch || !services.applyBatch || !result.review.report.comparisonStamp) return browserText.unavailable;
+      if (lockedTargets.has(pair.target.toLowerCase())) return browserText.staged;
+      const { selection, report: original } = result.review;
+      if (selection.columnPairs?.length) return browserText.paired;
+      const selected = new Set(selection.ids);
+      // 报告剔除了相同项。按原始类别和名称核对每一行，不能用筛选后的行号选取目标字段。
+      return original.rows.filter(row => row.status !== 'same').map((row, i) => {
+        const key = schemaCompareResultsId(row), exported = report.differences[i];
+        if (!exported || row.category !== exported.category || row.name !== exported.name || row.status !== exported.status)
+          return browserText.staleSelection;
+        if (!isSchemaCompareSelectable(row, true)) return browserText.unavailable;
+        return { key, selected: selected.has(key), removal: row.status === 'removed' };
+      });
+    }, (groups, include) => {
+      if (resultsRef.current !== results || stagedRef.current.length !== staged.length || staged.some((plan, i) => plan !== stagedRef.current[i]))
+        return browserText.staleSelection;
+      const changes = groups.flatMap(({ index, keys }) => {
+        const pair = pairs[index], result = results.get(pair);
+        return result && 'counts' in result && result.review ? [{ pair, review: result.review, keys }] : [];
+      });
+      if (changes.length !== groups.length) return browserText.staleSelection;
+      return changeReviews(changes, include);
+    }));
   const profileOptions = schemaCompareBatchConfigurationSchema.safeParse({ ...profileScope,
     source: sourceScope.data, target: targetScope.data,
     pairs: pairs.map(pair => ({ ...pair, ...(savedColumns.has(pair) ? { columnPairs: savedColumns.get(pair) } : {}) })),
@@ -646,24 +675,29 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
 
   /** 先核对每张表和整批快照预算。任一表超限时，原选择、替代排序规则及预览均保留。 */
   function chooseFilteredReviews(checked: boolean) {
-    if (!alive.current || active.current || directoryOwner.current || writeOwner.current || !services.planBatch || !services.applyBatch) return;
+    const issue = changeReviews(reviewScopes.map(scope => ({ ...scope, keys: checked ? scope.toSelect : scope.toClear })), checked);
+    if (issue) setError(issue);
+  }
+
+  function changeReviews(changes: { pair: ComparePair; review: Review; keys: string[] }[], checked: boolean) {
+    if (!alive.current || active.current || directoryOwner.current || writeOwner.current || !services.planBatch || !services.applyBatch)
+      return browserText.staleSelection;
     const current = resultsRef.current;
     const plans = stagedRef.current;
     const next = new Map(current);
     let changed = false;
-    for (const { pair, review, toSelect, toClear } of reviewScopes) {
-      const keys = checked ? toSelect : toClear;
+    for (const { pair, review, keys } of changes) {
       if (!keys.length) continue;
       const result = current.get(pair);
       if (!result || !('counts' in result) || result.review !== review ||
-          plans.some(item => item.target.table.toLowerCase() === pair.target.toLowerCase())) return;
+          plans.some(item => item.target.table.toLowerCase() === pair.target.toLowerCase())) return browserText.staleSelection;
       const { report, selection } = review;
       if (checked && selection.ids.length + keys.length > schemaCompareLimits.selections) {
-        setError(text.reviewSelectionLimit(pair.target, schemaCompareLimits.selections));
-        return;
+        return text.reviewSelectionLimit(pair.target, schemaCompareLimits.selections);
       }
       const ids = applySchemaCompareResultsSelection(report, selection.ids,
         { snapshotId: report.snapshotId, kind: checked ? 'selectVisible' : 'clearVisible', ids: keys }, true);
+      if (ids.length !== selection.ids.length + (checked ? keys.length : -keys.length)) return browserText.staleSelection;
       next.set(pair, { ...result, review: { report, selection: { ...selection, ids } } });
       changed = true;
     }
@@ -671,8 +705,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
     if (checked) {
       const targets = [...plans.map(plan => plan.target.table),
         ...collectSelectedReviews(pairs, next, plans).map(item => item.pair.target)].map(name => name.toLowerCase());
-      if (targets.length > schemaCompareLimits.snapshots) { setError(text.batchLimit(schemaCompareLimits.snapshots)); return; }
-      if (new Set(targets).size !== targets.length) { setError(text.duplicateBatchTarget); return; }
+      if (targets.length > schemaCompareLimits.snapshots) return text.batchLimit(schemaCompareLimits.snapshots);
+      if (new Set(targets).size !== targets.length) return text.duplicateBatchTarget;
     }
     updateResults(() => next);
     invalidateBatchPreview(); setReceipt(undefined); setError('');

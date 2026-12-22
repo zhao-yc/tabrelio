@@ -3,6 +3,7 @@ import { structureCompareReportZh as files, type StructureCompareBatchReport } f
 import { extractStructureRows, filterStructureRows, indexStructureReport, initialStructureFilter,
   needsReview, structureDefinition, type StructureDetail, type StructureFilter } from '../structureReportBrowser';
 import { structureBrowserZh as text } from '../locales/structureReportBrowser.zh-CN';
+import type { StructureSync } from '../structureReportSelection';
 import { useStructureReportSave } from './StructureCompareReportExport';
 import { ErrorBox, Field, Modal } from './ui';
 import '../structureReportBrowser.css';
@@ -64,17 +65,58 @@ function Definitions({ item }: { item: StructureDetail }) {
   </>;
 }
 
-/** 三种结构工具共用只读报告，避免为浏览重新读取目录、切换表对或占用同步快照。 */
-function StructureReportBrowser({ document, close }: { document: StructureCompareBatchReport; close(): void }) {
+/** 删除确认只对当前核对清单有效。离开核对或取消任何一项后，都必须重新确认。 */
+function SyncReview({ items, sync, exclude, change }: {
+  items: StructureDetail[]; sync: StructureSync; exclude(rows: StructureDetail[]): void;
+  change(include: boolean, allowRemoval: boolean): void;
+}) {
+  const [approved, setApproved] = useState<StructureDetail[]>();
+  const summary = useMemo(() => {
+    const blocked: StructureDetail[] = [], pairs = new Set<number>();
+    let picked = 0, removals = 0;
+    for (const item of items) {
+      pairs.add(item.pair);
+      const state = sync.state(item);
+      if (state === 'blocked') blocked.push(item);
+      if (state === 'selected') picked++;
+      if (state === 'removal') removals++;
+    }
+    return { blocked, pairs: pairs.size, picked, removals, added: items.length - picked - blocked.length };
+  }, [items, sync]);
+  const { blocked, pairs, added, picked, removals } = summary;
+  return <section className="structure-browse-sync" aria-label={text.sync}>
+    <div className="structure-browse-tools">
+      <strong>{text.syncSummary(pairs, added, picked)}</strong>
+      <button disabled={!!blocked.length || !added || (!!removals && approved !== items)}
+        onClick={() => change(true, approved === items)}>{text.addSync}</button>
+      <button disabled={!!blocked.length || !picked} onClick={() => change(false, false)}>{text.removeSync}</button>
+    </div>
+    {blocked.length ? <div className="structure-browse-tools">
+      <span className="warning-text">{text.blockedSync(blocked.length)}</span>
+      <button onClick={() => exclude(blocked)}>{text.uncheckBlocked}</button>
+    </div> : removals > 0 && <label className="warning-text">
+      <input type="checkbox" checked={approved === items} onChange={event => setApproved(event.target.checked ? items : undefined)}/>
+      {text.removalConfirm(removals)}
+    </label>}
+    <small>{text.syncHint}</small>
+  </section>;
+}
+
+/** 原窗口提供本次比较的勾选能力。过期后仍可只读浏览和导出打开时的报告。 */
+function StructureReportBrowser({ document, sync, close }: { document: StructureCompareBatchReport; sync?: StructureSync; close(): void }) {
   const index = useMemo(() => indexStructureReport(document), [document]);
   const save = useStructureReportSave();
   const [filter, setFilter] = useState(initialStructureFilter);
+  const [syncState, setSyncState] = useState('');
   const [checked, setChecked] = useState<ReadonlySet<number>>(new Set());
   const [review, setReview] = useState(false);
   const [current, setCurrent] = useState(0), [destination, setDestination] = useState('');
   const [opened, setOpened] = useState<number>();
   const search = useRef<HTMLInputElement>(null), list = useRef<HTMLDivElement>(null), detail = useRef<HTMLDivElement>(null);
-  const matches = useMemo(() => filterStructureRows(index.rows, filter), [index, filter]);
+  const matches = useMemo(() => {
+    const rows = filterStructureRows(index.rows, filter);
+    return syncState ? rows.filter(row => sync?.state(row) === syncState) : rows;
+  }, [index, filter, sync, syncState]);
   const selected = useMemo(() => checked.size ? index.rows.filter(item => checked.has(item.ordinal)) : [], [index, checked]);
   const hidden = useMemo(() => checked.size - matches.reduce((count, item) => count + Number(checked.has(item.ordinal)), 0), [matches, checked]);
   const rows = review ? selected : matches;
@@ -82,7 +124,7 @@ function StructureReportBrowser({ document, close }: { document: StructureCompar
   const shown = rows.slice(page * pageSize, (page + 1) * pageSize);
   const inspected = opened === undefined ? undefined : rows[opened];
   const incomplete = index.objects.length - index.detailPairs;
-  useLayoutEffect(() => { if (list.current) list.current.scrollTop = 0; }, [page, filter, review]);
+  useLayoutEffect(() => { if (list.current) list.current.scrollTop = 0; }, [page, filter, syncState, review]);
   useLayoutEffect(() => { if (inspected) detail.current?.scrollIntoView?.({ block: 'nearest' }); }, [inspected]);
   function navigate(next = 0, focus?: number) {
     setCurrent(next); setOpened(focus); setDestination('');
@@ -105,11 +147,17 @@ function StructureReportBrowser({ document, close }: { document: StructureCompar
     if (position >= 0 && position < rows.length) navigate(Math.floor(position / pageSize), position);
   }
   function back() { if (!save.active.current) close(); }
+  function adjustSync(include: boolean, allowRemoval: boolean) {
+    if (!sync || !review || save.active.current) return;
+    save.clear();
+    const issue = sync.change(selected, include, allowRemoval);
+    if (issue) save.setError(issue); else close();
+  }
   return <Modal wide title={text.title} onClose={back} initialFocus={search}>
     <div className="modal-content structure-browser" inert={save.saving}>
       <div className="structure-browse-tools">
         <strong>{text.summary(index.objects.length, index.detailPairs, index.rows.length)}</strong>
-        <small className="muted">{text.hint}</small>
+        {sync ? <small className="muted">{text.hint}</small> : <span className="warning-text">{text.staleSelection}</span>}
       </div>
       <details>
         <summary className={incomplete ? 'warning-text' : undefined}>{text.coverage}{incomplete > 0 && ' · ' + text.limited(incomplete)}</summary>
@@ -141,18 +189,23 @@ function StructureReportBrowser({ document, close }: { document: StructureCompar
       <div className="structure-browse-tools">
         <span role="status">{review ? text.review + '（' + checked.size + '）' : text.match(matches.length, checked.size)}</span>
         {!review && <>
+          <select aria-label={text.sync} value={syncState} onChange={event => { setSyncState(event.target.value); navigate(); save.clear(); }}>
+            <option value="">{text.allSync}</option>
+            {Object.entries(text.syncStates).map(([key, label]) => <option disabled={!sync} key={key} value={key}>{label}</option>)}
+          </select>
           <button disabled={shown.every(item => checked.has(item.ordinal))} onClick={() => mark(shown, true)}>{text.selectPage}</button>
           <button disabled={matches.length === checked.size - hidden} onClick={() => mark(matches, true)}>{text.selectAll}</button>
           <button disabled={checked.size === hidden} onClick={() => mark(matches, false)}>{text.remove}</button>
-          <button onClick={() => change(initialStructureFilter)}>{text.reset}</button>
+          <button onClick={() => { setSyncState(''); change(initialStructureFilter); }}>{text.reset}</button>
         </>}
         <button disabled={!checked.size} onClick={() => { setReview(!review); navigate(); save.clear(); }}>{review ? text.return : text.review}</button>
         {review && <button onClick={() => mark(selected, false)}>{text.clear}</button>}
       </div>
+      {review && sync && <SyncReview items={selected} sync={sync} exclude={rows => mark(rows, false)} change={adjustSync}/>}
       {!review && hidden > 0 && <p className="warning-text">{text.hidden(hidden)}</p>}
       <div className="structure-browse-list" ref={list}>
         {!shown.length ? <p>{text.noRows}</p> : <table aria-label={text.rows}>
-          <thead><tr><th>{text.object}</th><th>{text.category}</th><th>{text.item}</th><th>{text.status}</th><th>{text.inspect}</th></tr></thead>
+          <thead><tr><th>{text.object}</th><th>{text.category}</th><th>{text.item}</th><th>{text.status}</th><th>{text.sync}</th><th>{text.inspect}</th></tr></thead>
           <tbody>{shown.map((item, i) => {
             const position = page * pageSize + i;
             return <tr key={item.ordinal} data-open={position === opened}>
@@ -161,6 +214,7 @@ function StructureReportBrowser({ document, close }: { document: StructureCompar
               <td>{lookup(text.categories, item.row.category)}</td>
               <td>{itemName(item)}</td><td>{text.statuses[item.row.status]}
                 {needsReview(item) && <div className="warning-text">{text.statuses.attention}</div>}</td>
+              <td title={sync?.reason(item)} data-sync={sync?.state(item)}>{sync ? text.syncStates[sync.state(item)] : '—'}</td>
               <td><button aria-expanded={position === opened} aria-label={text.openRow(item.ordinal + 1)}
                 onClick={() => position === opened ? setOpened(undefined) : inspect(position)}>{text.inspect}</button></td>
             </tr>;
@@ -187,6 +241,7 @@ function StructureReportBrowser({ document, close }: { document: StructureCompar
           <button onClick={() => setOpened(undefined)}>{text.closeRow}</button>
         </div>
         <Definitions item={inspected}/>
+        {sync?.reason(inspected) && <p className="warning-text">{sync.reason(inspected)}</p>}
       </div>}
     </div>
     {save.status && <p className="structure-browse-saved" role="status">{save.status}</p>}
@@ -202,18 +257,22 @@ function StructureReportBrowser({ document, close }: { document: StructureCompar
   </Modal>;
 }
 
-export function useStructureBrowser() {
-  const [report, setReport] = useState<StructureCompareBatchReport>();
+/** 绑定打开时的表对、原始比较及同步清单。目录刷新或连接版本变化时不能将旧勾选套到新报告上。 */
+export function useStructureBrowser(scope: readonly unknown[], bind: (report: StructureCompareBatchReport) => StructureSync) {
+  const [session, setSession] = useState<{ report: StructureCompareBatchReport; scope: readonly unknown[]; sync: StructureSync }>();
   const trigger = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
-    if (!report && trigger.current) {
+    if (!session && trigger.current) {
       trigger.current.focus({ preventScroll: true });
       trigger.current = null;
     }
-  }, [report]);
+  }, [session]);
   function browse(snapshot: StructureCompareBatchReport, opener: HTMLButtonElement) {
+    const sync = bind(snapshot);
     trigger.current = opener;
-    setReport(snapshot);
+    setSession({ report: snapshot, scope, sync });
   }
-  return { browse, dialog: report && <StructureReportBrowser document={report} close={() => setReport(undefined)}/> };
+  const current = session && session.scope.length === scope.length && scope.every((value, i) => Object.is(value, session.scope[i]));
+  return { browse, dialog: session && <StructureReportBrowser document={session.report} sync={current ? session.sync : undefined}
+    close={() => setSession(undefined)}/> };
 }

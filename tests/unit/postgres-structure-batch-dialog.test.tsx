@@ -5,6 +5,7 @@ import { postgresDirectoryCounterparts, postgresDirectoryDifferences } from '../
 import { postgresStructureSelectionLimit, type PostgresStructureCatalogueObject } from '../../src/shared/postgresStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
 import { postgresStructureBatchZh as text } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
+import { structureBrowserZh as browser } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
 import { memoryDocument, MemoryEvent } from '../fixtures/memory-dom';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -160,6 +161,15 @@ it('批选中任一表超出差异数上限时整批保留清单', async () => {
     await click(text.run);
     await click(text.selectFilteredDifferences);
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(text.bulkSelectionLimit(tables[1], postgresStructureSelectionLimit));
+    expect(host.textContent).toContain(text.selectedFilteredDifferences(0));
+    expect(host.querySelectorAll('button').some(item => item.textContent === text.batchPlan)).toBe(false);
+    await click(browser.open);
+    await click(browser.selectAll);
+    await click(browser.review);
+    await click(browser.addSync);
+    const detail = host.querySelector('[aria-label="' + browser.title + '"]');
+    expect(detail?.querySelector('[role="alert"]')?.textContent).toContain(text.bulkSelectionLimit(tables[1], postgresStructureSelectionLimit));
+    await click(browser.back);
     expect(host.textContent).toContain(text.selectedFilteredDifferences(0));
     expect(host.querySelectorAll('button').some(item => item.textContent === text.batchPlan)).toBe(false);
   } finally {
