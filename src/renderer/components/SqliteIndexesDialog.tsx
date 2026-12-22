@@ -20,7 +20,10 @@ export interface SqliteIndexesServices {
 export const sqliteIndexesServices: SqliteIndexesServices = {
   inspect: input => invoke('sqlite.indexes.inspect', input), preview: input => invoke('sqlite.indexes.preview', input), apply: input => invoke('sqlite.indexes.apply', input), release: input => invoke('sqlite.indexes.release', input), cancel: taskId => invoke('query.cancel', { taskId }), subscribe: listener => window.dbark.onTask(listener),
 };
-interface Props { focusName?: string; target: SqliteIndexesTarget; targetVersion: number; services?: SqliteIndexesServices; onClose(): void; onDirtyChange?(dirty: boolean): void; onApplied?(outcome: SqliteIndexesOutcome, version: number): void; onExecutionUncertain?(): void; }
+export type SqliteIndexesSelection = { label: string; actions: SqliteIndexesAction[] }[];
+interface Props { focusName?: string; target: SqliteIndexesTarget; targetVersion: number; services?: SqliteIndexesServices;
+  selection?: SqliteIndexesSelection; beforeWriteCheck?(taskId: string): Promise<void>;
+  onClose(): void; onDirtyChange?(dirty: boolean): void; onApplied?(outcome: SqliteIndexesOutcome, version: number): void; onExecutionUncertain?(): void; }
 type Group = { id: string; label: string; actions: SqliteIndexesAction[] };
 type Editor = { id: string; design: SqliteIndexesDesign; original?: string; manual: boolean; confirmed: boolean };
 type Draft = { catalogue?: SqliteIndexesInspectOutput; groups: Group[]; editor?: Editor; preview?: SqliteIndexesPreviewOutput; confirmation: string; outcome?: SqliteIndexesOutcome; fact?: SqliteIndexesFact; locked: boolean };
@@ -30,8 +33,8 @@ const fold = (name: string) => name.replace(/[A-Z]/g, value => value.toLowerCase
 function moved<T>(values: T[], index: number, delta: -1 | 1): T[] { const next = [...values], to = index + delta; if (to >= 0 && to < next.length) [next[index], next[to]] = [next[to], next[index]]; return next; }
 
 /** 原目录→本地整组草稿→真实SQL预览→单次事务提交，始终保留DDL与ACK的独立事实。 */
-export function SqliteIndexesDialog({ target, targetVersion, focusName, onClose, onDirtyChange, onApplied, onExecutionUncertain, services = sqliteIndexesServices }: Props) {
-  const fixed = useRef({ target: Object.freeze({ ...target }), inputTarget: target, version: targetVersion, profile: useWorkspace.getState().connections.find(value => value.id === target.connectionId), services, onClose, onDirtyChange, onApplied, onExecutionUncertain, key: 'sqlite-indexes:' + uid() }).current;
+export function SqliteIndexesDialog({ target, targetVersion, focusName, selection, beforeWriteCheck, onClose, onDirtyChange, onApplied, onExecutionUncertain, services = sqliteIndexesServices }: Props) {
+  const fixed = useRef({ target: Object.freeze({ ...target }), inputTarget: target, version: targetVersion, profile: useWorkspace.getState().connections.find(value => value.id === target.connectionId), services, selection, beforeWriteCheck, onClose, onDirtyChange, onApplied, onExecutionUncertain, key: 'sqlite-indexes:' + uid() }).current;
   const [draft, setDraft] = useState<Draft>({ groups: [], confirmation: '', locked: false }), live = useRef(draft); live.current = draft;
   const [busy, setBusy] = useState(false), [closing, setClosing] = useState(false), [discard, setDiscard] = useState(false), [reread, setReread] = useState(false), [error, setError] = useState(''), [message, setMessage] = useState(''), [progress, setProgress] = useState<TaskEvent>(), [timeRevision, tick] = useState(0);
   const lifetime = useRef<object | null>(null), invalid = useRef(false), closed = useRef(false), operation = useRef<Operation | undefined>(undefined), consumed = useRef(new Set<string>()), sourceEpoch = useRef(0);
@@ -84,17 +87,69 @@ export function SqliteIndexesDialog({ target, targetVersion, focusName, onClose,
     if (op.uncertain) try { fixed.onExecutionUncertain?.(); } catch (reason) { report(reason); }
     if (!lifetime.current) void releaseAll().catch(report);
   }
+  /** 核对来源时任务仍可取消，只有随后发送的本地写入才可能进入提交状态。 */
+  async function verifySource(op: Operation): Promise<boolean> {
+    if (!accepts(op)) return false;
+    op.sent = true;
+    try { await fixed.beforeWriteCheck?.(op.id); }
+    finally { op.sent = false; }
+    return accepts(op);
+  }
   /** 刷新前明确放弃整组草稿；撤销旧cap与草稿是同步动作，取消不复活旧预览。 */
   function inspect(confirmed = false): void {
-    if (!editable()) return; if (!confirmed && (draft.groups.length || draft.editor || draft.preview)) { setReread(true); return; }
-    const parsed = sqliteIndexesInspectSchema.safeParse({ ...fixed.target, taskId: uid() }); if (!parsed.success) { setError(text.invalid); return; }
-    const op = begin('inspect', { groups: [], confirmation: '', locked: false }); if (!op) return; setReread(false);
-    op.promise = (async () => { try { await releaseAll(); if (!accepts(op)) return; op.sent = true; const raw = await fixed.services.inspect({ ...parsed.data, taskId: op.id }); if (typeof raw?.catalogueId === 'string') catalogues.current.add(raw.catalogueId); const value = sqliteIndexesInspectionSchema.parse(raw); if (!accepts(op)) { await releaseOne('catalogueId', value.catalogueId); return; } if (!sameTarget(value.target) || value.readOnly !== (fixed.profile?.dialect === 'sqlite' && fixed.profile.sqlite.readOnly) || Date.parse(value.expiresAt) <= Date.now()) { await releaseOne('catalogueId', value.catalogueId); throw Error(text.response); } replace({ ...op.draft, catalogue: value }); } catch (reason) { if (lifetime.current === op.lifetime && !op.cancelled) report(reason); } finally { await finish(op); } })();
+    if (!editable()) return;
+    if (!confirmed && (draft.groups.length || draft.editor || draft.preview)) { setReread(true); return; }
+    const parsed = sqliteIndexesInspectSchema.safeParse({ ...fixed.target, taskId: uid() });
+    if (!parsed.success) { setError(text.invalid); return; }
+    const op = begin('inspect', { groups: [], confirmation: '', locked: false });
+    if (!op) return;
+    setReread(false);
+    op.promise = (async () => {
+      try {
+        await releaseAll();
+        if (!accepts(op)) return;
+        op.sent = true;
+        const raw = await fixed.services.inspect({ ...parsed.data, taskId: op.id });
+        if (typeof raw?.catalogueId === 'string') catalogues.current.add(raw.catalogueId);
+        const value = sqliteIndexesInspectionSchema.parse(raw);
+        if (!accepts(op)) { await releaseOne('catalogueId', value.catalogueId); return; }
+        const readOnly = fixed.profile?.dialect === 'sqlite' && fixed.profile.sqlite.readOnly;
+        if (!sameTarget(value.target) || value.readOnly !== readOnly || Date.parse(value.expiresAt) <= Date.now()) {
+          await releaseOne('catalogueId', value.catalogueId);
+          throw Error(text.response);
+        }
+        const groups = fixed.selection?.map(group => ({ ...group, id: uid() })) ?? [];
+        replace({ ...op.draft, catalogue: value, groups });
+      } catch (reason) { if (lifetime.current === op.lifetime && !op.cancelled) report(reason); }
+      finally { await finish(op); }
+    })();
   }
   function preview(): void {
-    if (!editable() || !draft.catalogue || !catalogueUsable() || draft.editor) return; const actions = sqliteIndexesActionsSchema.safeParse(draft.groups.flatMap(group => group.actions)); if (!actions.success) { setError(text.designInvalid); return; }
-    const op = begin('preview', { ...draft, preview: undefined, confirmation: '', outcome: undefined, fact: undefined }); if (!op) return;
-    op.promise = (async () => { try { for (const id of [...previews.current]) await releaseOne('previewId', id); if (!accepts(op)) return; op.sent = true; const raw = await fixed.services.preview({ catalogueId: op.draft.catalogue!.catalogueId, actions: actions.data, taskId: op.id }); if (typeof raw?.previewId === 'string') previews.current.add(raw.previewId); const value = sqliteIndexesPreviewOutputSchema.parse(raw); if (!accepts(op)) { await releaseOne('previewId', value.previewId); return; } if (!sameTarget(value.target) || value.catalogueId !== op.draft.catalogue!.catalogueId || value.added !== actions.data.filter(action => action.kind === 'create').length || value.removed !== actions.data.filter(action => action.kind === 'drop').length || Date.parse(value.expiresAt) <= Date.now()) { await releaseOne('previewId', value.previewId); throw Error(text.response); } replace({ ...op.draft, preview: value }); } catch (reason) { if (lifetime.current === op.lifetime && !op.cancelled) report(reason); } finally { await finish(op); } })();
+    if (!editable() || !draft.catalogue || !catalogueUsable() || draft.editor) return;
+    const { catalogueId } = draft.catalogue;
+    const actions = sqliteIndexesActionsSchema.safeParse(draft.groups.flatMap(group => group.actions));
+    if (!actions.success) { setError(text.designInvalid); return; }
+    const op = begin('preview', { ...draft, preview: undefined, confirmation: '', outcome: undefined, fact: undefined });
+    if (!op) return;
+    op.promise = (async () => {
+      try {
+        for (const id of [...previews.current]) await releaseOne('previewId', id);
+        if (!accepts(op) || (fixed.beforeWriteCheck && !await verifySource(op))) return;
+        op.sent = true;
+        const raw = await fixed.services.preview({ catalogueId, actions: actions.data, taskId: op.id });
+        if (typeof raw?.previewId === 'string') previews.current.add(raw.previewId);
+        const value = sqliteIndexesPreviewOutputSchema.parse(raw);
+        if (!accepts(op)) { await releaseOne('previewId', value.previewId); return; }
+        const added = actions.data.filter(action => action.kind === 'create').length;
+        if (!sameTarget(value.target) || value.catalogueId !== catalogueId || value.added !== added ||
+          value.removed !== actions.data.length - added || Date.parse(value.expiresAt) <= Date.now()) {
+          await releaseOne('previewId', value.previewId);
+          throw Error(text.response);
+        }
+        replace({ ...op.draft, preview: value });
+      } catch (reason) { if (lifetime.current === op.lifetime && !op.cancelled) report(reason); }
+      finally { await finish(op); }
+    })();
   }
   /** 原预览仅消费一次，真实回执保留到关闭；失败可重新预览，unknown与ACK永久锁原批。 */
   function apply(): void {
@@ -102,7 +157,8 @@ export function SqliteIndexesDialog({ target, targetVersion, focusName, onClose,
     const op = begin('apply'); if (!op) return; consumed.current.add(chosen.previewId);
     op.promise = (async () => {
       try {
-        if (!accepts(op)) return; op.sent = true;
+        if (!accepts(op) || (fixed.beforeWriteCheck && !await verifySource(op))) return;
+        op.sent = true;
         const value = sqliteIndexesOutcomeSchema.parse(await fixed.services.apply({ previewId: chosen.previewId, taskId: op.id, confirmation: chosen.confirmation }));
         if (!sameTarget(value.target) || value.fact.requestedStatements !== op.expectedStatements) throw Error(text.response);
         if (op.fact) assertSqliteIndexesFactTransition(op.fact, value.fact);
@@ -133,16 +189,16 @@ export function SqliteIndexesDialog({ target, targetVersion, focusName, onClose,
   useEffect(() => { if (!valid) stop(); }, [valid]);
   useEffect(() => { const now = Date.now(), times = [catalogue?.expiresAt, previewed?.expiresAt].filter((value): value is string => !!value).map(Date.parse).filter(value => value > now); if (!times.length) return; const timer = setTimeout(() => tick(value => value + 1), Math.max(1, Math.min(...times) - now + 1)); return () => clearTimeout(timer); }, [catalogue, previewed, timeRevision]);
   const draftDisabled = disabled || catalogueExpired, fact = draft.fact, isReadOnly = fixed.profile?.dialect === 'sqlite' && fixed.profile.sqlite.readOnly;
-  const inspectedFromTree = useRef(false);
-  // 树节点是明确的读取意图，沿用原 inspect 生命周期和取消、释放路径。
+  const autoInspected = useRef(false);
+  // 来自对象树或比较草稿的明确读取意图沿用原目录任务的取消和释放路径。
   useEffect(() => {
-    if (!valid || focusName === undefined || inspectedFromTree.current) return;
-    inspectedFromTree.current = true;
+    if (!valid || (focusName === undefined && !fixed.selection) || autoInspected.current) return;
+    autoInspected.current = true;
     inspect();
   }, [valid, focusName]);
   const elementFocus = useStructureElementFocus(focusName, valid && !catalogueExpired ? catalogue?.indexes : undefined);
-  return <Modal title={text.title} wide onClose={() => close()}><div className="modal-content sqlite-indexes" aria-busy={busy || closing}><p>{fixed.target.connectionId} / {fixed.target.database} / {fixed.target.table}</p><UsageHelp><p>{text.scope}</p><p>{text.expressionHint}</p><p>{text.automatic}</p></UsageHelp>{isReadOnly && <p className="warning-text">{text.readonly}</p>}<button type="button" disabled={disabled} onClick={() => inspect()}>{text.read}</button>
-    {catalogue && <>{focusName !== undefined && elementFocus.missing && <ErrorBox message={tableElementsZh.missing(focusName)}/>}<section aria-label={text.catalogue}><h3>{text.catalogue}</h3>{!catalogue.indexes.length && <p>{text.noIndexes}</p>}<div className="sqlite-index-catalogue">{catalogue.indexes.map(index => <article key={index.name} {...elementFocus.rowProps(index)} className="sqlite-index-entry" aria-label={index.name}><strong>{index.name}</strong><p>{text.origins[index.origin]} · {text.unique}：{index.unique ? text.yes : text.no} · {text.partial}：{index.partial ? text.yes : text.no}</p><pre aria-label={text.sql + ' ' + index.name}>{index.sql ?? text.noSql}</pre><ul>{index.keys.map(key => <li key={key.seqno}>{key.seqno} / {key.cid} / {key.name ?? text.expression} / {key.desc ? text.desc : text.asc} / {key.collation ?? ''} / {key.key ? text.key : text.auxiliary}</li>)}</ul><div className="sqlite-index-actions"><button type="button" aria-label={text.replace(index.name)} disabled={draftDisabled || !!editor || index.origin !== 'c'} onClick={() => openDesign(index)}>{text.replace(index.name)}</button><button type="button" aria-label={text.drop(index.name)} disabled={draftDisabled || !!editor || index.origin !== 'c'} onClick={() => drop(index)}>{text.drop(index.name)}</button></div></article>)}</div></section><button type="button" disabled={draftDisabled || !!editor} onClick={() => openDesign()}>{text.add}</button></>}
+  return <Modal title={text.title} wide onClose={() => close()}><div className="modal-content sqlite-indexes" aria-busy={busy || closing}><p>{fixed.target.connectionId} / {fixed.target.database} / {fixed.target.table}</p><UsageHelp><p>{text.scope}</p><p>{text.expressionHint}</p><p>{text.automatic}</p></UsageHelp>{isReadOnly && <p className="warning-text">{text.readonly}</p>}{!fixed.selection && <button type="button" disabled={disabled} onClick={() => inspect()}>{text.read}</button>}
+    {catalogue && !fixed.selection && <>{focusName !== undefined && elementFocus.missing && <ErrorBox message={tableElementsZh.missing(focusName)}/>}<section aria-label={text.catalogue}><h3>{text.catalogue}</h3>{!catalogue.indexes.length && <p>{text.noIndexes}</p>}<div className="sqlite-index-catalogue">{catalogue.indexes.map(index => <article key={index.name} {...elementFocus.rowProps(index)} className="sqlite-index-entry" aria-label={index.name}><strong>{index.name}</strong><p>{text.origins[index.origin]} · {text.unique}：{index.unique ? text.yes : text.no} · {text.partial}：{index.partial ? text.yes : text.no}</p><pre aria-label={text.sql + ' ' + index.name}>{index.sql ?? text.noSql}</pre><ul>{index.keys.map(key => <li key={key.seqno}>{key.seqno} / {key.cid} / {key.name ?? text.expression} / {key.desc ? text.desc : text.asc} / {key.collation ?? ''} / {key.key ? text.key : text.auxiliary}</li>)}</ul><div className="sqlite-index-actions"><button type="button" aria-label={text.replace(index.name)} disabled={draftDisabled || !!editor || index.origin !== 'c'} onClick={() => openDesign(index)}>{text.replace(index.name)}</button><button type="button" aria-label={text.drop(index.name)} disabled={draftDisabled || !!editor || index.origin !== 'c'} onClick={() => drop(index)}>{text.drop(index.name)}</button></div></article>)}</div></section><button type="button" disabled={draftDisabled || !!editor} onClick={() => openDesign()}>{text.add}</button></>}
     {editor && catalogue && <section aria-label={text.editor}><h3>{text.editor}</h3>{editor.manual && <><p className="warning-text">{text.manual}</p><label><input type="checkbox" aria-label={text.manualConfirm} checked={editor.confirmed} disabled={draftDisabled} onChange={event => { if (draft.editor === editor) change({ editor: { ...editor, confirmed: event.target.checked } }); }}/>{text.manualConfirm}</label></>}<Field label={text.name}><input aria-label={text.editing} value={editor.design.name} disabled={draftDisabled || !!editor.original} onChange={event => editDesign(editor, { ...editor.design, name: event.target.value })}/></Field><label><input type="checkbox" aria-label={text.unique} checked={editor.design.unique} disabled={draftDisabled} onChange={event => editDesign(editor, { ...editor.design, unique: event.target.checked })}/>{text.unique}</label>
       {editor.design.keys.map((key, index) => <div className="sqlite-index-key" key={index}><select aria-label={text.keyKind(index + 1)} value={key.kind} disabled={draftDisabled} onChange={event => editKey(editor, key, event.target.value === 'expression' ? { kind: 'expression', expression: '', order: key.order, ...(key.collation ? { collation: key.collation } : {}) } : { kind: 'column', name: catalogue.columns[0].name, order: key.order, ...(key.collation ? { collation: key.collation } : {}) })}><option value="column">{text.column}</option><option value="expression">{text.expression}</option></select>{key.kind === 'column' ? <select aria-label={text.keyColumn(index + 1)} value={key.name} disabled={draftDisabled} onChange={event => { if (catalogue.columns.some(column => column.name === event.target.value)) editKey(editor, key, { ...key, name: event.target.value }); }}>{catalogue.columns.map(column => <option key={column.name} value={column.name}>{column.name}</option>)}</select> : <input aria-label={text.keyExpression(index + 1)} value={key.expression} disabled={draftDisabled} onChange={event => editKey(editor, key, { ...key, expression: event.target.value })}/>}<select aria-label={text.keyOrder(index + 1)} value={key.order} disabled={draftDisabled} onChange={event => editKey(editor, key, { ...key, order: event.target.value === 'desc' ? 'desc' : 'asc' })}><option value="asc">{text.asc}</option><option value="desc">{text.desc}</option></select><select aria-label={text.keyCollation(index + 1)} value={key.collation ?? ''} disabled={draftDisabled} onChange={event => { if (event.target.value && !catalogue.collations.includes(event.target.value)) return; const { collation: _old, ...rest } = key; editKey(editor, key, { ...rest, ...(event.target.value ? { collation: event.target.value } : {}) }); }}><option value="">{text.inheritCollation}</option>{key.collation && !catalogue.collations.includes(key.collation) && <option value={key.collation} disabled>{key.collation} · {text.unknownCollation}</option>}{catalogue.collations.map(name => <option key={name} value={name}>{name}</option>)}</select><button type="button" aria-label={text.upKey(index + 1)} disabled={draftDisabled || index === 0} onClick={() => editDesign(editor, { ...editor.design, keys: moved(editor.design.keys, index, -1) })}>↑</button><button type="button" aria-label={text.downKey(index + 1)} disabled={draftDisabled || index === editor.design.keys.length - 1} onClick={() => editDesign(editor, { ...editor.design, keys: moved(editor.design.keys, index, 1) })}>↓</button><button type="button" aria-label={text.removeKey(index + 1)} disabled={draftDisabled || editor.design.keys.length <= 1} onClick={() => editDesign(editor, { ...editor.design, keys: editor.design.keys.filter(value => value !== key) })}>×</button></div>)}
       <button type="button" disabled={draftDisabled || editor.design.keys.length >= sqliteIndexesLimits.keys} onClick={() => editDesign(editor, { ...editor.design, keys: [...editor.design.keys, { kind: 'column', name: catalogue.columns[0].name, order: 'asc' }] })}>{text.addKey}</button><Field label={text.where}><textarea aria-label={text.where} value={editor.design.where ?? ''} disabled={draftDisabled} onChange={event => { const { where: _old, ...rest } = editor.design; editDesign(editor, { ...rest, ...(event.target.value.trim() ? { where: event.target.value } : {}) }); }}/></Field><div className="sqlite-index-actions"><button type="button" disabled={draftDisabled || editor.manual && !editor.confirmed} onClick={() => saveDesign(editor)}>{text.saveDesign}</button><button type="button" disabled={draftDisabled} onClick={() => { if (draft.editor === editor) change({ editor: undefined }); }}>{text.cancelDesign}</button></div></section>}

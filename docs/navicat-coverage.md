@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+SQLite 与 PostgreSQL、MySQL 或 MariaDB 的跨库结构窗口可沿用字段配对比较索引并导出报告。SQLite 作为目标时，可补建或重建所选普通全列索引，目标独有和特殊索引保留。预览和提交前复核来源目录，目标在同一事务内处理所选索引。M02 继续为部分覆盖。[使用说明](user-guide.md)
+
 从 SQLite 向 PostgreSQL、MySQL 或 MariaDB 同步已有普通字段时，可以同步可空性、替换或移除兼容的常量默认值，并同批补建字段。原目标字段名称、已有值和未选定义保留，预览与提交前核对来源结构。[使用说明](user-guide.md)
 
 从 PostgreSQL、MySQL 或 MariaDB 向 SQLite 同步已有普通列时，可选择常量默认值及可空性差异，并同批补建新列。源结构在预览和提交时复核，事务逐行保留已有值并核对重建后的定义。[使用说明](user-guide.md)

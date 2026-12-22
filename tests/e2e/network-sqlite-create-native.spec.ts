@@ -15,7 +15,8 @@ import { sqliteTableCreateZh as text } from '../../src/renderer/locales/sqliteTa
 import { sqliteColumnsZh as columnText } from '../../src/renderer/locales/sqliteColumns.zh-CN';
 import { sqliteTableRebuildZh as rebuildText } from '../../src/renderer/locales/sqliteTableRebuild.zh-CN';
 import { sqliteTableRebuildFactZh as rebuildFactText } from '../../src/renderer/locales/sqliteTableRebuildFact.zh-CN';
-import { sqliteNetworkStructureZh as structureText } from '../../src/renderer/locales/sqliteNetworkStructure.zh-CN';
+import { sqliteNetworkIndexesZh as indexCompareText, sqliteNetworkStructureZh as structureText } from '../../src/renderer/locales/sqliteNetworkStructure.zh-CN';
+import { sqliteIndexesZh as indexText } from '../../src/renderer/locales/sqliteIndexes.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
@@ -527,6 +528,60 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     writeLocal('DELETE FROM reverse_target WHERE id=10');
     await rebuild.getByRole('button', { name: rebuildText.close, exact: true }).click();
     await expect(structure.getByRole('checkbox', { name: structureText.changeField('amount'), exact: true })).toHaveCount(0);
+
+    // 只同步选中的普通索引。保留同名唯一索引和目标原有索引，来源目录变化应使旧预览失效。
+    await query('CREATE INDEX compare_order ON draft_target(label, amount DESC)');
+    await query('CREATE INDEX compare_replace ON draft_target(label)');
+    await query('CREATE INDEX compare_protected ON draft_target(amount)');
+    await query(pg ? 'CREATE INDEX compare_special ON draft_target(label) WHERE amount > 0'
+      : 'CREATE INDEX compare_special ON draft_target(label(4))');
+    writeLocal('CREATE INDEX compare_replace ON reverse_target(amount); CREATE UNIQUE INDEX compare_protected ON reverse_target(id)');
+    const originalIndexes = keptIndexes();
+    await structure.getByRole('button', { name: indexCompareText.open, exact: true }).click();
+    const indexCompare = page.getByRole('dialog', { name: indexCompareText.title, exact: true });
+    const indexDraft = page.getByRole('dialog', { name: indexText.title, exact: true });
+    const indexApply = indexDraft.getByRole('button', { name: indexText.apply, exact: true });
+    const chooseIndex = (name: string) => indexCompare.getByRole('checkbox', { name: indexCompareText.selected(name), exact: true });
+    const indexReport = await setDataCompareReportPath(application, info, '跨库索引报告.json', structureReport.defaultName, structureReport.save);
+    await indexCompare.getByRole('button', { name: structureReport.save, exact: true }).click();
+    await expect.poll(() => {
+      try { return structureCompareReportSchema.parse(JSON.parse(readFileSync(indexReport, 'utf8'))); } catch { return undefined; }
+    }).toMatchObject({ engine: 'sqlite-network', scope: 'indexes', sqliteNetwork: { sqliteSide: 'target', networkDialect: dialect },
+      differences: expect.arrayContaining([expect.objectContaining({ name: 'compare_replace', status: 'changed' }),
+        expect.objectContaining({ name: 'compare_protected', status: 'unknown' })]) });
+    async function previewIndexes() {
+      await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_special' })).toContainText(indexCompareText.manual);
+      await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_protected' })).toContainText(indexCompareText.manual);
+      for (const name of ['compare_special', 'compare_protected', 'reverse_target_amount']) await expect(chooseIndex(name)).toHaveCount(0);
+      await chooseIndex('compare_order').check();
+      await chooseIndex('compare_replace').check();
+      await indexCompare.getByRole('button', { name: indexCompareText.preview, exact: true }).click();
+      await indexDraft.getByRole('button', { name: indexText.preview, exact: true }).click();
+      const sql = indexDraft.getByLabel(indexText.previewTitle, { exact: true });
+      await expect(sql).toContainText('DROP INDEX main."compare_replace"');
+      await expect(sql).toContainText(/"备注"(?: ASC)?, "amount" DESC/);
+      await indexDraft.getByLabel(indexText.confirmation, { exact: true }).fill('main.reverse_target');
+      expect(keptIndexes()).toEqual(originalIndexes);
+    }
+    await previewIndexes();
+    await query('CREATE INDEX compare_late ON draft_target(spare)');
+    await indexApply.click();
+    await expect(indexDraft.getByRole('alert')).toContainText(indexCompareText.sourceChanged);
+    expect(keptIndexes()).toEqual(originalIndexes);
+    await indexDraft.getByRole('button', { name: indexText.close, exact: true }).click();
+    await indexDraft.getByRole('button', { name: indexText.discardClose, exact: true }).click();
+    await previewIndexes();
+    await indexApply.click();
+    await expect(indexDraft.getByText(indexText.committed, { exact: true })).toBeVisible();
+    expect(read("SELECT name, [desc] AS descending FROM pragma_index_xinfo('compare_order') WHERE [key] = 1 ORDER BY seqno"))
+      .toEqual([{ name: '备注', descending: 0 }, { name: 'amount', descending: 1 }]);
+    expect(read("SELECT name FROM pragma_index_xinfo('compare_replace') WHERE [key] = 1")).toEqual([{ name: '备注' }]);
+    expect(keptIndexes().filter(row => row.name !== 'compare_replace' && row.name !== 'compare_order'))
+      .toEqual(originalIndexes.filter(row => row.name !== 'compare_replace'));
+    expect(imported()).toEqual(prior);
+    await indexDraft.getByRole('button', { name: indexText.close, exact: true }).click();
+    await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_order' })).toContainText(indexCompareText.same);
+    await indexCompare.getByRole('button', { name: indexCompareText.back, exact: true }).click();
     await structure.getByRole('button', { name: structureText.close, exact: true }).click();
     await direct.getByRole('checkbox', { name: mapping.key + ' ref', exact: true }).check();
     await run.click();
@@ -925,6 +980,11 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     const syncedLabel = structure.getByRole('row').filter({ hasText: 'remote_label ·' });
     await expect(syncedLabel).toBeVisible();
     await expect(syncedLabel).not.toContainText(structureText.defaultValue);
+    writeLocal('CREATE INDEX compare_direction ON existing_source("本地标签" DESC)');
+    await query('CREATE INDEX compare_direction ON existing_target(remote_label DESC)');
+    await structure.getByRole('button', { name: indexCompareText.open, exact: true }).click();
+    await expect(indexCompare.getByRole('row').filter({ hasText: 'compare_direction' })).toContainText(indexCompareText.same);
+    await expect(indexCompare.getByRole('button', { name: indexCompareText.preview, exact: true })).toHaveCount(0);
   } finally {
     await postgres?.end();
     await mysql?.end();

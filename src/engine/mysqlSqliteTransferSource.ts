@@ -3,16 +3,18 @@ import type { DataRow } from '../shared/contracts';
 import type { MysqlSqliteSource } from '../shared/mysqlSqliteTransfer';
 import { sqliteDataCompareLimits } from '../shared/sqliteDataCompare';
 import type { SqliteNetworkCompareProjection } from '../shared/sqliteNetworkCompare';
-import { sqliteNetworkStorageType } from '../shared/sqliteNetworkStructure';
+import { sqliteNetworkStorageType, type SqliteNetworkIndex } from '../shared/sqliteNetworkStructure';
 import { assertTransferJsonVersion, beginMysqlTransferSource, crossEngineMysqlWhere, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferRowTable } from './mysqlDataTransfer';
 import { identifier, qualified } from './sql';
 import { collectSqliteComparisonValues, emptySqliteTransferRows, openSqliteTransferSnapshot, sqliteTransferProjection,
   type SqliteTransferDestination, type SqliteTransferReadMode,
   type SqliteTransferSnapshot } from './sqliteTransferSnapshot';
-import { structureTaskQuery } from './structureDefinition';
+import { readStructureDefinition, structureDocumentOf, structureTaskQuery } from './structureDefinition';
 import { readSqliteNetworkKeyScope, sqliteNetworkKeyPart } from './sqliteNetworkCompareKeys';
 import { mysqlSqliteColumnDefault } from './sqliteNetworkColumnDefaults';
+import { readSchemaCompareIndexes } from './schemaCompareIndexes';
+import { readTableDefaultEncodingTail } from './tableDefaultEncodingSql';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const integers = new Set(['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'INTEGER', 'BIGINT', 'YEAR']);
@@ -35,12 +37,33 @@ function sqliteValue(value: string | null, kind: SqliteTransferSnapshot['kinds']
   return Object.is(float, -0) ? '-0' : String(float);
 }
 
+/** 元数据锁内读取原生索引定义。特殊索引可查看原文，投影只使用明确的普通 InnoDB 全列键。 */
+async function readMysqlSqliteIndexes(context: TransferContext, target: MysqlSqliteSource): Promise<SqliteTransferSnapshot> {
+  const read = await readStructureDefinition(context, target, true);
+  const document = structureDocumentOf(read);
+  const { tail, reasons } = readTableDefaultEncodingTail(document.tail.raw, document.context);
+  const innodb = !reasons.length && tail.some((token, index) => token.kind === 'word' && token.value.toUpperCase() === 'ENGINE' &&
+    tail[index + 1]?.value === '=' && tail[index + 2]?.value.toUpperCase() === 'INNODB');
+  const indexes: SqliteNetworkIndex[] = readSchemaCompareIndexes(document).indexes.filter(index => index.kind !== 'primary').map(index => ({
+    name: index.name, unique: index.kind === 'unique', method: index.method ?? '—', definition: index.rawSql,
+    plain: innodb && index.kind === 'ordinary' && index.method === 'BTREE' && !index.opaqueReasons.length &&
+      index.attributes.every(attribute => attribute.kind === 'method' || attribute.kind === 'comment') &&
+      index.parts.length > 0 && index.parts.every(part => part.columnName !== undefined && part.prefixLength === undefined && !part.opaqueReasons.length),
+    parts: index.parts.map(part => ({ name: part.columnName ?? null, order: part.direction ?? 'asc' })),
+  }));
+  await structureTaskQuery(context, 'ROLLBACK');
+  context.checkCancelled();
+  return { ...emptySqliteTransferRows, sourceColumns: document.columns.map(column => column.name), kinds: [], indexes,
+    schema: JSON.stringify([read.identity, read.source, read.encodings, read.normalizedMode, read.serverVersion]) };
+}
+
 /** 原生行摘要与扫描顺序无关，重新捕获后仍单独核对实际交给 SQLite 的文件字节。 */
 export async function readMysqlSqliteSnapshot(context: TransferContext, request: MysqlSqliteSource, digestKey: Buffer,
   destination?: SqliteTransferDestination, mode?: SqliteTransferReadMode, comparison?: SqliteNetworkCompareProjection): Promise<SqliteTransferSnapshot> {
   const { table: name, database, connectionId, filter } = request, endpoint = { database, connectionId };
   await beginMysqlTransferSource(context);
   await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(database, name) + ' LIMIT 0');
+  if (mode === 'indexes') return readMysqlSqliteIndexes(context, request);
   const table = await readTransferTable(context, endpoint, name, { lockedForeignKeys: true, readDefaults: mode === 'structure' });
   if (!table.serverIdentity) throw Error('无法核对 MySQL／MariaDB 来源实例');
   const columns = sqliteTransferProjection(table.columns, comparison?.columns);

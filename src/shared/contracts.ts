@@ -659,6 +659,7 @@ export interface CommandMap {
   'sqlite.compareData': { input: import('./sqliteDataCompare').SqliteDataCompareInput; output: import('./sqliteDataCompare').SqliteDataCompareOutput };
   'sqlite.compareNetworkData': { input: import('./sqliteNetworkCompare').SqliteNetworkCompareInput; output: import('./sqliteDataCompare').SqliteDataCompareOutput };
   'sqlite.networkStructure.inspect': { input: import('./sqliteNetworkStructure').SqliteNetworkStructureInspectInput; output: import('./sqliteNetworkStructure').SqliteNetworkStructureCatalogue };
+  'sqlite.networkIndexes.inspect': { input: import('./sqliteNetworkStructure').SqliteNetworkStructureInspectInput; output: import('./sqliteNetworkStructure').SqliteNetworkIndexCatalogue };
   'sqlite.compareData.cancel': { input: { taskId: string }; output: void };
   'sqlite.compareSync.batchPreview': { input: import('./sqliteBatchSync').SqliteBatchSyncPreviewInput; output: import('./sqliteBatchSync').SqliteBatchSyncPreview | null };
   'sqlite.compareSync.batchApply': { input: import('./dataCompareBatchSync').BatchSyncApplyInput; output: import('./sqliteTableEdit').SqliteTableEditOutcome };

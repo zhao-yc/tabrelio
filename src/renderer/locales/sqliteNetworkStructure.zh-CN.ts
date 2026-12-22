@@ -28,3 +28,19 @@ export const sqliteNetworkStructureZh = {
   networkCommitted: '网络库补列已确认完成', networkUncertain: '补列结果待核对，请重新读取目标结构。',
   ignored: ['索引', '外键', 'CHECK', '触发器', '动态默认值和生成列表达式的语义'],
 } as const;
+export const sqliteNetworkIndexesZh = {
+  title: '跨库索引比较', open: '比较索引', back: '返回字段比较',
+  read: '读取索引差异', loading: '正在读取两侧原生索引目录…',
+  coverage: '按索引名称、配对后的键字段和方向核对。普通索引写入 SQLite 后使用目标字段的排序规则和 SQLite 的空值顺序。',
+  networkTarget: '网络库为目标时可查看索引差异。',
+  localTarget: '可同步来源独有或同名变化的普通全列索引。目标独有索引会保留。',
+  none: '两侧没有可列出的索引', index: '索引', status: '比较结果', select: '选择同步',
+  manual: '需人工核对', same: '键字段和方向一致', changed: '键字段或方向不同',
+  sourceOnly: '仅来源有', targetOnly: '仅目标有', readOnly: 'SQLite 目标连接为只读。',
+  definition: '查看原定义', automatic: '自动索引',
+  preview: '预览同步索引', selected: (name: string) => `同步索引 ${name}`,
+  replace: (name: string) => `重建索引 ${name}`, addition: (name: string) => `新增索引 ${name}`,
+  sourceChanged: '网络库索引目录已变化，请返回并重新比较',
+  targetChanged: 'SQLite 索引或表定义已变化，请返回并重新比较',
+  ignored: ['跨库排序规则及空值排序语义', '主键', '索引注释和存储参数'],
+} as const;

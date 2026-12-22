@@ -575,6 +575,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'sqlite.compareData': sqliteDataCompareSchema,
   'sqlite.compareNetworkData': sqliteNetworkCompareSchema,
   'sqlite.networkStructure.inspect': sqliteNetworkStructureInspectSchema,
+  'sqlite.networkIndexes.inspect': sqliteNetworkStructureInspectSchema,
   'sqlite.compareData.cancel': z.object({ taskId: id }).strict(),
   'sqlite.compareSync.batchPreview': sqliteBatchSyncPreviewSchema,
   'sqlite.compareSync.batchApply': batchSyncApplySchema,

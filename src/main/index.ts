@@ -34,7 +34,7 @@ import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sql
   type SqliteDataCompareOutput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
 import type { SqliteNetworkCompareInput, SqliteNetworkCompareKey } from '../shared/sqliteNetworkCompare';
 import { mappedKeyNames } from '../shared/dataCompareMapping';
-import { sqliteNetworkStructureCatalogueSchema, type SqliteNetworkStructureInspectInput } from '../shared/sqliteNetworkStructure';
+import { sqliteNetworkIndexCatalogueSchema, sqliteNetworkStructureCatalogueSchema, type SqliteNetworkStructureInspectInput } from '../shared/sqliteNetworkStructure';
 import { sameConnectionFamily } from '../shared/connectionDialect';
 import { postgresTableExportExtension, type PostgresImportKey, type PostgresSqliteImportPreviewInput, type PostgresTableImportCheckInput, type PostgresTableImportChooseInput } from '../shared/postgresTable';
 import { createSqlitePostgresSpool, type SqlitePostgresPreview } from './sqlitePostgresImport';
@@ -1961,8 +1961,9 @@ async function compareSqliteSourceForNetworkSync(input: SqliteNetworkCompareInpu
   } finally { if (networkDataComparison === record) networkDataComparison = undefined; }
 }
 
-/** 复用传输的结构模式读取原列目录和存储投影，只交付摘要及字段属性。 */
-async function inspectSqliteNetworkStructure(input: SqliteNetworkStructureInspectInput, owner: MainInvocation | undefined) {
+/** 目录读取与数据比较使用同一连接所有权和取消路径，目录摘要由主进程计算。 */
+async function inspectSqliteNetworkCatalogue(input: SqliteNetworkStructureInspectInput, owner: MainInvocation | undefined,
+  mode: 'structure' | 'indexes') {
   return withSqliteComparison(input.taskId, input.sqlite.connectionId, input.network.connectionId, owner, async ({ signal, assertOwner }) => {
     if (!broker.isSqliteConnection(input.sqlite.connectionId)) throw Error('请选择已保存的 SQLite 连接');
     const taskId = randomUUID();
@@ -1970,11 +1971,11 @@ async function inspectSqliteNetworkStructure(input: SqliteNetworkStructureInspec
     signal.addEventListener('abort', cancel, { once: true });
     try {
       assertOwner();
-      const snapshot = await readDatabaseSqliteSnapshot(input.network, taskId, randomBytes(32).toString('hex'), undefined, 'structure');
+      const snapshot = await readDatabaseSqliteSnapshot(input.network, taskId, randomBytes(32).toString('hex'), undefined, mode);
       assertOwner();
-      return sqliteNetworkStructureCatalogueSchema.parse({
-        fingerprint: createHash('sha256').update(snapshot.schema).digest('hex'), columns: snapshot.structure,
-      });
+      const fingerprint = createHash('sha256').update(snapshot.schema).digest('hex');
+      return mode === 'indexes' ? sqliteNetworkIndexCatalogueSchema.parse({ fingerprint, columns: snapshot.sourceColumns, indexes: snapshot.indexes })
+        : sqliteNetworkStructureCatalogueSchema.parse({ fingerprint, columns: snapshot.structure });
     } finally { signal.removeEventListener('abort', cancel); }
   });
 }
@@ -4192,7 +4193,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'sqlite.compareSync.apply': return applySqliteSync(input, columns);
     case 'sqlite.compareData': return compareSqliteData(input, columns);
     case 'sqlite.compareNetworkData': return compareSqliteNetworkData(input, columns);
-    case 'sqlite.networkStructure.inspect': return inspectSqliteNetworkStructure(input, columns);
+    case 'sqlite.networkStructure.inspect': return inspectSqliteNetworkCatalogue(input, columns, 'structure');
+    case 'sqlite.networkIndexes.inspect': return inspectSqliteNetworkCatalogue(input, columns, 'indexes');
     case 'sqlite.compareData.cancel':
       columnsMain.assertCapturedOwner(columns);
       if (sqliteComparison && sqliteComparison.id === input.taskId && columnsMain.sharesDocumentOwner(sqliteComparison.owner, columns!))
@@ -5280,7 +5282,7 @@ else {
             payload.command === 'postgres.table.presets.open') && (input as { includeReadStatements?: true }).includeReadStatements)
           tableReadRevision = store.connectionRevision();
         if ((payload.command === 'connections.save' || payload.command === 'connections.test') && (input as ConnectionProfile).dialect === 'sqlite' || payload.command === 'files.choose' && (input as { purpose?: string }).purpose === 'sqlite-database' || payload.command === 'files.createSqlite') columns = columnsMain.capture(event);
-        if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareNetworkData' || payload.command === 'sqlite.networkStructure.inspect' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
+        if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareNetworkData' || payload.command === 'sqlite.networkStructure.inspect' || payload.command === 'sqlite.networkIndexes.inspect' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
         if (payload.command === 'sqlite.databaseCopy' || payload.command === 'query.cancel' && tasks.get((input as { taskId: string }).taskId)?.kind.startsWith('sqlite.databaseCopy.')) columns = columnsMain.capture(event);
         if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') ||
             payload.command === 'sqlite.structureCompare.exportSql' || payload.command === 'sqlite.structureCompare.apply' ||

@@ -3,6 +3,7 @@ import type { ConnectionProfile } from '../../shared/contracts';
 import type { DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import type { SqliteColumnsInspectOutput, SqliteColumnsOutcome, SqliteColumnsTarget } from '../../shared/sqliteColumns';
 import { sqliteColumnsLimits } from '../../shared/sqliteColumns';
+import type { SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { sqliteTableRebuildLimits } from '../../shared/sqliteTableRebuild';
 import { tableColumnPatchLimits, type TableColumnPatchTarget } from '../../shared/tableColumnPatches';
 import type { SqliteNetworkCompareScope } from '../../shared/sqliteNetworkCompare';
@@ -10,7 +11,7 @@ import type { SqliteNetworkStructureCatalogue } from '../../shared/sqliteNetwork
 import { structureCompareReportFormat, type StructureCompareReport } from '../../shared/structureCompareReport';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresDataCompareZh } from '../../shared/postgresDataCompare';
-import { sqliteNetworkStructureZh as text } from '../locales/sqliteNetworkStructure.zh-CN';
+import { sqliteNetworkIndexesZh, sqliteNetworkStructureZh as text } from '../locales/sqliteNetworkStructure.zh-CN';
 import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
 import { assertSqliteTableRebuildTargetAvailable } from '../sqliteTableRebuildAvailability';
 import { sqliteColumnStructureKey } from '../sqliteStructureColumnsCompare';
@@ -22,6 +23,7 @@ import { DataCompareMapping } from './DataCompareMapping';
 import { SqliteColumnsDialog, sqliteColumnsServices, type SqliteColumnsServices } from './SqliteColumnsDialog';
 import { SqliteTableRebuildDialog, sqliteTableRebuildServices, type SqliteTableRebuildSelection, type SqliteTableRebuildServices } from './SqliteTableRebuildDialog';
 import { SqliteNetworkColumnSyncDialog } from './SqliteNetworkColumnSyncDialog';
+import { SqliteNetworkIndexCompareDialog } from './SqliteNetworkIndexCompareDialog';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { ErrorBox, Modal } from './ui';
 import '../sqliteDataCompare.css';
@@ -33,18 +35,20 @@ type Draft = { fingerprint: string; targetVersion: number } & (
   { kind: 'rebuild'; selection: SqliteTableRebuildSelection; services: SqliteTableRebuildServices }
 );
 
-export function SqliteNetworkStructureDialog({ scope, initialMapping, connections, fromData, onClose, onDirtyChange, onApplied, onUncertain, onRebuildFinished, onNetworkApplied }: {
+export function SqliteNetworkStructureDialog({ scope, initialMapping, connections, fromData, onClose, onDirtyChange, onApplied, onUncertain, onRebuildFinished, onNetworkApplied, onIndexFinished }: {
   scope: SqliteNetworkCompareScope; initialMapping: Mapping; connections: readonly ConnectionProfile[]; fromData?: boolean;
   onClose(): void; onDirtyChange(dirty: boolean): void;
   onApplied(outcome: SqliteColumnsOutcome, version: number): void; onUncertain(target: SqliteColumnsTarget, version: number): void;
   onRebuildFinished(target: SqliteColumnsTarget, version: number, verified: boolean): void;
   onNetworkApplied(target: TableColumnPatchTarget, verified: boolean): void;
+  onIndexFinished(target: SqliteIndexesTarget, version: number, verified: boolean): void;
 }) {
   const [mapping, setMapping] = useState(initialMapping);
   const [result, setResult] = useState<CataloguePair>();
   const [selected, setSelected] = useState<string[]>([]);
   const [draft, setDraft] = useState<Draft>();
   const [networkDraft, setNetworkDraft] = useState<{ additions: SqliteNetworkColumnAddition[]; changes: SqliteNetworkColumnChange[] }>();
+  const [showIndexes, setShowIndexes] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const alive = useRef(false), active = useRef<{ network: string; sqlite: string; cancelled: boolean }>(undefined);
   const { sqlite, network, sqliteSide } = scope;
@@ -190,6 +194,9 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
 
   function closeDraft() { setDraft(undefined); void read(); }
 
+  if (showIndexes) return <SqliteNetworkIndexCompareDialog scope={scope} mapping={mapping} connections={connections}
+    onClose={() => setShowIndexes(false)} onDirtyChange={onDirtyChange} onIndexFinished={onIndexFinished}/>;
+
   if (draft?.kind === 'rebuild') return <SqliteTableRebuildDialog target={sqlite} targetVersion={draft.targetVersion}
     selection={draft.selection} services={draft.services} beforeWriteCheck={verifySource} onDirtyChange={onDirtyChange}
     onApplied={outcome => onRebuildFinished(outcome.target, draft.targetVersion, true)}
@@ -243,6 +250,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
     </div>
     <footer className="modal-footer">
       <button disabled={busy} onClick={() => void read()}>{text.read}</button>
+      <button disabled={busy} onClick={() => setShowIndexes(true)}>{sqliteNetworkIndexesZh.open}</button>
       {busy && <button onClick={cancel}>{text.cancel}</button>}
       {canChange && <button className="primary" disabled={busy || !selected.length} onClick={prepareDraft}>
         {sqliteSide === 'source' ? selectedNetworkChanges.length ? text.openNetworkSyncDraft : text.openNetworkDraft

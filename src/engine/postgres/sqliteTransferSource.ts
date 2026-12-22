@@ -5,11 +5,12 @@ import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import type { DataRow } from '../../shared/contracts';
 import { sqliteDataCompareLimits } from '../../shared/sqliteDataCompare';
 import type { SqliteNetworkCompareProjection } from '../../shared/sqliteNetworkCompare';
-import { sqliteNetworkStorageType } from '../../shared/sqliteNetworkStructure';
+import { sqliteNetworkStorageType, type SqliteNetworkIndex } from '../../shared/sqliteNetworkStructure';
 import { readSqliteNetworkKeyScope, sqliteNetworkKeyPart } from '../sqliteNetworkCompareKeys';
 import { postgresSqliteColumnDefault } from '../sqliteNetworkColumnDefaults';
 import type { PostgresConnection } from './connection';
 import { readRelation } from './tableWorkspace';
+import { readPostgresStructureFacts } from './relationStructure';
 import { collectSqliteComparisonValues, emptySqliteTransferRows, openSqliteTransferSnapshot, sqliteTransferProjection,
   type SqliteTransferDestination, type SqliteTransferReadMode,
   type SqliteTransferSnapshot } from '../sqliteTransferSnapshot';
@@ -36,6 +37,35 @@ function sourceColumn(name: string, oid: string) {
   return { sql: `pg_catalog.encode(${content}, 'hex')`, kind, convert: (hex: string) => decoder.decode(Buffer.from(hex, 'hex')) } as const;
 }
 
+/** 通过 pg_index 证明普通全列键。原始 DDL 只供审阅，绝不作为 SQLite SQL 执行。 */
+async function readPostgresSqliteIndexes(connection: PostgresConnection, table: string, check: () => void): Promise<SqliteTransferSnapshot> {
+  const { output, oid, indexIds } = await readPostgresStructureFacts(connection, table);
+  if (output.kind !== 'r' && output.kind !== 'p') throw Error('请选择 PostgreSQL 普通表或分区表');
+  check();
+  const plain = await connection.query(`SELECT x.indexrelid FROM pg_catalog.pg_index x
+    WHERE x.indrelid = $1::pg_catalog.oid AND x.indislive AND x.indisvalid AND x.indisready
+      AND NOT x.indisunique AND NOT x.indisreplident AND x.indpred IS NULL AND x.indexprs IS NULL AND x.indnatts = x.indnkeyatts
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(x.indkey) WITH ORDINALITY AS k(attnum, pos)
+        LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum AND NOT a.attisdropped
+        LEFT JOIN pg_catalog.pg_opclass o ON o.oid = x.indclass[(k.pos - 1)::int]
+        LEFT JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace
+        WHERE a.attnum IS NULL OR n.nspname IS DISTINCT FROM 'pg_catalog' OR o.opcdefault IS DISTINCT FROM true
+          OR a.attcollation IS DISTINCT FROM x.indcollation[(k.pos - 1)::int])
+    ORDER BY x.indexrelid`, [oid], { rows: 512, bytes: 64 * 1024 });
+  if (plain.truncated) throw Error('PostgreSQL 索引目录超过读取上限');
+  const supported = new Set(plain.rows.map(row => String(row.c0)));
+  const indexes: SqliteNetworkIndex[] = output.indexes.filter(index => !index.primary).map(index => ({
+    name: index.name, unique: index.unique, method: index.method, definition: index.definition,
+    plain: index.method === 'btree' && !index.constraint && supported.has(indexIds.get(index.name)!) &&
+      !!index.parts?.length && index.parts.every(part => part.key && !!part.column && part.nullsFirst === part.descending),
+    parts: (index.parts ?? []).filter(part => part.key).map(part => ({ name: part.column ?? null, order: part.descending ? 'desc' : 'asc' })),
+  }));
+  await connection.query('ROLLBACK', undefined, budget());
+  check();
+  return { ...emptySqliteTransferRows, sourceColumns: output.columns.map(column => column.name), kinds: [], indexes,
+    schema: JSON.stringify([connection.serverIdentity, oid, [...indexIds], output.columns, indexes]) };
+}
+
 /** 开启单一只读快照，先核验普通表和分区树，再按背压流式写入 Main 的私有临时文件。 */
 export async function readPostgresSqliteSnapshot(connection: PostgresConnection, source: PostgresSqliteSource,
   check: () => void, destination?: SqliteTransferDestination, mode?: SqliteTransferReadMode, comparison?: SqliteNetworkCompareProjection): Promise<SqliteTransferSnapshot> {
@@ -48,6 +78,10 @@ export async function readPostgresSqliteSnapshot(connection: PostgresConnection,
       "bytea_output = 'hex'", 'extra_float_digits = 3']) await connection.query('SET LOCAL ' + setting, undefined, budget());
     const { schema, name } = postgresRelationName(source.table);
     await connection.query(`LOCK TABLE ${quote(schema)}.${quote(name)} IN ACCESS SHARE MODE`, undefined, budget());
+    if (mode === 'indexes') {
+      await connection.query('SET LOCAL search_path = pg_catalog', undefined, budget());
+      return await readPostgresSqliteIndexes(connection, source.table, check);
+    }
     const relation = await readRelation(connection, source.table, { readDefaults: mode === 'structure' });
     if (!['r', 'p'].includes(relation.kind) || !relation.canReadSystemColumns) throw Error('来源须为可读取全部列的 PostgreSQL 本地表');
     let partitions: unknown;

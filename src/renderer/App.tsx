@@ -1579,7 +1579,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     onApplied={(result, version) => refreshSqliteColumnsTarget(result.target, version,
       result.outcome === 'committed' && result.fact.commitAcknowledged && result.definitionVerified === true)}
     onUncertain={(target, version) => refreshSqliteColumnsTarget(target, version, false)}
-    onRebuildFinished={refreshSqliteRebuildTarget} onNetworkApplied={markStructureTarget}/>;
+    onRebuildFinished={refreshSqliteRebuildTarget} onNetworkApplied={markStructureTarget} onIndexFinished={refreshSqliteIndexesTarget}/>;
   const renderComparedTransfer: RenderComparedTransfer = (draft, back) => {
     const refresh = (id: string) => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
     if (draft.family === 'sqlite-outbound' || draft.family === 'sqlite-inbound') return <ComparedSqliteTransfer draft={draft}

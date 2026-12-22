@@ -56,7 +56,8 @@ export const structureCompareReportSchema = z.object({
   sqliteNetwork: z.object({ sqliteSide: z.enum(['source', 'target']), networkDialect: z.enum(['postgresql', 'mysql', 'mariadb']) }).strict().optional(),
 }).strict().refine(report => report.scope === 'view' ? report.engine === 'postgresql' && !!report.viewDefinitions : !report.viewDefinitions,
   '视图报告须包括已读取的视图定义').refine(report => report.engine === 'sqlite-network'
-    ? report.scope === 'columns' && !!report.sqliteNetwork : !report.sqliteNetwork, '跨库字段报告须注明 SQLite 所在侧和网络库类型');
+    ? (report.scope === 'columns' || report.scope === 'indexes') && !!report.sqliteNetwork : !report.sqliteNetwork,
+  'SQLite 跨库结构报告须注明比较类别、SQLite 所在侧和网络库类型');
 
 export type StructureCompareReport = z.infer<typeof structureCompareReportSchema>;
 
