@@ -3,7 +3,7 @@ import { batchPairLimit, dataCompareBatchConfigurationSchema, type ComparePair, 
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
 import { orderedSubset, subsetLimit, subsetMatches, subsetStatus, type BatchPairResult, type SubsetAction, type SubsetView } from '../dataCompareBatchSubset';
 import { subsetZh as text } from '../locales/dataCompareBatchSubset.zh-CN';
-import { dataCompareBatchZh as batch } from '../locales/dataCompareBatch.zh-CN';
+import { dataCompareBatchZh as batch, keyedTransferZh } from '../locales/dataCompareBatch.zh-CN';
 import { useWorkspace } from '../store';
 import { ErrorBox, Field } from './ui';
 
@@ -114,6 +114,8 @@ export function DataCompareBatchSubset({ family, source, target, pairs, results,
         {structure && <button type="button" disabled={disabled || selected.length > structureLimit} onClick={() => submit('structure')}>{text.structure}</button>}
         {transfer && <button type="button" disabled={disabled || !valid || selected.length > transferLimit}
           onClick={() => submit('transfer')}>{text.transfer}</button>}
+        {transfer && !fixed && <button type="button" disabled={disabled || !valid || selected.length > transferLimit}
+          onClick={() => submit('keyed')}>{keyedTransferZh.subset}</button>}
         {!fixed && <button type="button" disabled={disabled || !valid} onClick={() => submit('sync')}>{text.sync}</button>}
       </div>
     </>}

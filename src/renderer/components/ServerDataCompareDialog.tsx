@@ -27,7 +27,8 @@ import { networkCompareFilterSchema, reverseCompareFilter, type DataComparePairF
 import { emptyNetworkCompareFilter, NetworkCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
-import { comparedSingleTransfer, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
+import { comparedSingleTransfer, singleTransferBatch, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
+import { ComparedTransferButtons, useComparedTransferKeys } from './ComparedTransferKeys';
 import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
@@ -113,6 +114,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, all
   const [batch, setBatch] = useState(false);
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
+  const keyedTransfer = useComparedTransferKeys(setTransferDraft);
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'text' in initialPair.filter ? initialPair.filter : emptyNetworkCompareFilter);
   const [report, setReport] = useState<PostgresDataCompareOutput>(), [error, setError] = useState('');
@@ -236,6 +238,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, all
   if (structure && renderStructure) return renderStructure(structure, () => {
     clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
   });
+  if (keyedTransfer.review) return keyedTransfer.review;
   if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => {
     clear(); setTransferDraft(undefined); setSyncStatus(batchText.returnedFromTransfer);
   });
@@ -312,13 +315,18 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, all
         </> : <p>{text.noDiff}</p>}
       </>}
     </div>
-    <footer className="modal-footer"><button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
-      {renderTransfer && !preview && <button type="button" disabled={!ready || locked} onClick={() => {
+    <footer className="modal-footer sqlite-data-sync-preview-choice">
+      <button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
+      {renderTransfer && !preview && <ComparedTransferButtons disabled={!ready || locked} allowKeys={!fixedReview} start={keyed => {
         if (!canConfigure()) return;
-        try { setTransferDraft(comparedSingleTransfer(family, { source, target, mapping: mapping.length ? mapping : undefined,
-          filter: filter.text || filter.column || filter.targetColumn ? filter : undefined })); }
-        catch (reason) { setError(errorMessage(reason)); }
-      }}>{batchText.openTransferDraft}</button>}
+        try {
+          const pair = { source, target, mapping: mapping.length ? mapping : undefined,
+            filter: filter.text || filter.column || filter.targetColumn ? filter : undefined };
+          if (keyed) keyedTransfer.check(singleTransferBatch(family, pair));
+          else setTransferDraft(comparedSingleTransfer(family, pair));
+          configurationVersion.current++;
+        } catch (reason) { setError(errorMessage(reason)); }
+      }}/>}
       {renderStructure && !preview && <button type="button" disabled={!distinct || locked}
         onClick={() => { if (canConfigure()) setStructure(comparisonTableBatch(family, source, target, [{ source: source.table, target: target.table }])); }}>
         {batchText.compareTableStructure}</button>}

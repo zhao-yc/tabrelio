@@ -5,6 +5,7 @@ import { orderedSubset, resetSubsetResults, subsetLimit, subsetMatches, subsetSt
   type BatchPairResult, type SubsetView } from '../../src/renderer/dataCompareBatchSubset';
 import { DataCompareBatchSubset } from '../../src/renderer/components/DataCompareBatchSubset';
 import { subsetZh as text } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
+import { keyedTransferZh } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { useWorkspace } from '../../src/renderer/store';
 import { memoryDocument, MemoryEvent } from '../fixtures/memory-dom';
 
@@ -43,9 +44,9 @@ it('各窗口沿用自身的批次上限，超额或混有旧表对时拒绝整�
   const pairs = Array.from({ length: 32 }, (_, i) => ({ source: String(i), target: String(i) }));
   const all = new Set([...pairs].reverse());
   for (const family of ['sqlite', 'postgresql', 'mysql'] as const) {
-    for (const action of ['compare', 'export', 'sync', 'structure', 'transfer'] as const) {
+    for (const action of ['compare', 'export', 'sync', 'structure', 'transfer', 'keyed'] as const) {
       const limit = subsetLimit(family, action);
-      const limited = (action === 'structure' && family === 'sqlite') || (action === 'transfer' && family !== 'mysql');
+      const limited = (action === 'structure' && family === 'sqlite') || ((action === 'transfer' || action === 'keyed') && family !== 'mysql');
       expect(orderedSubset(pairs, all, limit)).toEqual(limited ? [] : pairs);
       expect(orderedSubset(pairs, new Set(pairs.slice(16)), limit)).toEqual(pairs.slice(16));
     }
@@ -92,7 +93,7 @@ it('只读核对仅提供比较和报告。表对、结果或连接变化后不�
   try {
     await render(1);
     expect(host.textContent).toContain(text.restricted);
-    for (const label of [text.sync, text.transfer, text.structure, text.views.included]) expect(host.textContent).not.toContain(label);
+    for (const label of [text.sync, text.transfer, keyedTransferZh.subset, text.structure, text.views.included]) expect(host.textContent).not.toContain(label);
     await click(text.select);
     await click(text.export);
     expect(apply).toHaveBeenCalledExactlyOnceWith('export', new Set(pairs));

@@ -196,7 +196,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
-      {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : compareText.transferDraftFromComparison}</p>}
+      {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
       {!fromComparison && <button type="button" disabled={disabled} onClick={() => edit(() => setBatch(true))}>{batchText.open}</button>}
       {!fromComparison && <TransferNamedProfiles kind="postgres" options={configuration.success && targetReady ? configuration.data : undefined} disabled={disabled}
         limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>}

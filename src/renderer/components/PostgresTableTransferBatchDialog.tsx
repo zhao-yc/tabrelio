@@ -378,7 +378,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
-      {initialDraft && <p>{compareText.transferDraftFromComparison}</p>}
+      {initialDraft && <p>{initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
       {fromComparison && <p>{text.inheritParents}</p>}
       {!fromComparison && <TransferNamedProfiles kind="postgres_batch" options={ready ? configuration.data : undefined} disabled={busy || unknown}
         limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>}

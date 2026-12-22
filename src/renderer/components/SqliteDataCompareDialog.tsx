@@ -23,7 +23,8 @@ import { dataCompareResultZh as resultText } from '../locales/dataCompareResult.
 import { emptySqliteCompareFilter, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
-import { comparedSingleTransfer, comparedSqliteInboundTransfer, comparedSqliteOutboundTransfer, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
+import { comparedSingleTransfer, singleTransferBatch, comparedSqliteInboundTransfer, comparedSqliteOutboundTransfer, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
+import { ComparedTransferButtons, useComparedTransferKeys } from './ComparedTransferKeys';
 import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
@@ -102,6 +103,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, all
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [networkStructureOpen, setNetworkStructureOpen] = useState(false);
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
+  const keyedTransfer = useComparedTransferKeys(setTransferDraft);
   const [mapping, setMapping] = useState<Mapping>(initialNetwork?.mapping ?? initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
   const [sqliteRange, setSqliteRange] = useState<SqliteTransferFilterDraft>(() => ({
@@ -293,6 +295,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, all
   if (structure && renderStructure) return renderStructure(structure, () => {
     clear(); setStructure(undefined); setSyncStatus(batchText.returnedFromStructure);
   });
+  if (keyedTransfer.review) return keyedTransfer.review;
   if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => {
     clear(); setTransferDraft(undefined); setSyncStatus(batchText.returnedFromTransfer);
   });
@@ -388,22 +391,28 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, all
         </> : <p>{text.noDiff}</p>}
       </>}
     </div>
-    <footer className="modal-footer"><button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
-      {renderTransfer && (!networkReview || selectedNetworkTables) && !preview && <button type="button"
-        disabled={locked || fixedSqliteTarget || targetKeysOnly || (networkReview ? !distinct || !mapping.length : !ready)} onClick={() => {
+    <footer className="modal-footer sqlite-data-sync-preview-choice">
+      <button className="primary" disabled={!ready || locked} onClick={() => void compare()}>{text.run}</button>
+      {renderTransfer && (!networkReview || selectedNetworkTables) && !preview && <ComparedTransferButtons allowKeys={!fixedReview}
+        disabled={locked || fixedSqliteTarget || targetKeysOnly || (networkReview ? !distinct || !mapping.length : !ready)} start={keyed => {
         // 右侧取键无法直接表达为左侧传输筛选，不能将范围意外扩大为左侧整表。
         if (!canConfigure() || targetKeysOnly) return;
         try {
-          const draft = !networkReview ? comparedSingleTransfer(family, { source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
-            mapping: mapping.length ? mapping : undefined, filter: hasFilter ? filter : undefined }) : networkReview.sqliteSide === 'source'
-            ? comparedSqliteOutboundTransfer(networkReview, mapping, sqliteConditions())
-            : comparedSqliteInboundTransfer(networkReview, mapping, serverConditions);
+          if (networkReview) {
+            setTransferDraft(networkReview.sqliteSide === 'source'
+              ? comparedSqliteOutboundTransfer(networkReview, mapping, sqliteConditions())
+              : comparedSqliteInboundTransfer(networkReview, mapping, serverConditions));
+          } else {
+            const pair = { source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
+              mapping: mapping.length ? mapping : undefined, filter: hasFilter ? filter : undefined };
+            if (keyed) keyedTransfer.check(singleTransferBatch(family, pair));
+            else setTransferDraft(comparedSingleTransfer(family, pair));
+          }
           // 迟到的方案载入不能替换已打开的传输窗口。
           configurationVersion.current++;
-          setTransferDraft(draft);
         }
         catch (reason) { setError(errorMessage(reason)); }
-      }}>{batchText.openTransferDraft}</button>}
+      }}/>}
       {renderNetworkStructure && networkReview && selectedNetworkTables && <button type="button" disabled={!distinct || locked} onClick={() => {
         if (canConfigure()) { configurationVersion.current++; setNetworkStructureOpen(true); }
       }}>{batchText.compareTableStructure}</button>}

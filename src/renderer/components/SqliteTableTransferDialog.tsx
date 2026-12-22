@@ -377,7 +377,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content">
-      {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : compareText.transferDraftFromComparison}</p>}
+      {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.copy.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
       <TransferNamedProfiles kind="sqlite" options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
         list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <fieldset disabled={disabled}>

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { comparedSingleTransfer, comparedSqliteInboundTransfer, comparedSqliteOutboundTransfer, comparedTransferDraft } from '../../src/renderer/comparedTableTransfer';
+import { comparedSingleTransfer, comparedSqliteInboundTransfer, comparedSqliteOutboundTransfer, comparedTransferDraft,
+  resolveComparedTransferKey, singleTransferBatch } from '../../src/renderer/comparedTableTransfer';
 import type { PostgresAdvancedTableFilter } from '../../src/shared/postgresTable';
 import { sqliteNetworkSourceFilter } from '../../src/shared/sqliteNetworkImportProfiles';
 
@@ -8,6 +9,68 @@ const rightScope = { connectionId: 'right', database: '目标库' };
 const source = { ...leftScope, table: 'orders' }, target = { ...rightScope, table: 'archive' };
 const mapping = [{ source: 'id', target: 'ref', key: true }, { source: 'note', target: 'label', key: false }];
 const filter = { column: 'note', targetColumn: 'label', text: 'A_%' };
+
+describe('按比较键配置传输', () => {
+  const composite = [...mapping, { source: 'region', target: 'area', key: true }];
+  const unique = { name: 'uq_area_ref', primary: false, columns: ['area', 'ref'] };
+  const primary = { name: 'PRIMARY', primary: true, columns: ['ref', 'area'] };
+  const pair = { source: 'orders', target: 'archive', mapping: composite };
+
+  it('必须精确命中整个键，默认比较要求两边主键字段相同，允许次序不同', () => {
+    const simple = { source: pair.source, target: pair.target };
+    expect(resolveComparedTransferKey(simple, unique.columns, [primary]).key).toBe(primary);
+    expect(() => resolveComparedTransferKey(simple, [], [primary])).toThrow('主键');
+    expect(() => resolveComparedTransferKey(simple, unique.columns, [unique])).toThrow('主键');
+    expect(() => resolveComparedTransferKey(simple, ['area', 'other'], [primary])).toThrow('主键');
+    for (const columns of [['area'], ['area', 'area'], ['area', 'ref', 'label'], ['area', 'label']]) {
+      expect(() => resolveComparedTransferKey(pair, [], [{ ...unique, columns }])).toThrow('完整');
+    }
+    const duplicates = [unique, { ...unique, name: '另一索引' }];
+    expect(() => resolveComparedTransferKey(pair, [], duplicates)).toThrow('多个');
+    expect(resolveComparedTransferKey(pair, [], [...duplicates, primary]).key).toBe(primary);
+  });
+
+  it.each([['merge', 'merge'], ['update-existing', 'updateExisting'], ['skip-existing', 'insertMissing']] as const)(
+    '%s 保留筛选、异名配对和目标索引原始列序，追加草稿不会继承按键设置', (mode, content) => {
+      const input = singleTransferBatch('mysql', { source, target, mapping: composite, filter });
+      const row = resolveComparedTransferKey(input.pairs[0], [], [unique]);
+      const draft = comparedTransferDraft(input, { mode, rows: [row] });
+      expect(draft).toMatchObject({ family: 'mysql', configuration: { content,
+        mappings: [{ table: 'orders', matchKey: { name: unique.name, columns: unique.columns },
+          fields: composite.map(({ source, target }) => ({ source, target })) }],
+        sourceFilters: [{ filters: [{ column: 'note', value: filter.text }] }] } });
+      expect(comparedTransferDraft(input)).toMatchObject({ configuration: { content: 'append' } });
+      expect(comparedTransferDraft(input)).not.toHaveProperty('configuration.mappings.0.matchKey');
+      expect(() => comparedTransferDraft(input, { mode, rows: [] })).toThrow('重新核对');
+      expect(() => comparedTransferDraft(input, { mode, rows: [{ ...row, pair }] })).toThrow('重新核对');
+    });
+
+  it('SQLite 业务键使用真实索引，主键沿用默认规则，目标筛选不转为写入条件', () => {
+    const input = { family: 'sqlite' as const, source: { ...leftScope, database: 'main' as const }, target: { ...rightScope, database: 'main' as const },
+      pairs: [{ ...pair, filter: { column: 'id', targetColumn: 'ref', value: { kind: 'integer' as const, value: '9007199254740993' } } },
+        { source: 'src', target: 'dst', mapping: composite }] };
+    const rows = input.pairs.map((p, i) => resolveComparedTransferKey(p, [], [i ? primary : unique]));
+    const draft = comparedTransferDraft(input, { mode: 'skip-existing', rows });
+    expect(draft).toMatchObject({ configuration: { copy: { mode: 'skip-existing', tables: [
+      { matchKey: { name: unique.name, columns: unique.columns }, sourceFilter: { filters: [{ column: 'id', value: { value: '9007199254740993' } }] } },
+      { source: 'src', name: 'dst' },
+    ] } } });
+    expect(draft).not.toHaveProperty('configuration.copy.tables.0.targetFilter');
+    expect(draft).not.toHaveProperty('configuration.copy.tables.1.matchKey');
+    expect(() => comparedTransferDraft(input, { mode: 'merge', rows: rows.reverse() })).toThrow('重新核对');
+  });
+
+  it('PostgreSQL 单表与多表沿用显式键标记，未指定配对时由预览核对默认主键', () => {
+    const input = { family: 'postgresql' as const, source: leftScope, target: rightScope, pairs: [pair] };
+    const row = resolveComparedTransferKey(pair, [], [unique]);
+    expect(comparedTransferDraft(input, { mode: 'merge', rows: [row] })).toMatchObject({
+      family: 'postgresql', configuration: { mode: 'merge', mapping: composite } });
+    const other = { source: 'src', target: 'dst' };
+    expect(comparedTransferDraft({ ...input, pairs: [pair, other] }, { mode: 'update-existing',
+      rows: [row, resolveComparedTransferKey(other, primary.columns, [primary])] })).toMatchObject({
+      family: 'postgresql-batch', configuration: { mode: 'update-existing', tables: [{ mapping: composite }, { mapping: undefined }] } });
+  });
+});
 
 describe('从数据比较创建传输草稿', () => {
   it('沿用 MySQL 表和字段别名，以字面包含筛选来源并默认追加', () => {

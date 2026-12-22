@@ -16,7 +16,7 @@ import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDa
 import { sqliteColumnsMessages } from '../../src/shared/sqliteColumns';
 import { postgresTableTransferZh as postgresTransfer } from '../../src/shared/postgresTableTransfer';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
-import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareBatchZh as batch, keyedTransferZh as keyed } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { tablePairRulesZh as rules } from '../../src/renderer/locales/tablePairRules.zh-CN';
 import { batchKeysZh as keys, dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
@@ -99,7 +99,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await left.exec('CREATE TABLE draft_source (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
     await right.exec('CREATE TABLE draft_target (id INTEGER PRIMARY KEY, label VARCHAR(32))' + tableEngine);
     await left.exec('CREATE TABLE draft_aux (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
-    await right.exec('CREATE TABLE draft_aux_target (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
+    await right.exec('CREATE TABLE draft_aux_target (id INTEGER NOT NULL UNIQUE, note VARCHAR(32))' + tableEngine);
     await left.exec("INSERT INTO draft_source VALUES (81,'选中'),(82,'范围外')");
     await left.exec("INSERT INTO draft_aux VALUES (91,'第二对'),(92,'不得传输')");
     await left.exec('CREATE TABLE hold_left (id INTEGER PRIMARY KEY)' + tableEngine);
@@ -224,6 +224,24 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       await single.getByRole('button', { name: mapping.add, exact: true }).click();
     }
     await single.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    // 模拟较窄的操作区，核对新增入口及原有操作均能完整显示。
+    expect(await single.locator('footer.modal-footer').evaluate(footer => {
+      const width = footer.style.width;
+      try {
+        footer.style.width = '560px';
+        return footer.scrollWidth <= footer.clientWidth && footer.scrollHeight <= footer.clientHeight;
+      } finally { footer.style.width = width; }
+    })).toBe(true);
+    // 比较可以按非唯一字段匹配，传输不得擅自退回主键或追加。
+    const checkKeys = page.getByRole('dialog', { name: keyed.open, exact: true });
+    const createDraft = checkKeys.getByRole('button', { name: keyed.create, exact: true });
+    await single.getByRole('checkbox', { name: mapping.key + ' note', exact: true }).check();
+    await single.getByRole('button', { name: keyed.open, exact: true }).click();
+    await expect(checkKeys).toContainText(keyed.noIndex(['id', 'label']));
+    await expect(createDraft).toBeDisabled();
+    await checkKeys.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
+    await single.getByText(mapping.title, { exact: true }).click();
+    await single.getByRole('checkbox', { name: mapping.key + ' note', exact: true }).uncheck();
     await single.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
     const singleTransfer = page.getByRole('dialog', { name: sqlite ? sqliteTransfer.title : postgres ? postgresTransfer.title : mysqlDataTransferTitle, exact: true });
     await expect(singleTransfer.getByText(batch.transferDraftFromComparison, { exact: true })).toBeVisible();
@@ -232,6 +250,14 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     expect(await right.read('SELECT id FROM draft_target')).toEqual([]);
     await singleTransfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
     await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('label');
+    await single.getByRole('button', { name: keyed.open, exact: true }).click();
+    await expect(checkKeys).toContainText(keyed.progress(1, 1, 1));
+    await checkKeys.getByLabel(keyed.mode, { exact: true }).selectOption('update-existing');
+    await createDraft.click();
+    await expect(singleTransfer.getByText(batch.keyedTransferDraft, { exact: true })).toBeVisible();
+    await expect(singleTransfer.locator('select').filter({ has: page.locator('option[value="merge"]') }).first())
+      .toHaveValue(mysqlFamily ? 'updateExisting' : 'update-existing');
+    await singleTransfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
     await single.getByRole('button', { name: batch.open, exact: true }).click();
     const draftBatch = page.getByRole('dialog', { name: batch.title, exact: true });
     // 规则只应绑定现有目标，随后在传输与结构目录中分别核对真实名称和提交范围。
@@ -310,6 +336,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await partialSearch.fill('draft_target');
     await expect(partial).toContainText(subset.hidden(1));
     await expect(partialButton(subset.transfer)).toBeDisabled();
+    await expect(partialButton(keyed.subset)).toBeDisabled();
     await partialButton(subset.show).click();
     await expect(selectPair('draft_source', 'draft_target')).toBeChecked();
     await expect(selectPair('draft_aux', 'draft_aux_target')).toBeChecked();
@@ -326,6 +353,34 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await batchTransfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
     await expect(draftBatch.getByText(batch.returnedFromTransfer, { exact: true })).toBeVisible();
     await expect(draftBatch.getByRole('row').filter({ hasText: 'hold_right' })).toContainText(batch.pending);
+    // 目标一张表有待更新的主键行，另一张只有唯一索引且缺行。复用两种键，保留来源筛选和未选表。
+    await right.exec("UPDATE draft_target SET label='旧值' WHERE id=81");
+    await right.exec('DELETE FROM draft_aux_target WHERE id=91');
+    await draftBatch.getByRole('button', { name: keyed.open, exact: true }).click();
+    await expect(checkKeys).toContainText(keyed.progress(3, 3, 3));
+    await checkKeys.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
+    await chooseSome(draftBatch);
+    await selectPair('draft_source', 'draft_target').check();
+    await selectPair('draft_aux', 'draft_aux_target').check();
+    await partialButton(keyed.subset).click();
+    await expect(checkKeys).toContainText(keyed.progress(2, 2, 2));
+    await expect(checkKeys.getByRole('row').filter({ hasText: 'draft_aux_target' })).toContainText(keyed.unique(''));
+    await expect(checkKeys.getByRole('row').filter({ hasText: 'draft_source' })).toContainText(keyed.primary);
+    await expect(checkKeys).not.toContainText('hold_right');
+    if (sqlite) await checkKeys.screenshot({ path: info.outputPath('按匹配键传输.png') });
+    await createDraft.click();
+    await expect(batchTransfer.getByText(batch.keyedTransferDraft, { exact: true })).toBeVisible();
+    await batchTransfer.getByRole('button', { name: sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview, exact: true }).click();
+    await batchTransfer.getByLabel(sqlite ? sqliteTransfer.confirm : postgres ? postgresBatchTransfer.confirm : mysqlTransfer.targetHint, { exact: true }).fill(sqlite ? 'main' : targetDb);
+    if (mysqlFamily) await batchTransfer.getByRole('checkbox', { name: mysqlTransfer.mergeAcknowledge, exact: true }).check();
+    expect(await right.read('SELECT id,label FROM draft_target')).toEqual([{ id: 81, label: '旧值' }]);
+    expect(await right.read('SELECT id FROM draft_aux_target')).toEqual([]);
+    await applyDraft.click();
+    await expect(batchTransfer.getByRole('button', { name: batch.openTransferScope, exact: true })).toBeEnabled();
+    expect(await right.read('SELECT id,label FROM draft_target')).toEqual([{ id: 81, label: '选中' }]);
+    expect(await right.read('SELECT id,note FROM draft_aux_target')).toEqual([{ id: 91, note: '第二对' }]);
+    expect(await right.read('SELECT id FROM hold_right')).toEqual([]);
+    await batchTransfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
     await chooseSome(draftBatch);
     await selectPair('hold_left', 'hold_right').check();
     await partialButton(subset.structure).click();

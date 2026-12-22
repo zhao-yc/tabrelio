@@ -9,6 +9,8 @@ import { sqliteTableTransferConfigurationSchema, type SqliteTableTransferConfigu
 import { sqliteOutboundTransferConfigurationSchema, type SqliteOutboundTransferConfiguration } from '../shared/sqliteOutboundTransferProfiles';
 import type { SqliteNetworkCompareInput, SqliteNetworkCompareScope } from '../shared/sqliteNetworkCompare';
 import type { DataCompareMapping } from '../shared/dataCompareMapping';
+import type { CompareIndexKey } from './dataCompareFields';
+import { keyedTransferZh as keyedText } from './locales/dataCompareBatch.zh-CN';
 import { sqliteNetworkImportDraftSchema, sqliteNetworkSourceWithFilter, type SqliteNetworkImportDraft } from '../shared/sqliteNetworkImportProfiles';
 
 /** 从对象列表直接打开时尚无显式配对，须根据当前目录匹配同名字段。此类型只用于渲染层。 */
@@ -35,45 +37,77 @@ function networkSourceFilter(filter?: ComparePair['filter']) {
   return filter && 'text' in filter ? { mode: 'all' as const, rules: [{ column: filter.column, operator: 'CONTAINS' as const, value: filter.text }] } : undefined;
 }
 
-/** 只带入来源筛选和配对，目标核对条件不能充当传输写入或删除范围。传输预览会重新读取目标。 */
-export function comparedTransferDraft(input: DataCompareBatchConfiguration): ComparedTransferDraft {
+export type ComparedTransferKey = { pair: ComparePair; key: CompareIndexKey };
+export type ComparedWriteMode = 'merge' | 'update-existing' | 'skip-existing';
+type KeyPlan = { mode: ComparedWriteMode; rows: ComparedTransferKey[] };
+const mysqlModes = { merge: 'merge', 'update-existing': 'updateExisting', 'skip-existing': 'insertMissing' } as const;
+
+/** 比较可以按任意字段配对，写入只能领取目标完整键。默认比较要求两侧主键同名，不能自行改选业务键。 */
+export function resolveComparedTransferKey(pair: ComparePair, sourcePrimary: string[], keys: CompareIndexKey[]): ComparedTransferKey {
+  const names = pair.mapping ? pair.mapping.filter(field => field.key).map(field => field.target) : sourcePrimary;
+  const matches = keys.filter(key => (pair.mapping || key.primary) && key.columns.length === names.length &&
+    new Set(key.columns).size === names.length && names.every(name => key.columns.includes(name)));
+  const primary = matches.find(key => key.primary);
+  if (!names.length || new Set(names).size !== names.length || !matches.length) {
+    throw Error(pair.mapping ? keyedText.noIndex(names) : keyedText.noPrimary);
+  }
+  if (!primary && matches.length > 1) throw Error(keyedText.ambiguous);
+  return { pair, key: primary ?? matches[0] };
+}
+
+/** 只带入来源筛选和配对，目标核对条件不能充当传输写入或删除范围。按键草稿必须逐对绑定本次读取结果。 */
+export function comparedTransferDraft(input: DataCompareBatchConfiguration, plan?: KeyPlan): ComparedTransferDraft {
   const { family, source, target, pairs } = input;
+  if (plan && (plan.rows.length !== pairs.length || pairs.some((pair, i) => plan.rows[i]?.pair !== pair))) throw Error(keyedText.stale);
+  const mode = plan?.mode ?? 'append';
+  function matchKey(i: number) {
+    const key = plan?.rows[i].key;
+    // SQLite 行号主键没有索引名。MySQL 显式配对需绑定 PRIMARY，避免误用来源主键。
+    if (!key || key.primary && (family === 'sqlite' || !pairs[i].mapping)) return undefined;
+    return { name: key.name, columns: key.columns };
+  }
   if (family === 'sqlite') {
     return { family, configuration: sqliteTableTransferConfigurationSchema.parse({ targetConnectionId: target.connectionId,
-      copy: { sourceConnectionId: source.connectionId, mode: 'append', tables: pairs.map(pair => ({
+      copy: { sourceConnectionId: source.connectionId, mode, tables: pairs.map((pair, i) => ({
+        ...(matchKey(i) && { matchKey: matchKey(i) }),
         source: pair.source, name: pair.target, columns: pair.mapping?.map(({ source, target: name }) => ({ source, name })),
         sourceFilter: pair.filter && sqliteCompareCondition({ column: pair.filter.column, value: pair.filter.value }),
       })) },
     }) };
   }
   if (family === 'mysql') {
-    const mappings = pairs.flatMap(pair => pair.mapping ? [{ table: pair.source, fields: pair.mapping.map(({ source, target }) => ({ source, target })) }] : []);
+    const mappings = pairs.flatMap((pair, i) => pair.mapping ? [{ table: pair.source,
+      ...(matchKey(i) && { matchKey: matchKey(i) }), fields: pair.mapping.map(({ source, target }) => ({ source, target })) }] : []);
     const tableNames = pairs.filter(pair => pair.source !== pair.target).map(({ source, target }) => ({ source, target }));
     const sourceFilters = pairs.flatMap(pair => {
       const filter = networkSourceFilter(pair.filter);
       return filter ? [{ table: pair.source, filterMode: filter.mode, filters: filter.rules }] : [];
     });
-    return { family, configuration: mysqlDataTransferConfigurationSchema.parse({ source, target, content: 'append', tables: pairs.map(pair => pair.source),
+    return { family, configuration: mysqlDataTransferConfigurationSchema.parse({ source, target, content: plan ? mysqlModes[plan.mode] : 'append', tables: pairs.map(pair => pair.source),
       mappings: mappings.length ? mappings : undefined, tableNames: tableNames.length ? tableNames : undefined,
       sourceFilters: sourceFilters.length ? sourceFilters : undefined,
     }) };
   }
   const tables = pairs.map(pair => ({ source: postgresName(pair.source), target: postgresName(pair.target),
-    mapping: pair.mapping?.map(field => ({ ...field, key: false })), sourceFilter: networkSourceFilter(pair.filter),
+    mapping: pair.mapping?.map(field => ({ ...field, key: !!plan && field.key })), sourceFilter: networkSourceFilter(pair.filter),
   }));
   if (tables.length === 1) {
     const [table] = tables;
     return { family, configuration: postgresTableTransferConfigurationSchema.parse({ source: { ...source, table: table.source },
-      target: { ...target, table: table.target }, mode: 'append', mapping: table.mapping, sourceFilter: table.sourceFilter }) };
+      target: { ...target, table: table.target }, mode, mapping: table.mapping, sourceFilter: table.sourceFilter }) };
   }
-  return { family: 'postgresql-batch', configuration: postgresTableTransferBatchConfigurationSchema.parse({ source, target, mode: 'append', tables }) };
+  return { family: 'postgresql-batch', configuration: postgresTableTransferBatchConfigurationSchema.parse({ source, target, mode, tables }) };
 }
 
-export function comparedSingleTransfer(family: DataCompareBatchConfiguration['family'], { source, target, mapping, filter }: ComparePairEndpoints) {
-  return comparedTransferDraft(dataCompareBatchConfigurationSchema.parse({ family,
+export function singleTransferBatch(family: DataCompareBatchConfiguration['family'], { source, target, mapping, filter }: ComparePairEndpoints) {
+  return dataCompareBatchConfigurationSchema.parse({ family,
     source: { connectionId: source.connectionId, database: source.database }, target: { connectionId: target.connectionId, database: target.database },
     pairs: [{ source: source.table, target: target.table, mapping, filter }],
-  }));
+  });
+}
+
+export function comparedSingleTransfer(family: DataCompareBatchConfiguration['family'], pair: ComparePairEndpoints) {
+  return comparedTransferDraft(singleTransferBatch(family, pair));
 }
 
 /** 左侧 SQLite 条件限定来源。匹配键与右侧条件只用于比较，草稿仍由用户选择写入方式。 */

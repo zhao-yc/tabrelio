@@ -34,6 +34,7 @@ import { BatchUpdateFieldPicker } from './BatchUpdateFieldPicker';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../locales/dataCompareResult.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
 import { comparedTransferDraft, type ComparedTransferDraft, type RenderComparedTransfer } from '../comparedTableTransfer';
+import { ComparedTransferButtons, useComparedTransferKeys } from './ComparedTransferKeys';
 import type { TransferReviewScope } from '../transferDataCompare';
 import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
 import { useWorkspace } from '../store';
@@ -153,6 +154,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [review, setReview] = useState<ComparePair>();
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
+  const keyedTransfer = useComparedTransferKeys(setTransferDraft);
   const [results, setResults] = useState<Map<ComparePair, Result>>(() => new Map());
   const [receiptTaskId, setReceiptTaskId] = useState<string>();
   const receipt = useWorkspace(state => state.tasks.find(task => task.id === receiptTaskId)?.dataSyncReceipt);
@@ -341,10 +343,14 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (batch) setStructure(batch); else setError(subsetZh.invalid);
   }
 
-  function openTransfer(batch: DataCompareBatchConfiguration) {
+  function openTransfer(batch: DataCompareBatchConfiguration, keyed: boolean) {
     if (!renderTransfer || syncPreview || hasOperation()) return;
     if (batch.pairs.length > subsetLimit(family, 'transfer')) return openPicker('subset');
-    try { setTransferDraft(comparedTransferDraft(batch)); }
+    try {
+      if (keyed) keyedTransfer.check(batch);
+      else setTransferDraft(comparedTransferDraft(batch));
+      generation.current++;
+    }
     catch (reason) { setError(errorMessage(reason)); }
   }
 
@@ -360,7 +366,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     const batch = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs: selected });
     if (!batch.success) return;
     closePicker();
-    if (action === 'transfer') openTransfer(batch.data);
+    if (action === 'transfer' || action === 'keyed') openTransfer(batch.data, action === 'keyed');
     else if (action === 'sync') {
       generation.current++;
       setExcludedSyncSources(new Set(pairs.filter(pair => !checked.has(pair)).map(pair => pair.source)));
@@ -675,6 +681,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   }
 
   if (structure && renderStructure) return renderStructure(structure, () => void backToComparison(text.returnedFromStructure));
+  if (keyedTransfer.review) return keyedTransfer.review;
   if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => void backToComparison(text.returnedFromTransfer));
   if (review) return renderPair(endpoints({ source, target }, review),
     () => { forget(review); setReview(undefined); });
@@ -971,8 +978,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       </button>}
       {renderStructure && !syncPreview && <button type="button" disabled={locked || !configuration.success}
         onClick={() => openStructure(pairs)}>{text.comparePairedStructures}</button>}
-      {renderTransfer && !syncPreview && <button type="button" disabled={locked || !configuration.success}
-        onClick={() => { if (configuration.success) openTransfer(configuration.data); }}>{text.openTransferDraft}</button>}
+      {renderTransfer && !syncPreview && <ComparedTransferButtons disabled={locked || !configuration.success} allowKeys={!fixedReview}
+        start={keyed => { if (configuration.success) openTransfer(configuration.data, keyed); }}/>}
       {running && <button onClick={stop}>{text.cancel}</button>}
       {syncPhase === 'preview' && <button onClick={stopSyncPreview}>{text.cancel}</button>}
       {syncPreview ? <>

@@ -66,6 +66,7 @@ export const dataCompareBatchZh = {
   openTransferDraft: '按当前表对打开数据传输草稿',
   transferDraftFromTree: '已从对象列表带入来源表和目标表。请核对字段映射和写入方式，预览后再确认传输。',
   closeTableTool: '关闭',
+  keyedTransferDraft: '已带入比较表对、匹配键和来源筛选。请核对写入方式及预览中的实际匹配范围，再确认传输。',
   transferDraftFromComparison: '已带入原表对、字段映射和来源筛选。草稿默认追加到已有表，请核对预览后再确认传输。',
   returnedFromTransfer: '已返回数据比较。请重新读取差异。',
   missingStructurePairs: (count: number) => `目录中有 ${count} 对表已不可用，请核对两侧对象。`,
@@ -113,4 +114,20 @@ export const dataCompareBatchZh = {
   leftOnly: '仅左侧',
   rightOnly: '仅右侧',
   different: '字段值不同',
+};
+
+export const keyedTransferZh = {
+  open: '按匹配键传输', subset: '按所选表对的匹配键传输', mode: '写入方式',
+  modes: { merge: '合并 · 更新已有记录并补入缺失记录', 'update-existing': '仅更新已有记录', 'skip-existing': '仅补入缺失记录' },
+  scope: '传输会读取来源筛选范围内的全部记录。右侧筛选和勾选的差异行不限定写入范围。创建草稿后仍需预览并确认。',
+  progress: (read: number, count: number, ready: number) => `已核对 ${read} / ${count} 对表，${ready} 对匹配成功`,
+  table: '目标匹配键核对', pair: '来源表 → 目标表', fields: '匹配字段', index: '目标键', range: '来源范围',
+  primary: '主键', unique: (name: string) => '唯一索引 ' + name, filtered: (column: string) => '按「' + column + '」筛选', entire: '整表',
+  noPrimary: '两侧缺少同名的完整主键，请先设置匹配字段。',
+  noIndex: (names: string[]) => '目标字段「' + names.join('、') + '」未匹配完整的主键或可用唯一索引。',
+  ambiguous: '相同字段对应多个唯一索引，请在传输窗口手动核对。',
+  missing: '映射字段已变化，请重新设置字段配对。',
+  stale: '连接或表对已变化，请返回重新核对。',
+  blocked: '请返回修改匹配字段，或只选择已匹配的表对。',
+  create: '创建按键传输草稿',
 };

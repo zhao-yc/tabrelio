@@ -5,7 +5,7 @@ import { postgresTableTransferBatchLimits } from '../shared/postgresTableTransfe
 import { sqliteTableCopyBatchLimit } from '../shared/sqliteTableCreate';
 
 export type BatchPairResult = Pick<PostgresDataCompareOutput, 'counts' | 'equal' | 'filterScope'> | { error: string };
-export type SubsetAction = 'compare' | 'export' | 'structure' | 'transfer' | 'sync';
+export type SubsetAction = 'compare' | 'export' | 'structure' | 'transfer' | 'keyed' | 'sync';
 export type SubsetStatus = 'pending' | 'failed' | 'incomplete' | 'different' | 'same';
 export type SubsetView = 'all' | SubsetStatus | 'source-only' | 'target-only' | 'changed' | 'included' | 'excluded' | 'checked';
 
@@ -35,7 +35,7 @@ export function subsetMatches(pair: ComparePair, result: BatchPairResult | undef
 /** 按目的窗口的实际容量分批。范围超限时不截断，交给用户确认要带入的清单。 */
 export function subsetLimit(family: DataCompareBatchConfiguration['family'], action: SubsetAction) {
   if (action === 'structure') return family === 'sqlite' ? sqliteTableCopyBatchLimit : batchPairLimit;
-  if (action !== 'transfer') return batchPairLimit;
+  if (action !== 'transfer' && action !== 'keyed') return batchPairLimit;
   return family === 'sqlite' ? sqliteTableCopyBatchLimit :
     family === 'postgresql' ? postgresTableTransferBatchLimits.tables : mysqlDataTransferLimits.tables;
 }
