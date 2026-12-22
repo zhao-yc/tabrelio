@@ -15,7 +15,7 @@ const filters = {
   ] },
 };
 const profile = sqliteNetworkCompareProfileSchema.parse({
-  family: 'sqlite-network', sqliteSide: 'source', source: sqlite, target: postgres, mapping, filters,
+  family: 'sqlite-network', sqliteSide: 'source', source: sqlite, target: postgres, mapping, filters, matchFilteredKeys: true,
 });
 const columns = { source: ['编号', 'name', '分区'], target: ['id', 'label', 'region', 'flag'] };
 const replacements: FieldReplacement[] = [
@@ -35,6 +35,7 @@ it('同名缺列按侧区分，映射排除已占用列，重复筛选、匹配�
 it('替换保留映射顺序、联合键、精确值、停用状态和原有分组，不改写原方案', () => {
   const before = structuredClone(profile);
   const next = repairNetworkProfile(profile, columns, [...replacements].reverse());
+  expect(next.matchFilteredKeys).toBe(true);
   expect(next.mapping).toEqual([{ source: '编号', target: 'id', key: true }, ...mapping.slice(1)]);
   expect(next.filters).toEqual({
     sqlite: { mode: 'and', filters: [{ ...filters.sqlite.filters[0], column: '编号' }] },

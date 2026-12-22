@@ -38,5 +38,5 @@ export const compareProfileFileZh = {
 
 export const sqliteNetworkCompareProfileFileZh = {
   ...compareProfileFileZh,
-  hint: '保存后可从比较方案列表载入。应用会重读两侧字段，再按保存的条件进行只读比较。',
+  hint: '载入时会复核两侧字段，恢复筛选条件、启停状态和核对方式。请重新比较，原有差异选择和同步确认不会恢复。',
 };

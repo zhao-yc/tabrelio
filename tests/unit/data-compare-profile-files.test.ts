@@ -9,6 +9,7 @@ import { LocalStore } from '../../src/main/storage';
 import { bindCompareProfileFile, compareProfileFileSchema } from '../../src/shared/dataCompareProfileFile';
 import { dataCompareProfileSchema, type DataCompareProfileScope } from '../../src/shared/dataCompareProfiles';
 import { profileFileSlots } from '../../src/shared/profileFile';
+import { validateCommand } from '../../src/shared/validation';
 
 const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
 const protector = { available: () => false, encrypt() { throw Error('比较方案无需密码'); }, decrypt() { throw Error('比较方案无需密码'); } };
@@ -76,10 +77,16 @@ const sqliteNetworkFilters = { sqlite: { mode: 'and', filters: [
 ] }, network: pgFilter };
 const sqliteNetworkProfile = { ...sqliteNetworkScope, sqliteSide: 'source', source: sqliteEnd,
   target: { ...pgEnd, table: '"public"."stock"' }, mapping, filters: sqliteNetworkFilters };
+const pausedSqlite = { mode: 'or', filters: [{ ...sqliteNetworkFilters.sqlite.filters[0], enabled: false }] };
+const pausedNetwork = { ...pgFilter, rules: pgFilter.rules.map(rule => ({ ...rule, enabled: false })) };
 cases.push({ scope: sqliteNetworkScope, configuration: sqliteNetworkProfile },
+  { scope: sqliteNetworkScope, configuration: { ...sqliteNetworkProfile, matchFilteredKeys: true,
+    filters: { sqlite: pausedSqlite, network: pausedNetwork } } },
+  { scope: sqliteNetworkScope, configuration: { ...sqliteNetworkProfile, matchFilteredKeys: true,
+    filters: { sqlite: { ...pausedSqlite, filters: [...pausedSqlite.filters, { column: 'qty', operator: 'notNull' }] }, network: pausedNetwork } } },
   { scope: sqliteNetworkScope, configuration: { ...sqliteNetworkProfile, sqliteSide: 'target',
     source: { ...mysqlEnd, table: 'inventory', family: 'mysql' }, target: sqliteEnd,
-    mapping: [{ source: 'old_code', target: 'code', key: true }], filters: { ...sqliteNetworkFilters, network: mysqlFilter },
+    mapping: [{ source: 'old_code', target: 'code', key: true }], matchFilteredKeys: true, filters: { sqlite: pausedSqlite, network: mysqlFilter },
   } });
 
 let root: string, path: string, store: LocalStore, service: DataCompareProfileFiles;
@@ -116,6 +123,7 @@ it.each(cases)('往返 $scope.family $scope.area 比较配置并绑定本机连�
     expect(() => service.apply(owner, { ...request, sourceId: ids[1], targetId: ids[0] })).toThrow('数据库类型匹配');
   }
   if (profile.configuration.family === 'sqlite-network') {
+    expect(profile.configuration).toEqual(raw);
     const dialects = profile.configuration.sqliteSide === 'source' ? ['sqlite', 'postgresql'] : ['mysql', 'sqlite'];
     expect([preview.source.dialect, preview.target.dialect]).toEqual(dialects);
     expect(() => service.apply(owner, { ...request, sourceId: ids[1], targetId: ids[0] })).toThrow('数据库类型匹配');
@@ -132,6 +140,12 @@ it('SQLite 跨库比较方案拒绝运行字段、缺失匹配键及错误的连
   const add = (configuration: unknown, scope: DataCompareProfileScope = sqliteNetworkScope) =>
     store.mutateDataCompareProfiles({ ...scope, kind: 'add', profile: { name: 'SQLite 库存核对', configuration } });
   expect(() => add({ ...sqliteNetworkProfile, taskId: '旧任务' })).toThrow();
+  expect(() => add({ ...sqliteNetworkProfile, sync: true })).toThrow();
+  expect(() => add({ ...sqliteNetworkProfile, matchFilteredKeys: true, filters: undefined })).toThrow();
+  expect(() => add({ ...sqliteNetworkProfile, filters: { sqlite: { mode: 'or', filters: [] } } })).toThrow();
+  expect(() => add({ ...sqliteNetworkProfile, filters: { sqlite: { mode: 'and', filters: [
+    { ...pausedSqlite.filters[0], value: { kind: 'integer', value: '9223372036854775808' } },
+  ] } } })).toThrow();
   expect(() => add({ ...sqliteNetworkProfile, mapping: mapping.map(pair => ({ ...pair, key: false })) })).toThrow();
   expect(() => add({ ...sqliteNetworkProfile, target: { ...sqliteNetworkProfile.target, connectionId: mysqlEnd.connectionId } })).toThrow('连接不可用');
   expect(() => add(sqliteNetworkProfile, { family: 'sqlite' })).toThrow('比较方案与当前入口或数据库类型不一致');
@@ -139,6 +153,21 @@ it('SQLite 跨库比较方案拒绝运行字段、缺失匹配键及错误的连
   store.saveConnection({ id: sqliteEnd.connectionId, name: '业务库', group: '', color: '', dialect: 'sqlite',
     sqlite: { filePath: join(root, '不同文件.sqlite'), readOnly: true, busyTimeoutMs: 1000 } });
   expect(() => store.readDataCompareProfile({ ...sqliteNetworkScope, selected: selection })).toThrow('连接配置已变化');
+});
+
+it('只读按键回查须有生效条件，不能携带同步选择或把全停用的一侧当成全表命中', () => {
+  const input = { sqlite: sqliteEnd, network: sqliteNetworkProfile.target, sqliteSide: 'source', mapping,
+    taskId: 'review', filters: sqliteNetworkFilters, matchFilteredKeys: true };
+  const validate = (value: unknown) => validateCommand('sqlite.compareNetworkData', value);
+  expect(validate(input)).toEqual(input);
+  expect(validate(input)).not.toHaveProperty('sync');
+  for (const filters of [undefined, {}, { sqlite: pausedSqlite }, { network: pausedNetwork },
+    { ...sqliteNetworkFilters, network: pausedNetwork }, { ...sqliteNetworkFilters, sqlite: pausedSqlite }]) {
+    expect(() => validate({ ...input, filters })).toThrow();
+  }
+  const previousSelection = { snapshotId: '5a172503-6874-4c6a-8ecc-60f42a5f5b9b', selected: [0] };
+  expect(() => validate({ ...input, previousSelection })).toThrow();
+  expect(validate({ ...input, sync: true, previousSelection })).toMatchObject({ sync: true, previousSelection });
 });
 
 it('跨库结构方案拒绝写入参数、旧计划和来源类型错误的连接', () => {

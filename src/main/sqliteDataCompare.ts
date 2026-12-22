@@ -137,7 +137,8 @@ export async function compareSqliteNetworkRows(driver: SqliteDriverSession, inpu
   check: () => void, capture?: (value: SqliteSyncEvidence) => void): Promise<SqliteDataCompareOutput> {
   const { sqlite, sqliteSide, mapping } = input;
   const control = { check, beginCleanup() {}, cleanupFailed() {} };
-  const matched = !!input.sync && !!input.filters;
+  // 只读回执也能按键回查。同步比较仍须回查完整原行，只有显式请求同步才会留存写入证据。
+  const matched = !!input.filters && !!(input.matchFilteredKeys || input.sync);
   const initialNetwork = matched ? undefined : await readNetwork();
   const table = await describe(driver, sqlite.table, control, true);
   const columns = mappedColumns(table.columns, mapping, sqliteSide).map(column => column.name);

@@ -24,6 +24,7 @@ import { sqliteNetworkCompareProfilesZh as profileText } from '../../src/rendere
 import { sqliteMysqlTransferZh as mysqlTransfer } from '../../src/renderer/locales/sqliteMysqlTransfer.zh-CN';
 import { postgresTableImportZh as pgImport, sqlitePostgresImportZh as pgTransfer } from '../../src/renderer/locales/postgresTableImport.zh-CN';
 import { tableFilterGroupsZh as groups } from '../../src/renderer/locales/tableFilterGroups.zh-CN';
+import { tableFilterEnabledZh as enabledText } from '../../src/renderer/locales/tableFilterEnabled.zh-CN';
 import { sqliteTableBrowseZh as sqliteFilters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
@@ -95,7 +96,8 @@ test('跨库数据、字段和索引换向后保留配对，清空旧选择并�
       CREATE INDEX local_order ON swap_local(caption)`);
     await query('CREATE TABLE swap_remote(ref BIGINT PRIMARY KEY, label VARCHAR(64) NOT NULL, remote_flag INTEGER)' +
       (pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'));
-    await query("INSERT INTO swap_remote VALUES(1,'远程',1),(2,'仅远程',1)");
+    // 键 1 只有 SQLite 一侧命中筛选，恢复后须按键找到网络库原行。
+    await query("INSERT INTO swap_remote VALUES(1,'远程',0),(2,'仅远程',1)");
     await query('CREATE INDEX remote_order ON swap_remote(label)');
     const { sourceId } = await bindNetworkCase(info, file);
     const remoteTable = pg ? '"public"."swap_remote"' : 'swap_remote';
@@ -127,6 +129,11 @@ test('跨库数据、字段和索引换向后保留配对，清空旧选择并�
     await sqlite.getByLabel(sqliteFilters.filterColumn(1), { exact: true }).selectOption('local_flag');
     await sqlite.getByLabel(sqliteFilters.filterKind(1), { exact: true }).selectOption('integer');
     await sqlite.getByLabel(sqliteFilters.filterValue(1), { exact: true }).fill('1');
+    await sqlite.getByRole('button', { name: sqliteFilters.addFilter, exact: true }).click();
+    await sqlite.getByLabel(sqliteFilters.filterColumn(2), { exact: true }).selectOption('id');
+    await sqlite.getByLabel(sqliteFilters.filterKind(2), { exact: true }).selectOption('integer');
+    await sqlite.getByLabel(sqliteFilters.filterValue(2), { exact: true }).fill('9223372036854775807');
+    await sqlite.getByLabel(sqliteFilters.filterEnabled(2), { exact: true }).uncheck();
     const summary = data.locator('summary').filter({ hasText: batch.serverCompareFilter });
     await summary.click();
     const server = summary.locator('..');
@@ -135,7 +142,37 @@ test('跨库数据、字段和索引换向后保留配对，清空旧选择并�
     await server.getByLabel(zh.table.text011).fill('1');
     await server.getByRole('button', { name: zh.table.text013, exact: true }).click();
     await match.check();
+    async function saveAndReopen(name: string) {
+      await data.getByText(profileText.title, { exact: true }).click();
+      await data.getByLabel(profileText.name, { exact: true }).fill(name);
+      await data.getByRole('button', { name: profileText.add, exact: true }).click();
+      await expect(data.getByText(profileText.saved, { exact: true })).toBeVisible();
+      await data.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+      await data.getByText(profileText.title, { exact: true }).click();
+      await data.getByLabel(profileText.select, { exact: true }).selectOption(name);
+      await data.getByRole('button', { name: profileText.apply, exact: true }).click();
+      await expect(match).toBeChecked();
+      await data.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
+      await summary.click();
+      await expect(sqlite.getByLabel(sqliteFilters.filterEnabled(2), { exact: true })).not.toBeChecked();
+      await expect(sqlite.getByLabel(sqliteFilters.filterValue(2), { exact: true })).toHaveValue('9223372036854775807');
+    }
+    await saveAndReopen('两侧命中键');
+    const localEnabled = sqlite.getByLabel(sqliteFilters.filterEnabled(1), { exact: true });
+    const remoteEnabled = server.getByLabel(enabledText.enabled(1), { exact: true });
+    await localEnabled.uncheck();
+    await remoteEnabled.uncheck();
+    await saveAndReopen('暂停全部条件');
+    await expect(match).toBeDisabled();
+    await expect(data.getByText(batch.networkFiltersDisabled, { exact: true })).toBeVisible();
     await run.click();
+    await expect(data.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('左侧行数 2 · 右侧行数 2');
+    await expect(data.getByText(compareText.matchedScope, { exact: true })).toHaveCount(0);
+    await localEnabled.check();
+    await remoteEnabled.check();
+    await run.click();
+    await expect(data.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 0 · 仅左侧 1 · 仅右侧 1 · 字段值不同 1');
+    await expect(data.getByText(compareText.matchedScope, { exact: true })).toBeVisible();
     await row.check();
     await preview.click();
     await expect(data.getByRole('group', { name: sqliteDataSyncZh.preview, exact: true })).toContainText('main.swap_local');
@@ -364,6 +401,21 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       more.exec(`WITH RECURSIVE ids(value) AS (SELECT -1 UNION ALL SELECT value-1 FROM ids WHERE value > -10001)
         INSERT INTO complete_copy(id) SELECT value FROM ids`);
     } finally { more.close(); }
+
+    // 从回执只筛 SQLite 一条大整数键，网络库须按键回查，不能整表读取或生成同步选择。
+    await comparison.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
+    const reviewFilter = comparison.getByRole('group', { name: batch.sqliteCompareFilter, exact: true });
+    await reviewFilter.getByRole('button', { name: sqliteFilters.addFilter, exact: true }).click();
+    await reviewFilter.getByLabel(sqliteFilters.filterColumn(1), { exact: true }).selectOption('id');
+    await reviewFilter.getByLabel(sqliteFilters.filterKind(1), { exact: true }).selectOption('integer');
+    await reviewFilter.getByLabel(sqliteFilters.filterValue(1), { exact: true }).fill('9007199254740993');
+    await comparison.getByRole('checkbox', { name: batch.matchNetworkFilteredKeysReadOnly, exact: true }).check();
+    await comparison.getByRole('button', { name: compareText.run, exact: true }).click();
+    await expect(comparison.getByRole('status').filter({ hasText: mapping.keyLabel }))
+      .toContainText('左侧行数 1 · 右侧行数 1 · 相同 0 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await expect(comparison.getByText(compareText.matchedScope, { exact: true })).toBeVisible();
+    await expect(comparison.getByRole('checkbox', { name: reportText.selection + ' INTEGER 9007199254740993', exact: true })).toBeVisible();
+    await expect(comparison.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true })).toHaveCount(0);
 
     await page.reload();
     await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: batch.sqliteNetworkTitle, exact: true })).click();

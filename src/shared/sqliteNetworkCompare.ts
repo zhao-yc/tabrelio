@@ -43,18 +43,24 @@ export const sqliteNetworkCompareProjectionSchema = z.object({
 }).strict().refine(value => !value.lookup || value.lookup.columns.every(column => value.columns.includes(column)), '网络库回查键须属于所选字段');
 export type SqliteNetworkCompareProjection = z.infer<typeof sqliteNetworkCompareProjectionSchema>;
 
-const sqliteFilter = z.object({
+// 方案保留停用的条件，仍校验每一项的类型、取值和总预算，避免恢复后悄悄丢失条件。
+const savedSqliteFilter = z.object({
   mode: sqliteTablePageSchema.shape.mode,
   filters: sqliteTablePageSchema.shape.filters,
-}).strict().refine(filter => filter.filters.some(item => item.enabled !== false) && sqliteTablePageSchema.safeParse({
+}).strict().refine(filter => filter.filters.length > 0 && sqliteTablePageSchema.safeParse({
   ...filter, database: 'main', table: 'validation', connectionId: 'validation', taskId: 'validation', limit: 1, offset: 0, sort: [],
 }).success, 'SQLite 比较筛选为空、无效或超过预算');
 
-// 原方向只在报告中持久化。运行时把两端条件限定到各自的数据库及事务快照。
-export const sqliteNetworkCompareFiltersSchema = z.object({
-  sqlite: sqliteFilter.optional(),
-  network: sqliteNetworkServerFilterSchema.optional(),
+const savedFilters = z.object({
+  sqlite: savedSqliteFilter.optional(),
+  network: postgresAdvancedTableFilterSchema.optional(),
 }).strict().refine(scope => !!(scope.sqlite || scope.network), '至少指定一侧的比较筛选');
+
+// 执行和报告只能包含实际参与筛选的一侧，不能把全停用的条件误当成全表命中。
+export const sqliteNetworkCompareFiltersSchema = savedFilters.safeExtend({
+  sqlite: savedSqliteFilter.refine(filter => filter.filters.some(item => item.enabled !== false), '请启用至少一条 SQLite 筛选条件').optional(),
+  network: sqliteNetworkServerFilterSchema.optional(),
+});
 export const sqliteNetworkCompareReportFiltersSchema = sqliteNetworkCompareFiltersSchema.safeExtend({
   sqliteSide: sqliteNetworkCompareScopeSchema.shape.sqliteSide,
 });
@@ -62,9 +68,11 @@ export const sqliteNetworkCompareSchema = sqliteNetworkCompareScopeSchema.extend
   taskId: sqliteDataCompareSchema.shape.taskId,
   mapping: dataCompareMappingSchema,
   filters: sqliteNetworkCompareFiltersSchema.optional(),
+  matchFilteredKeys: z.literal(true).optional(),
   sync: z.literal(true).optional(),
   previousSelection: sqliteDataCompareSchema.shape.previousSelection,
-}).refine(input => input.sync || !input.previousSelection, '恢复选中差异需要同步比较');
+}).refine(input => !input.matchFilteredKeys || !!input.filters, '按匹配键核对需要启用筛选条件')
+  .refine(input => input.sync || !input.previousSelection, '恢复选中差异需要同步比较');
 export type SqliteNetworkCompareScope = z.infer<typeof sqliteNetworkCompareScopeSchema>;
 export type SqliteNetworkCompareInput = z.infer<typeof sqliteNetworkCompareSchema>;
 
@@ -80,13 +88,14 @@ export type SqliteNetworkSyncSource = z.infer<typeof sqliteNetworkSyncSourceSche
 
 const endpoints = sqliteNetworkCompareScopeSchema.shape;
 const profileOptions = { family: z.literal('sqlite-network'), mapping: dataCompareMappingSchema,
-  filters: sqliteNetworkCompareFiltersSchema.optional() };
+  filters: savedFilters.optional(), matchFilteredKeys: z.literal(true).optional() };
 
 /** 方案按左右端点保存，筛选仍跟随实际引擎。两端的连接可通过方案文件重新绑定。 */
 export const sqliteNetworkCompareProfileSchema = z.discriminatedUnion('sqliteSide', [
   z.object({ ...profileOptions, sqliteSide: z.literal('source'), source: endpoints.sqlite, target: endpoints.network }).strict(),
   z.object({ ...profileOptions, sqliteSide: z.literal('target'), source: endpoints.network, target: endpoints.sqlite }).strict(),
-]).refine(({ source, target }) => source.connectionId !== target.connectionId, '请选择两个不同类型的连接');
+]).refine(({ source, target }) => source.connectionId !== target.connectionId, '请选择两个不同类型的连接')
+  .refine(input => !input.matchFilteredKeys || !!input.filters, '按匹配键核对需要保存筛选条件');
 export type SqliteNetworkCompareProfile = z.infer<typeof sqliteNetworkCompareProfileSchema>;
 
 export function sqliteNetworkCompareProfileScope(profile: SqliteNetworkCompareProfile): SqliteNetworkCompareScope {

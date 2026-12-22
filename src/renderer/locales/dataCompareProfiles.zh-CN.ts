@@ -17,7 +17,7 @@ export const dataCompareBatchProfilesZh = {
 
 export const sqliteNetworkCompareProfilesZh = {
   ...dataCompareProfilesZh,
-  hint: '保存比较方向、左右表、字段与匹配键及两端筛选。载入后请重新比较。',
+  hint: '保存比较方向、左右表、字段配对、匹配键和筛选核对方式。本机方案和导出的 JSON 均包含已停用的筛选值，分享前请检查敏感信息。',
   staleFilter: (side: string, column: string) => side + '筛选字段已不存在：' + column,
   staleMapping: (side: string, column: string) => side + '映射字段不存在：' + column,
   repairTitle: (name: string) => '重新配对方案字段 · ' + name,
