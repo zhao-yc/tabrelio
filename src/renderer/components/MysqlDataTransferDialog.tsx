@@ -21,6 +21,8 @@ import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
+import { TransferBatchImpact } from './TransferBatchImpact';
+import { mysqlImpact } from '../transferBatchImpact';
 import type { ModeEdits } from '../transferBatchModes';
 import { mysqlTransferFields } from '../transferBatchColumns';
 import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
@@ -921,9 +923,10 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         {text.tablePair(item.sourceCollation, item.targetCollation)}</li>)}</ul>}
       {!!collationMappings.length && <button type="button" onClick={() => { invalidate(); setCollationMappings([]); }}>{text.clearCollationMappings}</button>}
     </fieldset>}
-    {preview && <fieldset className="schema-compare-preview" disabled={busy}>
+    {preview && <fieldset className="schema-compare-preview transfer-impact-preview" disabled={busy}>
       <legend>{text.preview}</legend>
       <p>{source.database} ({preview.sourceVersion}) → {target.database} ({preview.targetVersion})</p>
+      {!synchronizeViews && <TransferBatchImpact key={preview.previewId} rows={mysqlImpact(preview, content)}/>}
       {preview.collationSelectionRequired && <p role="status">{text.collationMappingMissing}</p>}
       {!!preview.collationMappings?.length && <>
         <ul>{preview.collationMappings.map(item => <li key={item.charset + '/' + item.sourceCollation}>

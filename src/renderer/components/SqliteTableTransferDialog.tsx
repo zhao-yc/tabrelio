@@ -20,6 +20,8 @@ import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
+import { TransferBatchImpact } from './TransferBatchImpact';
+import { sqliteImpact } from '../transferBatchImpact';
 import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
 import type { SqliteForeignKeyDraft } from './SqliteTransferForeignKeys';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
@@ -578,9 +580,10 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
           </div>)}
         </fieldset>}
       </fieldset>
-      {plan && <fieldset disabled={disabled}>
+      {plan && <fieldset className="transfer-impact-preview" disabled={disabled}>
         <legend>{text.preview}</legend>
         <p>{connections.find(item => item.id === target)?.name} / main</p>
+        <TransferBatchImpact key={plan.previewId} rows={sqliteImpact(plan.transferRows, currentPreview.configuration.copy)}/>
         <ol>{[...(plan.tables ?? (plan.views ? [] : [plan.target.table])), ...(plan.views ?? [])].map(name => <li key={name}>{name}</li>)}</ol>
         {plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>

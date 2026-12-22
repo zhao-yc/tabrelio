@@ -15,6 +15,7 @@ import { transferBatchFiltersZh as transferFilters, transferBatchRangesZh as tra
 import { transferColumnsZh as transferColumns } from '../../src/renderer/locales/transferBatchColumns.zh-CN';
 import { transferKeysZh as transferKeys } from '../../src/renderer/locales/transferBatchKeys.zh-CN';
 import { transferModesZh as transferModes } from '../../src/renderer/locales/transferBatchModes.zh-CN';
+import { transferImpactZh as impact } from '../../src/renderer/locales/transferBatchImpact.zh-CN';
 import { sqliteTableBrowseZh as sqliteBrowse } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { batchColumnsZh as columns } from '../../src/renderer/locales/dataCompareBatchColumns.zh-CN';
 import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
@@ -174,6 +175,8 @@ test('批量传输写入方式保留业务键和来源筛选，同批仅更新�
   transferPairedTables(info, 'modes'));
 test('批量目标替换范围按异名字段复用，目标变化拒绝整批，重新预览仅替换命中行', async ({}, info) =>
   transferPairedTables(info, 'ranges'));
+test('多表写入影响核对整表和条件替换，筛选不缩小执行范围，目标变化拒绝整批', async ({}, info) =>
+  transferPairedTables(info, 'whole'));
 
 /** 先把异名列配给第一个目标索引，再按键列集合复用。第二个目标索引反序，不能直接复制第一个索引的列序。 */
 async function exerciseTransferKeys(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
@@ -346,9 +349,43 @@ async function exerciseTransferModes(info: TestInfo, fixture: Awaited<ReturnType
   await apply.click();
 }
 
-/** 只对前两张表执行条件替换。中途改一次目标行，第三张追加表也必须保持未写，直到整批重新预览。 */
+/** 筛选时仍显示全批计数。保留筛选直接确认，另用独立连接核对隐藏表也按原计划写入。 */
+async function reviewTransferImpact(dialog: Locator, whole: boolean, screenshot?: string) {
+  const region = dialog.getByRole('region', { name: impact.title, exact: true });
+  const total = impact.total(3, whole ? { inserted: 3, updated: 0, deleted: 3, skipped: 0 }
+    : { inserted: 1, updated: 2, deleted: 0, skipped: 2 });
+  await expect(region).toContainText(total);
+  await region.getByText(impact.tables, { exact: true }).click();
+  await region.scrollIntoViewIfNeeded();
+  await expect(region).toBeInViewport({ ratio: 0.5 });
+  expect(await region.evaluate(node => node.clientWidth <= node.closest('.modal-content')!.clientWidth)).toBe(true);
+  const table = region.getByRole('table'), rows = table.locator('tbody tr');
+  const filter = region.getByLabel(impact.filter, { exact: true });
+  await expect(rows).toHaveCount(3);
+  await expect(rows.filter({ hasText: 'route_b' })).toContainText(impact.filtered);
+  await expect(rows.filter({ hasText: 'hold_dst' })).toHaveCount(0);
+  if (whole) {
+    await expect(region).toContainText(impact.caution(1, 0));
+    await region.getByLabel(impact.order, { exact: true }).selectOption('deletes');
+    await expect(rows.first()).toContainText('out_a');
+    await expect(rows.first().getByRole('cell').nth(4)).toHaveText('2');
+    if (screenshot) await region.screenshot({ path: screenshot });
+    await filter.selectOption('range');
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText(['out_b']);
+  }
+  await filter.selectOption(whole ? 'deleted' : 'skipped');
+  await expect(rows).toHaveCount(2);
+  await region.getByLabel(impact.search, { exact: true }).fill('OUT_A');
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText(['route_a']);
+  await expect(region).toContainText(impact.showing(1, 3));
+  await expect(region).toContainText(total);
+}
+
+/** 中途改一次目标行，第三张追加表也必须保持未写，直到整批重新预览。 */
 async function exerciseTransferRanges(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>, dialog: Locator,
-  actual: (name: string) => string, right: FixtureConnection, verifyRejected: () => Promise<void>) {
+  actual: (name: string) => string, right: FixtureConnection, whole: boolean, verifyRejected: () => Promise<void>) {
   const { page, sqlite, postgres, mysqlFamily, databases } = fixture;
   const t = transferRanges, m = transferModes;
   const button = (name: string) => dialog.getByRole('button', { name, exact: true });
@@ -431,15 +468,18 @@ async function exerciseTransferRanges(info: TestInfo, fixture: Awaited<ReturnTyp
   await field(t.approveWhole(1)).check();
   await apply.click();
   await expect(confirm).toHaveCount(0);
-  // 仅在清单中切换整表选项，恢复条件后才能执行本次写入。
-  await reuse();
+  // 原用例恢复条件，新用例让第一对执行整表替换，第二对仍按目标条件删除。
+  if (!whole) await reuse();
   await preview();
+  if (whole) await reviewTransferImpact(dialog, true, sqlite ? info.outputPath('传输写入影响.png') : undefined);
+  await expect(confirm).toHaveValue(phrase);
   await right.exec('UPDATE out_b SET id=6 WHERE id=4');
   await write.click();
   if (sqlite) await expect(dialog.getByText(/目标原记录或两端定义已变化.*整批已回滚/)).toBeVisible();
   else await expect(dialog.getByRole('alert')).toContainText(postgres ? '记录范围已变化' : '目标原有数据已变化');
   await verifyRejected();
   await preview();
+  if (whole) await reviewTransferImpact(dialog, true);
   await write.click();
 }
 
@@ -621,7 +661,7 @@ async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixt
 }
 
 /** 每例独享两端目录，保留原记录并逐表回读，核对未勾选项和上一轮确认都不会多写。 */
-async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges') {
+async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole') {
   const fixture = await comparisonFixture(info);
   const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, command } = fixture;
   const pairs = [['route_a', 'out_a'], ['route_b', 'out_b'], ['client_card', 'members'], ['hold_src', 'hold_dst']];
@@ -629,7 +669,7 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
   const modes = operation === 'modes', byBusinessKey = operation === 'keys' || modes;
   const merging = operation === 'merge' || operation === 'columns' || byBusinessKey;
   const matches = (i: number) => byBusinessKey ? i < 3 : merging && i !== 1 && (operation === 'merge' || i !== 3);
-  const ranges = operation === 'ranges';
+  const whole = operation === 'whole', ranges = operation === 'ranges' || whole;
   const before = (i: number) => ranges && i < 2 ? [previous, { id: 4, note: 'source1' }]
     : matches(i) ? [{ id: 1, note: 'old' }, previous] : [previous];
   const actual = (name: string) => postgres ? '"public"."' + name + '"' : name;
@@ -794,9 +834,10 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       await expect(confirm).toHaveValue('');
       await expect(write).toBeDisabled();
       await acknowledge(modes);
+      if (modes) await reviewTransferImpact(dialog, false);
     }
     if (ranges) {
-      await exerciseTransferRanges(info, fixture, dialog, actual, right, async () => {
+      await exerciseTransferRanges(info, fixture, dialog, actual, right, whole, async () => {
         for (const [i, [, target]] of pairs.entries()) {
           const expected = i === 1 ? [previous, { id: 6, note: 'source1' }] : before(i);
           expect(await right!.read(selectRows(target))).toEqual(expected);
@@ -806,7 +847,7 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
     await expect(button(batch.openTransferScope)).toBeEnabled();
     for (const [i, [, target]] of pairs.entries()) {
       if (ranges && i < 2) {
-        expect(await right.read(selectRows(target))).toEqual([{ id: 1, note: 'source1' }, previous]);
+        expect(await right.read(selectRows(target))).toEqual([{ id: 1, note: 'source1' }, ...whole && !i ? [] : [previous]]);
         continue;
       }
       if (modes && i < 2) {

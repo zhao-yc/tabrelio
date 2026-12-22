@@ -5,6 +5,7 @@ import { dataTransferReceiptSchema, dataTransferReceiptZh, settleSqliteTransferR
   type DataTransferObjects, type DataTransferReceipt } from '../shared/dataTransferReceipt';
 import { assertSqliteTableCreateFactTransition, buildSqliteStagedTableCreate, buildSqliteTableCreate, sqliteTableCreateApplySchema, sqliteTableCreateFactSchema, sqliteTableCreateLimits as limits, sqliteTableCreateMessages as text, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, sqliteTableCreateReleaseSchema, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateTarget } from '../shared/sqliteTableCreate';
 import { sqliteDriverLimits } from '../engine/sqlite/protocol';
+import { sqliteTransferRowsSchema } from '../shared/sqliteTableCreate';
 import { sqliteCreateFactMessage } from '../shared/sqliteTableCreateFact';
 import { sqliteExistingTransferBatchAction, sqliteTableCopyBatchStatements, sqliteTableCopySingleStatements, sqliteTableCopyTriggerLimit, sqliteTableCreateConfirmation, sqliteTableCreateNames } from '../shared/sqliteTableCreate';
 import { bindSqliteDatabase, captureSqliteDatabase, type SqliteDatabaseBinding, type SqliteDatabaseRead, type SqliteDatabaseSpool } from './sqliteDatabaseSource';
@@ -29,6 +30,24 @@ interface Operation { owner: ColumnsInvocation; cancelled: boolean; sent: boolea
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const profileKey = (profile: SqliteConnectionProfile) => fingerprint([profile.id, profile.sqlite.filePath, profile.sqlite.readOnly, profile.sqlite.busyTimeoutMs, profile.pendingFiles]);
 const sameTarget = (left: SqliteTableCreateTarget, right: SqliteTableCreateTarget) => left.connectionId === right.connectionId && left.database === right.database && left.table === right.table;
+
+/** 签发前逐对核对行数与写入方式。只含键的合并可能保留匹配行，不能强制把它们算成更新。 */
+function validTransferRows(input: SqliteTableCreatePreviewInput, value: unknown) {
+  if (!('copy' in input) || !('tables' in input.copy) || !input.copy.tables.length) return value === undefined;
+  const copy = input.copy, counts = sqliteTransferRowsSchema.safeParse(value);
+  return counts.success && counts.data.length === copy.tables.length && counts.data.every((row, index) => {
+    const pair = copy.tables[index], mode = pair.mode ?? copy.mode;
+    if (row.source !== pair.source || row.target !== pair.name || row.inserted + row.updated > row.rows ||
+      (mode !== 'replace' && row.deleted)) return false;
+    switch (mode) {
+      case 'merge': return true;
+      case 'update-existing': return row.inserted === 0;
+      case 'skip-existing': return row.updated === 0;
+      case 'structure': return row.rows === 0;
+      default: return row.inserted === row.rows;
+    }
+  });
+}
 
 /** Main只持有来源和最小回执，真实SQL与物理资源仍在原SQLite运行时；不建立第二套连接池。 */
 export class SqliteTableCreateMain {
@@ -150,13 +169,14 @@ export class SqliteTableCreateMain {
     await this.discard(preview);
   }
   /** 目标、完整SQL摘要、数量和期限全部匹配后才签发Main能力。 */
-  private accept(source: Source, value: unknown): SqliteTableCreatePreviewOutput {
+  private accept(source: Source, input: SqliteTableCreatePreviewInput, value: unknown): SqliteTableCreatePreviewOutput {
     this.valid(source); const preview = value as SqliteTableCreatePreviewOutput;
     const expires = Date.parse(preview?.expiresAt);
     const batch = source.names.length > 1, { maxStatements } = source;
     if (!preview || typeof preview.previewId !== 'string' || !preview.previewId || preview.previewId.length > 200 || this.previews.has(preview.previewId) || this.previews.size >= limits.previews || !preview.target || !sameTarget(preview.target, source.target) || !Number.isFinite(expires) || expires <= Date.now() || expires > source.expires + 5000 || preview.confirmation !== sqliteTableCreateConfirmation(source.names, source.action) || !Array.isArray(preview.sql) || preview.sql.length < 1 || preview.sql.length > maxStatements || preview.sql.some(statement => typeof statement !== 'string' || !statement || statement.includes('\0')) || !Array.isArray(preview.warnings) || preview.warnings.length > 64 || preview.warnings.some(item => typeof item !== 'string' || item.length > 4096)) throw Error(text.stale);
     const tables = source.names.slice(0, source.names.length - (source.views?.length ?? 0));
-    if (JSON.stringify(preview.tables) !== JSON.stringify(batch && tables.length ? tables : undefined) ||
+    if (!validTransferRows(input, preview.transferRows) ||
+      JSON.stringify(preview.tables) !== JSON.stringify(batch && tables.length ? tables : undefined) ||
       JSON.stringify(preview.views) !== JSON.stringify(source.views)) throw Error(text.stale);
     if (preview.triggerCount !== undefined && (!source.includeTriggers || !Number.isInteger(preview.triggerCount) ||
       preview.triggerCount < 1 || preview.triggerCount > sqliteTableCopyTriggerLimit || preview.triggerCount >= preview.sql.length)) throw Error(text.stale);
@@ -197,7 +217,7 @@ export class SqliteTableCreateMain {
       operation.check(); operation.sent = true;
       output = await this.ports.request('sqlite.tableCreate.preview', { ...request, assertCurrent: operation.check,
         ...(source.databasePlan ? { databasePlan: source.databasePlan } : {}) }) as SqliteTableCreatePreviewOutput;
-      operation.check(); const result = this.accept(source, output); accepted = true;
+      operation.check(); const result = this.accept(source, input, output); accepted = true;
       this.ports.event({ taskId: input.taskId, status: 'completed', progress: 100, message: 'SQLite建表预览已生成，尚未写入；设计和SQL不保存到任务概要。' });
       return result;
     } catch (reason) {

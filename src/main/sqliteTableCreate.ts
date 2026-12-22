@@ -78,6 +78,19 @@ export interface SqliteCreateClaim extends SqliteCreateSnapshot { id: string; ex
 const copyTableNames = ({ target, copy }: Pick<SqliteCreateSnapshot, 'target' | 'copy'>) =>
   copy && 'tables' in copy.draft ? copy.draft.tables.map(table => table.name) : [target.table];
 
+/** 新建和已有表分别编排，预览按原配对顺序返回计数，不带出筛选参数、行摘要或内部校验计划。 */
+function transferRows(copy: SqliteCreateSnapshot['copy']) {
+  if (!copy || !('tables' in copy.draft) || !copy.draft.tables.length) return;
+  return copy.draft.tables.map(({ source, name: target }) => {
+    const write = copy.existing?.tables.find(table => table.source === source && table.target === target);
+    if (write) return { source, target, rows: write.rows, inserted: write.inserted, updated: write.updated, deleted: write.deleted };
+    const created = copy.tables.find(({ draft }) => draft.source === source && draft.name === target);
+    const rows = created?.draft.mode === 'structure' ? 0 : Number(created?.scope?.rows);
+    if (!Number.isSafeInteger(rows) || rows < 0) throw Error('SQLite 传输表的预览行数无效');
+    return { source, target, rows, inserted: rows, updated: 0, deleted: 0 };
+  });
+}
+
 function offsetStatements<T>(values: Record<number, T>, offset: number): Record<number, T> {
   return Object.fromEntries(Object.entries(values).map(([index, value]) => [Number(index) + offset, value]));
 }
@@ -234,6 +247,7 @@ export class SqliteTableCreates {
   private prune(): void { for (const value of this.previews.values()) if (value.expires <= Date.now()) this.drop(value.id); }
   /** 只在原只读driver正常关闭且实际exit之后由Runtime发布。 */
   publish(snapshot: SqliteCreateSnapshot): SqliteTableCreatePreviewOutput {
+    const counts = transferRows(snapshot.copy);
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify(snapshot)); if (this.previews.size >= limits.previews || this.bytes + bytes > limits.previewBytes) throw Error('SQLite建表预览预算已满，请释放旧预览');
     const existing = snapshot.copy?.existing;
     const tables = copyTableNames(snapshot), views = snapshot.copy?.views ?? [];
@@ -276,6 +290,7 @@ export class SqliteTableCreates {
     if (value.profile.sqlite.readOnly) warnings.push('当前 SQLite 连接为只读，仅可预览');
     return { previewId: value.id, target: { ...value.target }, expiresAt: new Date(value.expires).toISOString(), confirmation: value.confirmation,
       sql: [...value.compiled.sql], warnings, ...(batch && tables.length ? { tables } : {}),
+      ...(counts ? { transferRows: counts } : {}),
       ...(views.length ? { views: viewNames } : {}), ...(triggerCount ? { triggerCount } : {}),
       ...(value.databasePlan ? { databaseTransfer: { rows: value.databasePlan.rows, insertSql: value.databasePlan.insertSql } } : {}) };
   }

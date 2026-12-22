@@ -22,6 +22,8 @@ import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
+import { TransferBatchImpact } from './TransferBatchImpact';
+import { postgresImpact } from '../transferBatchImpact';
 import type { ModeEdits } from '../transferBatchModes';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
@@ -551,9 +553,10 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       {directory && !ready && <p>{!entries.length || entries.length + viewEntries.length < 2
         ? !configuration.success && viewEntries.length ? configuration.error.issues[0].message : creating && !fromComparison ? text.mixedMinimum : text.minimum
         : (parentPairs.length || viewEntries.length || viewReferencePairs.length) && !configuration.success ? configuration.error.issues[0].message : text.invalid}</p>}
-      {preview && <fieldset>
+      {preview && <fieldset className="transfer-impact-preview">
         <legend>{text.preview}</legend>
         <p>{connectionName(target.connectionId)} / <strong>{preview.confirmation}</strong></p>
+        {configuration.success && <TransferBatchImpact key={preview.token} rows={postgresImpact(preview, configuration.data)}/>}
         <ol aria-label={text.plannedTables}>{preview.tables.map(table => <li key={table.source}>{table.source} → {table.target} ·
           {showPreviewModes && ' ' + text.modes[table.mode ?? mode] + ' ·'}
           {' ' + (table.replacement ? text.replacementRows(table.replacement.deleted, table.rows)

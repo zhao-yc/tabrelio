@@ -337,7 +337,13 @@ export const sqliteTableCreateReleaseSchema = z.object({ previewId: id }).strict
 export type SqliteTableCreatePreviewInput = z.infer<typeof sqliteTableCreatePreviewSchema>;
 export type SqliteTableCreateApplyInput = z.infer<typeof sqliteTableCreateApplySchema>;
 export type SqliteTableCreateReleaseInput = z.infer<typeof sqliteTableCreateReleaseSchema>;
+const transferCount = z.number().int().safe().nonnegative();
+export const sqliteTransferRowsSchema = z.array(z.object({
+  source: objectName, target: objectName, rows: transferCount,
+  inserted: transferCount, updated: transferCount, deleted: transferCount,
+}).strict()).max(sqliteTableCopyBatchLimit);
 export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; tables?: string[]; views?: string[]; triggerCount?: number;
+  transferRows?: z.infer<typeof sqliteTransferRowsSchema>;
   databaseTransfer?: { rows: number | null; insertSql?: string }; }
 
 /** 按表、视图的顺序绑定确认范围，仅迁移视图时使用首个视图关联原操作。 */

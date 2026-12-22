@@ -52,6 +52,30 @@ it('预览只传原Main guard、生成SQL仅在回包内，任务持久值没有
   const records = JSON.stringify([...f.saved.values()]); for (const marker of ['PRIVATE_CREATE_DEFAULT_7328', 'CREATE TABLE', 'private.sqlite']) expect(records).not.toContain(marker);
 });
 
+it('按传输原配对核准行数，拒绝错表、缺项、额外内容、超出来源或不符合方式的计数并回收预览', async () => {
+  const f = fixture(), connectionId = f.profile.id;
+  const a = { source: '来源甲', target: '目标甲', rows: 4, inserted: 2, updated: 1, deleted: 0 };
+  const b = { source: '来源乙', target: '目标乙', rows: 1, inserted: 1, updated: 0, deleted: 0 };
+  let next = 0;
+  function preview(transferRows: unknown) {
+    const previewId = '配对' + ++next;
+    f.request.mockResolvedValueOnce({ previewId, target: { connectionId, database: 'main', table: a.target },
+      confirmation: 'main', expiresAt: new Date(Date.now() + 300000).toISOString(), sql: ['合成写入'], warnings: [],
+      tables: [a.target, b.target], transferRows });
+    return f.main.request(f.owner, 'sqlite.tableCreate.preview', { connectionId, database: 'main', taskId: '预览' + next,
+      copy: { sourceConnectionId: connectionId, mode: 'merge', tables: [
+        { source: a.source, name: a.target }, { source: b.source, name: b.target, mode: 'append' },
+      ] } });
+  }
+  await expect(preview([a, b])).resolves.toMatchObject({ transferRows: [a, b] });
+  for (const invalid of [undefined, [a], [b, a], [{ ...a, digest: '内部摘要' }, b], [{ ...a, inserted: 4 }, b],
+    [{ ...a, updated: -1 }, b], [a, { ...b, deleted: 2 }], [a, { ...b, inserted: 0 }]]) {
+    await expect(preview(invalid)).rejects.toThrow();
+    expect(f.request).toHaveBeenLastCalledWith('sqlite.tableCreate.release', { previewId: '配对' + next });
+  }
+  expect(JSON.stringify([...f.saved.values()])).not.toContain('来源甲');
+});
+
 it('只有选中触发器的单表复制可使用追加的语句预算', async () => {
   const f = fixture();
   const preview = (count: number, includeTriggers = false) => {
