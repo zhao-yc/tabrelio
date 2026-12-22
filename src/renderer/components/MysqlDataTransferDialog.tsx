@@ -19,6 +19,8 @@ import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
+import { useTransferBatchColumns } from './TransferBatchColumns';
+import { mysqlTransferFields } from '../transferBatchColumns';
 import { PairedDataCompareDialog, TransferReviewActions, type TransferReviewMode } from './PairedDataCompareDialog';
 import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -616,6 +618,25 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     ...preview.replacement?.deletes ?? [], ...preview.merge?.flatMap(item => item.updateSql ? [{ sql: item.updateSql }] : []) ?? [],
     ...preview.tables.filter(item => item.kind !== 'view' && (mixedCreation ? isMysqlDataTransferExistingTableMode(item.content) : existingTableMode)),
   ].filter(item => item.sql) : [];
+  const batchColumns = useTransferBatchColumns({
+    family: 'mysql', source, target, disabled: busy, rows: dataTables.flatMap(table => {
+      const action = contents.get(table);
+      if (!isMysqlDataTransferExistingTableMode(action)) return [];
+      const mapping = currentMappings.find(item => item.table === table);
+      return [{ source: table, target: targetTableOf(table), policy: modeLabel(action), keyed: isMysqlDataTransferPrimaryMode(action),
+        updateOnly: action === 'updateExisting', replacing: isMysqlDataTransferReplacement(action),
+        editing: fieldEditor?.table === table, explicitKey: mapping?.matchKey, mysqlSources: mapping?.fields.map(field => field.source),
+        fields: mapping?.fields.flatMap(({ source, target }) => target === null ? [] : [{ source, target }]) }];
+    }),
+    apply: changes => {
+      if (active.current) return;
+      invalidate();
+      setMappings(previous => [...previous.filter(item => !changes.has(item.table)), ...[...changes].map(([table, change]) => {
+        const matchKey = currentMappings.find(item => item.table === table)?.matchKey;
+        return { table, fields: mysqlTransferFields(change), ...(matchKey ? { matchKey } : {}) };
+      })]);
+    },
+  });
   const batchFilters = useTransferBatchFilters({
     family: 'mysql', source, target, disabled: busy, rows: dataTables.flatMap(table => {
       const action = contents.get(table), filter = sourceFilters.find(item => item.table === table);
@@ -632,7 +653,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={title} wide onClose={close} subdialog={batchFilters.dialog}><div className="modal-content schema-compare-content">
+  return <Modal title={title} wide onClose={close} subdialog={batchFilters.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
     {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.content === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -789,6 +810,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         <button type="button" onClick={saveMapping}>{text.saveMapping}</button>
       </>}
     </fieldset>}
+    {batchColumns.button}
     {batchFilters.button}
     {filterOption && rowFilterFields('source')}
     {rangeReplace && !!tables.length && rowFilterFields('target')}

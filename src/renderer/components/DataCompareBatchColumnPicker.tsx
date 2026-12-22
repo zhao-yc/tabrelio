@@ -17,25 +17,17 @@ function toggle<T>(values: ReadonlySet<T>, item: T, checked: boolean) {
   return next;
 }
 
-/** 按左列原名去重，搜索仅改变显示。隐藏的已选列可集中查看和撤销。 */
-function ColumnChoices({ rows, names, change }: {
-  rows: ColumnRead[]; names: ReadonlySet<string>; change(next: Set<string>): void;
+/** 比较和传输按各自的匹配键规则提供目录。搜索只改变显示，隐藏的已选列可集中查看和撤销。 */
+export function BatchColumnChoices({ catalogue, names, change, search = text.search }: {
+  catalogue: [string, number][]; names: ReadonlySet<string>; change(next: Set<string>): void; search?: string;
 }) {
   const [query, setQuery] = useState(''), [page, setPage] = useState(0), [selected, setSelected] = useState(false);
-  const catalogue = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const row of rows) {
-      if ('error' in row) continue;
-      for (const { source, key } of currentFields(row) ?? []) if (!key) counts.set(source, (counts.get(source) ?? 0) + 1);
-    }
-    return [...counts];
-  }, [rows]);
   const needle = query.toLowerCase();
   const shown = catalogue.filter(([name]) => (!selected || names.has(name)) && (!needle || name.toLowerCase().includes(needle)));
   const pages = Math.max(1, Math.ceil(shown.length / pageSize)), index = Math.min(page, pages - 1);
   return <>
     <div className="batch-key-tools">
-      <Field label={text.search}><input type="search" aria-label={text.search} value={query}
+      <Field label={search}><input type="search" aria-label={search} value={query}
         onChange={event => { setQuery(event.target.value); setPage(0); }}/></Field>
       <label><input type="checkbox" checked={selected} onChange={event => {
         setSelected(event.target.checked); setPage(0); setQuery('');
@@ -93,6 +85,14 @@ export function DataCompareBatchColumnPicker({ family, source, target, pairs, fi
   const [rule, setRule] = useState(initial);
   const [checked, setChecked] = useState<ReadonlySet<ComparePair>>(new Set());
   const templates = useMemo(() => rows.filter(columnTemplate), [rows]);
+  const catalogue = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      if ('error' in row) continue;
+      for (const { source, key } of currentFields(row) ?? []) if (!key) counts.set(source, (counts.get(source) ?? 0) + 1);
+    }
+    return [...counts];
+  }, [rows]);
   const plans = useMemo(() => rows.map(row => ({ row, plan: 'error' in row ? { issue: row.error } : planBatchColumns(row, rule) })),
     [rows, rule]);
   const available = plans.flatMap(({ row, plan }) => 'next' in plan ? [row.pair] : []);
@@ -133,7 +133,7 @@ export function DataCompareBatchColumnPicker({ family, source, target, pairs, fi
         </>}
       </div>
       <p>{text.hints[rule.mode]}</p>
-      {'names' in rule && <ColumnChoices key={rule.mode} rows={rows} names={rule.names} change={names => change({ ...rule, names })}/>}
+      {'names' in rule && <BatchColumnChoices key={rule.mode} catalogue={catalogue} names={rule.names} change={names => change({ ...rule, names })}/>}
       <div className="batch-key-list">
         <table aria-label={text.preview}>
           <thead><tr><th>{text.pair}</th><th>{text.before}</th><th>{text.after}</th></tr></thead>

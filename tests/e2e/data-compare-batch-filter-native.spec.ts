@@ -12,6 +12,7 @@ import { batchDifferencesZh as browse } from '../../src/renderer/locales/dataCom
 import { differenceSelectionZh as exact } from '../../src/shared/batchDifferenceSelection';
 import { batchFiltersZh as filters } from '../../src/renderer/locales/dataCompareBatchFilters.zh-CN';
 import { transferBatchFiltersZh as transferFilters } from '../../src/renderer/locales/transferBatchFilters.zh-CN';
+import { transferColumnsZh as transferColumns } from '../../src/renderer/locales/transferBatchColumns.zh-CN';
 import { sqliteTableBrowseZh as sqliteBrowse } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { batchColumnsZh as columns } from '../../src/renderer/locales/dataCompareBatchColumns.zh-CN';
 import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
@@ -163,6 +164,80 @@ for (const operation of ['append', 'merge'] as const) {
 
 test('传输草稿追加表对后仍按原比较的异名字段和来源筛选写入', async ({}, info) => transferPairedTables(info, 'draft'));
 test('批量传输来源筛选复用异名字段，覆盖和清除分别限制在所选表内', async ({}, info) => transferPairedTables(info, 'filtered'));
+test('批量传输字段复用异名映射，保留各表主键和更新时未传输的字段，新增行使用默认值', async ({}, info) =>
+  transferPairedTables(info, 'columns'));
+
+/** 先让两对表使用不同的主键，再复用普通字段。每次应用都回到真实传输清单，不能让取消或旧确认跨越修改。 */
+async function exerciseTransferColumns(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
+  dialog: Locator, actual: (name: string) => string, confirm: Locator) {
+  const { page, sqlite } = fixture;
+  const labels = transferColumns;
+  const picker = page.getByRole('dialog', { name: labels.open, exact: true });
+  const button = (name: string) => picker.getByRole('button', { name, exact: true });
+  const field = (name: string) => picker.getByLabel(name, { exact: true });
+  const first = field(labels.pick(actual('route_a'))), second = field(labels.pick(actual('route_b')));
+  const third = field(labels.pick(actual('client_card')));
+  const apply = button(labels.apply);
+  async function open(mode: keyof typeof labels.modes) {
+    await dialog.getByRole('button', { name: labels.open, exact: true }).click();
+    await expect(picker.getByText(labels.read(3, 3), { exact: true })).toBeVisible();
+    await field(labels.action).selectOption(mode);
+    await expect(apply).toBeDisabled();
+  }
+  await open('exclude');
+  await expect(field(columns.choose('route_key'))).toHaveCount(0);
+  await expect(field(columns.choose('id'))).toHaveCount(0);
+  await field(columns.choose('audit_tag')).check();
+  await first.check();
+  await field(columns.choose('note')).check();
+  await expect(first).not.toBeChecked();
+  await expect(apply).toBeDisabled();
+  await button(labels.cancel).click();
+  await expect(confirm).toHaveValue(sqlite ? 'main' : fixture.databases[1]);
+  await open('pair');
+  await field(labels.source).selectOption('note');
+  await field(labels.target).selectOption('audit_tag');
+  await expect(first).toBeDisabled();
+  await expect(picker).toContainText(labels.used('audit_tag'));
+  await field(labels.target).selectOption('label');
+  await first.check();
+  await apply.click();
+  await expect(confirm).toHaveCount(0);
+  await open('copy');
+  await field(columns.template).selectOption(actual('route_a'));
+  await expect(first).toBeDisabled();
+  await second.check();
+  await expect(picker.getByRole('row').filter({ hasText: actual('route_b') })).toContainText('route_key → route_key');
+  await apply.click();
+  await open('common');
+  await first.check();
+  await expect(picker.getByRole('row').filter({ hasText: actual('route_a') })).toContainText('− note → label');
+  await expect(picker.getByRole('row').filter({ hasText: actual('route_a') })).toContainText('+ note → note');
+  await button(labels.cancel).click();
+  await open('exclude');
+  await field(labels.search).fill('audit');
+  await field(columns.choose('audit_tag')).check();
+  await first.check();
+  await second.check();
+  await expect(third).not.toBeChecked();
+  await field(transferFilters.search).fill('out_b');
+  await expect(picker).toContainText(transferFilters.hidden(1));
+  await expect(apply).toBeDisabled();
+  await button(transferFilters.show).click();
+  await expect(apply).toBeEnabled();
+  await apply.click();
+  await open('fill');
+  await expect(third).toBeDisabled();
+  await second.check();
+  await apply.click();
+  await open('keep');
+  await field(columns.choose('note')).check();
+  await expect(first).toBeDisabled();
+  await second.check();
+  await expect(third).not.toBeChecked();
+  if (sqlite) await picker.screenshot({ path: info.outputPath('批量设置传输字段.png') });
+  await apply.click();
+}
 
 /** 一份清单最终有覆盖、完整读取、按异名列筛选三种范围。原有预览和未选表都须单独验证。 */
 async function exerciseTransferFilters(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
@@ -270,22 +345,35 @@ async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixt
 }
 
 /** 每例独享两端目录，保留原记录并逐表回读，核对未勾选项和上一轮确认都不会多写。 */
-async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered') {
+async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns') {
   const fixture = await comparisonFixture(info);
   const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, command } = fixture;
   const pairs = [['route_a', 'out_a'], ['route_b', 'out_b'], ['client_card', 'members'], ['hold_src', 'hold_dst']];
   const previous = { id: 2, note: 'kept' };
-  const matches = (i: number) => operation === 'merge' && i !== 1;
+  const merging = operation === 'merge' || operation === 'columns';
+  const matches = (i: number) => merging && i !== 1 && (operation === 'merge' || i !== 3);
   const before = (i: number) => matches(i) ? [{ id: 1, note: 'old' }, previous] : [previous];
   const actual = (name: string) => postgres ? '"public"."' + name + '"' : name;
   const column = (table: string) => operation === 'draft' && table === 'out_a' ? 'label'
     : operation === 'filtered' && ['client_card', 'members'].includes(table) ? 'description' : 'note';
-  const selectRows = (table: string) => 'SELECT id, ' + column(table) + ' AS note FROM ' + table + ' ORDER BY id';
+  const primary = (table: string) => operation === 'columns' && ['route_b', 'out_b'].includes(table) ? 'route_key' : 'id';
+  const selectRows = (table: string) => 'SELECT ' + primary(table) + ' AS id, ' + column(table) + ' AS note FROM ' + table + ' ORDER BY id';
   const left = await open(0);
   let right: FixtureConnection | undefined;
   try {
     right = await open(1);
     for (const [i, [source, target]] of pairs.entries()) {
+      if (operation === 'columns') {
+        const create = (table: string) => 'CREATE TABLE ' + table + ' (' + primary(table) +
+          " INTEGER PRIMARY KEY, note VARCHAR(32) DEFAULT 'default-note', audit_tag VARCHAR(32) DEFAULT 'new-audit'" +
+          (table === target ? ", label VARCHAR(32) DEFAULT 'default-label'" : '') + ')' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+        await left.exec(create(source));
+        await right.exec(create(target));
+        await left.exec("INSERT INTO " + source + " VALUES (1,'source" + i + "','source-audit')");
+        await right.exec("INSERT INTO " + target + " VALUES (2,'kept','untouched','prior')");
+        if (matches(i)) await right.exec("INSERT INTO " + target + " VALUES (1,'old','existing-audit','old-label')");
+        continue;
+      }
       const create = (table: string) => 'CREATE TABLE ' + table + ' (id INTEGER PRIMARY KEY, ' + column(table) + ' VARCHAR(32))' +
         (mysqlFamily ? ' ENGINE=InnoDB' : '');
       await left.exec(create(source));
@@ -353,7 +441,7 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       await add.click();
     }
     if (operation === 'draft') await openMappedDraft(fixture, actual);
-    else await openDirect(operation === 'filtered' ? 'append' : operation);
+    else await openDirect(merging ? 'merge' : 'append');
     const review = button(sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview);
     const confirm = dialog.getByRole('textbox', {
       name: sqlite ? sqliteTransfer.confirm : postgres ? postgresBatchTransfer.confirm : mysqlTransfer.targetHint, exact: true,
@@ -362,7 +450,7 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
     const acknowledge = async () => {
       await confirm.fill(sqlite ? 'main' : databases[1]);
       if (mysqlFamily) await dialog.getByRole('checkbox', {
-        name: operation === 'merge' ? mysqlTransfer.mergeAcknowledge : mysqlTransfer.appendAcknowledge, exact: true,
+        name: merging ? mysqlTransfer.mergeAcknowledge : mysqlTransfer.appendAcknowledge, exact: true,
       }).check();
       await expect(write).toBeEnabled();
     };
@@ -383,8 +471,9 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
     await expect(confirm).toHaveValue('');
     await expect(write).toBeDisabled();
     await acknowledge();
-    if (operation === 'filtered') {
-      await exerciseTransferFilters(info, fixture, dialog, actual, confirm);
+    if (operation === 'filtered' || operation === 'columns') {
+      if (operation === 'filtered') await exerciseTransferFilters(info, fixture, dialog, actual, confirm);
+      else await exerciseTransferColumns(info, fixture, dialog, actual, confirm);
       await review.click();
       await expect(confirm).toHaveValue('');
       await expect(write).toBeDisabled();
@@ -393,6 +482,17 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
     await write.click();
     await expect(button(batch.openTransferScope)).toBeEnabled();
     for (const [i, [, target]] of pairs.entries()) {
+      if (operation === 'columns') {
+        const changed = [
+          { id: 1, note: 'old', audit_tag: 'existing-audit', label: 'source0' },
+          { id: 1, note: 'default-note', audit_tag: 'new-audit', label: 'source1' },
+          { id: 1, note: 'source2', audit_tag: 'source-audit', label: 'old-label' },
+        ];
+        const untouched = { id: 2, note: 'kept', audit_tag: 'untouched', label: 'prior' };
+        const query = 'SELECT ' + primary(target) + ' AS id, note, audit_tag, label FROM ' + target + ' ORDER BY id';
+        expect(await right.read(query)).toEqual(i === 3 ? [untouched] : [changed[i], untouched]);
+        continue;
+      }
       const kept = { id: 1, note: 'scope' }, excluded = { id: 3, note: 'excluded' };
       const expected = operation === 'filtered' ? [[previous, excluded], [kept, previous, excluded], [kept, previous], [previous]][i]
         : i === 3 ? before(i) : [{ id: 1, note: 'source' + i }, previous];

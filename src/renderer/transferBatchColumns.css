@@ -1,0 +1,19 @@
+.transfer-batch-columns{display:flex;flex-direction:column;gap:10px;overflow-wrap:anywhere}
+.transfer-batch-columns>*{flex:none}
+.transfer-batch-columns p{margin:0;font-size:12px;line-height:1.6}
+.transfer-columns-intro{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;color:var(--muted);font-size:11px}
+.transfer-batch-columns .batch-key-tools{align-items:flex-end}
+.transfer-batch-columns .field{flex:1 1 180px;min-width:0;max-width:100%}
+.transfer-batch-columns select{min-width:0;max-width:100%}
+.transfer-batch-columns table{table-layout:fixed;width:100%;border-collapse:collapse}
+.transfer-batch-columns td,.transfer-batch-columns th{text-align:left;vertical-align:top;padding:9px 8px;border-bottom:1px solid var(--line-soft);white-space:pre-wrap}
+.transfer-batch-columns td label{cursor:pointer}
+.transfer-batch-columns td input{vertical-align:middle;margin-right:6px}
+.transfer-batch-columns td strong{display:block;font-weight:500;font-size:11px}
+.transfer-batch-columns summary{color:var(--accent);cursor:pointer;margin-top:4px}
+.transfer-batch-columns details,.transfer-fields-diff{max-height:14vh;overflow:auto;overscroll-behavior:contain}
+.transfer-fields-diff del,.transfer-fields-diff ins{display:block;text-decoration:none}
+.transfer-fields-diff del{color:var(--muted)}
+.transfer-fields-diff ins{color:var(--accent)}
+.transfer-columns-footer{flex-wrap:wrap}
+.transfer-columns-footer [role=status]{margin-right:auto}
