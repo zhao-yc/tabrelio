@@ -47,7 +47,9 @@ it('分批期间连接版本变化时拒绝应用，写入结果不明不能恢�
   function TestForm() {
     group = useTransferSplit();
     const controls = group.controls({ source: { connectionId: 'from', database: 'db' }, target: { connectionId: 'to', database: 'db' },
-      id: '预览', pairs, rows, available: true, busy: false, reset, advance });
+      id: '预览', pairs, rows, available: true, busy: false, reset, advance,
+      profile: { kind: 'sqlite', configuration: { targetConnectionId: 'to',
+        copy: { sourceConnectionId: 'from', mode: 'append', tables: pairs.map(({ source, target }) => ({ source, name: target })) } } } });
     return <>{controls.action}{controls.dialog}{controls.summary}</>;
   }
   const button = (label: string) => host.querySelectorAll('button').find(node => node.textContent === label);
@@ -69,10 +71,15 @@ it('分批期间连接版本变化时拒绝应用，写入结果不明不能恢�
     await click(text.apply);
     expect(reset).toHaveBeenCalledTimes(1);
     expect(button(text.restore)).toBeDefined();
+    await click(text.save);
+    await act(async () => useWorkspace.getState().invalidateConnection('from'));
+    expect(host.textContent).toContain(text.unavailable);
+    await click(text.cancel);
     await act(async () => { group.settle('unknown'); group.settle('committed'); });
     expect(host.textContent).toContain(text.unknown);
     expect(button(text.restore)).toBeUndefined();
     expect(button(text.next)).toBeUndefined();
+    expect(button(text.save)).toBeUndefined();
     expect(advance).not.toHaveBeenCalled();
   } finally {
     await act(async () => root.unmount());

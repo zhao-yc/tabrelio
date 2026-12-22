@@ -34,9 +34,10 @@ import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../sr
 import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mysqlBatchSyncZh, postgresBatchSyncZh, sqliteBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
-import { sqliteTableTransferZh as sqliteTransfer } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
+import { sqliteTableTransferZh as sqliteTransfer, sqliteDataTransferProfilesZh as sqliteProfiles } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
+import { postgresBatchDataTransferProfilesZh as postgresBatchProfiles, postgresDataTransferProfilesZh as postgresProfiles } from '../../src/renderer/locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as postgresBatchTransfer } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
-import { mysqlDataTransferZh as mysqlTransfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
+import { mysqlDataTransferZh as mysqlTransfer, mysqlDataTransferProfilesZh as mysqlProfiles } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
 import { sqliteStructureBatchZh as sqliteStructure, sqliteStructureCompareZh } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { postgresStructureBatchZh as postgresStructure } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { schemaCompareBatchZh as mysqlStructure } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
@@ -182,6 +183,10 @@ test('分批传输暂缓整表替换，先执行条件替换和追加，再单�
   transferPairedTables(info, 'split'));
 test('分批传输先执行单表合并，再按原业务键和筛选更新与补入剩余表', async ({}, info) =>
   transferPairedTables(info, 'split-keys'));
+test('暂缓方案在首批提交后仅保存整表替换，重开后需要重新预览单表和确认', async ({}, info) =>
+  transferPairedTables(info, 'save-split'));
+test('暂缓方案在首批提交前保存两张表，重开后仅按原业务键和筛选更新与补入', async ({}, info) =>
+  transferPairedTables(info, 'save-keys'));
 
 /** 先把异名列配给第一个目标索引，再按键列集合复用。第二个目标索引反序，不能直接复制第一个索引的列序。 */
 async function exerciseTransferKeys(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
@@ -390,7 +395,7 @@ async function reviewTransferImpact(dialog: Locator, whole: boolean, screenshot?
 
 /** 选择、取消、恢复后旧确认不能跨批生效。每批独立确认并在两次写入之间读回目标。 */
 async function exerciseTransferSplit(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>, dialog: Locator,
-  actual: (name: string) => string, right: FixtureConnection, keyed: boolean) {
+  actual: (name: string) => string, right: FixtureConnection, keyed: boolean, persist: boolean) {
   const { page, databases, sqlite, postgres, mysqlFamily } = fixture;
   const action = (name: string) => dialog.getByRole('button', { name, exact: true });
   const picker = page.getByRole('dialog', { name: split.open, exact: true });
@@ -431,6 +436,34 @@ async function exerciseTransferSplit(info: TestInfo, fixture: Awaited<ReturnType
   await choose();
   if (sqlite && !keyed) await picker.screenshot({ path: info.outputPath('分批传输.png') });
   await button(split.apply).click();
+  const profile = sqlite ? sqliteProfiles : postgres ? keyed ? postgresBatchProfiles : postgresProfiles : mysqlProfiles;
+  const name = keyed ? '按业务键继续传输' : '稍后替换库存表';
+  async function savePending() {
+    const save = page.getByRole('dialog', { name: split.save, exact: true });
+    const input = save.getByLabel(profile.name, { exact: true });
+    const add = save.getByRole('button', { name: profile.add, exact: true });
+    const cancel = save.getByRole('button', { name: split.cancel, exact: true });
+    await action(split.save).click();
+    await expect(add).toBeDisabled();
+    await expect(save).toContainText('out_a');
+    await expect(save).not.toContainText('members');
+    if (keyed) await expect(save).toContainText('out_b');
+    else await expect(save).not.toContainText('out_b');
+    await input.fill(name);
+    await cancel.click();
+    await expect(plan).not.toContainText(split.saved(name));
+    await action(split.save).click();
+    await input.fill(name);
+    if (sqlite && !keyed) await save.screenshot({ path: info.outputPath('暂缓方案.png') });
+    await add.click();
+    await expect(plan).toContainText(split.saved(name));
+    await action(split.save).click();
+    await input.fill(' ' + name + ' ');
+    await add.click();
+    await expect(save.getByRole('alert')).toContainText('已存在同名传输方案');
+    await cancel.click();
+  }
+  if (persist && keyed) await savePending();
   async function execute(single: boolean) {
     await preview.click();
     const target = keyed ? 'members' : 'out_a';
@@ -466,7 +499,32 @@ async function exerciseTransferSplit(info: TestInfo, fixture: Awaited<ReturnType
     { id: 1, note: keyed ? 'old' : 'source1' }, { id: 2, note: 'kept' },
   ]);
   expect(await right.read('SELECT id, note FROM members ORDER BY id')).toEqual([{ id: 1, note: 'source2' }, { id: 2, note: 'kept' }]);
-  await action(split.next).click();
+  if (persist) {
+    if (!keyed) await savePending();
+    await action(sqlite ? sqliteTransfer.close : postgres ? postgresBatchTransfer.close : mysqlTransfer.close).click();
+    await expect(dialog).toHaveCount(0);
+    // 丢弃整个渲染进程的表单状态，再从传输菜单读取本地保存的方案。
+    await page.reload();
+    await (await fixture.command(sqlite ? sqliteTransfer.title : postgres ? postgresTransfer.title : mysqlDataTransferTitle)).click();
+    if (postgres && keyed) await page.getByRole('button', { name: postgresBatchTransfer.open, exact: true }).click();
+    const restored = postgres && !keyed ? page.getByRole('dialog', { name: postgresTransfer.title, exact: true }) : dialog;
+    const profiles = restored.locator('details').filter({ has: page.getByText(profile.title, { exact: true }) });
+    await profiles.getByText(profile.title, { exact: true }).click();
+    await profiles.getByLabel(profile.select, { exact: true }).selectOption(name);
+    await profiles.getByRole('button', { name: profile.apply, exact: true }).click();
+    await expect(profiles).toContainText(profile.applied);
+    if (postgres && !keyed) {
+      await restored.getByRole('button', { name: postgresTransfer.preview, exact: true }).click();
+      await expect(restored).toContainText(postgresTransfer.replacementRows(2, 1));
+      const confirm = restored.getByLabel(postgresTransfer.confirm, { exact: true });
+      const apply = restored.getByRole('button', { name: postgresTransfer.applyReplace, exact: true });
+      await expect(confirm).toHaveValue('');
+      await expect(apply).toBeDisabled();
+      await confirm.fill(databases[1] + '.' + actual('out_a'));
+      await apply.click();
+      return;
+    }
+  } else await action(split.next).click();
   await expect(plan).toHaveCount(0);
   await expect(totals).toHaveCount(0);
   await execute(!keyed);
@@ -474,7 +532,7 @@ async function exerciseTransferSplit(info: TestInfo, fixture: Awaited<ReturnType
 
 /** 中途改一次目标行，第三张追加表也必须保持未写，直到整批重新预览。 */
 async function exerciseTransferRanges(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>, dialog: Locator,
-  actual: (name: string) => string, right: FixtureConnection, whole: boolean, separate: boolean, verifyRejected: () => Promise<void>) {
+  actual: (name: string) => string, right: FixtureConnection, whole: boolean, separate: false | 'split' | 'save-split', verifyRejected: () => Promise<void>) {
   const { page, sqlite, postgres, mysqlFamily, databases } = fixture;
   const t = transferRanges, m = transferModes;
   const button = (name: string) => dialog.getByRole('button', { name, exact: true });
@@ -560,7 +618,7 @@ async function exerciseTransferRanges(info: TestInfo, fixture: Awaited<ReturnTyp
   // 原用例恢复条件，新用例让第一对执行整表替换，第二对仍按目标条件删除。
   if (!whole) await reuse();
   await preview();
-  if (separate) return exerciseTransferSplit(info, fixture, dialog, actual, right, false);
+  if (separate) return exerciseTransferSplit(info, fixture, dialog, actual, right, false, separate === 'save-split');
   if (whole) await reviewTransferImpact(dialog, true, sqlite ? info.outputPath('传输写入影响.png') : undefined);
   await expect(confirm).toHaveValue(phrase);
   await right.exec('UPDATE out_b SET id=6 WHERE id=4');
@@ -751,15 +809,17 @@ async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixt
 }
 
 /** 每例独享两端目录，保留原记录并逐表回读，核对未勾选项和上一轮确认都不会多写。 */
-async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys') {
+async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys' | 'save-split' | 'save-keys') {
   const fixture = await comparisonFixture(info);
   const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, command } = fixture;
   const pairs = [['route_a', 'out_a'], ['route_b', 'out_b'], ['client_card', 'members'], ['hold_src', 'hold_dst']];
   const previous = { id: 2, note: 'kept' };
-  const modes = operation === 'modes' || operation === 'split-keys', byBusinessKey = operation === 'keys' || modes;
+  const splitKeys = operation === 'split-keys' || operation === 'save-keys';
+  const modes = operation === 'modes' || splitKeys, byBusinessKey = operation === 'keys' || modes;
   const merging = operation === 'merge' || operation === 'columns' || byBusinessKey;
   const matches = (i: number) => byBusinessKey ? i < 3 : merging && i !== 1 && (operation === 'merge' || i !== 3);
-  const whole = operation === 'whole' || operation === 'split', ranges = operation === 'ranges' || whole;
+  const separate = (operation === 'split' || operation === 'save-split') && operation;
+  const whole = operation === 'whole' || !!separate, ranges = operation === 'ranges' || whole;
   const before = (i: number) => ranges && i < 2 ? [previous, { id: 4, note: 'source1' }]
     : matches(i) ? [{ id: 1, note: 'old' }, previous] : [previous];
   const actual = (name: string) => postgres ? '"public"."' + name + '"' : name;
@@ -927,15 +987,16 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       if (modes) await reviewTransferImpact(dialog, false);
     }
     if (ranges) {
-      await exerciseTransferRanges(info, fixture, dialog, actual, right, whole, operation === 'split', async () => {
+      await exerciseTransferRanges(info, fixture, dialog, actual, right, whole, separate, async () => {
         for (const [i, [, target]] of pairs.entries()) {
           const expected = i === 1 ? [previous, { id: 6, note: 'source1' }] : before(i);
           expect(await right!.read(selectRows(target))).toEqual(expected);
         }
       });
-    } else if (operation === 'split-keys') await exerciseTransferSplit(info, fixture, dialog, actual, right, true);
+    } else if (splitKeys) await exerciseTransferSplit(info, fixture, dialog, actual, right, true, operation === 'save-keys');
     else await write.click();
-    await expect(button(batch.openTransferScope)).toBeEnabled();
+    const finished = postgres && operation === 'save-split' ? page.getByRole('dialog', { name: postgresTransfer.title, exact: true }) : dialog;
+    await expect(finished.getByRole('button', { name: batch.openTransferScope, exact: true })).toBeEnabled();
     for (const [i, [, target]] of pairs.entries()) {
       if (ranges && i < 2) {
         expect(await right.read(selectRows(target))).toEqual([{ id: 1, note: 'source1' }, ...whole && !i ? [] : [previous]]);

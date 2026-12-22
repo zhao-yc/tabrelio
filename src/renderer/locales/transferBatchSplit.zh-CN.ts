@@ -9,7 +9,17 @@ export const transferSplitZh = {
   confirm: '已核对两批表和删除范围，分批后将重新预览', apply: '应用分批', cancel: '取消',
   plan: '传输分批清单', restore: '恢复原清单', next: '继续处理暂缓表', done: '已提交',
   pending: '分批不会自动写入。请重新预览并确认本批。可以恢复原清单再调整配置。',
-  committed: '本批已提交。继续时只带入暂缓表，保留原来的逐表配置。关闭窗口将放弃暂缓清单。',
+  committed: '本批已提交。可以继续处理暂缓表。需要稍后处理时，请在关闭窗口前保存暂缓表方案。',
+  save: '保存暂缓表方案',
+  saveHint: '只保存下列暂缓表的配置，包含映射、写入方式和筛选值。筛选值会以明文保存在本机。载入后需要重新预览和确认。',
+  location: {
+    sqlite: 'SQLite 批量传输方案', mysql: 'MySQL / MariaDB 数据传输 → 传输方案',
+    postgres: 'PostgreSQL 数据传输 → 传输方案', postgres_batch: 'PostgreSQL 批量数据传输 → 批量传输方案',
+  },
+  load: (location: string) => '可从「' + location + '」载入。',
+  saved: (name: string) => '已保存暂缓表方案「' + name + '」。',
+  unavailable: '连接或暂缓表配置已变化，无法保存方案。请重新核对。',
+  unconfirmed: '未能确认保存结果，请重新读取方案列表核对。',
   unknown: '未能确认本批写入结果，请先核对目标数据，避免重复写入。',
   followup: (n: number) => `已移出本次提交的表，剩余 ${n} 张暂缓表。请重新核对配置并预览。`,
 };

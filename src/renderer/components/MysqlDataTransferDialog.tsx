@@ -626,6 +626,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const configuration = mysqlDataTransferConfigurationSchema.safeParse(selectedConfiguration);
   const impact = preview ? mysqlImpact(preview, content) : [];
   const groups = split.controls({
+    profile: configuration.success ? { kind: 'mysql', configuration: configuration.data } : undefined,
     source, target, rows: impact, id: preview?.previewId, busy,
     pairs: tables.map(name => ({ source: name, target: targetTableOf(name) })),
     available: !initialStructure && !creations.length && !views.length && !fieldEditor && configuration.success &&

@@ -388,6 +388,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const plan = currentPreview?.plan;
   const impact = currentPreview ? sqliteImpact(currentPreview.plan.transferRows, currentPreview.configuration.copy) : [];
   const groups = split.controls({
+    profile: currentPreview && { kind: 'sqlite', configuration: currentPreview.configuration },
     source: { connectionId: source, database: 'main' }, target: { connectionId: target, database: 'main' },
     id: plan?.previewId, rows: impact, pairs: tables.map(pair => ({ source: pair.source, target: pair.name })),
     available: !hasCopies && !views.length && !!currentPreview, busy: busy || loadingProfile,

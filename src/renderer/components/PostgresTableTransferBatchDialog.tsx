@@ -4,7 +4,7 @@ import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompar
 import type { PostgresStructureCreationPair, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import {
   postgresTableTransferBatchConfigurationSchema, postgresTableTransferBatchLimits, postgresTableTransferCreatesTable,
-  postgresTableTransferConfigurationSchema, postgresTableTransferZh,
+  postgresTableTransferZh,
   postgresTableTransferModes, postgresTableTransferUsesKey,
   type PostgresTableTransferBatchConfiguration, type PostgresTableTransferBatchPreview, type PostgresTableTransferEndpoint,
   type PostgresTransferViewReferencePair,
@@ -26,6 +26,7 @@ import { useTransferBatchModes } from './TransferBatchModes';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
 import { splitEntries } from '../transferBatchSplit';
+import { singlePostgresTransfer } from '../transferSplitProfile';
 import { postgresImpact } from '../transferBatchImpact';
 import type { ModeEdits } from '../transferBatchModes';
 import { CompareEndpoint } from './ServerDataCompareDialog';
@@ -175,10 +176,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   // 拆分后只有一张已有表时必须使用单表命令及其完整目标确认名，不改变批量命令或批量方案的校验。
   const [only] = draft.tables;
   const single = entries.length === 1 && hasExisting && !viewEntries.length && !fromComparison &&
-    (split.part || continuedTable === only.source) ? postgresTableTransferConfigurationSchema.safeParse({
-      source: { ...draft.source, table: only.source }, target: { ...draft.target, table: only.target },
-      mode: only.mode ?? mode, sourceFilter: only.sourceFilter, mapping: only.mapping, replacement: only.replacement,
-    }).data : undefined;
+    (split.part || continuedTable === only.source) ? singlePostgresTransfer(draft) : undefined;
   const configured = configuration.data ?? (single ? draft : undefined);
   const ready = !!directory && entries.every(entry => directory.tables.includes(entry.table)) && hasTargets && !!configured;
   const replacementCount = preview?.tables.filter(table => table.replacement).length ?? 0;
@@ -407,6 +405,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   const connectionName = (id: string) => connections.find(connection => connection.id === id)?.name ?? id;
   const impact = preview && configured ? postgresImpact(preview, configured) : [];
   const groups = split.controls({
+    profile: configuration.success ? { kind: 'postgres_batch', configuration: configuration.data } : undefined,
     source: scope(source), target: scope(target), id: preview?.token, rows: impact,
     pairs: entries.map(entry => ({ source: entry.table, target: qualifiedName(entry) })),
     available: ready && !fromComparison && !hasCreation && !viewEntries.length, busy,
