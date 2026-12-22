@@ -28,6 +28,7 @@ import type { DataCompareBatchConfiguration } from '../../shared/dataCompareBatc
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteNetworkCompareFilters } from './SqliteNetworkCompareFilters';
+import { SqliteNetworkCompareProfiles } from './SqliteNetworkCompareProfiles';
 import type { RenderSqliteNetworkStructure } from './SqliteNetworkStructureDialog';
 import { reboundNetworkFields } from '../sqliteNetworkStructure';
 import type { SqliteTransferFilterDraft } from './SqliteTransferFilter';
@@ -81,7 +82,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
   networkReview?: SqliteNetworkCompareScope;
   selectedNetworkTables?: boolean;
   initialNetworkFilters?: SqliteNetworkCompareInput['filters'];
-  onApplyNetworkProfile?(profile: SqliteNetworkCompareProfile, current: () => boolean): Promise<boolean>;
+  onApplyNetworkProfile?(profile: SqliteNetworkCompareProfile): void;
 }) {
   const fixedReview = readOnly || !!transferScope || !!networkReview;
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
@@ -295,8 +296,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, ren
         disabled={locked} mapping={mapping} change={next => { setMapping(next); clear(); }}/>}
       {!fixedReview && <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyConfiguration}/>}
-      {onApplyNetworkProfile && <DataCompareProfiles family="sqlite-network" options={networkProfile()} disabled={locked}
-        onApply={next => onApplyNetworkProfile(next, () => mounted.current && canConfigure())}/>}
+      {onApplyNetworkProfile && <SqliteNetworkCompareProfiles options={networkProfile()} disabled={locked}
+        current={() => mounted.current && canConfigure()} onApply={onApplyNetworkProfile}/>}
       <ErrorBox message={error}/>
       <ErrorBox message={reportSave.error}/>
       {reportSave.status && <p role="status">{reportSave.status}</p>}

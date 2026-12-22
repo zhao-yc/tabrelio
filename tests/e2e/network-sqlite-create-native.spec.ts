@@ -298,6 +298,34 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await direct.getByRole('button', { name: profileText.apply, exact: true }).click();
     await expect(direct.getByRole('alert')).toContainText(profileText.staleFilter('网络库侧', 'picked'));
     await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 0 · 仅左侧 0 · 仅右侧 1 · 字段值不同 1');
+    const repair = direct.getByRole('button', { name: profileText.applyRepair, exact: true });
+    const cancelRepair = direct.getByRole('button', { name: profileText.cancelRepair, exact: true });
+    const pickField = direct.getByLabel(profileText.replacement('网络库侧', 'picked'), { exact: true });
+    await expect(repair).toBeDisabled();
+    await pickField.selectOption('previous_pick');
+    await query('ALTER TABLE payloads RENAME COLUMN previous_pick TO current_pick');
+    await repair.click();
+    await expect(direct.getByRole('alert')).toContainText(profileText.columnsChanged);
+    await cancelRepair.click();
+    await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 0 · 仅左侧 0 · 仅右侧 1 · 字段值不同 1');
+    await direct.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await pickField.selectOption('current_pick');
+    await repair.click();
+    await expect(repair).toHaveCount(0);
+    await expect(key).toBeChecked();
+    await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toHaveCount(0);
+    await run.click();
+    await expect(direct.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('相同 0 · 仅左侧 0 · 仅右侧 1 · 字段值不同 1');
+    // 配对只改本次比较。再次应用原方案仍须选择，期间更改匹配键会使草稿过期。
+    await direct.getByText(profileText.title, { exact: true }).click();
+    await direct.getByLabel(profileText.select, { exact: true }).selectOption('大整数记录抽查');
+    await direct.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await pickField.selectOption('current_pick');
+    await key.uncheck();
+    await expect(repair).toBeDisabled();
+    await expect(direct.getByRole('alert')).toContainText(profileText.configurationChanged);
+    await cancelRepair.click();
+    await expect(key).not.toBeChecked();
 
     // 比较可打开另一个现有目标的传输草稿，只携带左侧条件和显式配对。
     await query(`CREATE TABLE draft_target(ref BIGINT PRIMARY KEY, label VARCHAR(64) NOT NULL,
@@ -400,6 +428,12 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
       { id: '9007199254740994', label: '另一条组内记录', amount: 73 }]);
     await intoSqlite.getByRole('button', { name: sqliteImport.close, exact: true }).click();
     await expect(direct.getByRole('button', { name: batch.openTransferDraft, exact: true })).toBeEnabled();
+    const refKey = direct.getByRole('checkbox', { name: mapping.key + ' ref', exact: true });
+    await refKey.check();
+    await direct.getByText(profileText.title, { exact: true }).click();
+    await direct.getByLabel(profileText.name, { exact: true }).fill('改名前核对');
+    await direct.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(direct.getByText(profileText.saved, { exact: true })).toBeVisible();
 
     // 从同一表对带入异名字段，补列预览与来源复核均不改写目标文件。
     await query('ALTER TABLE draft_target ADD COLUMN spare VARCHAR(40)');
@@ -685,7 +719,31 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     await direct.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
     await expect(sqliteScope.getByLabel(sqliteFilters.filterColumn(1), { exact: true })).toHaveValue('label');
     await expect(sqliteScope.getByLabel(sqliteFilters.filterValue(1), { exact: true })).toHaveValue('目标原记录');
-    await direct.getByRole('checkbox', { name: mapping.key + ' ref', exact: true }).check();
+    await expect(refKey).toBeChecked();
+    // 从选表页修复旧方案，同一列的筛选和映射只配对一次，已映射的 id 不得重复使用。
+    await direct.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+    await direct.getByText(profileText.title, { exact: true }).click();
+    await direct.getByLabel(profileText.select, { exact: true }).selectOption('改名前核对');
+    await direct.getByRole('button', { name: profileText.apply, exact: true }).click();
+    const renamed = direct.getByLabel(profileText.replacement('SQLite 侧', '备注'), { exact: true });
+    await expect(renamed).toBeVisible();
+    await expect(renamed.locator('option[value="id"]')).toHaveCount(0);
+    await renamed.selectOption('label');
+    await repair.click();
+    await expect(refKey).toBeChecked();
+    await expect(direct.getByRole('cell', { name: 'label', exact: true })).toHaveCount(2);
+    await direct.locator('summary').filter({ hasText: batch.sqliteCompareFilter }).click();
+    await expect(sqliteScope.getByLabel(sqliteFilters.filterColumn(1), { exact: true })).toHaveValue('label');
+    await expect(sqliteScope.getByLabel(sqliteFilters.filterValue(1), { exact: true })).toHaveValue('目标原记录');
+    await remoteSummary.click();
+    await expect(serverScope.getByLabel(groups.structure, { exact: true })).toContainText('条件1 且 (条件2 或 条件3)');
+    await direct.getByText(profileText.title, { exact: true }).click();
+    await direct.getByLabel(profileText.select, { exact: true }).selectOption('改名前核对');
+    await direct.getByRole('button', { name: profileText.update, exact: true }).click();
+    await expect(direct.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await direct.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(direct.getByLabel(profileText.select, { exact: true })).toBeHidden();
+    await expect(repair).toHaveCount(0);
     await run.click();
     await expect(direct.getByText(batch.networkCompareIndependent, { exact: true })).toBeVisible();
     const previewSync = direct.getByRole('button', { name: sqliteDataSyncZh.preview, exact: true });

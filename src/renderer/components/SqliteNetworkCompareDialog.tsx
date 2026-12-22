@@ -1,13 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ConnectionProfile } from '../../shared/contracts';
-import { mappedColumns } from '../../shared/dataCompareMapping';
 import { postgresDataCompareZh } from '../../shared/postgresDataCompare';
 import { sqliteNetworkCompareProfileScope, sqliteNetworkCompareScopeSchema, type SqliteNetworkCompareProfile, type SqliteNetworkCompareScope } from '../../shared/sqliteNetworkCompare';
-import { readDataCompareFields } from '../dataCompareFields';
 import type { RenderComparedTransfer } from '../comparedTableTransfer';
 import { dataCompareBatchZh as text } from '../locales/dataCompareBatch.zh-CN';
-import { sqliteNetworkCompareProfilesZh as profileText } from '../locales/dataCompareProfiles.zh-CN';
-import { DataCompareProfiles } from './DataCompareProfiles';
+import { SqliteNetworkCompareProfiles } from './SqliteNetworkCompareProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { SqliteCompareEndpoint, SqliteDataCompareDialog } from './SqliteDataCompareDialog';
 import type { RenderSqliteNetworkStructure } from './SqliteNetworkStructureDialog';
@@ -37,31 +34,14 @@ export function SqliteNetworkCompareDialog({ connections, renderTransfer, render
     setComparison({ scope, profile, version: ++generation.current });
   }
 
-  /** 两侧列目录核对通过后才换工作区。载入期间用户的后续操作优先。 */
-  async function loadProfile(next: SqliteNetworkCompareProfile, current: () => boolean) {
-    const valid = () => alive.current && version === generation.current && current();
-    if (!valid()) return false;
+  function loadProfile(next: SqliteNetworkCompareProfile) {
     const scope = sqliteNetworkCompareProfileScope(next);
-    const family = 'family' in scope.network ? 'mysql' : 'postgresql';
     const { connectionId, database, table } = scope.network;
-    const [local, server] = await Promise.all([
-      readDataCompareFields('sqlite', scope.sqlite),
-      readDataCompareFields(family, { connectionId, database, table }),
-    ]);
-    if (!valid()) return false;
-    const otherSide = scope.sqliteSide === 'source' ? 'target' : 'source';
-    mappedColumns(local.map(name => ({ name })), next.mapping, scope.sqliteSide);
-    mappedColumns(server.map(name => ({ name })), next.mapping, otherSide);
-    const sqliteMissing = next.filters?.sqlite?.filters.find(rule => rule.enabled !== false && !local.includes(rule.column));
-    const serverMissing = next.filters?.network?.rules.find(rule => rule.enabled !== false && !server.includes(rule.column));
-    if (sqliteMissing) throw Error(profileText.staleFilter('SQLite 侧', sqliteMissing.column));
-    if (serverMissing) throw Error(profileText.staleFilter('网络库侧', serverMissing.column));
     setSqlite(scope.sqlite);
     setNetwork({ connectionId, database, table });
-    setDialect(family === 'mysql' ? 'mysql' : 'postgres');
+    setDialect('family' in scope.network ? 'mysql' : 'postgres');
     setSqliteSide(scope.sqliteSide);
     openComparison(scope, next);
-    return true;
   }
 
   if (structure && renderNetworkStructure) return renderNetworkStructure(structure, [], () => {
@@ -108,7 +88,7 @@ export function SqliteNetworkCompareDialog({ connections, renderTransfer, render
       <div className="sqlite-data-compare-pair">
         {sqliteSide === 'source' ? <>{sqliteEditor}{networkEditor}</> : <>{networkEditor}{sqliteEditor}</>}
       </div>
-      <DataCompareProfiles family="sqlite-network" disabled={false} onApply={next => loadProfile(next, () => true)}/>
+      <SqliteNetworkCompareProfiles disabled={false} current={() => alive.current && version === generation.current} onApply={loadProfile}/>
     </div>
     <footer className="modal-footer">
       {renderNetworkStructure && <button type="button" disabled={!ready} onClick={() => {
