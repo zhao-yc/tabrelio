@@ -23,6 +23,7 @@ import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
+import { useTransferBatchNames } from './TransferBatchNames';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
 import { splitEntries } from '../transferBatchSplit';
@@ -416,6 +417,23 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       setSelection([]); setFormVersion(value => value + 1);
     },
   });
+  const batchNames = useTransferBatchNames({
+    family: 'postgresql', source: scope(source), target: scope(target), disabled: disabled || !directory, schemas: directory?.schemas,
+    rows: [...newEntries.map(({ table, schema, name }) => ({ source: table, schema, name })),
+      ...viewEntries.map(view => ({ ...view, view: true }))],
+    reserved: [...entries.filter(entry => !newEntries.includes(entry)).map(qualifiedName),
+      ...parentPairs.map(pair => pair.target), ...viewReferencePairs.map(pair => pair.target)],
+    apply: changes => edit(() => {
+      setEntries(entries.map(entry => {
+        const next = changes.get(entry.table);
+        return next?.schema ? { ...entry, ...emptyTarget, name: next.name, schema: next.schema } : entry;
+      }));
+      setViews(views.map(view => {
+        const next = changes.get(view.source);
+        return next?.schema ? { ...view, name: next.name, schema: next.schema } : view;
+      }));
+    }),
+  });
   const batchModes = useTransferBatchModes<Mode>({
     family: 'postgresql', source: scope(source), target: scope(target), disabled: disabled || !directory, batch: mode,
     choices: postgresTableTransferModes.filter(value => !fromComparison || postgresTableTransferCreatesTable(value)),
@@ -473,7 +491,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   const confirmLabel = single ? postgresTableTransferZh.confirm : text.confirm;
-  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={groups.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
+  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
       {initialDraft && <p>{initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
@@ -522,6 +540,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
         {!creating && !directory.targets.length && <p>{text.noTargetTables}</p>}
       </>}
       {hasExisting && entries.length > 1 && <p>{replacing ? text.replaceOrder : text.writeOrder}</p>}
+      {batchNames.button}
       {batchModes.button}
       {batchColumns.button}
       {batchFilters.button}

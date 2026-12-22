@@ -46,20 +46,25 @@ export function tablePairIndex(entries: readonly TablePairEntry[], schema: strin
     qualified.get(JSON.stringify([owner, normalize(name)]));
 }
 
+/** 已有表配对与新对象命名共用字面替换。区分未命中与命中后结果为空，后者需按目标库规则报错。 */
+export function applyTableNameRule(name: string, rules: Pick<TablePairRules,
+  'sourcePrefix' | 'sourceSuffix' | 'targetPrefix' | 'targetSuffix' | 'ignoreCase'>) {
+  const normalize = rules.ignoreCase ? foldTableName : (value: string) => value;
+  const prefix = normalize(rules.sourcePrefix), suffix = normalize(rules.sourceSuffix), source = normalize(name);
+  if (name.length < prefix.length + suffix.length || !source.startsWith(prefix) || !source.endsWith(suffix)) return;
+  return rules.targetPrefix + name.slice(prefix.length, name.length - suffix.length) + rules.targetSuffix;
+}
+
 /** 只按字面规则查找目录中的真实表名。目标短名仅用于检索或显示缺失项，不能作为待执行的标识符。 */
 export function planTablePairs(sources: readonly TablePairEntry[], targets: readonly TablePairEntry[], sameScope: boolean, rules: TablePairRules,
   targetOwners?: ReadonlyMap<string, string>): PairCandidate[] {
-  const normalize = rules.ignoreCase ? foldTableName : (value: string) => value;
-  const prefix = normalize(rules.sourcePrefix), suffix = normalize(rules.sourceSuffix);
   const lookup = tablePairIndex(targets, rules.targetSchema, rules.ignoreCase);
   const result: PairCandidate[] = [];
   const owners = new Map<string, PairCandidate>();
   for (const entry of sources) {
     if (rules.sourceSchema && entry.schema !== rules.sourceSchema) continue;
-    const name = normalize(entry.name);
-    if (name.length < prefix.length + suffix.length || !name.startsWith(prefix) || !name.endsWith(suffix)) continue;
-    const middle = entry.name.slice(prefix.length, name.length - suffix.length);
-    const expected = rules.targetPrefix + middle + rules.targetSuffix;
+    const expected = applyTableNameRule(entry.name, rules);
+    if (expected === undefined) continue;
     // 未指定目标 schema 时先试同一 schema，找不到才接受唯一短名。null 表示有歧义，不能继续回退。
     const local = lookup(expected, rules.targetSchema || entry.schema);
     const target = local === undefined ? lookup(expected) : local;

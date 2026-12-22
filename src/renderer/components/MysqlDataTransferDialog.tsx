@@ -21,6 +21,7 @@ import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
+import { useTransferBatchNames } from './TransferBatchNames';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
 import { splitEntries } from '../transferBatchSplit';
@@ -650,6 +651,24 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     ...preview.replacement?.deletes ?? [], ...preview.merge?.flatMap(item => item.updateSql ? [{ sql: item.updateSql }] : []) ?? [],
     ...preview.tables.filter(item => item.kind !== 'view' && (mixedCreation ? isMysqlDataTransferExistingTableMode(item.content) : existingTableMode)),
   ].filter(item => item.sql) : [];
+  const batchNames = useTransferBatchNames({
+    family: 'mysql', source, target, disabled: busy || !!initialStructure || !mysqlDataTransferEndpointSchema.safeParse(target).success,
+    rows: [...creations, ...views].map(source => ({ source, name: targetTableOf(source), view: views.includes(source) })),
+    reserved: [...tables.filter(table => !creations.includes(table)).map(targetTableOf),
+      ...[...currentParentMappings, ...currentViewMappings, ...currentTriggerMappings]
+        .filter(item => item.target.database.toLowerCase() === target.database.toLowerCase()).map(item => item.target.table)],
+    apply(changes) {
+      if (active.current || initialStructure || split.part) return;
+      invalidate();
+      // 改名只影响新对象。保留混合批次中已有表的列映射、替换条件和所有来源筛选。
+      if (fieldEditor && changes.has(fieldEditor.table)) setFieldEditor(null);
+      setMappings(items => items.filter(item => !changes.has(item.table)));
+      setTargetFilters(items => items.filter(item => !changes.has(item.table)));
+      setFilterEditors(items => items.target && changes.has(items.target.table) ? { ...items, target: undefined } : items);
+      setTableNames(items => [...items.filter(item => !changes.has(item.source)),
+        ...[...changes].flatMap(([source, { name }]) => name === source ? [] : [{ source, target: name }])]);
+    },
+  });
   const batchModes = useTransferBatchModes<MysqlDataTransferTableContent['content']>({
     family: 'mysql', source, target, disabled: busy || synchronizeViews, batch: content === 'syncViews' ? 'schema' : content,
     choices: initialStructure ? ['schema', 'all'] : mysqlDataTransferTableModes, label: modeLabel, apply: changeTableContents,
@@ -724,7 +743,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={title} wide onClose={close} subdialog={groups.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
+  return <Modal title={title} wide onClose={close} subdialog={groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
     {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.content === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -883,6 +902,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         <button type="button" onClick={saveMapping}>{text.saveMapping}</button>
       </>}
     </fieldset>}
+    {batchNames.button}
     {batchModes.button}
     {batchColumns.button}
     {batchFilters.button}

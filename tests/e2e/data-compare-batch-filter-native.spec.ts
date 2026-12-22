@@ -15,6 +15,7 @@ import { transferBatchFiltersZh as transferFilters, transferBatchRangesZh as tra
 import { transferColumnsZh as transferColumns } from '../../src/renderer/locales/transferBatchColumns.zh-CN';
 import { transferKeysZh as transferKeys } from '../../src/renderer/locales/transferBatchKeys.zh-CN';
 import { transferModesZh as transferModes } from '../../src/renderer/locales/transferBatchModes.zh-CN';
+import { transferNamesZh as naming } from '../../src/renderer/locales/transferBatchNames.zh-CN';
 import { transferImpactZh as impact } from '../../src/renderer/locales/transferBatchImpact.zh-CN';
 import { transferSplitZh as split } from '../../src/renderer/locales/transferBatchSplit.zh-CN';
 import { sqliteTableBrowseZh as sqliteBrowse } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
@@ -166,6 +167,172 @@ async function compareStructurePairs(fixture: Awaited<ReturnType<typeof comparis
   if (!sqlite) await expect(structure.getByText(postgres ? postgresStructure.finished : mysqlStructure.finished, { exact: true })).toBeVisible();
   await expect(structure.getByRole('button', { name: browser.open, exact: true })).toBeEnabled();
   return structure;
+}
+
+test('批量命名新表和视图，检查占用并修正例外，重新预览后按新名称传输和绑定依赖', async ({}, info) =>
+  transferNamedObjects(info, false));
+test('批量命名新表和视图时保留同批已有表的异名追加目标和已有记录', async ({}, info) =>
+  transferNamedObjects(info, true));
+
+async function transferNamedObjects(info: TestInfo, mixed: boolean) {
+  const fixture = await comparisonFixture(info);
+  const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, command } = fixture;
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  const existing = 'dev_events_old', destination = 'past_events';
+  const tables = ['dev_orders_old', 'dev_items_old', ...mixed ? [existing] : []], view = 'dev_report_old';
+  const full = (name: string) => postgres ? '"public"."' + name + '"' : name;
+  const schema = postgres ? 'name_archive.' : '';
+  try {
+    right = await open(1);
+    for (const [i, table] of tables.entries()) {
+      await left.exec('CREATE TABLE ' + table + ' (id INTEGER PRIMARY KEY, amount INTEGER)' + (mysqlFamily ? ' ENGINE=InnoDB' : ''));
+      await left.exec('INSERT INTO ' + table + ' VALUES (1,' + (40 + i) + ')');
+    }
+    await left.exec('CREATE VIEW ' + view + ' AS SELECT a.id, a.amount AS total, b.amount AS item_value ' +
+      'FROM dev_orders_old a JOIN dev_items_old b ON a.id = b.id');
+    if (postgres) await right.exec('CREATE SCHEMA name_archive');
+    await right.exec('CREATE VIEW ' + schema + 'copy_items AS SELECT 777 AS id');
+    if (mixed) {
+      await right.exec('CREATE TABLE past_events (id INTEGER PRIMARY KEY, amount INTEGER)' + (mysqlFamily ? ' ENGINE=InnoDB' : ''));
+      await right.exec('INSERT INTO past_events VALUES (2,91)');
+    }
+    await connect();
+    const title = sqlite ? sqliteTransfer.title : postgres ? postgresBatchTransfer.title : mysqlDataTransferTitle;
+    await (await command(postgres ? postgresTransfer.title : title)).click();
+    if (postgres) await page.getByRole('button', { name: postgresBatchTransfer.open, exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: title, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const field = (name: string) => dialog.getByLabel(name, { exact: true });
+    if (sqlite) {
+      await field(sqliteTransfer.source).selectOption({ label: names[0] });
+      await field(sqliteTransfer.target).selectOption({ label: names[1] });
+      await field(sqliteTransfer.tables).selectOption(tables);
+      await button(sqliteTransfer.add).click();
+      await field(sqliteTransfer.views).selectOption(view);
+      await button(sqliteTransfer.addViews).click();
+    } else if (postgres) {
+      for (const [i, side] of [postgresBatchTransfer.source, postgresBatchTransfer.target].entries()) {
+        await field(side + postgresDataCompareZh.connection).selectOption({ label: names[i] });
+        await field(side + postgresDataCompareZh.database).selectOption(databases[i]);
+      }
+      await button(postgresBatchTransfer.load).click();
+      await field(postgresBatchTransfer.tables).selectOption(tables.map(full));
+      await button(postgresBatchTransfer.add).click();
+      const views = postgresBatchTransfer.views;
+      await dialog.locator('summary').filter({ hasText: views.title }).click();
+      await button(views.load).click();
+      await field(views.available).selectOption(full(view));
+      await button(views.add).click();
+    } else {
+      for (const [i, side] of [mysqlTransfer.source, mysqlTransfer.target].entries()) {
+        await field(side + ' ' + mysqlTransfer.connection).selectOption({ label: names[i] });
+        await expect(field(side + ' ' + mysqlTransfer.database)).toHaveValue(databases[i]);
+      }
+      await button(mysqlTransfer.load).click();
+      await button(mysqlTransfer.loadViews).click();
+      for (const name of [...tables, mysqlTransfer.view + ' ' + view]) await field(name).check();
+    }
+    if (mixed) {
+      if (sqlite) {
+        await field(sqliteTransfer.tableMode(existing)).selectOption('append');
+        await field(sqliteTransfer.name(existing)).selectOption(destination);
+      } else if (postgres) {
+        await field(postgresBatchTransfer.modeFor(full(existing))).selectOption('append');
+        await field(postgresBatchTransfer.targetFor(full(existing))).selectOption(full(destination));
+      } else {
+        await dialog.getByRole('combobox', { name: mysqlTransfer.mappingTable, exact: true }).selectOption(existing);
+        await field(mysqlTransfer.tableModeFor(existing)).selectOption('append');
+        await field(mysqlTransfer.targetTable).fill(destination);
+      }
+    }
+    const tool = sqlite ? sqliteTransfer : postgres ? postgresBatchTransfer : mysqlTransfer;
+    const write = button(postgres && mixed ? postgresBatchTransfer.applyMixed : tool.apply);
+    const confirm = field(sqlite ? sqliteTransfer.confirm : postgres ? postgresBatchTransfer.confirm : mysqlTransfer.targetHint);
+    async function approve() {
+      await confirm.fill(sqlite ? 'main' : databases[1]);
+      if (mysqlFamily) await field(mixed ? mysqlTransfer.mixedCreationAcknowledge : mysqlTransfer.viewAcknowledge).check();
+      await expect(write).toBeEnabled();
+    }
+    await button(tool.preview).click();
+    await approve();
+    const picker = page.getByRole('dialog', { name: naming.title, exact: true });
+    const pick = (name: string) => picker.getByRole('button', { name, exact: true });
+    const input = (name: string) => picker.getByLabel(name, { exact: true });
+    const draft = input(naming.nameFor(full(tables[1])));
+    await button(naming.open).click();
+    await pick(naming.check).click();
+    await expect(picker.getByText(naming.free, { exact: true })).toHaveCount(3);
+    await expect(pick(naming.apply)).toBeDisabled();
+    await draft.fill('discarded');
+    await pick(naming.cancel).click();
+    await expect(write).toBeEnabled();
+    await button(naming.open).click();
+    await expect(draft).not.toHaveValue('discarded');
+    await input(rules.sourcePrefix).fill('dev_');
+    await input(rules.sourceSuffix).fill('_old');
+    await input(rules.targetPrefix).fill('copy_');
+    if (postgres) await input(naming.schema).selectOption('name_archive');
+    await pick(naming.matches(3)).click();
+    await expect(draft).toHaveValue('copy_items');
+    await expect(pick(naming.apply)).toBeDisabled();
+    await pick(naming.check).click();
+    await expect(picker.getByText(naming.errors.occupied, { exact: true })).toBeVisible();
+    await expect(pick(naming.check)).toBeEnabled();
+    await expect(pick(naming.apply)).toBeDisabled();
+    await draft.fill('copy_orders');
+    await expect(picker.getByText(naming.errors.duplicate, { exact: true })).toHaveCount(2);
+    await expect(pick(naming.check)).toBeDisabled();
+    if (mixed) {
+      await expect(input(naming.nameFor(full(existing)))).toHaveCount(0);
+      if (postgres) await input(naming.schemaFor(full(tables[1]))).selectOption('public');
+      await draft.fill(destination);
+      await expect(picker.getByText(naming.errors.reserved, { exact: true })).toBeVisible();
+      await expect(pick(naming.check)).toBeDisabled();
+      if (postgres) await input(naming.schemaFor(full(tables[1]))).selectOption('name_archive');
+    }
+    await draft.fill('copy_lines');
+    await input(naming.kind).selectOption('view');
+    await expect(picker.getByText(naming.hidden(2), { exact: true })).toBeVisible();
+    await expect(pick(naming.check)).toBeDisabled();
+    await pick(naming.show).click();
+    await pick(naming.check).click();
+    await expect(pick(naming.apply)).toBeEnabled();
+    await draft.fill('copy_details');
+    await expect(pick(naming.apply)).toBeDisabled();
+    await pick(naming.check).click();
+    await expect(pick(naming.apply)).toBeEnabled();
+    if (!mixed && (sqlite || postgres)) await picker.screenshot({ path: info.outputPath('批量设置新对象名称.png') });
+    await pick(naming.apply).click();
+    await expect(confirm).toHaveCount(0);
+    await button(tool.preview).click();
+    await expect(confirm).toHaveValue('');
+    await expect(write).toBeDisabled();
+    const sql = (await dialog.locator('pre').allTextContents()).join('\n');
+    for (const name of ['copy_orders', 'copy_details', 'copy_report']) expect(sql).toContain(name);
+    expect(sql).not.toContain('copy_lines');
+    expect(await right.read('SELECT id FROM ' + schema + 'copy_items')).toEqual([{ id: 777 }]);
+    if (mixed) expect(await right.read('SELECT * FROM past_events')).toEqual([{ id: 2, amount: 91 }]);
+    await approve();
+    await write.click();
+    await expect(button(batch.openTransferScope)).toBeEnabled();
+    expect(await right.read('SELECT * FROM ' + schema + 'copy_orders')).toEqual([{ id: 1, amount: 40 }]);
+    expect(await right.read('SELECT * FROM ' + schema + 'copy_details')).toEqual([{ id: 1, amount: 41 }]);
+    expect(await right.read('SELECT * FROM ' + schema + 'copy_report')).toEqual([{ id: 1, total: 40, item_value: 41 }]);
+    if (mixed) expect(await right.read('SELECT * FROM past_events ORDER BY id')).toEqual([{ id: 1, amount: 42 }, { id: 2, amount: 91 }]);
+    expect(await right.read('SELECT id FROM ' + schema + 'copy_items')).toEqual([{ id: 777 }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    if (!sqlite) {
+      await left.exec('DROP VIEW ' + view);
+      await left.exec('DROP TABLE ' + tables.join(', '));
+      await right.exec('DROP VIEW ' + schema + 'copy_report, ' + schema + 'copy_items');
+      await right.exec('DROP TABLE ' + schema + 'copy_orders, ' + schema + 'copy_details');
+      if (mixed) await right.exec('DROP TABLE past_events');
+      if (postgres) await right.exec('DROP SCHEMA name_archive');
+    }
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
 }
 
 for (const operation of ['append', 'merge'] as const) {

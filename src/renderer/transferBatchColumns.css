@@ -29,3 +29,15 @@
 .transfer-modes .mode-changed td:first-child{box-shadow:inset 2px 0 var(--accent);color:var(--accent)}
 .transfer-modes .muted{margin-top:5px;font-size:11px}
 .transfer-modes>label{display:flex;align-items:center;gap:6px;font-size:12px}
+.transfer-names .batch-key-tools{gap:8px}
+.transfer-names .field{flex:1 1 145px}
+.transfer-names .name-list{max-height:42vh;overflow:auto;overscroll-behavior:contain}
+.transfer-names table{min-width:660px}
+.transfer-names th{position:sticky;top:0;z-index:1;background:var(--surface-2)}
+.transfer-names th:nth-child(4){width:26%}
+.transfer-names th:last-child{width:15%}
+.transfer-names td{padding-block:6px}
+.transfer-names td input,.transfer-names td select{width:100%;margin:0 0 4px;min-height:28px;padding:4px 7px}
+.transfer-names td button{padding:2px 6px;min-height:22px;font-size:11px}
+.transfer-names tr[data-changed=true]{background:var(--accent-bg)}
+.transfer-names td span{display:block}
