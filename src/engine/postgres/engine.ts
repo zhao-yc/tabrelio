@@ -64,7 +64,7 @@ import { readPostgresRoutine, readPostgresRoutineCatalog, readPostgresRoutineOwn
 import { readPostgresDependencies, readPostgresRoutineDependencies } from './dependencies';
 import { PostgresStructureEditWorkspace } from './structureEdit';
 import { matchesPostgresColumnPlan, postgresColumnPlan, type PostgresColumnPreviewInput } from '../../shared/postgresColumnEdit';
-import { matchesPostgresAddedLiteral, postgresAddedLiteralColumns } from './columnEditDefaults';
+import { matchesPostgresAddedLiteral, matchesPostgresExistingLiteral, postgresAddedLiteralColumns, postgresExistingLiteralCheck } from './columnEditDefaults';
 import { matchesCreatedPostgresIndex, postgresIndexPlan, type PostgresIndexPreviewInput } from '../../shared/postgresIndexEdit';
 import { matchesCreatedPostgresKey, postgresKeyPlan, type PostgresKeyPreviewInput } from '../../shared/postgresKeyEdit';
 import { preparePostgresForeignEdit, readPostgresForeignTargets } from './foreignKeyEdit';
@@ -186,18 +186,20 @@ export class PostgresEngine {
     const { connectionId, database, table, editStamp, changes } = input;
     const plan = postgresColumnPlan(output, { connectionId, database, table, editStamp, changes });
     const added = postgresAddedLiteralColumns(changes);
+    const existingChecks = plan.verifiedDefaults.flatMap(field => field.value === null ? [] : [postgresExistingLiteralCheck(field.type, field.value)]);
     await validatePostgresDefaultPresets(connection, plan.presets);
     if (plan.usesGeneration) await parsePostgresColumnStatements(connection, plan.statements);
-    return { ...plan, protocol: plan.usesGeneration ? 'extended' : undefined,
+    return { ...plan, checks: [...plan.checks, ...existingChecks], protocol: plan.usesGeneration ? 'extended' : undefined,
       before: async current => {
         await validatePostgresDefaultPresets(current, plan.presets);
-        if (added.some(field => field.type === 'double precision'))
+        if (added.some(field => field.type === 'double precision') || existingChecks.some(field => ['real', 'double precision'].includes(field.type)))
           await current.query('SET LOCAL extra_float_digits = 3', undefined, { rows: 0, bytes: 0 });
-        if (added.some(field => field.type === 'bytea'))
+        if (added.some(field => field.type === 'bytea') || existingChecks.some(field => field.type === 'bytea'))
           await current.query("SET LOCAL bytea_output = 'hex'", undefined, { rows: 0, bytes: 0 });
       },
       verify: final => matchesPostgresColumnPlan(final.output.columns, plan.columns) &&
-        added.every(field => matchesPostgresAddedLiteral(field, final.output.columns.find(column => column.name === field.name))) };
+        added.every(field => matchesPostgresAddedLiteral(field, final.output.columns.find(column => column.name === field.name))) &&
+        plan.verifiedDefaults.every(field => matchesPostgresExistingLiteral(field, final.output.columns.find(column => column.name === field.name))) };
   });
   private readonly indexEdits = new PostgresStructureEditWorkspace('索引', ({ output, indexIds }, input: PostgresIndexPreviewInput) => {
     const { connectionId, database, table, editStamp, changes } = input;

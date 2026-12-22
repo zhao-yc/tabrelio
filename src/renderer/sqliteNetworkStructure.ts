@@ -12,11 +12,14 @@ import { sqliteNetworkStructureZh as text } from './locales/sqliteNetworkStructu
 
 type Column = Pick<SqliteNetworkStructureColumn, 'name' | 'declaredType' | 'nullable' | 'generated' | 'hasDefault' | 'primaryOrder'>;
 export type SqliteNetworkColumnAddition = { name: string; storage: 'integer' | 'real' | 'text' | 'blob'; nullable: boolean; literal?: string };
+type NetworkLiteral = Pick<SqliteNetworkColumnAddition, 'storage'> & { literal: string };
+export type SqliteNetworkColumnChange = { name: string; nullable?: boolean; default?: NetworkLiteral | null };
+type NetworkFamily = 'mysql' | 'postgresql';
 export interface SqliteNetworkStructureRow {
   source?: Column; target?: Column; network: SqliteNetworkStructureColumn | undefined;
   sqliteType?: SqliteNetworkStructureColumn['sqliteType'] | 'REAL';
   changes: string[]; add?: Extract<SqliteColumnsAction, { kind: 'add' }>; rebuild?: SqliteTableRebuildChange;
-  networkAdd?: SqliteNetworkColumnAddition;
+  networkAdd?: SqliteNetworkColumnAddition; networkAlter?: SqliteNetworkColumnChange;
 }
 const fold = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
 
@@ -62,29 +65,85 @@ function existingSqliteChange(network: SqliteNetworkStructureColumn, target: Col
   if (sqliteTableRebuildChangesSchema.safeParse([change]).success) return change;
 }
 
-/** 只转移可证明与源字段存储类别一致的常量。保留整数文字和 BLOB 字节。 */
-function networkAddition(column: SqliteColumnsInspectOutput['columns'][number], family: 'mysql' | 'postgresql'): SqliteNetworkColumnAddition | undefined {
-  const { name, notNull } = column;
-  const storage = networkStorage(column.declaredType);
-  if (!storage || (family === 'postgresql' ? !postgresNewIdentifier.safeParse(name).success
-    : !/^[\u0020-\u007e\u0080-\ud7ff\ue000-\uffff]{1,64}$/u.test(name) || name.trimEnd() !== name)) return;
-  const result = { name, storage, nullable: !notNull };
-  const value = sqliteConstant(column.defaultSql);
-  if (!value) return;
-  if (value.kind === 'none' || value.kind === 'null') return result.nullable ? result : undefined;
+/** 只转移与 SQLite 声明的存储类别一致的常量，保留整数原文和二进制字节。 */
+function networkLiteral(storage: SqliteNetworkColumnAddition['storage'], value: SqliteTableCreateDefault, family: NetworkFamily) {
   if (storage === 'real' && (value.kind === 'real' || value.kind === 'integer')) {
     const number = Number(value.value);
     if (!Number.isFinite(number) || Object.is(number, -0) || (value.kind === 'integer' && BigInt(number) !== BigInt(value.value))) return;
-    return { ...result, literal: number.toExponential() };
+    return number.toExponential();
   }
   if (value.kind !== storage) return;
   if (family === 'postgresql' && !postgresDdlText.safeParse(value.kind === 'blob' ? '\\x' + value.value : value.value).success) return;
-  return { ...result, literal: value.value };
+  if (value.kind !== 'text' || !value.value.includes('\0')) return value.value;
+}
+
+function networkAddition(column: SqliteColumnsInspectOutput['columns'][number], value: SqliteTableCreateDefault | undefined,
+  family: NetworkFamily): SqliteNetworkColumnAddition | undefined {
+  const { name, notNull } = column;
+  const storage = networkStorage(column.declaredType);
+  if (!storage || !value || (family === 'postgresql' ? !postgresNewIdentifier.safeParse(name).success
+    : !/^[\u0020-\u007e\u0080-\ud7ff\ue000-\uffff]{1,64}$/u.test(name) || name.trimEnd() !== name)) return;
+  const result = { name, storage, nullable: !notNull };
+  if (value.kind === 'none' || value.kind === 'null') return result.nullable ? result : undefined;
+  const literal = networkLiteral(storage, value, family);
+  if (literal !== undefined) return { ...result, literal };
+}
+
+const integerBits: Readonly<Record<string, number>> = { tinyint: 8, smallint: 16, mediumint: 24, int: 32, integer: 32, bigint: 64 };
+const largeValueBytes: Readonly<Record<string, number>> = { tiny: 255, '': 65535, medium: 16777215, long: 4294967295 };
+
+/** 校验现有目标类型，避免缩短文字、截断二进制或把精确数值转换成更低精度。 */
+function fitsNetworkLiteral(type: string, { storage, literal }: NetworkLiteral, family: NetworkFamily): boolean {
+  const name = type.toLowerCase().trim();
+  if (storage === 'integer') {
+    const parts = /^(tinyint|smallint|mediumint|int|integer|bigint)(?:\(\d+\))?( unsigned)?$/.exec(name);
+    if (!parts) return false;
+    const unsigned = !!parts[2], bits = BigInt(integerBits[parts[1]]);
+    const limit = 1n << (unsigned ? bits : bits - 1n), value = BigInt(literal);
+    return value >= (unsigned ? 0n : -limit) && value < limit;
+  }
+  if (storage === 'real') {
+    const match = /^(float|real|double(?: precision)?)( unsigned)?$/.exec(name);
+    if (!match) return false;
+    const single = name === 'real' && family === 'postgresql' || match[1] === 'float';
+    const value = Number(literal);
+    return (!match[2] || value >= 0) && (!single || Object.is(Math.fround(value), value));
+  }
+  if (storage === 'blob') {
+    if (family === 'postgresql') return name === 'bytea';
+    const sized = /^(binary|varbinary)\((\d+)\)$/.exec(name), bytes = literal.length / 2;
+    if (sized) return sized[1] === 'binary' ? bytes === Number(sized[2]) : bytes <= Number(sized[2]);
+    const large = /^(tiny|medium|long)?blob$/.exec(name);
+    return !!large && bytes <= largeValueBytes[large[1] ?? ''];
+  }
+  const varchar = /^(?:varchar|character varying)(?:\((\d+)\))?$/.exec(name);
+  if (varchar) return !varchar[1] || [...literal].length <= Number(varchar[1]);
+  if (family === 'postgresql') return name === 'text';
+  const large = /^(tiny|medium|long)?text$/.exec(name);
+  return !!large && new TextEncoder().encode(literal).byteLength <= largeValueBytes[large[1] ?? ''];
+}
+
+function existingNetworkChange(source: Column, target: SqliteNetworkStructureColumn, value: SqliteTableCreateDefault | undefined,
+  storage: SqliteNetworkColumnAddition['storage'] | undefined, defaultChanged: boolean, family: NetworkFamily): SqliteNetworkColumnChange | undefined {
+  if (!target.canAlter || source.generated || source.primaryOrder) return;
+  const nullable = source.nullable !== target.nullable ? source.nullable : undefined;
+  let nextDefault: SqliteNetworkColumnChange['default'];
+  if (defaultChanged && value) {
+    if (value.kind === 'none' || value.kind === 'null') nextDefault = null;
+    else if (storage) {
+      const literal = networkLiteral(storage, value, family);
+      if (literal !== undefined && fitsNetworkLiteral(target.declaredType, { storage, literal }, family)) nextDefault = { storage, literal };
+    }
+  }
+  if (nullable === undefined && nextDefault === undefined) return;
+  // 改变可空性时，用原生定义明确表达省略默认值的行为。
+  if (nullable !== undefined && !target.hasDefault && nextDefault === undefined && family === 'mysql') nextDefault = null;
+  return { name: target.name, nullable, default: nextDefault };
 }
 
 /** 显式配对优先，同名字段只补未占用的位置。原生类型和存储投影分别显示。 */
 export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput, server: SqliteNetworkStructureCatalogue,
-  sqliteSide: CompareSide, mapping: DataCompareMapping, family?: 'mysql' | 'postgresql'): SqliteNetworkStructureRow[] {
+  sqliteSide: CompareSide, mapping: DataCompareMapping, family?: NetworkFamily): SqliteNetworkStructureRow[] {
   const local: Column[] = sqlite.columns.filter(column => column.hidden !== 1).map(column => ({
     name: column.name, declaredType: column.declaredType, nullable: !column.notNull, generated: column.hidden > 1,
     hasDefault: column.defaultSql !== null && !/^\s*\(*\s*null\s*\)*\s*$/i.test(column.defaultSql), primaryOrder: column.primaryKey,
@@ -108,7 +167,7 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     for (const column of sqlite.columns) {
       const definition = definitions.get(column.name);
       if (!definition?.simple || definition.collation !== 'BINARY' || column.primaryKey || serverNames.has(fold(column.name))) continue;
-      const addition = networkAddition(column, family);
+      const addition = networkAddition(column, localDefaults.get(column.name), family);
       if (addition) outbound.set(column.name, addition);
     }
   }
@@ -121,6 +180,7 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     const projectedType = network?.sqliteType === 'ANY' && network.sqliteDefault?.kind === 'real' && !sqlite.strict ? 'REAL' : network?.sqliteType;
     const changes: string[] = [];
     let rebuild: SqliteTableRebuildChange | undefined;
+    let networkAlter: SqliteNetworkColumnChange | undefined;
     if (!source || !target) changes.push(text.missing);
     else if (network && sqliteColumn) {
       if (source.name !== target.name) changes.push(text.names);
@@ -129,12 +189,17 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
       if (source.generated !== target.generated) changes.push(text.generated);
       const localDefault = localDefaults.get(sqliteColumn.name), storage = networkStorage(sqliteColumn.declaredType);
       const strictAny = sqlite.strict && sqliteColumn.declaredType.trim().toUpperCase() === 'ANY';
-      const defaultChanged = network.sqliteDefault && localDefault
-        ? !sameDefault(network.sqliteDefault, localDefault, storage === 'real')
+      // MySQL 无符号 BIGINT 向 SQLite 投影为文本。反向提交的有符号整数若在此范围内仍按原数值比较。
+      const comparedLocal = localDefault?.kind === 'integer' && sqliteSide === 'source' && family === 'mysql' &&
+        /^bigint(?:\(\d+\))? unsigned$/i.test(network.declaredType) ? { kind: 'text' as const, value: localDefault.value } : localDefault;
+      const defaultChanged = network.sqliteDefault && comparedLocal
+        ? !sameDefault(network.sqliteDefault, comparedLocal, storage === 'real')
         : source.hasDefault !== target.hasDefault || !!network.sqliteDefault && !localDefault;
       if (defaultChanged) changes.push(text.defaultValue);
       if (sqliteSide === 'target' && !sqlite.readOnly) rebuild = existingSqliteChange(network, sqliteColumn, storage,
         strictAny, definitions.get(sqliteColumn.name)?.simple, defaultChanged);
+      if (sqliteSide === 'source' && family && definitions.get(sqliteColumn.name)?.simple)
+        networkAlter = existingNetworkChange(sqliteColumn, network, localDefault, storage, defaultChanged, family);
     }
     const mayAdd = sqliteSide === 'target' && !target && !sqlite.readOnly && network?.canAdd &&
       !names.has(fold(network.name)) && serverNames.get(fold(network.name)) === 1;
@@ -143,7 +208,7 @@ export function compareSqliteNetworkStructure(sqlite: SqliteColumnsInspectOutput
     }) : undefined;
     const networkAdd = source && !target ? outbound.get(source.name) : undefined;
     return { source, target, network, sqliteType: projectedType, changes, ...(column?.success ? { add: { kind: 'add', column: column.data } } : {}), ...(rebuild ? { rebuild } : {}),
-      ...(networkAdd ? { networkAdd } : {}) };
+      ...(networkAdd ? { networkAdd } : {}), ...(networkAlter ? { networkAlter } : {}) };
   }
 
   const pairs = left.map(source => {

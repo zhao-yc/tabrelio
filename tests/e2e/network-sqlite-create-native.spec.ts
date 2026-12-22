@@ -824,6 +824,107 @@ test('从网络普通表新建 SQLite 表，核对筛选、字段映射、来源
     expect(await readDefaults('')).toEqual(defaults);
     await query("INSERT INTO push_target(ref,label) VALUES (10, '补列后新增')");
     expect(await readDefaults('WHERE ref=10')).toEqual(defaults);
+
+    await outboundStructure.getByRole('button', { name: structureText.networkBack, exact: true }).click();
+    await structure.getByRole('button', { name: structureText.close, exact: true }).click();
+    writeLocal(`CREATE TABLE existing_source(id INTEGER PRIMARY KEY, "本地标签" TEXT NOT NULL DEFAULT '同步''备注',
+      qty INTEGER DEFAULT 18, clear_value TEXT, lob_clear TEXT, ratio REAL DEFAULT 0.125, payload BLOB DEFAULT X'0011FF',
+      must_fill TEXT NOT NULL, too_short TEXT DEFAULT 'abcd', too_wide INTEGER DEFAULT 2147483648,
+      added_note TEXT NOT NULL DEFAULT '同批补列');
+      INSERT INTO existing_source(id,must_fill) VALUES (1,'来源已填');`);
+    await query(`CREATE TABLE existing_target(ref BIGINT PRIMARY KEY, remote_label VARCHAR(40) ${pg ? '' : 'CHARACTER SET latin1 '}
+      NULL DEFAULT 'before', qty INTEGER NOT NULL DEFAULT 10, clear_value VARCHAR(40) DEFAULT 'old',
+      lob_clear ${pg ? "TEXT DEFAULT 'lob-old'" : dialect === 'mysql' ? "LONGTEXT DEFAULT ('lob-old')" : "LONGTEXT DEFAULT 'lob-old'"},
+      ratio ${pg ? 'REAL' : 'DOUBLE'} DEFAULT 0.5, payload ${pg ? 'BYTEA' : 'LONGBLOB'},
+      must_fill VARCHAR(40), too_short VARCHAR(3), too_wide INTEGER)${pg ? '' : ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'}`);
+    await query("INSERT INTO existing_target(ref,remote_label,qty,clear_value,lob_clear) VALUES (1,'keep',7,'untouched','untouched lob')");
+    const readExisting = async () => {
+      const sql = `SELECT remote_label AS label, qty, clear_value, lob_clear, ratio, ${pg ? "encode(payload,'hex')" : 'LOWER(HEX(payload))'} AS payload, must_fill
+        FROM existing_target ORDER BY ref`;
+      return pg ? (await postgres!.query(sql)).rows : (await mysql!.query<RowDataPacket[]>(sql))[0];
+    };
+    const beforeExisting = await readExisting();
+    const targetColumn = async () => {
+      const sql = `SELECT column_name AS name, is_nullable AS nullable FROM information_schema.columns WHERE table_schema=${pg ? "'public'" : 'DATABASE()'}
+        AND table_name='existing_target' AND column_name IN ('remote_label','qty','added_note') ORDER BY ordinal_position`;
+      return pg ? (await postgres!.query(sql)).rows : (await mysql!.query<RowDataPacket[]>(sql))[0];
+    };
+    const beforeColumns = await targetColumn();
+    await direct.getByRole('button', { name: batch.returnToNetworkTables, exact: true }).click();
+    await direct.getByLabel(compareText.source + compareText.table, { exact: true }).selectOption('existing_source');
+    await direct.getByLabel(compareText.target + compareText.table, { exact: true }).selectOption(pg ? '"public"."existing_target"' : 'existing_target');
+    await direct.getByRole('button', { name: batch.openNetworkComparison, exact: true }).click();
+    await direct.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
+    await structure.locator('summary').filter({ hasText: mapping.title }).click();
+    await structure.getByLabel(mapping.source, { exact: true }).selectOption('本地标签');
+    await structure.getByLabel(mapping.target, { exact: true }).selectOption('remote_label');
+    await structure.getByRole('button', { name: mapping.add, exact: true }).click();
+    const change = (name: string) => structure.getByRole('checkbox', { name: structureText.changeField(name), exact: true });
+    const changed = page.getByRole('dialog', { name: structureText.networkSyncTitle, exact: true });
+    const changesButton = structure.getByRole('button', { name: structureText.openNetworkSyncDraft, exact: true });
+    const changePreview = changed.getByLabel(structureText.networkSql, { exact: true });
+    const applyChanges = changed.getByRole('button', { name: structureText.networkSyncApply, exact: true });
+    const closeChanges = changed.getByRole('button', { name: structureText.networkBack, exact: true });
+    if (!pg) {
+      // 已有字段使用自身编码，不能以 utf8mb4 表默认编码替代 latin1 列编码。
+      await change('remote_label').check();
+      await changesButton.click();
+      await expect(changed.getByRole('alert')).toContainText('字段默认值无法无损写入目标表字符集');
+      expect(await readExisting()).toEqual(beforeExisting);
+      await query("ALTER TABLE existing_target MODIFY COLUMN remote_label VARCHAR(40) CHARACTER SET utf8mb4 NULL DEFAULT 'before'");
+      await closeChanges.click();
+    }
+
+    async function previewExistingChanges(withNull = false) {
+      for (const name of ['remote_label', 'qty', 'clear_value', 'lob_clear', 'ratio', 'payload']) await change(name).check();
+      if (withNull) await change('must_fill').check();
+      await addField('added_note').check();
+      for (const name of ['too_short', 'too_wide']) await expect(change(name)).toHaveCount(0);
+      await changesButton.click();
+      const alert = changed.getByRole('alert');
+      await expect(changePreview.or(alert).first()).toBeVisible();
+      if (await alert.isVisible()) throw Error(await alert.innerText());
+      await expect(changePreview).toContainText('remote_label');
+      await expect(changePreview).toContainText("同步''备注");
+      await expect(changePreview).toContainText('added_note');
+      for (const acknowledgement of await changed.getByRole('checkbox').all()) await acknowledgement.check();
+      await changed.getByRole('textbox', { name: structureText.networkConfirm, exact: true })
+        .fill(database + (pg ? '."public"."existing_target"' : '.existing_target'));
+    }
+    await previewExistingChanges();
+    writeLocal('ALTER TABLE existing_source ADD COLUMN source_changed_after_preview TEXT');
+    await applyChanges.click();
+    await expect(changed.getByRole('alert')).toContainText(structureText.sqliteSourceChanged);
+    expect(await targetColumn()).toEqual(beforeColumns);
+    await closeChanges.click();
+
+    await previewExistingChanges(true);
+    await applyChanges.click();
+    await expect(changed.getByRole('alert')).toContainText(/NULL/i);
+    expect(await targetColumn()).toEqual(beforeColumns);
+    expect(await readExisting()).toEqual(beforeExisting);
+    await closeChanges.click();
+
+    await previewExistingChanges();
+    await applyChanges.click();
+    const synced = changed.getByRole('status').filter({ hasText: structureText.networkSyncCommitted });
+    const applyError = changed.getByRole('alert');
+    await expect(synced.or(applyError).first()).toBeVisible();
+    if (await applyError.isVisible()) {
+      const actual = await query(pg ? "SELECT column_name, column_default, is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name='existing_target'"
+        : 'SHOW CREATE TABLE existing_target');
+      throw Error(`${await applyError.innerText()}\n目标定义\n${JSON.stringify(pg ? (actual as { rows: unknown }).rows : (actual as unknown[])[0])}`);
+    }
+    expect(await targetColumn()).toEqual([{ name: 'remote_label', nullable: 'NO' }, { name: 'qty', nullable: 'YES' },
+      { name: 'added_note', nullable: 'NO' }]);
+    expect(await readExisting()).toEqual(beforeExisting);
+    await query('INSERT INTO existing_target(ref) VALUES (2)');
+    expect((await readExisting()).at(-1)).toEqual({ label: "同步'备注", qty: 18, clear_value: null, lob_clear: null,
+      ratio: 0.125, payload: '0011ff', must_fill: null });
+    await closeChanges.click();
+    const syncedLabel = structure.getByRole('row').filter({ hasText: 'remote_label ·' });
+    await expect(syncedLabel).toBeVisible();
+    await expect(syncedLabel).not.toContainText(structureText.defaultValue);
   } finally {
     await postgres?.end();
     await mysql?.end();

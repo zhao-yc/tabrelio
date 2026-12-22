@@ -291,7 +291,7 @@ export function validateColumnPatches(input: unknown, maxDecimalScale: 30 | 38 =
 /** 字段差异 IPC 只传目标、快照引用或一次性预览令牌；执行不接受客户端 SQL。 */
 export interface TableColumnPatchTarget { connectionId: string; database: string; table: string; }
 export interface TableColumnGetInput extends TableColumnPatchTarget { taskId: string; includeEncodingFacts?: boolean; }
-export interface TableColumnPreviewInput { snapshotId: string; patches: ColumnPatch[]; taskId: string; }
+export interface TableColumnPreviewInput { snapshotId: string; patches: ColumnPatch[]; taskId: string; verifyExistingValues?: true; }
 export interface TableColumnApplyInput { previewToken: string; acknowledgements: string[]; taskId: string; }
 export interface TableColumnReleaseInput { snapshotId?: string; previewToken?: string; }
 /** IPC 返回数组投影及独立引用，不能将执行进程内部 Map 当作客户端补丁来源。 */

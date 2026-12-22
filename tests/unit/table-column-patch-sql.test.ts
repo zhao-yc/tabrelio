@@ -14,6 +14,20 @@ const alter = (columnRef: string, changes: Extract<ColumnPatch, { kind: 'alter' 
 const add = (clientKey: string, name: string, position: Extract<ColumnPatch, { kind: 'add' }>['position']): ColumnPatch => ({ kind: 'add', clientKey, name, type: { kind: 'integer', type: 'INT', unsigned: false }, nullable: true, default: { kind: 'none' }, comment: '', position });
 
 describe('字段差异的纯单条 ALTER 计划', () => {
+  it('新增非空声明时保留类型与默认值之间的字符集和排序规则', () => {
+    const source = "CREATE TABLE t(v varchar(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT 'old')";
+    const changes = { nullable: false, default: { kind: 'literal', valueType: 'text', value: '新默认值' } } as const;
+    expect(plan(source, [alter('v', changes)]).clauses[0]).toContain(
+      "MODIFY COLUMN v varchar(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT '新默认值'");
+  });
+
+  it('MySQL 以完整的大对象列定义恢复省略字段时的 NULL 默认值', () => {
+    expect(plan("CREATE TABLE t(v longtext DEFAULT ('旧值'))", [alter('v', { default: { kind: 'null' } })]).clauses)
+      .toEqual(['MODIFY COLUMN v longtext DEFAULT NULL']);
+    expect(plan("CREATE TABLE t(v longblob DEFAULT (X'00FF'))", [alter('v', { default: { kind: 'null' } })]).clauses)
+      .toEqual(['MODIFY COLUMN v longblob DEFAULT NULL']);
+  });
+
   it('受控时间读取只接受 CURRENT_TIMESTAMP/NOW 及规范外括号，拒绝文字量和运算', () => {
     for (const sql of ['CURRENT_TIMESTAMP', 'current_timestamp()', '(now())', '(( CURRENT_TIMESTAMP (0) ))']) expect(readControlledTimestampDefault(sql)).toEqual({ precision: 0 });
     for (const sql of ['CURRENT_TIMESTAMP(6)', '(NOW(6))', '(((now ( 6 ))))']) expect(readControlledTimestampDefault(sql)).toEqual({ precision: 6 });

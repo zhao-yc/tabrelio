@@ -16,6 +16,7 @@ let injectedUnknownClose = false;
 let holdSql: RegExp | undefined, held: { connection: ManagedConnection; complete(error?: Error): void } | undefined;
 let hiddenAnsiDefinition: string | undefined, metadataAutoIncrement = false;
 let warningCount = 0;
+let columnHasNull = false;
 let onUpdateExtraOverride: string | undefined;
 let columnEncodingOverride: { charset: string; collation: string } | undefined;
 let tableEncodingOverride: { charset: string | null; collation: string } | undefined;
@@ -38,6 +39,8 @@ function managed(signal?: AbortSignal): ManagedConnection {
       else if (sql.startsWith('SELECT TABLE_SCHEMA AS databaseName, TABLE_NAME AS tableName, TABLE_TYPE AS kind, ENGINE AS engine FROM information_schema.TABLES')) rows = [{ databaseName: 'db', tableName: 't', kind: 'BASE TABLE', engine: 'InnoDB' }];
       else if (sql.startsWith('SELECT PARTITION_NAME AS name FROM information_schema.PARTITIONS')) rows = [{ name: null }];
       else if (sql.startsWith('SELECT @@SESSION.sql_mode AS sqlMode, @@hostname')) rows = [{ sqlMode: mode, hostname: identity, port: 3306, serverId: 1, currentUser: 'test@host', connectionId: threadId, characterSetConnection: charset, collationConnection: collation, quoteShowCreate: quote }];
+      else if (sql === 'SELECT @@SESSION.sql_mode AS sqlMode') rows = [{ sqlMode: mode }];
+      else if (sql === 'SELECT 1 FROM `db`.`t` WHERE `v` IS NULL LIMIT 1') rows = columnHasNull ? [{ '1': 1 }] : [];
       else if (sql.startsWith('SET SESSION sql_mode')) mode = /'([^']*)'/.exec(sql)![1];
       else if (sql === 'SET SESSION sql_quote_show_create = 1') quote = 1;
       else if (sql.startsWith('SET NAMES')) { charset = 'utf8mb4'; collation = 'utf8mb4_bin'; }
@@ -70,6 +73,7 @@ beforeEach(async () => {
   injectedUnknownClose = false;
   source = original; originalMode = ''; identity = 'server-one'; events = []; connections = []; sent = []; failSql = undefined; failClose = false; holdSql = undefined; held = undefined;
   ddlAfter = original.replace("COMMENT '旧'", "COMMENT '新'");
+  columnHasNull = false;
   hiddenAnsiDefinition = undefined; metadataAutoIncrement = false; warningCount = 0; serverDialect = 'mysql'; columnEncodingOverride = undefined; tableEncodingOverride = undefined; catalogMatchesOverride = undefined; onUpdateExtraOverride = undefined;
   mocks.connect.mockReset().mockImplementation(async (_profile, _database, signal) => managed(signal));
   mocks.execute.mockReset().mockImplementation(async (_managed, sql) => { if (String(sql).startsWith('KILL CONNECTION')) held?.complete(new Error('已被取消')); return { rows: [] }; });
@@ -83,6 +87,24 @@ afterEach(async () => {
 });
 
 describe('字段结构短会话与一次性计划', () => {
+  it('跨库收紧非空先拒绝旧 NULL，再以保留原选项的严格模式提交', async () => {
+    originalMode = 'NO_BACKSLASH_ESCAPES';
+    ddlAfter = original.replace('varchar(20) DEFAULT NULL', 'varchar(20) NOT NULL');
+    async function prepare() {
+      const snapshot = await get();
+      return engine.handle('schema.columns.preview', { snapshotId: snapshot.snapshotId, verifyExistingValues: true,
+        patches: [{ kind: 'alter', columnRef: snapshot.columns[1].columnRef, changes: { nullable: false, default: { kind: 'none' } } }],
+        taskId: 'cross-preview-' + nextId, connectionRevision: 1 }) as Promise<TableColumnPreviewOutput>;
+    }
+    columnHasNull = true;
+    await expect(apply(await prepare(), 'blocked-null')).rejects.toThrow('目标字段仍有 NULL');
+    expect(sent.some(({ sql }) => sql.startsWith('ALTER TABLE'))).toBe(false);
+    expect(source).toBe(original);
+    columnHasNull = false;
+    const result = await apply(await prepare(), 'strict-apply');
+    expect(result.definitionVerified).toBe(true);
+    expect(sent.some(({ sql }) => sql === "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES,NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES'")).toBe(true);
+  });
   it('新增时间列受控ON UPDATE沿原Engine预览零DDL，单次ADD与新列目录后核验完整',async()=>{
     const snapshot=await get(),patch={kind:'add',clientKey:'new-time',name:'created_at',type:{kind:'temporal',type:'TIMESTAMP',precision:6},nullable:true,default:{kind:'null'},comment:'新时间',position:{kind:'last'},onUpdate:{kind:'expression',expression:'current-timestamp',precision:6}};
     const value=await engine.handle('schema.columns.preview',{snapshotId:snapshot.snapshotId,patches:[patch],taskId:'preview-add-time',connectionRevision:1});expect(value.sql).toContain('ADD COLUMN `created_at` TIMESTAMP(6) NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP(6)');expect(sent.filter(item=>item.sql.startsWith('ALTER'))).toHaveLength(0);

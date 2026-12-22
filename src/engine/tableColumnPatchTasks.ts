@@ -6,7 +6,7 @@ export type { ColumnTaskContext };
 import type { ResultSetHeader } from 'mysql2';
 import { StructurePatchCache, structureCacheLimits, type StructureCacheScope } from './structurePatchCache';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
-import { buildTableColumnPatchSql, type ColumnPatchSqlPlan } from './tableColumnPatchSql';
+import { buildTableColumnPatchSql, mysqlNullableDefaultUsesDefinition, type ColumnPatchSqlPlan } from './tableColumnPatchSql';
 import { columnPatchAccess, hasUnprovenBinaryDefault, definitionOmittingSqlModes, readControlledTimestampDefault, tableColumnDefaultRisks, tableColumnDefaultRiskMessage, tableColumnPatchLimits, validateColumnPatches, type ColumnPatch, type TableColumnApplyInput, type TableColumnApplyOutput, type TableColumnApplyProgress, type TableColumnDefinitionDocument, type TableColumnGetInput, type TableColumnGetOutput, type TableColumnPatchTarget, type TableColumnPreviewInput, type TableColumnPreviewOutput, type TableColumnView, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import type { ColumnDefaultPatch, ColumnTypePatch, ReadColumnDefault, TableColumnDefinition } from '../shared/tableColumnPatches';
 import { columnCollationAcknowledgements } from '../shared/tableColumnPatches';
@@ -16,18 +16,21 @@ import { readGeneratedColumnDefinition, sameGeneratedColumnExpression, compileGe
 import { readGeneratedColumnFacts, assertGeneratedColumnUnchanged, verifyGeneratedColumnCatalog, verifyGeneratedExpressionCatalog, type GeneratedColumnRead } from './tableGeneratedColumnRead';
 import { generatedExpressionAccess, prepareGeneratedExpressionAccess } from './tableGeneratedExpressionPlan';
 import { readTableColumnAutoIncrementFacts, assertTableColumnAutoIncrementUnchanged, type TableColumnAutoIncrementFacts } from './tableColumnAutoIncrementRead';
-import { tableColumnAutoIncrementAccess, planTableColumnAutoIncrement, verifyTableColumnAutoIncrement, sameTableColumnAutoIncrementMode, type TableColumnAutoIncrementPlan } from './tableColumnAutoIncrementSql';
+import { tableColumnAutoIncrementAccess, planTableColumnAutoIncrement, verifyTableColumnAutoIncrement, sameTableColumnAutoIncrementMode,
+  tableColumnAutoIncrementExecutionMode, type TableColumnAutoIncrementPlan } from './tableColumnAutoIncrementSql';
 import { indexReferenceNames } from './tableIndexRead';
 import { readColumnEncodingFacts, assertColumnEncodingUnchanged, type ColumnEncodingFacts } from './tableColumnEncodingRead';
-import { buildColumnEncodingPlan, checkColumnEncodingRoundtrip, columnEncodingAccess, verifyColumnEncodingChange, type ColumnEncodingPlan } from './tableColumnEncodingSql';
+import { buildColumnEncodingPlan, checkColumnEncodingRoundtrip, columnEncodingAccess, textColumnByteLimit,
+  verifyColumnEncodingChange, type ColumnEncodingPlan } from './tableColumnEncodingSql';
 import { columnEncodingMessages } from '../shared/tableColumnEncoding';
+import { identifier, qualified } from './sql';
 
 export const columnTaskLimits = structureCacheLimits;
 export interface ColumnTaskOptions { label: string; columnPatch: TableColumnApplyProgress; executionTarget?: { database: string; table: string }; }
 export interface ColumnTaskHost { run<T>(connectionId: string, taskId: string, action: (context: ColumnTaskContext) => Promise<T>, options: ColumnTaskOptions): Promise<T>; }
 interface Snapshot extends DefinitionRead { id: string; target: TableColumnPatchTarget; revision: number; expires: number; refs: Map<string, string>; bytes: number; collation?: ColumnCollationTaskFacts; generated?: GeneratedColumnRead; autoIncrement?: TableColumnAutoIncrementFacts; encoding?: ColumnEncodingFacts; }
 interface PreviewBase { snapshot: Snapshot; patches: ColumnPatch[]; expires: number; bytes: number; }
-interface LegacyPreview extends PreviewBase { kind: 'legacy'; plan: ColumnPatchSqlPlan; generated?: GeneratedColumnRead; }
+interface LegacyPreview extends PreviewBase { kind: 'legacy'; plan: ColumnPatchSqlPlan; generated?: GeneratedColumnRead; verifyExistingValues?: true; }
 interface CollationPreview extends PreviewBase { kind: 'collation'; plan: ColumnCollationExecutionPlan; collation: ColumnCollationTaskFacts; }
 interface AutoIncrementPreview extends PreviewBase { kind: 'auto-increment'; plan: TableColumnAutoIncrementPlan; autoIncrement: TableColumnAutoIncrementFacts; }
 interface EncodingPreview extends PreviewBase { kind: 'encoding'; plan: ColumnEncodingPlan; encoding: ColumnEncodingFacts; }
@@ -97,23 +100,58 @@ function assertOnUpdateCatalog(patches: readonly ColumnPatch[], refs: Map<string
   for (const patch of patches) if (patch.kind === 'alter' && Object.hasOwn(patch.changes, 'onUpdate') && unreliable.has(refs.get(patch.columnRef)!)) throw new Error('自动更新时间目录与原定义不一致，未发送结构修改');
 }
 
-/** 新文本列继承目标表编码。预览及执行前都让服务器按该编码逐字节验证常量。 */
-async function verifyNewColumnTextDefaults(context: ColumnTaskContext, patches: readonly ColumnPatch[], read: DefinitionRead) {
-  const literals = patches.flatMap(patch => patch.kind === 'add' && patch.default.kind === 'literal' && patch.default.valueType === 'text' &&
-    ((patch.type.kind === 'string' && /^(?:VAR)?CHAR$/.test(patch.type.type)) ||
-      (patch.type.kind === 'large' && /TEXT$/.test(patch.type.type))) ? [{ name: patch.name, value: patch.default.value }] : []);
+/** 按新列继承的表编码或已有列实际编码，在预览及提交前逐字节核对文字常量。 */
+async function verifyColumnTextDefaults(context: ColumnTaskContext, patches: readonly ColumnPatch[], read: DefinitionRead, refs: ReadonlyMap<string, string>, verifyExisting: boolean) {
+  const document = verifyExisting ? documentOf(read) : undefined;
+  const encodings = new Map(read.encodings.map(encoding => [encoding.name, encoding.charset]));
+  const literals: { name: string; value: string; charset: string; maxBytes?: number }[] = [];
+  for (const patch of patches) {
+    if (patch.kind === 'drop' || patch.kind === 'alter' && !verifyExisting) continue;
+    const added = patch.kind === 'add', value = added ? patch.default : patch.changes.default;
+    if (value?.kind !== 'literal' || value.valueType !== 'text') continue;
+    const name = added ? patch.name : refs.get(patch.columnRef);
+    if (name === undefined) throw Error('默认值字段无法对应原目录');
+    const type = added ? ('type' in patch.type ? patch.type.type : undefined) : document?.columnsByName.get(name)?.type.raw;
+    if (!type || !/^(?:CHAR|VARCHAR|(?:TINY|MEDIUM|LONG)?TEXT)\b/i.test(type)) continue;
+    const charset = added ? read.tableEncoding.charset : encodings.get(name);
+    if (!charset || !/^[A-Za-z0-9_]{1,64}$/.test(charset)) throw Error('无法核对字段默认值的目标字符集：' + name);
+    literals.push({ name, value: value.value, charset, maxBytes: textColumnByteLimit(type) });
+  }
   if (!literals.length) return;
-  const charset = read.tableEncoding.charset;
-  if (!/^[A-Za-z0-9_]{1,64}$/.test(charset)) throw Error('无法核对目标表默认字符集');
   const keys = literals.map((_, index) => 'v' + index);
   // 绑定原始 UTF-8 字节，避免准备语句先按目标字符集推断并转换参数。
-  const roundTrip = `CONVERT(CONVERT(CONVERT(CAST(? AS BINARY) USING utf8mb4) USING ${charset}) USING utf8mb4)`;
-  const sql = 'SELECT ' + keys.map(key => `CAST(${roundTrip} AS BINARY) <=> CAST(? AS BINARY) AS ${key}`).join(', ');
-  const parameters = literals.flatMap(({ value }) => { const bytes = Buffer.from(value, 'utf8'); return [bytes, bytes]; });
+  const sql = 'SELECT ' + literals.map(({ charset, maxBytes }, index) => {
+    const converted = `CONVERT(CONVERT(CAST(? AS BINARY) USING utf8mb4) USING ${charset})`;
+    const roundTrip = `CAST(CONVERT(${converted} USING utf8mb4) AS BINARY) <=> CAST(? AS BINARY)`;
+    return '(' + roundTrip + (maxBytes ? ` AND OCTET_LENGTH(${converted}) <= ${maxBytes}` : '') + ') AS ' + keys[index];
+  }).join(', ');
+  const parameters = literals.flatMap(({ value, maxBytes }) => {
+    const bytes = Buffer.from(value, 'utf8');
+    return maxBytes ? [bytes, bytes, bytes] : [bytes, bytes];
+  });
   const { rows } = await columnTaskQuery<Record<string, number | string>[]>(context, sql, undefined, parameters);
   if (rows.length !== 1 || Object.keys(rows[0]).length !== keys.length) throw Error('目标字符集默认值核验回包不完整');
   const mismatch = literals.find((_, index) => ![1, '1'].includes(rows[0][keys[index]]));
-  if (mismatch) throw Error('字段默认值无法无损写入目标表字符集：' + mismatch.name);
+  if (mismatch) throw Error('字段默认值无法无损写入目标表字符集或超出列容量：' + mismatch.name);
+}
+
+/** 先检查旧 NULL，再启用严格模式抵御检查之后写入的 NULL，避免原 ALTER 由默认值填补旧行。 */
+async function prepareColumnNotNull(context: ColumnTaskContext, preview: LegacyPreview, mode: string): Promise<string> {
+  const names = preview.patches.flatMap(patch => patch.kind === 'alter' && patch.changes.nullable === false
+    ? [preview.snapshot.refs.get(patch.columnRef)!] : []);
+  if (!names.length) return mode;
+  const target = preview.snapshot.target;
+  const existingNull = names.map(name => identifier(name) + ' IS NULL').join(' OR ');
+  const { rows } = await columnTaskQuery<unknown[]>(context, `SELECT 1 FROM ${qualified(target.database, target.table)} WHERE ${existingNull} LIMIT 1`);
+  if (rows.length) throw Error('目标字段仍有 NULL 记录，请先处理旧值再设为 NOT NULL');
+  const preserved = tableColumnAutoIncrementExecutionMode(mode);
+  const executionMode = preserved.toUpperCase().split(',').includes('STRICT_ALL_TABLES') ? preserved : preserved + ',STRICT_ALL_TABLES';
+  if (executionMode === mode) return mode;
+  await columnTaskQuery(context, `SET SESSION sql_mode = '${executionMode}'`);
+  const actual = (await columnTaskQuery<{ sqlMode: string }[]>(context, 'SELECT @@SESSION.sql_mode AS sqlMode')).rows;
+  if (actual.length !== 1 || typeof actual[0].sqlMode !== 'string' || !sameTableColumnAutoIncrementMode(actual[0].sqlMode, executionMode))
+    throw Error('无法确认执行会话的严格 SQL 模式');
+  return executionMode;
 }
 
 /** 精确十进制规范化只操作字符串和有界指数，不经过 JS 浮点。 */
@@ -148,7 +186,8 @@ function defaultMatches(request: ColumnDefaultPatch, column: TableColumnDefiniti
   // 直接文字量与括号规范形态遵循相同引导器限制，不能因解析分支不同绕过字符集核验。
   if (actual.kind === 'literal' && actual.valueType === 'text' && actual.introducer !== undefined && !(context.dialect === 'mysql' && actual.introducer.toLowerCase() === '_utf8mb4' && encoding?.charset === 'utf8mb4' && encoding.collation?.startsWith('utf8mb4_'))) return false;
   if (request.kind === 'none') return actual.kind === 'none' || (actual.kind === 'null' && column.nullable !== false);
-  if (request.kind === 'null') return actual.kind === 'null';
+  if (request.kind === 'null') return actual.kind === 'null' ||
+    actual.kind === 'none' && column.nullable === true && mysqlNullableDefaultUsesDefinition(column.type.raw, context);
   if (request.kind === 'expression') {
     const parsed = actual.kind === 'expression' ? readControlledTimestampDefault(actual.sql) : undefined;
     return Boolean(parsed && parsed.precision === (request.precision ?? Number(/\((\d+)\)/.exec(column.type.raw)?.[1] ?? 0)));
@@ -355,6 +394,8 @@ export class TableColumnPatchTasks {
     if (!snapshot || snapshot.expires <= this.now()) throw new Error('字段快照已失效，请重新读取');
     if (snapshot.revision !== this.revision(revision)) throw new Error('连接配置已变化，请重新读取字段定义');
     const patches = validateColumnPatches(input.patches, snapshot.context.dialect === 'mariadb' ? 38 : 30), progress = initialProgress();
+    if (input.verifyExistingValues && patches.some(patch => patch.kind !== 'add' && (patch.kind !== 'alter' ||
+      Object.keys(patch.changes).some(key => !['nullable', 'default'].includes(key))))) throw Error('跨库字段核对只支持补列、默认值和可空性变更');
     let value!: Preview; const token = randomUUID();
     const output = await this.host.run(snapshot.target.connectionId, input.taskId, async context => {
       progress.phase = 'rechecking'; context.report();
@@ -414,9 +455,10 @@ export class TableColumnPatchTasks {
         }
       }
       const plan = buildTableColumnPatchSql(documentOf(snapshot), patches, { database: snapshot.target.database, serverVersion: snapshot.serverVersion, columnRefs: snapshot.refs });
-      await verifyNewColumnTextDefaults(context, patches, read);
+      await verifyColumnTextDefaults(context, patches, read, snapshot.refs, input.verifyExistingValues === true);
       const bytes = snapshot.bytes + (generated?.bytes ?? 0) + Buffer.byteLength(plan.sql) + Buffer.byteLength(JSON.stringify(patches)) + 2048;
-      this.capacity(bytes, 'preview'); value = { kind: 'legacy', snapshot, plan, patches, ...(generated ? { generated } : {}), expires: this.now() + columnTaskLimits.ttlMs, bytes };
+      this.capacity(bytes, 'preview'); value = { kind: 'legacy', snapshot, plan, patches, ...(generated ? { generated } : {}),
+        verifyExistingValues: input.verifyExistingValues, expires: this.now() + columnTaskLimits.ttlMs, bytes };
       return { previewToken: token, expiresAt: new Date(value.expires).toISOString(), target: { ...snapshot.target }, ddlHash: hash(snapshot.source), sql: plan.sql, changes: patches.map(patch => ({ ...(patch.kind !== 'add' ? { columnRef: patch.columnRef } : {}), description: patch.kind === 'add' ? '新增字段' : patch.kind === 'drop' ? '删除字段及其数据' : '修改指定字段属性' })), warnings: plan.warnings, requiredAcknowledgements: ['ddl-implicit-commit', 'external-ddl-window', ...plan.requiredAcknowledgements], concurrencyPolicy: 'recheck-before-ddl' as const };
     }, { label: '预览字段变更', columnPatch: progress });
     if (this.snapshots.get(input.snapshotId) !== snapshot || snapshot.expires <= this.now() || value.expires <= this.now()) throw new Error('字段快照已释放或过期，未创建新预览');
@@ -474,7 +516,11 @@ export class TableColumnPatchTasks {
         collationBefore = fresh.value;
       }
       if (preview.patches.some(patch => patch.kind === 'alter' && Object.hasOwn(patch.changes, 'onUpdate'))) assertOnUpdateCatalog(preview.patches, snapshot.refs, await onUpdateCatalog(context, snapshot.target, documentOf(current)));
-      if (preview.kind === 'legacy') await verifyNewColumnTextDefaults(context, preview.patches, current);
+      let legacyMode = current.normalizedMode;
+      if (preview.kind === 'legacy') {
+        await verifyColumnTextDefaults(context, preview.patches, current, snapshot.refs, preview.verifyExistingValues === true);
+        if (preview.verifyExistingValues) legacyMode = await prepareColumnNotNull(context, preview, legacyMode);
+      }
       if (preview.expires <= this.now()) throw new Error('预览在准备期间已过期，请重新预览；未发送 DDL');
       if (preview.kind === 'auto-increment') {
         // 先以原快照模式核完实体/目录，再仅在本结构会话追加保零模式并严格读回。
@@ -551,7 +597,7 @@ export class TableColumnPatchTasks {
             // 后核回调迟到的取消不能把已经收到的OK撤销，也不能发布伪造的已核验成功。
             context.checkCancelled();
             if (context.managed.signal?.aborted || context.managed.broken) throw Error('字段后核连接已中止或断开');
-            output.definitionVerified = progress.definitionVerified = after.identity === current.identity && after.normalizedMode === current.normalizedMode && verifyAfter(preview, document, after) && !unreliableRequestedTime && generatedVerified;
+            output.definitionVerified = progress.definitionVerified = after.identity === current.identity && sameTableColumnAutoIncrementMode(after.normalizedMode, legacyMode) && verifyAfter(preview, document, after) && !unreliableRequestedTime && generatedVerified;
             output.after = { ddlHash: hash(after.source), columns: views(document, new Map(preview.plan.finalColumns.map(column => [column.columnRef, column.name])), after.serverVersion, unreliable, after.encodings, generatedAfter) };
             if (generatedBefore && generatedAfter && generatedBefore.physical.tableId !== generatedAfter.physical.tableId) output.warnings.push(preview.patches.some(patch => patch.kind === 'alter' && patch.changes.generation !== undefined) ? '修改生成表达式后物理表编号已变化；定义核验不据此判断执行算法。' : '新增生成列后物理表编号已变化；定义核验不据此判断执行算法。');
             if (document.columns.some(hasUnprovenBinaryDefault)) output.warnings.push('二进制默认值仍以不能证明原始字节的文本显示；DDL 已完成，但这些字段的默认值未核验，不能据此自动重建或重复执行。');

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ColumnPatch, ColumnTypePatch, TableColumnPatchTarget, TableColumnReleaseInput } from '../../shared/tableColumnPatches';
+import type { ColumnDefaultPatch, ColumnPatch, ColumnTypePatch, TableColumnPatchTarget, TableColumnReleaseInput } from '../../shared/tableColumnPatches';
 import type { PostgresColumnType } from '../../shared/postgresCreateTable';
 import type { PostgresColumnChange } from '../../shared/postgresColumnEdit';
-import type { SqliteNetworkColumnAddition } from '../sqliteNetworkStructure';
+import type { SqliteNetworkColumnAddition, SqliteNetworkColumnChange } from '../sqliteNetworkStructure';
 import { postgresRelationName } from '../../shared/postgresSql';
 import { assertColumnTargetAvailable, columnPatchServices } from '../columnPatchServices';
 import { columnAcknowledgementLabel, columnExecutionEffect, columnFailureState, sameColumnTarget, type ColumnPatchProgress } from '../columnPatches';
@@ -20,11 +20,15 @@ const mysqlTypes: Record<SqliteNetworkColumnAddition['storage'], ColumnTypePatch
   text: { kind: 'large', type: 'LONGTEXT' }, blob: { kind: 'large', type: 'LONGBLOB' },
 };
 const mysqlLiteralTypes = { integer: 'number', real: 'number', text: 'text', blob: 'binary' } as const;
+const mysqlDefault = (field?: Pick<SqliteNetworkColumnAddition, 'storage' | 'literal'> | null): ColumnDefaultPatch =>
+  field?.literal === undefined ? { kind: 'none' } : { kind: 'literal', valueType: mysqlLiteralTypes[field.storage], value: field.literal };
+const postgresLiteral = (field: Pick<SqliteNetworkColumnAddition, 'storage'> & { literal: string }) =>
+  field.storage === 'blob' ? '\\x' + field.literal : field.literal;
 type Preview = { token: string; sql: string; warnings: string[]; acknowledgements: { id: string; label: string }[] };
 
-/** 跨库来源只决定补列计划。底层预览令牌、目标复核和执行回执仍由目标引擎管理。 */
-export function SqliteNetworkColumnAddDialog({ target, family, additions, assertCurrent, verifySource, verifyTarget, onDirtyChange, onApplied, onClose }: {
-  target: TableColumnPatchTarget; family: 'mysql' | 'postgresql'; additions: SqliteNetworkColumnAddition[];
+/** 由目标引擎统一预览和提交已有字段差异及补列，保持同一张表的原生写入边界。 */
+export function SqliteNetworkColumnSyncDialog({ target, family, additions, changes, assertCurrent, verifySource, verifyTarget, onDirtyChange, onApplied, onClose }: {
+  target: TableColumnPatchTarget; family: 'mysql' | 'postgresql'; additions: SqliteNetworkColumnAddition[]; changes: SqliteNetworkColumnChange[];
   assertCurrent(): void; verifySource(): Promise<void>; verifyTarget(): Promise<void>;
   onDirtyChange(dirty: boolean): void; onApplied(verified: boolean): void; onClose(): void;
 }) {
@@ -32,6 +36,7 @@ export function SqliteNetworkColumnAddDialog({ target, family, additions, assert
   const [busy, setBusy] = useState(true), [error, setError] = useState(''), [status, setStatus] = useState('');
   const [preview, setPreview] = useState<Preview>(), [confirm, setConfirm] = useState(''), [accepted, setAccepted] = useState<string[]>([]);
   const confirmation = target.database + '.' + target.table;
+  const editing = changes.length > 0;
 
   function check() {
     if (!live.current) throw Error(text.routesChanged);
@@ -71,14 +76,25 @@ export function SqliteNetworkColumnAddDialog({ target, family, additions, assert
         if (!lastColumn) throw Error(text.networkTargetUnavailable);
         let appendAfter = lastColumn.columnRef;
         // 同一条 ALTER 只能有一个末尾位置。批量补列逐个引用前一字段，保持来源顺序。
-        const patches = additions.map<ColumnPatch>(({ name, storage, nullable, literal }) => {
+        const patches = changes.map<ColumnPatch>(change => {
+          const original = before.columns.find(column => column.name === change.name);
+          if (!original) throw Error(text.networkTargetChanged);
+          const nullable = change.nullable ?? original.nullable;
+          const value = change.default === null && nullable ? { kind: 'null' as const } : mysqlDefault(change.default);
+          return { kind: 'alter', columnRef: original.columnRef, changes: {
+            ...(change.nullable !== undefined ? { nullable: change.nullable } : {}),
+            ...(change.default !== undefined ? { default: value } : {}),
+          } };
+        });
+        patches.push(...additions.map<ColumnPatch>(field => {
+          const { name, storage, nullable } = field;
           const clientKey = uid();
           const position = additions.length === 1 ? { kind: 'last' as const } : { kind: 'after' as const, columnRef: appendAfter };
           appendAfter = clientKey;
-          return { kind: 'add', clientKey, name, type: mysqlTypes[storage], nullable, comment: '', position,
-            default: literal === undefined ? { kind: 'none' } : { kind: 'literal', valueType: mysqlLiteralTypes[storage], value: literal } };
-        });
-        const result = await columnPatchServices.preview({ snapshotId: before.snapshotId, taskId: uid(), patches });
+          return { kind: 'add', clientKey, name, type: mysqlTypes[storage], nullable, comment: '', position, default: mysqlDefault(field) };
+        }));
+        const result = await columnPatchServices.preview({ snapshotId: before.snapshotId, taskId: uid(), patches,
+          ...(editing ? { verifyExistingValues: true as const } : {}) });
         tokens.current = { ...tokens.current, previewToken: result.previewToken };
         if (!sameColumnTarget(target, result.target) || result.ddlHash !== before.ddlHash) throw Error(text.networkTargetChanged);
         prepared = { token: result.previewToken, sql: result.sql, warnings: result.warnings,
@@ -92,10 +108,15 @@ export function SqliteNetworkColumnAddDialog({ target, family, additions, assert
         if (!before.editStamp) throw Error(text.networkTargetUnavailable);
         await verifyTarget();
         check();
-        const result = await invoke('postgres.columnEdit.preview', { ...target, editStamp: before.editStamp,
-          changes: additions.map<PostgresColumnChange>(({ name, storage, nullable, literal }) => ({ kind: 'add', field: { name, type: postgresTypes[storage],
-            nullable, primary: false, unique: false, identity: 'none', comment: '', default: literal === undefined ? { mode: 'none' }
-              : { mode: 'literal', value: storage === 'blob' ? '\\x' + literal : literal } } })) });
+        const patches = additions.map<PostgresColumnChange>(({ name, storage, nullable, literal }) => ({ kind: 'add', field: { name, type: postgresTypes[storage],
+          nullable, primary: false, unique: false, identity: 'none', comment: '', default: literal === undefined ? { mode: 'none' }
+            : { mode: 'literal', value: postgresLiteral({ storage, literal }) } } }));
+        for (const change of changes) {
+          if (change.default !== undefined) patches.push({ kind: 'default', from: change.name,
+            value: change.default === null ? null : postgresLiteral(change.default), verifyLiteral: true });
+          if (change.nullable !== undefined) patches.push({ kind: 'nullable', from: change.name, nullable: change.nullable });
+        }
+        const result = await invoke('postgres.columnEdit.preview', { ...target, editStamp: before.editStamp, changes: patches });
         prepared = { token: result.token, sql: result.statements.join('\n'), warnings: [], acknowledgements: [] };
       }
       check();
@@ -135,12 +156,12 @@ export function SqliteNetworkColumnAddDialog({ target, family, additions, assert
       if (family === 'mysql') {
         const result = await columnPatchServices.apply({ previewToken: preview.token, acknowledgements: accepted, taskId });
         onApplied(result.definitionVerified);
-        setStatus(result.definitionVerified ? text.networkCommitted : patchText.verificationFailed);
+        setStatus(result.definitionVerified ? editing ? text.networkSyncCommitted : text.networkCommitted : patchText.verificationFailed);
         setError([result.verificationError, ...result.warnings].filter(Boolean).join('\n'));
       } else {
         const result = await invoke('postgres.columnEdit.apply', { ...target, token: preview.token });
         if (result.outcome === 'committed' || result.outcome === 'unknown') onApplied(result.outcome === 'committed');
-        if (result.outcome === 'committed') setStatus(text.networkCommitted);
+        if (result.outcome === 'committed') setStatus(editing ? text.networkSyncCommitted : text.networkCommitted);
         else setError(result.message);
       }
     } catch (reason) {
@@ -157,13 +178,13 @@ export function SqliteNetworkColumnAddDialog({ target, family, additions, assert
     }
   }
 
-  return <Modal title={text.networkDraftTitle} wide onClose={() => { if (!operation.current) onClose(); }}>
+  return <Modal title={editing ? text.networkSyncTitle : text.networkDraftTitle} wide onClose={() => { if (!operation.current) onClose(); }}>
     <div className="modal-content sqlite-data-compare">
-      {busy && <p role="status">{text.networkWorking}</p>}
+      {busy && <p role="status">{editing ? text.networkSyncWorking : text.networkWorking}</p>}
       {status && <p role="status">{status}</p>}
       <ErrorBox message={error}/>
       {preview && <fieldset disabled={busy}>
-        <legend>{text.networkPreview}</legend>
+        <legend>{editing ? text.networkSyncPreview : text.networkPreview}</legend>
         <pre aria-label={text.networkSql}>{preview.sql}</pre>
         {additions.some(column => column.literal !== undefined) && <p>{text.networkBackfill}</p>}
         {!!preview.warnings.length && <ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
@@ -171,12 +192,12 @@ export function SqliteNetworkColumnAddDialog({ target, family, additions, assert
           <input type="checkbox" checked={accepted.includes(id)} onChange={event => setAccepted(current =>
             event.target.checked ? [...current, id] : current.filter(item => item !== id))}/>{label}
         </label>)}
-        <p>{text.networkConfirmHint(confirmation)}</p>
+        <p>{(editing ? text.networkSyncConfirmHint : text.networkConfirmHint)(confirmation)}</p>
         <Field label={text.networkConfirm}><input aria-label={text.networkConfirm} value={confirm} onChange={event => setConfirm(event.target.value)}/></Field>
       </fieldset>}
     </div>
     <footer className="modal-footer">
-      {preview && <button className="primary" disabled={busy || !confirmed} onClick={() => void apply()}>{text.networkApply}</button>}
+      {preview && <button className="primary" disabled={busy || !confirmed} onClick={() => void apply()}>{editing ? text.networkSyncApply : text.networkApply}</button>}
       <button disabled={busy} onClick={onClose}>{text.networkBack}</button>
     </footer>
   </Modal>;

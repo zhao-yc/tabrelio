@@ -25,6 +25,11 @@ type Alter = Extract<ColumnPatch, { kind: 'alter' }>;
 type Positioned = Exclude<ColumnPatch, { kind: 'drop' }>;
 interface ColumnNode { ref: string; name: string; original?: TableColumnDefinition; }
 
+/** MySQL 大对象的可省略 NULL 默认值须通过完整列定义表达。 */
+export function mysqlNullableDefaultUsesDefinition(type: string, context: TableColumnDefinitionDocument['context']): boolean {
+  return context.dialect === 'mysql' && /^(?:JSON|(?:TINY|MEDIUM|LONG)?(?:TEXT|BLOB))\b/i.test(type.trim());
+}
+
 /** 类型参数先经共享严格校验，只生成受控语法；枚举元素始终是字符串文字量。 */
 export function typeSql(type: ColumnTypePatch, noBackslashEscapes: boolean): string {
   switch (type.kind) {
@@ -116,12 +121,15 @@ export function modifiedColumnDefinitionSql(column: TableColumnDefinition, chang
   const replacements: { range: DefinitionRange; value: string }[] = [], insertions = new Map<number, string>();
   const insert = (at: number, value: string): void => { insertions.set(at, (insertions.get(at) ?? '') + value); };
   const last = column.attributes.at(-1)?.range.end ?? column.type.range.end;
+  // 字符集和排序规则属于类型声明。新加空值约束必须放在它们之后，保留 MySQL 的列定义语法。
+  const nullableAt = retainedEncoding ? column.type.range.end : column.attributes.reduce((end, attribute) =>
+    attribute.kind === 'charset' || attribute.kind === 'collation' ? Math.max(end, attribute.range.end) : end, column.type.range.end);
   const inlineCheck = document.context.dialect === 'mariadb' ? column.attributes.find(item => item.kind === 'check') : undefined;
   const attribute = (kind: 'nullable' | 'default' | 'comment' | 'on-update', value: string): void => {
     const existing = column.attributes.find(item => item.kind === kind);
     if (existing) replacements.push({ range: existing.range, value });
     else if (value && kind !== 'nullable' && inlineCheck) insert(inlineCheck.range.start, value + ' ');
-    else if (value) insert(kind === 'nullable' ? column.type.range.end : last, ' ' + value);
+    else if (value) insert(kind === 'nullable' ? nullableAt : last, ' ' + value);
   };
   if (changes.name !== undefined) replacements.push({ range: column.nameRange, value: identifier(changes.name) });
   if (changes.type) replacements.push({ range: column.type.range, value: typeSql(changes.type, document.context.mode.noBackslashEscapes) });
@@ -297,8 +305,9 @@ export function buildTableColumnPatchSql(document: TableColumnDefinitionDocument
     if (keys.length === 1 && changes.default) {
       const value = columnDefaultSql(changes.default, column.type.raw, column.nullable, document, largeDefaultUnsupported);
       const largeMysqlLiteral = document.context.dialect === 'mysql' && !largeDefaultUnsupported && changes.default.kind === 'literal' && /^(?:TINY|MEDIUM|LONG)?(?:TEXT|BLOB)\b/i.test(column.type.raw);
-      if ((changes.default.kind === 'expression' && mysql57) || largeMysqlLiteral) {
-        // 5.7 时间表达式、8.x 大对象文字量的 setter 均不支持；预先只替换原 DEFAULT，不能失败后重放。
+      const largeMysqlNull = changes.default.kind === 'null' && mysqlNullableDefaultUsesDefinition(column.type.raw, document.context);
+      if ((changes.default.kind === 'expression' && mysql57) || largeMysqlLiteral || largeMysqlNull) {
+        // 旧时间表达式和大对象默认值使用完整列定义，只更换原 DEFAULT。
         const restate = columnRestateAccess(column, document.context.dialect); if (!restate.editable) throw new Error(restate.reason);
         clauses.push(`MODIFY COLUMN ${modifiedColumnDefinitionSql(column, changes, document, largeDefaultUnsupported)}`);
       } else {

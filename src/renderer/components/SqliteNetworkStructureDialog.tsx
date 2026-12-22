@@ -14,13 +14,14 @@ import { sqliteNetworkStructureZh as text } from '../locales/sqliteNetworkStruct
 import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
 import { assertSqliteTableRebuildTargetAvailable } from '../sqliteTableRebuildAvailability';
 import { sqliteColumnStructureKey } from '../sqliteStructureColumnsCompare';
-import { compareSqliteNetworkStructure, sqliteNetworkPrimary, sqliteNetworkStructureDifferences, type SqliteNetworkColumnAddition, type SqliteNetworkStructureRow } from '../sqliteNetworkStructure';
+import { compareSqliteNetworkStructure, sqliteNetworkPrimary, sqliteNetworkStructureDifferences, type SqliteNetworkColumnAddition,
+  type SqliteNetworkColumnChange, type SqliteNetworkStructureRow } from '../sqliteNetworkStructure';
 import { useWorkspace } from '../store';
 import { structureReportEndpoint } from '../structureCompareReport';
 import { DataCompareMapping } from './DataCompareMapping';
 import { SqliteColumnsDialog, sqliteColumnsServices, type SqliteColumnsServices } from './SqliteColumnsDialog';
 import { SqliteTableRebuildDialog, sqliteTableRebuildServices, type SqliteTableRebuildSelection, type SqliteTableRebuildServices } from './SqliteTableRebuildDialog';
-import { SqliteNetworkColumnAddDialog } from './SqliteNetworkColumnAddDialog';
+import { SqliteNetworkColumnSyncDialog } from './SqliteNetworkColumnSyncDialog';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { ErrorBox, Modal } from './ui';
 import '../sqliteDataCompare.css';
@@ -43,7 +44,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
   const [result, setResult] = useState<CataloguePair>();
   const [selected, setSelected] = useState<string[]>([]);
   const [draft, setDraft] = useState<Draft>();
-  const [networkDraft, setNetworkDraft] = useState<SqliteNetworkColumnAddition[]>();
+  const [networkDraft, setNetworkDraft] = useState<{ additions: SqliteNetworkColumnAddition[]; changes: SqliteNetworkColumnChange[] }>();
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const alive = useRef(false), active = useRef<{ network: string; sqlite: string; cancelled: boolean }>(undefined);
   const { sqlite, network, sqliteSide } = scope;
@@ -62,9 +63,14 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
     return { rows: [], mappingError: '' };
   }, [result, stale, sqliteSide, mapping, family]);
   const primary = sqliteNetworkPrimary(rows);
-  const canChange = rows.some(row => row.add || row.rebuild || row.networkAdd);
+  const canChangeNetwork = rows.some(row => row.networkAlter);
+  const canChange = canChangeNetwork || rows.some(row => row.add || row.rebuild || row.networkAdd);
   const canRebuild = rows.some(row => row.rebuild);
   const selectedChanges = rows.flatMap(row => row.rebuild && selected.includes(row.rebuild.column) ? [row.rebuild] : []);
+  const selectedNetworkChanges = rows.flatMap(row => row.networkAlter && selected.includes(row.networkAlter.name) ? [row.networkAlter] : []);
+  const postgresExtraChange = (change: SqliteNetworkColumnChange | undefined) => family === 'postgresql' &&
+    change?.nullable !== undefined && change.default !== undefined ? 1 : 0;
+  const selectedActions = selected.length + selectedNetworkChanges.reduce((count, change) => count + postgresExtraChange(change), 0);
   const selectionLimit = sqliteSide === 'target' ? Math.min(sqliteColumnsLimits.actions, sqliteTableRebuildLimits.changes)
     : family === 'mysql' ? tableColumnPatchLimits.patches : 16;
 
@@ -117,7 +123,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
     if (!result || busy || stale) return;
     if (sqliteSide === 'source') {
       const additions = rows.flatMap(row => row.networkAdd && selected.includes(row.networkAdd.name) ? [row.networkAdd] : []);
-      if (additions.length) setNetworkDraft(additions);
+      if (additions.length || selectedNetworkChanges.length) setNetworkDraft({ additions, changes: selectedNetworkChanges });
       return;
     }
     const additions = rows.flatMap(row => row.add && selected.includes(row.add.column.name) ? [row.add] : []);
@@ -162,7 +168,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
   if (networkDraft && result) {
     const { connectionId, database, table } = network;
     const endpoint = { connectionId, database, table };
-    return <SqliteNetworkColumnAddDialog target={endpoint} family={family} additions={networkDraft}
+    return <SqliteNetworkColumnSyncDialog target={endpoint} family={family} additions={networkDraft.additions} changes={networkDraft.changes}
       assertCurrent={() => { if (result.versions !== currentVersions()) throw Error(text.routesChanged); }}
       verifySource={async () => {
         const latest = await sqliteColumnsServices.inspect({ ...sqlite, taskId: uid() });
@@ -205,6 +211,7 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
       {sqliteSide === 'target' && result && !result.sqlite.readOnly && <p>{text.addHint}</p>}
       {canRebuild && <p>{text.rebuildHint}</p>}
       {sqliteSide === 'source' && canChange && <p>{text.networkAddHint}</p>}
+      {canChangeNetwork && <p>{text.networkSyncHint}</p>}
       {busy && <p role="status">{text.loading}</p>}
       <ErrorBox message={error || mappingError || (stale ? text.routesChanged : '')}/>
       {result && !stale && <>
@@ -215,15 +222,15 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
           <p>{text.primary} · {primary.source.join('，') || text.noPrimary} → {primary.target.join('，') || text.noPrimary}</p>
           <table aria-label={text.fields}>
             <thead><tr><th>{postgresDataCompareZh.source}</th><th>{postgresDataCompareZh.target}</th><th>{text.projection}</th><th>{text.fields}</th>
-              {canChange && <th>{canRebuild ? text.selectChanges : text.add}</th>}</tr></thead>
+              {canChange && <th>{canRebuild || canChangeNetwork ? text.selectChanges : text.add}</th>}</tr></thead>
             <tbody>{rows.map(row => {
-              const field = row.rebuild?.column ?? row.add?.column.name ?? row.networkAdd?.name;
+              const field = row.rebuild?.column ?? row.add?.column.name ?? row.networkAdd?.name ?? row.networkAlter?.name;
               return <tr key={JSON.stringify([row.source?.name, row.target?.name])}>
               <td>{row.source ? `${row.source.name} · ${row.source.declaredType || '—'}` : '—'}</td>
               <td>{row.target ? `${row.target.name} · ${row.target.declaredType || '—'}` : '—'}</td>
               <td>{row.sqliteType ?? '—'}</td><td>{row.changes.join('、') || text.same}</td>
-              {canChange && <td>{field && <input type="checkbox" aria-label={row.rebuild ? text.changeField(field) : text.addField(field)}
-                disabled={selected.length >= selectionLimit && !selected.includes(field)}
+              {canChange && <td>{field && <input type="checkbox" aria-label={row.rebuild || row.networkAlter ? text.changeField(field) : text.addField(field)}
+                disabled={!selected.includes(field) && selectedActions + 1 + postgresExtraChange(row.networkAlter) > selectionLimit}
                 checked={selected.includes(field)} onChange={event => {
                   setSelected(event.target.checked ? [...selected, field] : selected.filter(value => value !== field));
                 }}/>}</td>}
@@ -238,7 +245,8 @@ export function SqliteNetworkStructureDialog({ scope, initialMapping, connection
       <button disabled={busy} onClick={() => void read()}>{text.read}</button>
       {busy && <button onClick={cancel}>{text.cancel}</button>}
       {canChange && <button className="primary" disabled={busy || !selected.length} onClick={prepareDraft}>
-        {sqliteSide === 'source' ? text.openNetworkDraft : selectedChanges.length ? text.openRebuildDraft : text.openDraft}</button>}
+        {sqliteSide === 'source' ? selectedNetworkChanges.length ? text.openNetworkSyncDraft : text.openNetworkDraft
+          : selectedChanges.length ? text.openRebuildDraft : text.openDraft}</button>}
       <button disabled={busy} onClick={onClose}>{back}</button>
     </footer>
   </Modal>;

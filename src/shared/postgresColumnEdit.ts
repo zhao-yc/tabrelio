@@ -14,7 +14,7 @@ const changes = z.array(z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('rename'), from, name: postgresNewIdentifier }).strict(),
   z.object({ kind: z.literal('type'), from, dataType: postgresColumnTypeSchema }).strict(),
   z.object({ kind: z.literal('nullable'), from, nullable: z.boolean() }).strict(),
-  z.object({ kind: z.literal('default'), from, value: postgresDdlText.nullable() }).strict(),
+  z.object({ kind: z.literal('default'), from, value: postgresDdlText.nullable(), verifyLiteral: z.literal(true).optional() }).strict(),
   z.object({ kind: z.literal('defaultPreset'), from, preset: postgresDefaultPresetSchema }).strict(),
   z.object({ kind: z.literal('generation'), from, expression: postgresGenerationExpressionSchema.nullable() }).strict(),
   z.object({ kind: z.literal('comment'), from, value: postgresDdlText.nullable() }).strict(),
@@ -32,6 +32,7 @@ type Column = PostgresStructureResult['columns'][number];
 type PlannedColumn = { name: string; position?: number; expected?: {
   type?: string; nullable?: boolean; comment?: string | null; hasDefault?: boolean; collation?: string;
   defaultPreset?: PostgresDefaultPreset;
+  literalDefault?: string | null;
   generation?: Column['generation'];
 } };
 type ColumnState = {
@@ -154,6 +155,7 @@ export function postgresColumnPlan(source: PostgresStructureResult, input: Postg
       column.defaultExpression = postgresDefaultPresetSql[change.preset];
       statements.push(changeColumn + ' SET DEFAULT ' + column.defaultExpression);
       expected.defaultPreset = change.preset;
+      delete expected.literalDefault;
       expected.hasDefault = true;
     } else if (change.kind === 'default') {
       if (column.identity || column.generation) throw Error('标识列和生成列不能修改普通默认值');
@@ -162,6 +164,8 @@ export function postgresColumnPlan(source: PostgresStructureResult, input: Postg
       statements.push(changeColumn + (change.value === null ? ' DROP DEFAULT' : ' SET DEFAULT ' + postgresDdlLiteral(change.value)));
       column.defaultExpression = change.value === null ? null : postgresDdlLiteral(change.value);
       delete expected.defaultPreset;
+      if (change.verifyLiteral) expected.literalDefault = change.value;
+      else delete expected.literalDefault;
       expected.hasDefault = change.value !== null;
     } else {
       statements.push('COMMENT ON COLUMN ' + table + '.' + identifier + ' IS ' +
@@ -171,6 +175,8 @@ export function postgresColumnPlan(source: PostgresStructureResult, input: Postg
   }
   return {
     table, columns: order.map(column => column.result), statements, checks, presets: [...presets], usesGeneration,
+    verifiedDefaults: order.flatMap(({ result, type }) => result.expected?.literalDefault === undefined ? []
+      : [{ name: result.name, type, value: result.expected.literalDefault }]),
     fields: order.map(({ result, type, identity, generation, generationExpression, defaultExpression }) =>
       ({ name: result.name, type, identity, generation, generationExpression, defaultExpression })),
   };
