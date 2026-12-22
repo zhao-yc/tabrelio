@@ -39,7 +39,7 @@ import { navigationMenuItem } from './navigation-menu';
 import { roundTripCompareProfile } from './compare-profile-file-fixture';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
 import { saveStructureBatchReport, saveStructureExtract } from './structure-report-fixture';
-import { structureBrowserZh as browser } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
+import { structureBrowserZh as browser, structureRecheckZh as recheck } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
 
 const dialect = process.env.DBARK_BATCH_FILTER_DIALECT;
 test.skip(!dialect, '需要显式启用隔离的多表筛选实库专项');
@@ -413,6 +413,7 @@ test('从结构差异明细加入和移出同步勾选，重新确认删除风�
       await expect(apply).toBeDisabled();
       await structure.getByRole('checkbox', { name: mysqlStructure.batchRisk, exact: true }).check();
     }
+    await expect(parent(recheck.run)).toHaveCount(0);
     await apply.click();
     if (mysqlFamily) await expect(structure.getByRole('region', { name: mysqlStructure.batchReceipt })).toContainText(mysqlStructure.batchDone);
     else await expect(structure.getByRole('status').filter({ hasText: sqlite ? sqliteColumnsMessages.committed : '已同步并核对 3 项' })).toBeVisible();
@@ -424,6 +425,47 @@ test('从结构差异明细加入和移出同步勾选，重新确认删除风�
       expect(await right.read('SELECT * FROM ' + table)).toEqual([{ id: 1, local_only: 42, shared_added: null }]);
       expect(await left.read('SELECT * FROM ' + table)).toEqual([{ id: 1, shared_added: 87 }]);
     }
+    // 在提交后另外修改两端，复查必须重新读取结构，不能依据执行回执推算或重放 SQL。
+    await left.exec('ALTER TABLE stage_a ADD COLUMN local_only TEXT');
+    await right.exec('ALTER TABLE stage_b ADD COLUMN other_field INTEGER');
+    await parent(recheck.run).click();
+    const check = page.getByRole('dialog', { name: recheck.title, exact: true });
+    const items = check.getByRole('table', { name: recheck.rows }).locator('tbody tr');
+    const state = check.getByLabel(recheck.filter, { exact: true });
+    await expect(items.filter({ hasText: 'shared_added' }).filter({ hasText: recheck.states.gone })).toHaveCount(2);
+    const scope = check.getByText(recheck.scope, { exact: true });
+    await scope.click();
+    await expect(check.getByText(sqlite ? sqliteColumnsMessages.committed : postgres ? '已同步并核对 3 项' : mysqlStructure.batchDone)).toBeVisible();
+    await scope.click();
+    if (postgres) await expect(items.filter({ hasText: browser.views.comment })).toContainText(recheck.states.gone);
+    await expect(items.filter({ hasText: 'local_only' })).toHaveCount(2);
+    const changed = items.filter({ hasText: 'stage_a' }).filter({ hasText: 'local_only' });
+    await expect(changed).toContainText(recheck.states.changed);
+    await expect(items.filter({ hasText: 'other_field' })).toContainText(recheck.states.fresh);
+    await changed.getByRole('button').click();
+    const panel = check.locator('.structure-browse-panel');
+    await expect(panel).toContainText(recheck.before);
+    await expect(panel).toContainText(recheck.after);
+    await expect(panel).toContainText(/text/i);
+    await page.screenshot({ path: info.outputPath('结构同步复查.png') });
+    await state.selectOption('gone');
+    await expect(panel).toHaveCount(0);
+    await check.getByLabel(browser.search, { exact: true }).fill('stage_b');
+    await expect(items).toHaveCount(1);
+    await expect(items).toContainText('shared_added');
+    await page.keyboard.press('Escape');
+    await expect(check).toHaveCount(0);
+    await parent(recheck.open).click();
+    await expect(items.filter({ hasText: 'other_field' })).toHaveCount(1);
+    await check.getByRole('button', { name: browser.back, exact: true }).click();
+    await parent(browser.open).click();
+    await expect(rows.filter({ hasText: 'shared_added' })).toHaveCount(0);
+    await expect(rows.filter({ hasText: 'other_field' })).toHaveCount(1);
+    await field(browser.sync).selectOption('selected');
+    await expect(dialog.getByText(browser.noRows)).toBeVisible();
+    await button(browser.back).click();
+    expect(await right.read('SELECT * FROM stage_a')).toEqual([{ id: 1, local_only: 42, shared_added: null }]);
+    expect(await right.read('SELECT * FROM stage_b')).toEqual([{ id: 1, local_only: 42, shared_added: null, other_field: null }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
     if (postgres) {

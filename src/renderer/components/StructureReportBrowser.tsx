@@ -10,11 +10,12 @@ import '../structureReportBrowser.css';
 
 const pageSize = 25;
 const lookup = (labels: Record<string, string>, key: string) => Object.hasOwn(labels, key) ? labels[key] : key;
-const itemName = ({ row }: StructureDetail) => row.category === 'view' ? lookup(text.views, row.name) : row.name;
-const pairName = ({ source, target }: { source: { table: string }; target: { table: string } }) => source.table + ' → ' + target.table;
+export const itemName = ({ row }: StructureDetail) => row.category === 'view' ? lookup(text.views, row.name) : row.name;
+export const pairName = ({ source, target }: { source: { table: string }; target: { table: string } }) => source.table + ' → ' + target.table;
+export const categoryName = (category: string) => lookup(text.categories, category);
 type ObjectPair = ReturnType<typeof indexStructureReport>['objects'][number];
 
-function ObjectScope({ pair: { entry, source, target, view } }: { pair: ObjectPair }) {
+export function ObjectScope({ pair: { entry, source, target, view } }: { pair: ObjectPair }) {
   const report = entry.status === 'compared' ? entry.report : undefined;
   return <li>
     <strong>{view ? text.view : text.table} · {pairName({ source, target })}</strong>　{entry.status === 'compared'
@@ -33,16 +34,17 @@ function ObjectScope({ pair: { entry, source, target, view } }: { pair: ObjectPa
 }
 
 /** 两侧原文按纯文本展示。区分没有该侧、无定义值与空字符串，避免把 NULL 误判为删除操作。 */
-function Definitions({ item }: { item: StructureDetail }) {
+export function Definitions({ item }: { item: StructureDetail }) {
   const { report, row } = item;
   return <>
-    <strong>{pairName(report)}　{lookup(text.categories, row.category)} · {itemName(item)}</strong>
+    <strong>{pairName(report)}　{categoryName(row.category)} · {itemName(item)}</strong>
     <div className="structure-definition-sides">
       {(['source', 'target'] as const).map(side => {
         const endpoint = report[side], value = structureDefinition(item, side);
-        const context = row[side]?.triggerContext;
+        const context = row[side]?.triggerContext, ordinal = row[side]?.ordinal;
         return <section key={side} aria-label={text[side]}>
           <strong>{text[side]}</strong> · {endpoint.connection} / {endpoint.database} / {endpoint.table}
+          {row.category === 'columns' && ordinal !== undefined && ' · ' + text.columnPosition(ordinal + 1)}
           <pre>{value === undefined ? text.absent : value === null ? 'NULL' : value || text.empty}</pre>
           {context && <details><summary>{text.trigger}</summary><pre>{JSON.stringify(context, null, 2)}</pre></details>}
         </section>;
@@ -211,7 +213,7 @@ function StructureReportBrowser({ document, sync, close }: { document: Structure
             return <tr key={item.ordinal} data-open={position === opened}>
               <td><label><input type="checkbox" aria-label={text.select(item.ordinal + 1)} checked={checked.has(item.ordinal)}
                 onChange={event => mark([item], event.target.checked)}/>{pairName(item.report)}</label></td>
-              <td>{lookup(text.categories, item.row.category)}</td>
+              <td>{categoryName(item.row.category)}</td>
               <td>{itemName(item)}</td><td>{text.statuses[item.row.status]}
                 {needsReview(item) && <div className="warning-text">{text.statuses.attention}</div>}</td>
               <td title={sync?.reason(item)} data-sync={sync?.state(item)}>{sync ? text.syncStates[sync.state(item)] : '—'}</td>

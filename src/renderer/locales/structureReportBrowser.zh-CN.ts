@@ -1,6 +1,19 @@
 import { postgresStructureCompareZh } from '../../shared/postgresStructureCompare';
 import { schemaCompareZh } from './schemaCompare.zh-CN';
 
+export const structureRecheckZh = {
+  run: '重新比较并复查', open: '查看上次复查', title: '结构同步复查', rows: '同步前后差异',
+  before: '同步前', after: '复查时', filter: '复查结果', all: '全部结果', inspect: '对照定义', scope: '查看执行回执和对象范围',
+  states: { gone: '本次未出现', remaining: '差异未变', changed: '差异有变化', fresh: '新出现', uncertain: '无法复核' },
+  hint: '仅对照同步前和复查时的差异明细，含未勾选项。差异消失也可能源于来源变动，请结合执行回执核对。',
+  detail: '仅在存在差异记录的一侧显示定义。', empty: '没有匹配的差异记录。可展开对象范围核对读取状态及字段顺序。',
+  incomplete: (n: number) => `${n} 对对象缺少可靠对照，请核对配对、读取状态及比较范围。`,
+  uncertain: '对象或差异无法唯一匹配、比较范围不完整或状态未知时，相关记录单独列出。',
+  unavailable: '无法保留同步前的差异报告，单份上限为 20 MiB。请查看执行回执并重新比较。',
+  failed: '本次无法生成复查报告，单份上限为 20 MiB。请查看当前比较结果。',
+  matches: (n: number) => `匹配 ${n} 项`,
+} as const;
+
 export const structureBrowserZh = {
   open: '浏览多对象结构差异', title: '多对象结构差异', back: '返回结构比较',
   hint: '勾选后可导出，或点「核对全部勾选」调整同步范围。',
@@ -36,7 +49,7 @@ export const structureBrowserZh = {
   hidden: (count: number) => `有 ${count} 项勾选被筛选隐藏。请先核对全部勾选再导出。`,
   inspect: '查看定义', openRow: (n: number) => `查看第 ${n} 项结构定义`, closeRow: '收起定义',
   source: '来源定义', target: '目标定义', previous: '上一项', next: '下一项', location: (n: number, total: number) => `第 ${n} / ${total} 项`,
-  absent: '未提供该侧定义', empty: '空文本', changed: '变化属性', trigger: '触发器上下文',
+  absent: '未提供该侧定义', empty: '空文本', changed: '变化属性', trigger: '触发器上下文', columnPosition: (n: number) => `第 ${n} 列`,
   required: '依赖项', implicit: '隐式移除', foreign: '外键引用', triggerParent: '需要父表触发器', partitionParent: '需要被引用的分区',
   partitionFields: '分区字段', copyPartition: '可选复制分区数据',
   page: (page: number, total: number) => `第 ${page} / ${total} 页`, previousPage: '上一页', nextPage: '下一页', jump: '跳转到结构差异页', go: '跳转',

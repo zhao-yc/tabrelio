@@ -28,6 +28,7 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { useStructureRecheck } from './StructureRecheck';
 import { bindStructureSelection } from '../structureReportSelection';
 import { structureBrowserZh as browserText } from '../locales/structureReportBrowser.zh-CN';
 import { capturePostgresStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
@@ -268,6 +269,15 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     return choices.length ? [{ kind: 'view', plan: { ...item.pair, comparison: stamp, selected }, choices }] : [];
   }
   const bulkObjects = filteredCompared.flatMap(item => selectionFor(item));
+  const recheck = useStructureRecheck(JSON.stringify([source.connectionId, source.database, target.connectionId, target.database]));
+  function captureBatch(fresh = results) {
+    return captureStructureCompareBatch('postgresql', comparedPairs, ({ kind, pair }) => {
+      const result = fresh.get(resultKey(kind, pair.source)), sides = endpoints(pair);
+      if (result && 'report' in result) return { status: 'compared', report: capturePostgresStructureReport(sides.source, sides.target, connections, result.report) };
+      return { status: result ? 'failed' : 'not-compared', object: kind,
+        source: structureReportEndpoint(sides.source, connections), target: structureReportEndpoint(sides.target, connections) };
+    });
+  }
   const browser = useStructureBrowser([sides, pairs, viewPairs, results, staged, stagedViews, createTables, catalogue, busy, unknown], document =>
     bindStructureSelection<number>(document, (index, report) => {
       const item = comparedPairs[index];
@@ -650,8 +660,10 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
   const endpoints = (pair: ComparePair): Sides => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target } });
 
   /** 表和视图共用并行额度与取消入口。只有已返回的比较才能用于暂存。 */
-  async function compare() {
+  async function compare(inspect = false) {
     if (active.current || !canCompare) return;
+    recheck.start();
+    const completed = new Map<string, Result>();
     const work: Active = { stopped: false, taskIds: new Set() };
     active.current = work;
     setRunning('compare'); setResults(new Map()); setNotice(''); setError('');
@@ -673,7 +685,8 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
         work.taskIds.delete(taskId);
       }
       if (work.stopped) return;
-      setResults(previous => new Map(previous).set(resultKey(item.kind, item.pair.source), result));
+      completed.set(resultKey(item.kind, item.pair.source), result);
+      setResults(new Map(completed));
       if ('error' in result) return;
       const previous = (result.kind === 'table' ? staged : stagedViews).find(plan => plan.source === item.pair.source);
       if (previous && (previous.target !== item.pair.target || previous.comparison !== result.report.stamp)) {
@@ -687,6 +700,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
       for (let offset = 0; offset < comparedPairs.length && !work.stopped; offset += compareConcurrency) {
         await Promise.all(comparedPairs.slice(offset, offset + compareConcurrency).map(readPair));
       }
+      if (!work.stopped) recheck.finish(() => captureBatch(completed), inspect);
     } finally {
       active.current = undefined; setRunning(undefined); setStopping(false);
       setNotice((work.stopped ? text.stopped : text.finished) + (resetCount ? ' ' + text.comparisonSelectionsReset(resetCount) : ''));
@@ -788,8 +802,10 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
         const result = await invoke('postgres.structureCompare.batch.preview', request);
         if (!work.stopped) setPreview(result);
       } else {
+        recheck.clear();
         const result = await invoke('postgres.structureCompare.batch.apply', { ...request, token: preview!.token, confirmation });
         if (result.outcome === 'committed') {
+          recheck.remember(captureBatch, result.message);
           forgetColumnPairs(new Set(staged.filter(table => table.columnPairs?.length).map(table => table.source)));
           const newViews = preview?.views?.filter(view => view.create) ?? [];
           const createdViews = new Set(newViews.map(view => view.source));
@@ -842,7 +858,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     }, staged.find(item => item.source === review.source.table));
   }
   const close = () => { if (!active.current) onClose(); };
-  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog ?? recheck.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
       <div className="form-grid">
@@ -919,12 +935,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button></td></tr>;
         })}</tbody>
       </table></div>}
-      {!busy && !!results.size && <StructureCompareReportExport batch browse={browser.browse} disabled={!canCompare} capture={() => captureStructureCompareBatch('postgresql', comparedPairs, ({ kind, pair }) => {
-        const result = results.get(resultKey(kind, pair.source)), sides = endpoints(pair);
-        if (result && 'report' in result) return { status: 'compared', report: capturePostgresStructureReport(sides.source, sides.target, connections, result.report) };
-        return { status: result ? 'failed' : 'not-compared', object: kind,
-          source: structureReportEndpoint(sides.source, connections), target: structureReportEndpoint(sides.target, connections) };
-      })}/>}
+      {!busy && !!results.size && <StructureCompareReportExport batch browse={browser.browse} disabled={!canCompare} capture={captureBatch}/>}
       {!!results.size && <fieldset>
         <legend>{text.compareDetails}</legend>
         <p>{text.compareDetailsHint}</p>
@@ -1038,6 +1049,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
       <button disabled={busy} onClick={() => onSingle(sides)}>{text.single}</button>
       {busy && running !== 'catalogue' && running !== 'dependencies' && <button disabled={stopping} onClick={stop}>{running === 'compare' ? text.stop : postgresStructureCompareZh.cancel}</button>}
       <button className="primary" disabled={busy || !canCompare} onClick={() => void compare()}>{text.run}</button>
+      {recheck.controls(busy || !canCompare, () => void compare(true))}
     </footer>
   </Modal>;
 }

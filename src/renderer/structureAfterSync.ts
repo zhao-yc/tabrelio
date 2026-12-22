@@ -1,0 +1,78 @@
+import type { StructureCompareBatchReport } from '../shared/structureCompareReport';
+import { indexStructureReport, structureDefinition, type StructureDetail } from './structureReportBrowser';
+
+type Pair = ReturnType<typeof indexStructureReport>['objects'][number];
+export type RecheckState = 'gone' | 'remaining' | 'changed' | 'fresh' | 'uncertain';
+export type RecheckRow = { state: RecheckState; before?: StructureDetail; after?: StructureDetail; item: StructureDetail };
+
+function group<T>(items: T[], key: (item: T) => string) {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const id = key(item), bucket = groups.get(id);
+    if (bucket) bucket.push(item);
+    else groups.set(id, [item]);
+  }
+  return groups;
+}
+
+// 连接 ID 与库名由窗口校验。表名区分大小写和方向，服务端版本号不能使仅有「相同」摘要的表失配。
+function pairKey({ view, source, target }: Pair) {
+  return JSON.stringify([view, source.connection, source.database, source.table, target.connection, target.database, target.table]);
+}
+
+function reliable({ entry }: Pair) {
+  if (entry.status === 'summary') return entry.reason === 'same' &&
+    !entry.counts.added && !entry.counts.changed && !entry.counts.removed && !entry.counts.unknown;
+  if (entry.status !== 'compared') return false;
+  const { coverage, engine } = entry.report;
+  // MySQL 固定保留两侧未纳入比较的表尾选项。它们不影响已明确比较的字段、索引等明细。
+  return !coverage || coverage.comparable && coverage.ignoredFragments.every(fragment =>
+    engine === 'mysql-family' && fragment.category === 'tableOptions');
+}
+
+function byItem(document: StructureCompareBatchReport, ids: Map<string, number>) {
+  const { objects, rows } = indexStructureReport(document);
+  // 名称可能很长。每对对象只编码一次，明细索引复用两次比较共享的短编号。
+  const keys = objects.map(pairKey);
+  for (const key of keys) if (!ids.has(key)) ids.set(key, ids.size);
+  return { objects, keys, pairs: group(objects, item => keys[item.pair - 1]),
+    items: group(rows, item => JSON.stringify([ids.get(keys[item.pair - 1]), item.row.category, item.row.name])) };
+}
+
+/** 同名差异的状态、顺序、定义和阻断条件都需要一致。视图选项与备注独立核对。 */
+function signature(item: StructureDetail) {
+  const { report, row } = item;
+  if (!report.viewDefinitions) return JSON.stringify(row);
+  const part = (side: 'source' | 'target') => row.name === 'create' ? report.viewDefinitions?.[side] :
+    row.name === 'definition' ? [structureDefinition(item, side), report.viewDefinitions?.[side]?.columns] : structureDefinition(item, side);
+  return JSON.stringify([row, part('source'), part('target')]);
+}
+
+/** 只核对两份报告中的差异项。无法一一匹配时保留原始各行，不把缺失、失效或局部结果解释成差异消失。 */
+export function compareAfterSync(before: StructureCompareBatchReport, after: StructureCompareBatchReport) {
+  const pairs = new Map<string, number>(), trusted = new Set<string>();
+  const left = byItem(before, pairs), right = byItem(after, pairs);
+  for (const key of pairs.keys()) {
+    const a = left.pairs.get(key), b = right.pairs.get(key);
+    if (before.engine === after.engine && a?.length === 1 && b?.length === 1 && reliable(a[0]) && reliable(b[0])) trusted.add(key);
+  }
+  const rows: RecheckRow[] = [];
+  const counts: Record<RecheckState, number> = { gone: 0, remaining: 0, changed: 0, fresh: 0, uncertain: 0 };
+  const add = (state: RecheckState, before?: StructureDetail, after?: StructureDetail) => {
+    rows.push({ state, before, after, item: after ?? before! });
+    counts[state]++;
+  };
+  for (const key of new Set([...left.items.keys(), ...right.items.keys()])) {
+    const old = left.items.get(key) ?? [], current = right.items.get(key) ?? [];
+    const a = old[0], b = current[0];
+    const pair = a ? left.keys[a.pair - 1] : right.keys[b.pair - 1];
+    if (old.length > 1 || current.length > 1 || !trusted.has(pair)) {
+      for (const item of old) add('uncertain', item);
+      for (const item of current) add('uncertain', undefined, item);
+    } else if (a?.row.status === 'unknown' || b?.row.status === 'unknown') add('uncertain', a, b);
+    else if (!b) add('gone', a);
+    else if (!a) add('fresh', undefined, b);
+    else add(signature(a) === signature(b) ? 'remaining' : 'changed', a, b);
+  }
+  return { rows, counts, before: left.objects, after: right.objects, incomplete: pairs.size - trusted.size };
+}

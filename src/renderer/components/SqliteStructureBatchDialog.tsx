@@ -42,6 +42,7 @@ import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { useStructureBrowser } from './StructureReportBrowser';
+import { useStructureRecheck } from './StructureRecheck';
 import { bindStructureSelection } from '../structureReportSelection';
 import { structureBrowserZh as browserText } from '../locales/structureReportBrowser.zh-CN';
 import { structureCompareReportFormat } from '../../shared/structureCompareReport';
@@ -669,6 +670,24 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     ? reviewed.data.requiredAcknowledgements : undefined;
   const acknowledged = requiredAcknowledgements?.every(item => acknowledgements.includes(item)) ?? true;
   const locked = busy || unknown;
+  const recheck = useStructureRecheck(scope);
+  function captureBatch(fresh = rawDifferences) {
+    return captureStructureCompareBatch('sqlite', comparable, row => {
+      const pair = pairFor(row), diff = fresh?.get(row.source);
+      const identity = { source: structureReportEndpoint({ ...pair.source, database: 'main' }, connections),
+        target: structureReportEndpoint({ ...pair.target, database: 'main' }, connections) };
+      if (!diff) return { ...identity, status: 'not-compared', object: 'table' };
+      const definitions = (category: string, changes: readonly { name: string; source?: { sql: string | null }; target?: { sql: string | null } }[]) =>
+        changes.map(({ name, source, target }) => sqliteStructureReportRow(category, { name, source: source?.sql, target: target?.sql }));
+      return { status: 'compared', report: { ...identity, format: structureCompareReportFormat, version: 1, engine: 'sqlite', scope: 'table',
+        tableDefinitionTextDiffers: diff.tableChanged, columnOrder: { source: diff.sourceOrder, target: diff.targetOrder },
+        differences: [...diff.columns.map(item => sqliteStructureReportRow('columns', item)),
+          ...diff.checks.map(item => sqliteStructureReportRow('checks', item)), ...diff.uniques.map(item => sqliteStructureReportRow('uniques', item)),
+          ...definitions('primary', diff.primary), ...definitions('foreign', diff.foreign),
+          ...definitions('indexes', diff.indexes), ...definitions('triggers', diff.triggers)],
+      } };
+    });
+  }
   const browser = useStructureBrowser([scope, directory, revision, overrides, selected, differences, picked, locked, targetProfile?.sqlite.readOnly], document =>
     bindStructureSelection<BrowserChoice>(document, (index, report) => {
       if (targetProfile?.sqlite.readOnly) return browserText.readOnly;
@@ -1058,7 +1077,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
 
   /** 每种同步取得一次性事务预览，取消或切换会释放整批能力。 */
   async function run(kind: 'directory' | 'swap' | 'compare' | 'dependencies' | 'preview' | 'preview-data' | 'preview-indexes' |
-    'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-mixed-data' | 'preview-triggers' | 'apply') {
+    'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-mixed-data' | 'preview-triggers' | 'apply', inspect = false) {
     const mixed = kind === 'preview-mixed' || kind === 'preview-mixed-data';
     const withData = kind === 'preview-data' || kind === 'preview-mixed-data';
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
@@ -1072,8 +1091,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
       kind === 'preview-triggers' && !canPreviewTriggers ||
       kind === 'apply' && (!reviewed || reviewed !== ownedPreview.current || !acknowledged || confirmation !== reviewed.data.confirmation)) return;
     const job: Job = { scope, cancelled: false };
-    running.current = job; setBusy(true); setFindingDependencies(kind === 'dependencies'); setError(''); setDataCheck(undefined);
-    if (kind !== 'swap') setReceipt('');
+    running.current = job; setBusy(true); setFindingDependencies(kind === 'dependencies'); setError('');
+    if (!inspect) setDataCheck(undefined);
+    if (!inspect && kind !== 'swap') setReceipt('');
     const current = () => live.current && !job.cancelled && currentState.current.scope === job.scope;
     const nextTask = () => { if (!current()) throw Error(text.changed); return job.taskId = uid(); };
     const publish = async (candidate: Preview) => {
@@ -1151,6 +1171,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
         setReceipt([addedTables.length || addedViews.length ? text.dependenciesAdded(addedTables.length, addedViews.length) : text.dependenciesSatisfied,
           unnamed && text.dependencyTargetsRequired(unnamed)].filter(Boolean).join(' '));
       } else if (kind === 'compare') {
+        recheck.start();
         clearPlan(); clearComparison(true);
         const counts = new Map<string, Difference>();
         for (const row of comparable) counts.set(row.source, await comparePair(pairFor(row), nextTask, undefined, parentTables, newParentTables));
@@ -1181,6 +1202,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
           setPicked(selection.retained);
           if (selection.removed) setReceipt(text.removedSelections(selection.removed));
           setMeasured({ revision, scope, counts });
+          recheck.finish(() => captureBatch(counts), inspect);
         }
       } else if (kind === 'preview' || kind === 'preview-data' || mixed) {
         clearPlan();
@@ -1262,6 +1284,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
           for (const table of reviewed.data.tables ?? [reviewed.data.target.table])
             assertSqliteColumnsTargetAvailable({ ...reviewed.data.target, table }, useWorkspace.getState());
         if (reviewed.kind === 'rebuild') assertSqliteTableRebuildTargetAvailable(reviewed.data.target, useWorkspace.getState());
+        recheck.clear();
         ownedPreview.current = undefined; setPreview(undefined); setConfirmation(''); setAcknowledgements([]);
         try {
           const input = { previewId: data.previewId, confirmation, taskId: nextTask() };
@@ -1281,6 +1304,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
             sentRebuild = undefined;
             if (!live.current) return;
             setReceipt(result.message); setUnknown(result.outcome === 'unknown');
+            if (result.outcome === 'committed') recheck.remember(captureBatch, result.message);
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
               clearComparison();
               const verified = result.fact.commitAcknowledged && result.definitionVerified === true;
@@ -1297,6 +1321,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
             sentTriggers = undefined;
             if (!live.current) return;
             setReceipt(result.message); setUnknown(result.outcome === 'unknown');
+            if (result.outcome === 'committed') recheck.remember(captureBatch, result.message);
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
               clearComparison(); onObjectApplied(result, targetVersion);
               if (result.fact.commitAcknowledged && result.definitionVerified === true)
@@ -1311,6 +1336,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
             sentCombined = undefined;
             if (!live.current) return;
             setReceipt(result.message); setUnknown(result.outcome === 'unknown');
+            if (result.outcome === 'committed') recheck.remember(captureBatch, result.message);
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
               clearComparison();
               const verified = result.fact.commitAcknowledged && result.definitionVerified === true;
@@ -1405,7 +1431,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     triggers: { confirmation: text.triggerConfirmation, apply: text.applyTriggers, hint: common.triggerSnapshot },
   }[reviewed?.kind ?? 'create'];
   const actionLabels = { create: common.create, replace: common.replace, drop: common.drop };
-  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog ?? recheck.dialog}>
     <div className="modal-content schema-compare-content">
       <div className="form-grid">
         <Field label={common.source + common.connection}><select aria-label={common.source + common.connection}
@@ -1424,22 +1450,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
           setSearch(event.target.value); setPage(0); setEditingPair('');
         }}/></Field>
         <button disabled={locked || !comparable.length} onClick={() => void run('compare')}>{text.compare}</button>
+        {recheck.controls(locked || !comparable.length, () => void run('compare', true))}
         {!busy && comparable.some(row => rawDifferences?.has(row.source)) && <StructureCompareReportExport batch browse={browser.browse} disabled={locked}
-          capture={() => captureStructureCompareBatch('sqlite', comparable, row => {
-            const pair = pairFor(row), diff = rawDifferences?.get(row.source);
-            const identity = { source: structureReportEndpoint({ ...pair.source, database: 'main' }, connections),
-              target: structureReportEndpoint({ ...pair.target, database: 'main' }, connections) };
-            if (!diff) return { ...identity, status: 'not-compared', object: 'table' };
-            const definitions = (category: string, changes: readonly { name: string; source?: { sql: string | null }; target?: { sql: string | null } }[]) =>
-              changes.map(({ name, source, target }) => sqliteStructureReportRow(category, { name, source: source?.sql, target: target?.sql }));
-            return { status: 'compared', report: { ...identity, format: structureCompareReportFormat, version: 1, engine: 'sqlite', scope: 'table',
-              tableDefinitionTextDiffers: diff.tableChanged, columnOrder: { source: diff.sourceOrder, target: diff.targetOrder },
-              differences: [...diff.columns.map(item => sqliteStructureReportRow('columns', item)),
-                ...diff.checks.map(item => sqliteStructureReportRow('checks', item)), ...diff.uniques.map(item => sqliteStructureReportRow('uniques', item)),
-                ...definitions('primary', diff.primary), ...definitions('foreign', diff.foreign),
-                ...definitions('indexes', diff.indexes), ...definitions('triggers', diff.triggers)],
-            } };
-          })}/>}
+          capture={captureBatch}/>}
         {source !== target && !!directory?.sourceViews.length && <button disabled={locked}
           onClick={() => { clearPlan(); onViews({ source, target, tablePairs: viewTablePairs }); }}>{text.syncPairedViews}</button>}
         {directory && <label className="inline-field"><input type="checkbox" checked={includeMissingTriggers}
