@@ -57,6 +57,27 @@ test('待提交修改退出可取消，随后确认退出并释放进程', async
   expect(dialogCalls.map(call => call.response)).toEqual([0, 1]);
 });
 
+test('主进程标准输出断开后仍可取消并确认退出，调试通道收到两次回答和退出标记', async () => {
+  await page.evaluate(() => window.dbark.invoke('app.setDirty', { dirty: true }));
+  await answerDialogs([0, 1]);
+  const markers: string[] = [];
+  desktop.on('console', message => {
+    if (message.text().startsWith('DBARK_E2E_QUIT_READY:')) markers.push(message.text());
+  });
+  // 仅断开本次测试子进程的 stdout 读端，保留调试连接及原生退出流程。
+  const output = desktop.process().stdout;
+  if (!output) throw Error('测试窗口没有独立的标准输出管道');
+  await desktop.evaluate(() => { void process.stdout; });
+  await new Promise<void>(resolve => { output.once('close', resolve); output.destroy(); });
+  await requestQuit('window');
+  await expect.poll(() => dialogCalls.map(call => call.response)).toEqual([0]);
+  await expect(page.locator('.app-statusbar')).toBeVisible();
+  await quitDesktop('window');
+  expect(dialogCalls.map(call => call.response)).toEqual([0, 1]);
+  expect(markers).toHaveLength(1);
+  expect(closed).toBe(true);
+});
+
 test('退出保存失败可返回工作台，修复磁盘后再次退出并恢复最新状态', async () => {
   const blockedFile = join(dataDir, 'dbark.sqlite.tmp');
   // 用同名目录制造真实文件写入失败，验证存储回滚和退出回退的完整路径。

@@ -51,7 +51,7 @@ export class C02Desktop {
         const text = message.text();
         if (text === `${marker}:normal` || text === `${marker}:unexpected`) { this.quitObserved = true; this.unexpectedDialog ||= text.endsWith(':unexpected'); done(); }
       }));
-      await this.app.evaluate(({ app }, value) => { app.once('will-quit', () => console.log(`${value}:${(globalThis as MainGlobal).__c02Dialogs?.unexpected ? 'unexpected' : 'normal'}`)); }, marker);
+      await this.app.evaluate(({ app }, value) => { app.once('will-quit', () => process.getBuiltinModule('node:inspector').console.log(`${value}:${(globalThis as MainGlobal).__c02Dialogs?.unexpected ? 'unexpected' : 'normal'}`)); }, marker);
       this.page = await this.app.firstWindow();
       this.page.on('pageerror', () => { this.pageErrorCount++; });
       await expect(this.page.locator('.app-statusbar')).toBeVisible({ timeout: 15000 });

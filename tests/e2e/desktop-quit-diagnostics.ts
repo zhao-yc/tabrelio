@@ -162,7 +162,7 @@ export function createDesktopQuitDiagnosticContext(info: TestInfo) {
             archive.arming = 'pending';
             armPromise = (async () => { try {
               const result = await application.evaluate(({ app, ipcMain }, marker) => {
-                const emit = (event: string, payload?: { ok: boolean }) => { try { console.log(marker + JSON.stringify({ event, ...(payload ? { payload } : {}) })); } catch { /* 只读旁观失败不改业务。 */ } };
+                const emit = (event: string, payload?: { ok: boolean }) => { try { globalThis.process.getBuiltinModule('node:inspector').console.log(marker + JSON.stringify({ event, ...(payload ? { payload } : {}) })); } catch { /* 只读旁观失败不改业务。 */ } };
                 app.on('before-quit', () => emit('before-quit')); app.on('quit', () => emit('app-quit'));
                 // 此测试端口已在Main旁观专项使用；不可用只记缺证，不安装替代业务处理器。
                 const handlers = (ipcMain as unknown as { _invokeHandlers?: Map<string, (...args: unknown[]) => unknown> })._invokeHandlers;

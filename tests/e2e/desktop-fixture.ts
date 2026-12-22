@@ -10,7 +10,35 @@ import type { SnippetsNativeDiagnostics } from '../helpers/snippetsNativeDiagnos
 import { createDesktopQuitDiagnosticContext, observeDesktopQuitMethods } from './desktop-quit-diagnostics';
 
 interface RecordedDialog { title?: string; message: string; buttons?: string[]; response: number; }
-declare global { var __dbarkE2EDialogs: { answers: number[]; calls: RecordedDialog[] }; }
+declare global {
+  var __dbarkE2EDialogs: { answers: number[]; calls: RecordedDialog[] };
+  var __dbarkE2ENativeMessageBox: typeof import('electron').dialog.showMessageBox | undefined;
+}
+
+/** 此函数由 Playwright 序列化到主进程。只走调试协议记录对话框，避免运行器退出后再写已断开的 stdout。 */
+function installDesktopDialogs({ dialog }: typeof import('electron'), responses: number[]) {
+  const original = globalThis.__dbarkE2ENativeMessageBox ??= dialog.showMessageBox;
+  const parent = process.ppid;
+  globalThis.__dbarkE2EDialogs = { answers: responses, calls: [] };
+  dialog.showMessageBox = (async (...args: unknown[]) => {
+    // macOS 会重设孤儿进程的父 PID。Windows 保留原值，只在零信号探测明确报告进程不存在时恢复原生确认。
+    let detached = process.ppid !== parent || process.ppid === 1;
+    if (process.platform === 'win32' && !detached) {
+      try { process.kill(parent, 0); }
+      catch (error) { detached = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+    }
+    if (detached) {
+      dialog.showMessageBox = original;
+      return Reflect.apply(original, dialog, args);
+    }
+    const options = args.at(-1) as Electron.MessageBoxOptions;
+    const response = globalThis.__dbarkE2EDialogs.answers.shift() ?? 0;
+    const call = { title: options.title, message: options.message, buttons: options.buttons, response };
+    globalThis.__dbarkE2EDialogs.calls.push(call);
+    process.getBuiltinModule('node:inspector').console.log('DBARK_E2E_DIALOG:' + JSON.stringify(call));
+    return { response, checkboxChecked: false };
+  }) as typeof dialog.showMessageBox;
+}
 
 export { expect };
 export let desktop: ElectronApplication;
@@ -86,16 +114,7 @@ async function quitOwnedDesktop(info: TestInfo): Promise<void> {
   if (state.diagnostics) { state.diagnostics.mark('before-quit'); await state.diagnostics.stop(); ownedDesktopState(info); }
   await recordOwnedDesktopProcesses(info); ownedDesktopState(info);
   dialogCalls = [];
-  await application.evaluate(({ dialog }, responses) => {
-    globalThis.__dbarkE2EDialogs = { answers: responses, calls: [] };
-    dialog.showMessageBox = (async (...args: unknown[]) => {
-      const options = args.at(-1) as Electron.MessageBoxOptions;
-      const response = globalThis.__dbarkE2EDialogs.answers.shift() ?? 0;
-      const call = { title: options.title, message: options.message, buttons: options.buttons, response };
-      globalThis.__dbarkE2EDialogs.calls.push(call); console.log('DBARK_E2E_DIALOG:' + JSON.stringify(call));
-      return { response, checkboxChecked: false };
-    }) as typeof dialog.showMessageBox;
-  }, [1, 1]);
+  await application.evaluate(installDesktopDialogs, [1, 1]);
   ownedDesktopState(info);
   const exited = application.waitForEvent('close', { timeout: 12000 });
   void exited.catch(() => undefined); // 归属先失效时仍观察既有事件承诺，不产生未处理拒绝。
@@ -161,17 +180,7 @@ export async function startSnippetsNativeDiagnostics() {
 /** 只替换原生对话框回答；退出状态机、渲染进程、IPC 和磁盘保存全部使用真实代码。 */
 export async function answerDialogs(answers: number[], application: ElectronApplication = desktop) {
   dialogCalls = [];
-  await application.evaluate(({ dialog }, responses) => {
-    globalThis.__dbarkE2EDialogs = { answers: responses, calls: [] };
-    dialog.showMessageBox = (async (...args: unknown[]) => {
-      const options = args.at(-1) as Electron.MessageBoxOptions;
-      const response = globalThis.__dbarkE2EDialogs.answers.shift() ?? 0;
-      const call = { title: options.title, message: options.message, buttons: options.buttons, response };
-      globalThis.__dbarkE2EDialogs.calls.push(call);
-      console.log('DBARK_E2E_DIALOG:' + JSON.stringify(call));
-      return { response, checkboxChecked: false };
-    }) as typeof dialog.showMessageBox;
-  }, answers);
+  await application.evaluate(installDesktopDialogs, answers);
 }
 
 /** 等待工作台完成初始化，避免在 preload 就绪、React 尚未装好保存监听时退出。 */
@@ -192,7 +201,9 @@ export async function launchDesktop(guard?: { assertCurrent(): void }) {
   };
   desktop.on('close', onClosed); desktop.on('console', onConsole);
   // 只观察实际will-quit，不阻止退出；收到此标记前保存守卫与原生对话框都已完成。
-  await desktop.evaluate(({app},marker)=>{app.once('will-quit',()=>console.log(marker));},quitMarker);
+  await desktop.evaluate(({ app }, marker) => {
+    app.once('will-quit', () => process.getBuiltinModule('node:inspector').console.log(marker));
+  }, quitMarker);
   page = await desktop.firstWindow();
   const launchedPage = page, onPageError = (error: Error) => { pageErrors.push(error.message); };
   page.on('pageerror', onPageError);
@@ -240,21 +251,13 @@ async function launchPreparedOwnedDesktop(info: TestInfo, state: OwnedDesktopExi
       try { own(true); const text = message.text(); if (text.startsWith('DBARK_E2E_DIALOG:')) (published ? dialogCalls : calls).push(JSON.parse(text.slice('DBARK_E2E_DIALOG:'.length))); if (text === quitMarker) resolveReady(); }
       catch { state.retained = true; }
     });
-    own(); await localApplication.evaluate(({ app }, marker) => { app.once('will-quit', () => console.log(marker)); }, quitMarker); own();
+    own(); await localApplication.evaluate(({ app }, marker) => { app.once('will-quit', () => process.getBuiltinModule('node:inspector').console.log(marker)); }, quitMarker); own();
     own(); preparedPage = await localApplication.firstWindow(); state.ownerPage = preparedPage; own();
     const localPage = preparedPage;
     localPage.on('pageerror', error => { try { own(true); errors.push(error.message); } catch { state.retained = true; } });
     own(); await expect(localPage.locator('.app-statusbar')).toBeVisible({ timeout: 15000 }); own();
     // 仅在本地app安装原有回答协议，不能调用会提前重置全局dialogCalls的旧answerDialogs。
-    own(); await localApplication.evaluate(({ dialog }, responses) => {
-      globalThis.__dbarkE2EDialogs = { answers: responses, calls: [] };
-      dialog.showMessageBox = (async (...args: unknown[]) => {
-        const options = args.at(-1) as Electron.MessageBoxOptions, response = globalThis.__dbarkE2EDialogs.answers.shift() ?? 0;
-        const call = { title: options.title, message: options.message, buttons: options.buttons, response };
-        globalThis.__dbarkE2EDialogs.calls.push(call); console.log('DBARK_E2E_DIALOG:' + JSON.stringify(call));
-        return { response, checkboxChecked: false };
-      }) as typeof dialog.showMessageBox;
-    }, []); own();
+    own(); await localApplication.evaluate(installDesktopDialogs, []); own();
     own(); const ids = await localApplication.evaluate(({ app }) => app.getAppMetrics().map(metric => metric.pid)); own();
     if (!Array.isArray(ids) || !ids.length || ids.some(pid => !Number.isSafeInteger(pid) || pid <= 0)) throw new Error('本例准备启动的所属PID未知');
     state.processIds = [...new Set([...(state.processIds ?? []), ...ids])];

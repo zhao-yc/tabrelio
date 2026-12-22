@@ -23,11 +23,11 @@ function preparationPort(hook = true) {
   const source = readFileSync(new URL('../e2e/desktop-fixture.ts', import.meta.url), 'utf8'), tree = ts.createSourceFile('desktop.ts', source, ts.ScriptTarget.Latest, true);
   const functions: string[] = []; let automatic = '';
   function visit(node: ts.Node) {
-    if (ts.isFunctionDeclaration(node) && ['ownedDesktopState', 'recordOwnedDesktopProcesses', 'bindOwnedDesktopExit', 'launchDesktop', 'launchPreparedOwnedDesktop', 'retainOwnedDesktopResources'].includes(node.name?.text ?? '')) functions.push(node.getText(tree));
+    if (ts.isFunctionDeclaration(node) && ['installDesktopDialogs', 'ownedDesktopState', 'recordOwnedDesktopProcesses', 'bindOwnedDesktopExit', 'launchDesktop', 'launchPreparedOwnedDesktop', 'retainOwnedDesktopResources'].includes(node.name?.text ?? '')) functions.push(node.getText(tree));
     if (ts.isPropertyAssignment(node) && node.name.getText(tree) === 'desktopLifetime' && ts.isArrayLiteralExpression(node.initializer)) automatic = node.initializer.elements[0].getText(tree);
     ts.forEachChild(node, visit);
   }
-  visit(tree); if (functions.length !== 6 || !automatic) throw Error('启动准备未提取完整原函数');
+  visit(tree); if (functions.length !== 7 || !automatic) throw Error('启动准备未提取完整原函数');
   const info = { _startWallTime: 0, timeout: 120000, status: 'passed' }, states = new WeakMap<object, any>(), launch = vi.fn(async () => { throw Error('仅RAM原生边界'); }), remove = vi.fn(); let now = 1, resolve!: (value: string) => void;
   const directory = new Promise<string>(done => { resolve = done; }), preparation = new BatchDuplicatePreparation(info, () => now), guard = { assertCurrent: vi.fn(), ...(hook ? { assertPreparation: vi.fn((current: unknown) => { if (current !== info) throw Error('TestInfo被替换'); preparation.assertCurrent(); }) } : {}) };
   const context: any = { exports: {}, Error, AggregateError, preservedDesktopExits: states, process: { env: {} }, electron: { launch }, createSnippetsNativeDiagnostics: () => undefined, snippetsDiagnosticsArmed: false, snippetsDiagnostics: undefined, pageErrors: [], dialogCalls: [], quitReady: undefined, dataDir: undefined, desktop: undefined, page: undefined, closed: true, mkdtemp: vi.fn(() => directory), tmpdir: () => 'C:\\RAM', join: paths.join, rm: remove };

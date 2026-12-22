@@ -81,8 +81,11 @@ function fixture() {
     },
     readdir: async (path: string) => [...new Set([...bytes.keys()].filter(value => value.startsWith(path + (process.platform === 'win32' ? '\\' : '/'))).map(value => value.slice(path.length + 1).split(/[\\/]/u)[0]))],
     readFile: async (path: string) => { if (!bytes.has(path)) throw Error('未批准文件'); return bytes.get(path)!; }, rm: removed,
-    process: { env: { SystemRoot: 'RAM-system', DBARK_TEST_PASSWORD: target.password, DBARK_ROOT_PASSWORD: '不可继承的管理口令', ELECTRON_RUN_AS_NODE: '1' }, platform: 'win32', pid: 303, ppid: 101, execPath: executable, resourcesPath: resources, kill: probe },
-    setTimeout: (callback: () => void) => callback(), console: { log: (message: string) => applications.at(-1).emit('console', { text: () => message }) }
+    process: { getBuiltinModule(name: string) {
+      expect(name).toBe('node:inspector');
+      return { console: { log: (message: string) => applications.at(-1).emit('console', { text: () => message }) } };
+    }, env: { SystemRoot: 'RAM-system', DBARK_TEST_PASSWORD: target.password, DBARK_ROOT_PASSWORD: '不可继承的管理口令', ELECTRON_RUN_AS_NODE: '1' }, platform: 'win32', pid: 303, ppid: 101, execPath: executable, resourcesPath: resources, kill: probe },
+    setTimeout: (callback: () => void) => callback()
   };
   const run = runInNewContext(code + '\ncreateQueryResultPresetsRestartRun(binding,approval)', context) as EditorIndentNativeRun;
   return { run, binding, context, target, approval, applications, observers, events, connect, launch, probe, removed, bytes, executable, directory, manifestPath,

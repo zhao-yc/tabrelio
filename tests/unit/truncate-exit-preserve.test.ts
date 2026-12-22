@@ -37,7 +37,7 @@ function fixture(options: { strict?: boolean; holdClose?: boolean; aliveAfterClo
     page: { evaluate: vi.fn(async () => { order.push('tasks'); return options.tasks ?? []; }), screenshot: vi.fn(async () => { throw Error('纯测试禁止截图'); }) },
   });
   let state = ''; for (const statement of desktopSource.statements) if (ts.isVariableStatement(statement) && statement.declarationList.declarations.some(node => node.name.getText(desktopSource) === 'preservedDesktopExits')) state = statement.getText(desktopSource);
-  const code = state + '\n' + functions(desktopSource, ['preservesUnconfirmedExit', 'retainOwnedDesktopResources', 'ownedDesktopState', 'ownedDesktopResources', 'recordOwnedDesktopProcesses', 'bindOwnedDesktopExit', 'quitOwnedDesktop', 'confirmOwnedDesktopExit', 'quitDesktop']).map(node => node.getText(desktopSource).replace(/^export /, '')).join('\n') + '\n' + functions(liveSource, ['isolatedDatabase'])[0].getText(liveSource).replace(/^export /, '') + '\nglobalThis.handlers={lifetime:' + lifetime().getText(desktopSource) + ',isolatedDatabase};';
+  const code = state + '\n' + functions(desktopSource, ['installDesktopDialogs', 'preservesUnconfirmedExit', 'retainOwnedDesktopResources', 'ownedDesktopState', 'ownedDesktopResources', 'recordOwnedDesktopProcesses', 'bindOwnedDesktopExit', 'quitOwnedDesktop', 'confirmOwnedDesktopExit', 'quitDesktop']).map(node => node.getText(desktopSource).replace(/^export /, '')).join('\n') + '\n' + functions(liveSource, ['isolatedDatabase'])[0].getText(liveSource).replace(/^export /, '') + '\nglobalThis.handlers={lifetime:' + lifetime().getText(desktopSource) + ',isolatedDatabase};';
   runInContext(ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, context);
   const run = () => context.handlers.lifetime({ trace: 'off', preserveOnUnconfirmedExit: options.strict !== false }, async () => context.handlers.isolatedDatabase(async () => { order.push('body'); if (original) throw original; }, info, { captureFailureScreenshot: false }), info) as Promise<void>;
   return { order, observer, context, desktop, rm, force, run, emitClose, close, info, listeners };
@@ -61,7 +61,7 @@ function connectionFixture(pauseAt?: string, tls = false, strict = true) {
   f.context.tlsCertificate = () => tls ? 'RAM证书，不是文件路径' : undefined;
   f.context.zh = { connections: { text027: '启用TLS', text028: '校验证书' } };
   f.context.databaseText = databaseText;
-  const code = functions(desktopSource, ['answerDialogs']).map(node => node.getText(desktopSource).replace(/^export /, '')).join('\n') + '\n'
+  const code = functions(desktopSource, ['installDesktopDialogs', 'answerDialogs']).map(node => node.getText(desktopSource).replace(/^export /, '')).join('\n') + '\n'
     + functions(liveSource, ['configureTls', 'acceptNativeConfirmation', 'connectAndCreate']).map(node => node.getText(liveSource).replace(/^export /, '')).join('\n');
   runInContext(ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, f.context);
   const run = () => f.context.handlers.lifetime({ trace: 'off', preserveOnUnconfirmedExit: strict }, async () => {

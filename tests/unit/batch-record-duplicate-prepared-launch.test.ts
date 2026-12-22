@@ -11,11 +11,11 @@ function port(stage?: string, hook = true) {
   const source = readFileSync(new URL('../e2e/desktop-fixture.ts', import.meta.url), 'utf8'), tree = ts.createSourceFile('fixture.ts', source, ts.ScriptTarget.Latest, true), functions: string[] = [];
   let automatic = '';
   function visit(node: ts.Node) {
-    if (ts.isFunctionDeclaration(node) && ['ownedDesktopState', 'recordOwnedDesktopProcesses', 'bindOwnedDesktopExit', 'launchDesktop', 'launchPreparedOwnedDesktop', 'retainOwnedDesktopResources'].includes(node.name?.text ?? '')) functions.push(node.getText(tree));
+    if (ts.isFunctionDeclaration(node) && ['installDesktopDialogs', 'ownedDesktopState', 'recordOwnedDesktopProcesses', 'bindOwnedDesktopExit', 'launchDesktop', 'launchPreparedOwnedDesktop', 'retainOwnedDesktopResources'].includes(node.name?.text ?? '')) functions.push(node.getText(tree));
     if (ts.isPropertyAssignment(node) && node.name.getText(tree) === 'desktopLifetime' && ts.isArrayLiteralExpression(node.initializer)) automatic = node.initializer.elements[0].getText(tree);
     ts.forEachChild(node, visit);
   }
-  visit(tree); if (functions.length !== 6 || !automatic) throw Error('RAM启动端口缺少真实声明');
+  visit(tree); if (functions.length !== 7 || !automatic) throw Error('RAM启动端口缺少真实声明');
   let release!: () => void, enter!: () => void, bodyRelease!: () => void, bodyEnter!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; }), entered = new Promise<void>(resolve => { enter = resolve; });
   const body = new Promise<void>(resolve => { bodyRelease = resolve; }), bodyEntered = new Promise<void>(resolve => { bodyEnter = resolve; });

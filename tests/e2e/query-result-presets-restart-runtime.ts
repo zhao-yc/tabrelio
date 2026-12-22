@@ -134,7 +134,7 @@ export function createQueryResultPresetsRestartRun(binding: QueryResultColumnsUi
     },
     prepare: async owner => {
       guard(owner); const own = captured.get(owner)!;
-      await own.application.evaluate(({ app }, marker) => { app.once('will-quit', () => console.log(marker)); }, own.marker); guard(owner);
+      await own.application.evaluate(({ app }, marker) => { app.once('will-quit', () => process.getBuiltinModule('node:inspector').console.log(marker)); }, own.marker); guard(owner);
       const page = await own.application.firstWindow(); own.page = page; owner.page = page; guard(owner);
       page.on('pageerror', error => owner.errors.push(error.name)); guard(owner);
       await expect(page.locator('.app-statusbar')).toBeVisible({ timeout: 15000 }); guard(owner); await source(owner, true); guard(owner);

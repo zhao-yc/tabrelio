@@ -25,7 +25,7 @@ async function launch(directory: string, owners: Owner[]): Promise<Owner> {
   app.on('close', () => { owner.closed = true; });
   const marker = 'DBARK_FONT_QUIT:' + randomUUID();
   app.on('console', message => { if (message.text() === marker) ready(); });
-  await app.evaluate(({ app }, marker) => { app.once('will-quit', () => console.log(marker)); }, marker);
+  await app.evaluate(({ app }, marker) => { app.once('will-quit', () => process.getBuiltinModule('node:inspector').console.log(marker)); }, marker);
   await processes(owner);
   owner.page = await app.firstWindow();
   owner.page.on('pageerror', error => owner.errors.push(error.name));
