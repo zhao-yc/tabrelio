@@ -353,7 +353,18 @@ export function SidebarTreeProvider({ children, queryInsertion }: { children: Re
     const pointer = (event: PointerEvent) => { if (!menuRef.current?.contains(event.target as Node)) retire(owner); };
     const escape = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape' && !(event.target instanceof Element && event.target.closest('[data-sidebar-submenu]'))) { event.preventDefault(); event.stopPropagation(); retire(owner, true); } };
     const blur = () => retire(owner);
-    const scroll = (event: Event) => { const node = event.target; if (node instanceof Element && node.closest('.tree-scroll, .objects-browser-scroll') && !menuRef.current?.contains(node)) retire(owner); };
+    // 行滚入视口后 scroll 事件可能晚于键盘或右键菜单。仅忽略打开前已完成的定位，行或视口移动仍关闭。
+    const viewport = node.closest('.tree-scroll, .objects-browser-scroll');
+    const top = viewport?.scrollTop, left = viewport?.scrollLeft;
+    const scroll = (event: Event) => {
+      const scrolled = event.target;
+      if (!(scrolled instanceof Element) || !scrolled.closest('.tree-scroll, .objects-browser-scroll') || menuRef.current?.contains(scrolled)) return;
+      if (scrolled === viewport && scrolled.scrollTop === top && scrolled.scrollLeft === left && current(owner)) {
+        const rect = node.getBoundingClientRect();
+        if (rect.left === bounds.left && rect.bottom === bounds.bottom) return;
+      }
+      retire(owner);
+    };
     document.addEventListener('pointerdown', pointer, true); document.addEventListener('keydown', escape, true);
     document.addEventListener('scroll', scroll, true); window.addEventListener('blur', blur); window.addEventListener('resize', blur);
     releases.push(() => document.removeEventListener('pointerdown', pointer, true), () => document.removeEventListener('keydown', escape, true),

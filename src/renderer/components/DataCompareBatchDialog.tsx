@@ -19,6 +19,7 @@ import { dataCompareMappingLimit, mappedColumns, type DataCompareMapping as Mapp
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
 import { DataCompareBatchKeyPicker } from './DataCompareBatchKeyPicker';
+import { TablePairPicker } from './TablePairPicker';
 import { applyBatchKeys } from '../dataCompareBatchKeys';
 import { batchKeysZh } from '../locales/dataCompareMapping.zh-CN';
 import { DataCompareUpdateFields, DataCompareValueFilter, dataCompareValueCondition, emptyDataCompareValueDraft,
@@ -288,6 +289,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   }
 
   const used = (pair: ComparePair) => pairs.some(item => item.source === pair.source || item.target === pair.target);
+  const pairedSources = new Set(pairs.map(pair => pair.source)), pairedTargets = new Set(pairs.map(pair => pair.target));
   const canAdd = !!draft.source && !!draft.target && (!sameScope || draft.source !== draft.target) && !used(draft);
   const append = (next: ComparePair[]) => {
     if (!next.length) { setNotice(text.noMatches); return; }
@@ -654,10 +656,12 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             </select>
           </Field>)}
         </div>
-        <div className="inline-field">
-          <button disabled={sameScope} onClick={() => append(suggestComparePairs(...catalogues, family === 'postgresql', sameScope).filter(pair => !used(pair)))}>{text.match}</button>
-          <button disabled={!canAdd || pairs.length >= batchPairLimit} onClick={() => { append([draft]); setDraft({ source: '', target: '' }); }}>{text.add}</button>
-        </div>
+        <button disabled={!canAdd || pairs.length >= batchPairLimit} onClick={() => { append([draft]); setDraft({ source: '', target: '' }); }}>{text.add}</button>
+        <TablePairPicker catalogue={catalogues} capacity={batchPairLimit - pairs.length} sameScope={sameScope}
+          sources={catalogues[0].filter(name => !pairedSources.has(name))} targets={catalogues[1].filter(name => !pairedTargets.has(name))}
+          postgres={family === 'postgresql'} disabled={locked}
+          quick={{ label: text.match, pairs: () => suggestComparePairs(...catalogues, family === 'postgresql', sameScope).filter(pair => !used(pair)) }}
+          append={next => { append(next); if (next.length) setDraft({ source: '', target: '' }); }}/>
       </fieldset>}
       {pairs.length > 1 && <button ref={keyTrigger} type="button" className="batch-key-trigger"
         disabled={locked || pairs.every(pair => pair.mapping?.some(field => field.key))}

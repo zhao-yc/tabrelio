@@ -6,6 +6,7 @@ import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeS
 import { mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, type MysqlDataTransferResult, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
+import { TablePairPicker } from './TablePairPicker';
 import { errorMessage, invoke } from '../lib';
 import { collectMysqlStructureDependencies, mysqlStructureTriggerBindings } from '../mysqlStructureDependencies';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
@@ -866,7 +867,6 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
           }} compareViews={pairs => openObjectTransfer([], pairs.map(pair => pair.source), pairs, true)}/>}
         <fieldset className="schema-compare-pair-form" disabled={busy}>
           <Field label={text.filter}><input type="search" aria-label={text.filter} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); setNotice(''); }}/></Field>
-          <button type="button" onClick={() => append(suggestComparePairs(sources, targets, false, sameScope))}>{text.pairSame}</button>
           <Field label={text.sourceTable}><select aria-label={text.sourceTable} value={draft.source} onChange={event => setDraft({ ...draft, source: event.target.value })}>
             <option value="">—</option>{sources.map(name => <option key={name} value={name}>{name}</option>)}
           </select></Field>
@@ -874,6 +874,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
             <option value="">—</option>{targets.map(name => <option key={name} value={name}>{name}</option>)}
           </select></Field>
           <button type="button" disabled={!canAdd} onClick={() => { if (canAdd) append([draft]); }}>{text.add}</button>
+          <TablePairPicker catalogue={catalogue} sources={sources} targets={targets} sameScope={sameScope} disabled={busy}
+            capacity={batchPairLimit - pairs.length - creations.filter(item => item.kind === 'table').length}
+            quick={{ label: text.pairSame, pairs: () => suggestComparePairs(sources, targets, false, sameScope) }} append={append}/>
         </fieldset>
       </>}
       <div role="status">{applying ? text.batchLoading : stopping ? text.stopping : findingDependencies ? text.checkingDependencies :

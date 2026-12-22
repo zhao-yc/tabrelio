@@ -15,6 +15,7 @@ import { sqliteColumnsMessages } from '../../src/shared/sqliteColumns';
 import { postgresTableTransferZh as postgresTransfer } from '../../src/shared/postgresTableTransfer';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { tablePairRulesZh as rules } from '../../src/renderer/locales/tablePairRules.zh-CN';
 import { batchKeysZh as keys, dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
@@ -228,9 +229,22 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('label');
     await single.getByRole('button', { name: batch.open, exact: true }).click();
     const draftBatch = page.getByRole('dialog', { name: batch.title, exact: true });
-    await draftBatch.getByLabel(batch.source, { exact: true }).selectOption(relation('draft_aux'));
-    await draftBatch.getByLabel(batch.target, { exact: true }).selectOption(relation('draft_aux_target'));
-    await draftBatch.getByRole('button', { name: batch.add, exact: true }).click();
+    // 规则只应绑定现有目标，随后在传输与结构目录中分别核对真实名称和提交范围。
+    async function pairAuxiliary(dialog: Locator) {
+      await dialog.getByRole('button', { name: rules.open, exact: true }).click();
+      const preview = dialog.getByRole('region', { name: rules.title, exact: true });
+      if (postgres) {
+        await preview.getByLabel(rules.sourceSchema, { exact: true }).selectOption('public');
+        await preview.getByLabel(rules.targetSchema, { exact: true }).selectOption('public');
+      }
+      await preview.getByLabel(rules.sourcePrefix, { exact: true }).fill('draft_');
+      await preview.getByLabel(rules.targetPrefix, { exact: true }).fill('draft_');
+      await preview.getByLabel(rules.targetSuffix, { exact: true }).fill('_target');
+      await preview.getByLabel(rules.choose(relation('draft_aux'), relation('draft_aux_target')), { exact: true }).check();
+      await preview.getByRole('button', { name: rules.apply, exact: true }).click();
+      await expect(preview).toHaveCount(0);
+    }
+    await pairAuxiliary(draftBatch);
     // 第一对已带入自定义键和异名字段，批量选键只补第二对；传输草稿须沿用两种映射和原筛选。
     await draftBatch.getByRole('button', { name: keys.open, exact: true }).click();
     const picker = draftBatch.getByRole('region', { name: keys.open, exact: true });
@@ -857,7 +871,11 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(structureRow('handoff_left')).toContainText(relation('handoff_right'));
     await expect(structureRow('alpha')).toBeVisible();
     await expect(structureRow('beta')).toBeVisible();
+    await pairAuxiliary(structure);
+    await expect(structureRow('draft_aux')).toContainText(relation('draft_aux_target'));
+    await expect(structureRow('handoff_left')).toContainText(relation('handoff_right'));
     if (sqlite) {
+      await expect(structureRow('draft_aux').getByRole('checkbox', { name: sqliteStructure.select('draft_aux'), exact: true })).toBeChecked();
       await expect(structureRow('alpha').getByRole('checkbox', { name: sqliteStructure.select('alpha'), exact: true })).toBeChecked();
       await expect(structureRow('handoff_left').getByRole('checkbox', { name: sqliteStructure.select('handoff_left'), exact: true })).toBeChecked();
     }

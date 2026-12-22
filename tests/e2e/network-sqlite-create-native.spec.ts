@@ -18,6 +18,7 @@ import { sqliteTableRebuildFactZh as rebuildFactText } from '../../src/renderer/
 import { sqliteNetworkIndexesZh as indexCompareText, sqliteNetworkStructureZh as structureText } from '../../src/renderer/locales/sqliteNetworkStructure.zh-CN';
 import { sqliteIndexesZh as indexText } from '../../src/renderer/locales/sqliteIndexes.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { tablePairRulesZh as rules } from '../../src/renderer/locales/tablePairRules.zh-CN';
 import { batchKeysZh as keys, dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { sqliteNetworkCompareProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
@@ -115,6 +116,10 @@ test('从对象树双向打开 SQLite 与网络表的比较、结构和传输，
       await query('CREATE UNIQUE INDEX stock_key_' + name + ' ON stock_' + name + '(' + columns + ')');
       await query('INSERT INTO stock_' + name + ' VALUES(7, 23, 2),(7, 24, ' + (name === 'left' ? 5 : 6) + ')');
     }
+    if (pg) {
+      await query('CREATE SCHEMA "档案.区"');
+      await query('CREATE TABLE "档案.区".stock_right (id INTEGER PRIMARY KEY)');
+    }
     await query("INSERT INTO tree_remote VALUES(2,'远程')");
     await query("INSERT INTO tree_second VALUES(2,'另一侧')");
     const { sourceId } = await bindNetworkCase(info, file);
@@ -202,9 +207,26 @@ test('从对象树双向打开 SQLite 与网络表的比较、结构和传输，
     await expect(same.getByRole('status').filter({ hasText: labels.sourceRows })).toContainText('仅左侧 2 · 仅右侧 1 · 字段值不同 0');
     await same.getByRole('button', { name: batch.open, exact: true }).click();
     const overview = page.getByRole('dialog', { name: batch.title, exact: true });
-    await overview.getByLabel(batch.source, { exact: true }).selectOption(table('stock_left'));
-    await overview.getByLabel(batch.target, { exact: true }).selectOption(table('stock_right'));
-    await overview.getByRole('button', { name: batch.add, exact: true }).click();
+    await overview.getByRole('button', { name: rules.open, exact: true }).click();
+    const directory = overview.getByRole('region', { name: rules.title, exact: true });
+    await expect(directory.getByLabel(rules.choose(table('stock_left'), table('stock_left')), { exact: true })).toBeDisabled();
+    await directory.getByLabel(rules.sourceSuffix, { exact: true }).fill('_left');
+    await directory.getByLabel(rules.targetSuffix, { exact: true }).fill('_right');
+    const add = directory.getByRole('button', { name: rules.apply, exact: true });
+    const match = directory.getByLabel(rules.choose(table('stock_left'), table('stock_right')), { exact: true });
+    if (pg) {
+      // 未限定时优先同一 schema。带点号的 schema 与表名分开匹配，换范围不得保留旧勾选。
+      await expect(match).toBeEnabled();
+      await directory.getByLabel(rules.sourceSchema, { exact: true }).selectOption('public');
+      const targetSchema = directory.getByLabel(rules.targetSchema, { exact: true });
+      await targetSchema.selectOption('档案.区');
+      await directory.getByLabel(rules.choose(table('stock_left'), '"档案.区"."stock_right"'), { exact: true }).check();
+      await expect(add).toBeEnabled();
+      await targetSchema.selectOption('public');
+      await expect(add).toBeDisabled();
+    }
+    await match.check();
+    await add.click();
     await overview.getByRole('button', { name: keys.open, exact: true }).click();
     const panel = overview.getByRole('region', { name: keys.open, exact: true });
     await expect(panel.getByRole('status')).toHaveText(keys.summary(1, 1, 1));

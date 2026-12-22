@@ -1,6 +1,7 @@
 import { batchKeysZh as keys, dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { tablePairRulesZh as rules } from '../../src/renderer/locales/tablePairRules.zh-CN';
 import { dataCompareBatchProfilesZh as batchProfiles, dataCompareProfilesZh as profiles } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mkdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -45,6 +46,7 @@ test('对象树标记来源表，中央列表打开比较和传输，关闭不�
       else database.exec(`CREATE TABLE records(product INTEGER, shop INTEGER, note TEXT);
         CREATE UNIQUE INDEX "分店和产品" ON records(shop, product);
         INSERT INTO records VALUES (21, 1, '目标')`);
+      for (let i = 10; i < 50; i++) database.exec('CREATE TABLE ledger_' + i + '(id INTEGER PRIMARY KEY)');
     } finally { database.close(); }
   }
   try {
@@ -91,6 +93,38 @@ test('对象树标记来源表，中央列表打开比较和传输，关闭不�
     const overview = page.getByRole('dialog', { name: batch.title, exact: true });
     const row = (name: string) => overview.getByRole('table', { name: batch.result, exact: true })
       .getByRole('row').filter({ has: page.getByRole('cell', { name, exact: true }) });
+    // 42 对候选超过剩余的 31 个名额。只有明确加入的表对才进入比较，翻页、搜索及取消都不能暗中加表。
+    const directory = overview.getByRole('region', { name: rules.title, exact: true });
+    const match = overview.getByRole('button', { name: batch.match, exact: true });
+    const search = directory.getByLabel(rules.search, { exact: true });
+    await match.click();
+    await expect(directory).toContainText(rules.overflow(42, 31));
+    await directory.getByRole('button', { name: rules.fill, exact: true }).click();
+    await expect(directory.getByRole('status')).toHaveText(rules.summary(31, 31, 21));
+    await directory.getByRole('button', { name: rules.cancel, exact: true }).click();
+    await expect(overview.getByRole('table', { name: batch.result }).locator('tbody tr')).toHaveCount(1);
+    await match.click();
+    await search.fill('ledger_');
+    const choice = (name: string) => directory.getByLabel(rules.choose(name, name), { exact: true });
+    await choice('ledger_10').check();
+    await directory.getByRole('button', { name: rules.next, exact: true }).click();
+    await choice('ledger_21').check();
+    await search.fill('ledger_21');
+    await expect(directory.getByRole('status')).toHaveText(rules.summary(2, 31, 1));
+    await directory.getByRole('button', { name: rules.apply, exact: true }).click();
+    for (const name of ['ledger_10', 'ledger_21']) await row(name).getByRole('button', { name: batch.remove, exact: true }).click();
+    await overview.getByRole('button', { name: rules.open, exact: true }).click();
+    await directory.getByLabel(rules.sourcePrefix, { exact: true }).fill('ledger_1');
+    await directory.getByLabel(rules.targetPrefix, { exact: true }).fill('ledger_4');
+    await directory.getByLabel(rules.choose('ledger_10', 'ledger_40'), { exact: true }).check();
+    await directory.getByLabel(rules.targetPrefix, { exact: true }).fill('ledger_3');
+    await expect(directory.getByRole('button', { name: rules.apply, exact: true })).toBeDisabled();
+    await search.fill('ledger_3');
+    await directory.getByRole('button', { name: rules.select, exact: true }).click();
+    await expect(directory.getByRole('status')).toHaveText(rules.summary(10, 31, 0));
+    await directory.screenshot({ path: info.outputPath('按表名规则配对.png') });
+    await directory.getByRole('button', { name: rules.cancel, exact: true }).click();
+    await expect(overview.getByRole('table', { name: batch.result }).locator('tbody tr')).toHaveCount(1);
     for (const [a, b] of [['inventory', 'inventory'], ['orders', 'records']]) {
       await overview.getByLabel(batch.source, { exact: true }).selectOption(a);
       await overview.getByLabel(batch.target, { exact: true }).selectOption(b);

@@ -44,6 +44,8 @@ import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { structureCompareReportFormat } from '../../shared/structureCompareReport';
 import { captureStructureCompareBatch, sqliteStructureReportRow, structureReportEndpoint } from '../structureCompareReport';
 import { SqliteStructureColumnPair } from './SqliteStructureColumnPair';
+import { TablePairPicker } from './TablePairPicker';
+import type { TablePair } from '../tablePairRules';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
 import { ErrorBox, Field, Modal } from './ui';
 
@@ -544,6 +546,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
   const targetOptions = editingPair ? directory?.target.filter(name => name === editingTarget || fold(name).includes(targetQuery)) ?? [] : [];
   const matchedSelected = matches.filter(row => selected.has(row.source));
   const matchedPaired = matches.filter(row => row.target && !selected.has(row.source));
+  const ruleSources = matches.filter(row => !selected.has(row.source) && !overrides.get(row.source) &&
+    !columnProfiles.has(row.source) && !copyDataSettings.has(row.source)).map(row => row.source);
+  const targetOwners = new Map(rows.filter(row => row.target).map(row => [row.target, row.source]));
   const matchedMissing = matches.filter(row => row.missing && !selected.has(row.source) &&
     sqliteTableCopyDraftSchema.shape.source.safeParse(row.source).success && sqliteTableCopyDraftSchema.shape.name.safeParse(row.createName).success);
   const chosen = rows.filter(row => selected.has(row.source));
@@ -849,6 +854,23 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
       for (const name of matchedViewsSelected) next.delete(name);
     }
     choose(selected, next, checked);
+  }
+  /** 规则只能领取真实且未被其他表占用的目标，不覆盖手工配置、新建意图或列映射。修改配对后原结构预览失效。 */
+  function appendTablePairs(additions: TablePair[]) {
+    if (running.current || unknown || !directory || !additions.length) return;
+    const available = new Set(ruleSources), next = new Map(overrides), checked = new Set(selected);
+    const targets = new Set<string>();
+    for (const pair of additions) {
+      const owner = targetOwners.get(pair.target);
+      if (!available.delete(pair.source) || !exactTargets.has(pair.target) || source === target && pair.source === pair.target ||
+        targets.has(pair.target) || owner !== undefined && owner !== pair.source) {
+        setError(text.changed); return;
+      }
+      if (!owner) next.set(pair.source, pair.target);
+      targets.add(pair.target); checked.add(pair.source);
+    }
+    if (checked.size + selectedViews.size > limit) { setError(text.maximumObjects(limit)); return; }
+    clearComparison(true); setOverrides(next); setEditingPair(''); choose(checked);
   }
   /** 现有配对和新建意图共用一个选择，提交新目标名后释放原预览。 */
   function chooseTarget(row: Row, choice?: TargetChoice) {
@@ -1404,6 +1426,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
       {triggerCount > sqliteTriggerBatchLimit && <p role="alert">{text.triggerMaximum(sqliteTriggerBatchLimit)}</p>}
       {loaded && !directory && <p role="alert">{text.changed}</p>}
       {directory && <>
+        <TablePairPicker catalogue={directory} sources={ruleSources} targets={directory.target} targetOwners={targetOwners}
+          sameScope={source === target} capacity={limit - selected.size - selectedViews.size} disabled={locked} append={appendTablePairs}/>
         <div className="schema-compare-pair-actions">
           <button disabled={locked || !matchedPaired.length} onClick={() => chooseFilteredTables('paired')}>{text.selectPairedTables}</button>
           <button disabled={locked || targetProfile?.sqlite.readOnly || !matchedMissing.length}

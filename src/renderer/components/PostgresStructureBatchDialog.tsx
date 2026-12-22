@@ -10,6 +10,7 @@ import { postgresStructureBatchCreateLimit, postgresStructureColumnDifferenceId,
 import { parsePostgresCatalogName } from '../../shared/postgresSql';
 import { postgresViewBatchLimits, type PostgresViewComparison, type PostgresViewPair, type PostgresViewStaged, type PostgresViewSyncAction } from '../../shared/postgresViewCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
+import { TablePairPicker } from './TablePairPicker';
 import { errorMessage, invoke, uid } from '../lib';
 import { collectPostgresDirectoryDependencies } from '../postgresStructureDependencies';
 import { restorePostgresStructureColumnPairs, savePostgresStructureColumnPairs } from '../postgresStructureRenameProfiles';
@@ -856,11 +857,11 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
               <option value="">—</option>{targets.map(name => <option key={name}>{name}</option>)}
             </select></Field>
           </div>
-          <div className="inline-field">
-            <button type="button" disabled={!canAdd} onClick={() => append([draft])}>{text.add}</button>
-            <button type="button" disabled={sameScope} onClick={() => append(suggestComparePairs(availableSource, availableTarget, true, sameScope)
-              .filter(pair => matches(pair.source) && matches(pair.target)))}>{text.pairSame}</button>
-          </div>
+          <button type="button" disabled={!canAdd} onClick={() => append([draft])}>{text.add}</button>
+          <TablePairPicker catalogue={catalogue} sources={sources} targets={targets} postgres schemas={schemas}
+            sameScope={sameScope} disabled={busy || unknown} capacity={batchPairLimit - pairs.length - createTables.length}
+            quick={{ label: text.pairSame, pairs: () => suggestComparePairs(availableSource, availableTarget, true, sameScope)
+              .filter(pair => matches(pair.source) && matches(pair.target)) }} append={append}/>
         </fieldset>
       </>}
       {!!pairs.length && <div className="schema-compare-results"><table>

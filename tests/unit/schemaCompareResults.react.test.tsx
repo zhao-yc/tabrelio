@@ -9,6 +9,7 @@ import { SchemaCompareWorkspace } from '../../src/renderer/components/SchemaComp
 import { schemaCompareResultsZh as text } from '../../src/renderer/locales/schemaCompareResults.zh-CN';
 import { schemaCompareZh as labels } from '../../src/renderer/locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as batchText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
+import { tablePairRulesZh as pairText } from '../../src/renderer/locales/tablePairRules.zh-CN';
 import { applySchemaCompareResultsSelection, schemaCompareResultsId as id } from '../../src/renderer/schemaCompareResults';
 import { schemaCompareResultsFixture } from './schemaCompareResults.fixtures';
 import type { SchemaCompareBatchPlanInput, SchemaCompareInput, SchemaComparePreviewInput } from '../../src/shared/schemaCompare';
@@ -407,9 +408,21 @@ describe('多表结构比较', () => {
     await click(button(batchText.load));
     expect(services.catalogue.mock.calls).toEqual([[{ connectionId: 'a', database: '一' }], [{ connectionId: 'b', database: '二' }]]);
     await click(button(batchText.pairSame));
-    expect(document.body.textContent).toContain(batchText.limit(32));
+    // 超过上限要保留整份候选，只有用户明确加入后才可以比较。翻到末页核对上限以外的表。
+    expect(document.body.textContent).toContain(pairText.overflow(35, 32));
+    expect(button(pairText.apply).disabled).toBe(true);
+    expect(button(batchText.run).disabled).toBe(true);
+    await click(button(pairText.fill));
+    expect(document.body.textContent).toContain(pairText.summary(32, 32, 22));
+    for (let i = 1; i < 4; i++) await click(button(pairText.next));
+    expect(document.body.textContent).toContain(pairText.page(4, 4, 35));
+    expect(document.body.textContent).toContain(pairText.summary(32, 32, 30));
+    expect(byLabel(pairText.choose('extra.31', 'extra.31')).disabled).toBe(true);
+    expect(services.compare).not.toHaveBeenCalled();
     expect(button(batchText.run).disabled).toBe(true);
     await input(batchText.filter, 'matched');
+    expect(document.body.textContent).not.toContain(pairText.title);
+    expect(button(batchText.run).disabled).toBe(true);
     await click(button(batchText.pairSame));
     await click(button(batchText.run));
     expect(services.compare.mock.calls).toHaveLength(1);
