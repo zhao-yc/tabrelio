@@ -38,6 +38,8 @@ import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageEr
 import { navigationMenuItem } from './navigation-menu';
 import { roundTripCompareProfile } from './compare-profile-file-fixture';
 import { setDataCompareReportPath } from './data-compare-report-file-fixture';
+import { saveStructureBatchReport, saveStructureExtract } from './structure-report-fixture';
+import { structureBrowserZh as browser } from '../../src/renderer/locales/structureReportBrowser.zh-CN';
 
 const dialect = process.env.DBARK_BATCH_FILTER_DIALECT;
 test.skip(!dialect, '需要显式启用隔离的多表筛选实库专项');
@@ -121,6 +123,114 @@ async function comparisonFixture(info: TestInfo) {
   }
   return { sqlite, postgres, mysqlFamily, user, targetDb, text, sync, page, application, command, names, databases, open, connect };
 }
+
+test('浏览多对象结构差异，按定义筛选并跨表选摘，同名字段互不干扰且保留同步勾选', async ({}, info) => {
+  const { sqlite, postgres, mysqlFamily, text, page, command, names, databases, open, connect } = await comparisonFixture(info);
+  const table = (suffix: string) => postgres ? '"public"."report_' + suffix + '"' : 'report_' + suffix;
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const suffix of ['a', 'b']) {
+      const prefix = 'CREATE TABLE report_' + suffix + ' (id INTEGER PRIMARY KEY, note VARCHAR(';
+      const extra = suffix === 'a' ? Array.from({ length: 26 }, (_, i) => ', field_' + i + ' INTEGER').join('') : '';
+      const engine = mysqlFamily ? ' ENGINE=InnoDB' : '';
+      await left.exec(prefix + "60) DEFAULT 'new_label', shared_added INTEGER" + extra + ')' + engine);
+      await right.exec(prefix + "30) DEFAULT 'old_label', local_only INTEGER)" + engine);
+    }
+    await right.exec('INSERT INTO report_a (id,local_only) VALUES (1,42)');
+    await connect();
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [index, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(table('a'));
+    }
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    await overview.getByRole('button', { name: batch.match, exact: true }).click();
+    await overview.getByRole('button', { name: batch.comparePairedStructures, exact: true }).click();
+    const structure = page.getByRole('dialog', {
+      name: sqlite ? sqliteStructure.title : postgres ? postgresStructure.title : mysqlStructure.title, exact: true,
+    });
+    await structure.getByRole('button', { name: sqlite ? sqliteStructure.compare : postgres ? postgresStructure.run : mysqlStructure.run, exact: true }).click();
+    const syncChoice = structure.getByRole('checkbox', { name: sqliteStructure.selectColumn('report_a', 'shared_added'), exact: true });
+    if (sqlite) {
+      await structure.getByText(sqliteStructure.columnChanges, { exact: true }).first().click();
+      await syncChoice.check();
+    } else await expect(structure.getByText(postgres ? postgresStructure.finished : mysqlStructure.finished, { exact: true })).toBeVisible();
+    await structure.getByRole('button', { name: browser.open, exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: browser.title, exact: true });
+    const field = (name: string) => dialog.getByLabel(name, { exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const rows = dialog.getByRole('table', { name: browser.rows }).locator('tbody tr');
+    await expect(rows).toHaveCount(25);
+    await field(browser.jump).fill('2');
+    await button(browser.go).click();
+    await expect(dialog.getByText(browser.page(2, 2), { exact: true })).toBeVisible();
+    await field(browser.search).fill('SHARED_ADDED');
+    await field(browser.category).selectOption(postgres ? 'column' : 'columns');
+    await field(browser.status).selectOption('added');
+    await field(browser.definition).fill('int');
+    await field(browser.side).selectOption('target');
+    await expect(dialog.getByText(browser.noRows)).toBeVisible();
+    await expect(button(browser.exportMatches)).toBeDisabled();
+    await field(browser.side).selectOption('source');
+    await expect(rows).toHaveCount(2);
+    await rows.first().getByRole('checkbox').check();
+    await rows.first().getByRole('button').click();
+    await expect(dialog.getByRole('region', { name: browser.source })).toContainText(/int/i);
+    await expect(dialog.getByRole('region', { name: browser.target })).toContainText(browser.absent);
+    await button(browser.next).click();
+    await expect(dialog.getByRole('region', { name: browser.source })).toContainText('report_b');
+    await page.screenshot({ path: info.outputPath('多对象结构差异.png') });
+    await field(browser.object).selectOption('2');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.getByRole('checkbox')).not.toBeChecked();
+    await expect(dialog.getByText(browser.hidden(1))).toBeVisible();
+    await expect(button(browser.exportChecked)).toBeDisabled();
+    const filtered = await saveStructureExtract(dialog, info, browser.exportMatches, true);
+    expect(filtered).toMatchObject({ mode: 'filtered', pairCount: 2, detailPairs: 2,
+      objects: [{ position: 2, source: { table: table('b') }, differences: [{ name: 'shared_added' }] }] });
+    expect(JSON.stringify(filtered)).not.toMatch(/report_a|local_only|new_label|old_label/);
+    await button(browser.selectAll).click();
+    await expect(button(browser.exportChecked)).toBeDisabled();
+    await button(browser.review).click();
+    await expect(rows).toHaveCount(2);
+    const picked = await saveStructureExtract(dialog, info, browser.exportChecked);
+    expect(picked.mode).toBe('selected');
+    expect(picked.objects.map(item => item.position)).toEqual([1, 2]);
+    const full = await saveStructureBatchReport(dialog, info);
+    for (const item of picked.objects) {
+      const entry = full.comparisons[item.position - 1];
+      if (entry.status !== 'compared') throw Error('选摘对应的原始比较结果丢失');
+      expect(item.total).toBe(entry.report.differences.length);
+      expect(item.differences).toHaveLength(1);
+      const { position, ...row } = item.differences[0];
+      expect(row).toEqual(entry.report.differences[position - 1]);
+      expect(row.name).toBe('shared_added');
+    }
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(structure).toBeVisible();
+    await expect(structure.getByRole('button', { name: browser.open, exact: true })).toBeFocused();
+    if (sqlite) {
+      await expect(syncChoice).toBeVisible();
+      await expect(syncChoice).toBeChecked();
+      await expect(structure.getByRole('checkbox', { name: sqliteStructure.selectColumn('report_a', 'field_0'), exact: true })).not.toBeChecked();
+    }
+    expect(await right.read('SELECT * FROM report_a')).toEqual([{ id: 1, note: 'old_label', local_only: 42 }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+    // 后续场景按同名表自动配对，只在确认退出后清理本例的临时表。
+    if (!sqlite) {
+      await left.exec('DROP TABLE report_a, report_b');
+      await right.exec('DROP TABLE report_a, report_b');
+    }
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
 
 test('从跨表明细同步勾选记录，拒绝原值漂移并分批提交同键的两张表', async ({}, info) => {
   const { sqlite, postgres, mysqlFamily, text, sync, page, command, names, databases, targetDb, open, connect } = await comparisonFixture(info);

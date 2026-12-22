@@ -27,6 +27,7 @@ import { postgresDirectoryCounterparts, postgresDirectoryDifferences, PostgresSt
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
+import { useStructureBrowser } from './StructureReportBrowser';
 import { capturePostgresStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
 import { postgresViewCompareZh } from '../locales/postgresViewCompare.zh-CN';
 import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
@@ -192,6 +193,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
   const [viewPairs, setViewPairs] = useState<PostgresViewPair[]>([]);
   const [stagedViews, setStagedViews] = useState<PostgresViewStaged[]>([]);
   const [notice, setNotice] = useState('');
+  const browser = useStructureBrowser();
   const [dataCheck, setDataCheck] = useState<ReturnType<typeof structureDataComparison>>();
   const [checkingData, setCheckingData] = useState(false);
   const [error, setError] = useState('');
@@ -801,7 +803,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     }, staged.find(item => item.source === review.source.table));
   }
   const close = () => { if (!active.current) onClose(); };
-  return <Modal title={text.title} wide onClose={close}>
+  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
       <div className="form-grid">
@@ -878,7 +880,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button></td></tr>;
         })}</tbody>
       </table></div>}
-      {!busy && !!results.size && <StructureCompareReportExport batch disabled={!canCompare} capture={() => captureStructureCompareBatch('postgresql', comparedPairs, ({ kind, pair }) => {
+      {!busy && !!results.size && <StructureCompareReportExport batch browse={browser.browse} disabled={!canCompare} capture={() => captureStructureCompareBatch('postgresql', comparedPairs, ({ kind, pair }) => {
         const result = results.get(resultKey(kind, pair.source)), sides = endpoints(pair);
         if (result && 'report' in result) return { status: 'compared', report: capturePostgresStructureReport(sides.source, sides.target, connections, result.report) };
         return { status: result ? 'failed' : 'not-compared', object: kind,

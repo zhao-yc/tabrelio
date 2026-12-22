@@ -23,6 +23,7 @@ import { CompareNamedProfiles } from './CompareNamedProfiles';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
+import { useStructureBrowser } from './StructureReportBrowser';
 import { captureMysqlStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
 import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
 import { structureDifferenceSearchZh as searchText } from '../locales/structureDifferenceSearch.zh-CN';
@@ -142,6 +143,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   const [confirmation, setConfirmation] = useState('');
   const [acknowledge, setAcknowledge] = useState(false);
   const [receipt, setReceipt] = useState<SchemaCompareBatchApplyResult>();
+  const browser = useStructureBrowser();
   const [dataCheck, setDataCheck] = useState<ReturnType<typeof structureDataComparison>>();
   const [checkingData, setCheckingData] = useState(false);
   const alive = useRef(true);
@@ -841,7 +843,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
   }, services.planBatch && services.applyBatch ? plan => stage(inspection, plan) : undefined);
 
   const close = () => { if (!active.current && !directoryOwner.current && !writeOwner.current) onClose(); };
-  return <Modal title={text.title} wide onClose={close}>
+  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog}>
     <div className="modal-content schema-compare-content">
       <p>{text.scope}</p>
       <div className="schema-compare-endpoints">
@@ -881,7 +883,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
       </>}
       <div role="status">{applying ? text.batchLoading : stopping ? text.stopping : findingDependencies ? text.checkingDependencies :
         preparing ? text.preparing : running ? text.progress(results.size, pairs.length) : notice}</div>
-      {!busy && !!results.size && <StructureCompareReportExport batch disabled={!catalogue} capture={() => captureStructureCompareBatch('mysql-family', pairs, pair => {
+      {!busy && !!results.size && <StructureCompareReportExport batch browse={browser.browse} disabled={!catalogue} capture={() => captureStructureCompareBatch('mysql-family', pairs, pair => {
         const result = results.get(pair), sides = endpoints(pair);
         const identity = { object: 'table' as const, source: structureReportEndpoint(sides.source, connections), target: structureReportEndpoint(sides.target, connections) };
         if (!result) return { ...identity, status: 'not-compared' };

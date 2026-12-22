@@ -41,6 +41,7 @@ import { CompareNamedProfiles } from './CompareNamedProfiles';
 import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
+import { useStructureBrowser } from './StructureReportBrowser';
 import { structureCompareReportFormat } from '../../shared/structureCompareReport';
 import { captureStructureCompareBatch, sqliteStructureReportRow, structureReportEndpoint } from '../structureCompareReport';
 import { SqliteStructureColumnPair } from './SqliteStructureColumnPair';
@@ -500,6 +501,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [findingDependencies, setFindingDependencies] = useState(false);
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
+  const browser = useStructureBrowser();
   const [dataCheck, setDataCheck] = useState<ReturnType<typeof structureDataComparison>>();
   const [checkingData, setCheckingData] = useState(false);
   const dataSource = { connectionId: source, database: 'main' } as const;
@@ -1358,7 +1360,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
     triggers: { confirmation: text.triggerConfirmation, apply: text.applyTriggers, hint: common.triggerSnapshot },
   }[reviewed?.kind ?? 'create'];
   const actionLabels = { create: common.create, replace: common.replace, drop: common.drop };
-  return <Modal title={text.title} wide onClose={close}>
+  return <Modal title={text.title} wide onClose={close} subdialog={browser.dialog}>
     <div className="modal-content schema-compare-content">
       <div className="form-grid">
         <Field label={common.source + common.connection}><select aria-label={common.source + common.connection}
@@ -1377,7 +1379,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
           setSearch(event.target.value); setPage(0); setEditingPair('');
         }}/></Field>
         <button disabled={locked || !comparable.length} onClick={() => void run('compare')}>{text.compare}</button>
-        {!busy && comparable.some(row => rawDifferences?.has(row.source)) && <StructureCompareReportExport batch disabled={locked}
+        {!busy && comparable.some(row => rawDifferences?.has(row.source)) && <StructureCompareReportExport batch browse={browser.browse} disabled={locked}
           capture={() => captureStructureCompareBatch('sqlite', comparable, row => {
             const pair = pairFor(row), diff = rawDifferences?.get(row.source);
             const identity = { source: structureReportEndpoint({ ...pair.source, database: 'main' }, connections),

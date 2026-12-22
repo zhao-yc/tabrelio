@@ -81,7 +81,7 @@ import { crossEngineCompareReportZh } from '../shared/crossEngineCompareReport';
 import { crossEngineStructureReportZh } from '../shared/crossEngineStructureReport';
 import { CrossEngineStructureReports } from './crossEngineStructureReports';
 import { CrossEngineSyncPreviews } from './crossEngineSyncPreviews';
-import { structureCompareBatchReportFormat, structureCompareReportBytes, structureCompareReportZh } from '../shared/structureCompareReport';
+import { structureCompareBatchReportFormat, structureCompareExtractFormat, structureCompareReportBytes, structureCompareReportZh } from '../shared/structureCompareReport';
 import { TableFilteredUpdateOwners } from './tableFilteredUpdateOwners';
 import { mergeTableFilteredUpdateProgress } from './tableFilteredUpdateProgress';
 import type { TableFilteredUpdatePreviewInput, TableFilteredUpdateApplyInput, TableFilteredUpdateProgress } from '../shared/tableFilteredUpdate';
@@ -2873,6 +2873,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         const extractReport = command === 'dataCompare.report.save' && input.report.format === dataCompareExtractFormat;
         const transferReport = command === 'dataCompare.report.save' && input.report.version === transferDataCompareReportVersion;
         const structureBatchReport = structureReport && input.report.format === structureCompareBatchReportFormat;
+        const structureExtract = structureReport && input.report.format === structureCompareExtractFormat;
         const reportText = structureReport ? structureCompareReportZh : dataCompareReportZh;
         const reportBytes = structureReport ? structureCompareReportBytes : dataCompareReportBytes;
         if (report && Buffer.byteLength(report, 'utf8') > reportBytes)
@@ -2899,8 +2900,10 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
             choosingGridPng || command === 'gridRange.savePng' ? gridRangePngText : undefined;
           const chosen = await dialog.showSaveDialog(window!, png ?
             { title: png.title, defaultPath: png.name, filters: [{ name: png.filter, extensions: ['png'] }] } :
-            report ? { title: crossReportText?.save ?? (structureBatchReport ? structureCompareReportZh.batchSave : reportText.save),
+            report ? { title: crossReportText?.save ?? (structureExtract ? structureCompareReportZh.extractSave :
+              structureBatchReport ? structureCompareReportZh.batchSave : reportText.save),
               defaultPath: crossReportText?.defaultName ?? (
+                structureExtract ? structureCompareReportZh.extractName :
                 extractReport ? (transferReport ? dataCompareReportZh.transferExtractName : dataCompareReportZh.extractName) :
                 structureBatchReport ? structureCompareReportZh.batchName : batchReport ? (transferReport ? dataCompareReportZh.transferBatchName : dataCompareReportZh.batchName)
                   : transferReport ? dataCompareReportZh.transferName : reportText.defaultName),

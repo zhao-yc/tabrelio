@@ -1,0 +1,32 @@
+import { postgresStructureCompareZh } from '../../shared/postgresStructureCompare';
+import { schemaCompareZh } from './schemaCompare.zh-CN';
+
+export const structureBrowserZh = {
+  open: '浏览多对象结构差异', title: '多对象结构差异', back: '返回结构比较',
+  hint: '沿用本次比较结果。勾选仅用于导出，原结构同步选项保持不变。',
+  summary: (objects: number, detailed: number, rows: number) => `${objects} 对对象 · ${detailed} 对有明细报告 · ${rows} 项差异`,
+  coverage: '查看对象范围', limited: (count: number) => `${count} 对对象缺少完整报告`,
+  failed: '比较失败', stale: '结果已失效', 'not-compared': '尚未比较', same: '相同，仅有摘要', 'detail-budget': '超出明细容量，仅有摘要',
+  ignored: (count: number) => `已忽略 ${count} 个定义片段`, rawChanged: '建表文本有变化', order: '字段顺序',
+  count: (count: number) => `${count} 项差异`, incomplete: '部分定义无法可靠比较', partition: '仅核对分区策略范围',
+  object: '对象配对', allObjects: '全部对象', category: '差异类别', allCategories: '全部类别', status: '差异状态', allStatuses: '全部状态',
+  table: '表', view: '视图', search: '查找对象或项目名', side: '查找定义范围', definition: '查找定义文本',
+  sides: { either: '两侧任一', source: '仅来源', target: '仅目标' },
+  categories: { ...postgresStructureCompareZh.categories, ...schemaCompareZh.categories, indexes: '索引', primary: '主键',
+    foreign: '外键', uniques: '唯一约束', view: '视图' } as Record<string, string>,
+  views: { create: '新增视图', definition: '视图定义', options: '视图选项', comment: '视图备注' } as Record<string, string>,
+  properties: schemaCompareZh.propertiesMap as Record<string, string>,
+  statuses: { added: '仅来源', removed: '仅目标', changed: '定义不同', unknown: '无法判定', attention: '需核对限制' },
+  reset: '重置筛选', rows: '结构差异明细', item: '项目', noRows: '没有符合条件的结构差异。可重置筛选或查看对象范围。',
+  match: (count: number, selected: number) => `匹配 ${count} 项 · 已勾选 ${selected} 项`,
+  select: (n: number) => `勾选第 ${n} 项结构差异`, selectPage: '勾选本页', selectAll: '勾选全部匹配项', remove: '取消匹配项',
+  review: '核对全部勾选', return: '返回筛选结果', clear: '取消全部勾选',
+  hidden: (count: number) => `有 ${count} 项勾选被筛选隐藏。请先核对全部勾选再导出。`,
+  inspect: '查看定义', openRow: (n: number) => `查看第 ${n} 项结构定义`, closeRow: '收起定义',
+  source: '来源定义', target: '目标定义', previous: '上一项', next: '下一项', location: (n: number, total: number) => `第 ${n} / ${total} 项`,
+  absent: '未提供该侧定义', empty: '空文本', changed: '变化属性', trigger: '触发器上下文',
+  required: '依赖项', implicit: '隐式移除', foreign: '外键引用', triggerParent: '需要父表触发器', partitionParent: '需要被引用的分区',
+  partitionFields: '分区字段', copyPartition: '可选复制分区数据',
+  page: (page: number, total: number) => `第 ${page} / ${total} 页`, previousPage: '上一页', nextPage: '下一页', jump: '跳转到结构差异页', go: '跳转',
+  exportMatches: '导出匹配的结构差异', exportChecked: '导出勾选的结构差异',
+} as const;

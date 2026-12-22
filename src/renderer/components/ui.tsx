@@ -9,7 +9,7 @@ export function UsageHelp({ children, className = '' }: { children: ReactNode; c
 }
 
 /** 对话框限制键盘焦点并在关闭后还原，关闭回调通过引用保持最新状态。 */
-export function Modal({ title, children, onClose, onEscape, initialFocus, shouldRestoreFocus, wide = false }: { title: string; children: ReactNode; onClose: () => void; onEscape?: (event: KeyboardEvent) => void; initialFocus?: RefObject<HTMLElement | null>; shouldRestoreFocus?: () => boolean; wide?: boolean }) {
+export function Modal({ title, children, subdialog, onClose, onEscape, initialFocus, shouldRestoreFocus, wide = false }: { title: string; children: ReactNode; subdialog?: ReactNode; onClose: () => void; onEscape?: (event: KeyboardEvent) => void; initialFocus?: RefObject<HTMLElement | null>; shouldRestoreFocus?: () => boolean; wide?: boolean }) {
   const root = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose); closeRef.current = onClose;
   const escapeRef = useRef(onEscape); escapeRef.current = onEscape;
@@ -19,6 +19,8 @@ export function Modal({ title, children, onClose, onEscape, initialFocus, should
     (initialFocus?.current ?? root.current?.querySelector<HTMLElement>('input, select, textarea, button, summary'))?.focus();
     /** 拦截 Escape 并循环 Tab 焦点，避免键盘操作穿透到对话框后方。 */
     const listener = (event: KeyboardEvent) => {
+      // 子窗口只接管交互。父窗口继续保留比较草稿、展开状态和滚动位置。
+      if (root.current?.inert) return;
       // 输入法组合阶段的 Escape/Tab 属于输入法；捕获层必须先跳过，避免提前关闭弹窗或移动焦点。
       if (event.isComposing || event.keyCode === 229) return;
       // 嵌套内联草稿可把Escape留给自己的键盘/输入法保护，其它对话框仍沿原关闭行为。
@@ -33,7 +35,9 @@ export function Modal({ title, children, onClose, onEscape, initialFocus, should
     document.addEventListener('keydown', listener, true);
     return () => { document.removeEventListener('keydown', listener, true); if (restoreFocusRef.current?.() !== false) previous?.focus(); };
   }, []);
-  return <div className="modal-overlay"><div ref={root} className={`modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}><header><h2>{title}</h2><button className="icon-button" aria-label={zh.dialogs.text001} onClick={onClose}><X size={18}/></button></header>{children}</div></div>;
+  return <><div className="modal-overlay" style={subdialog ? { display: 'none' } : undefined}>
+    <div ref={root} inert={!!subdialog} className={`modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}><header><h2>{title}</h2><button className="icon-button" aria-label={zh.dialogs.text001} onClick={onClose}><X size={18}/></button></header>{children}</div>
+  </div>{subdialog}</>;
 }
 /** 统一字段标签与布局，具体输入类型由调用方决定。 */
 export function Field({ label, children, full = false }: { label: string; children: ReactNode; full?: boolean }) { return <label className={`field ${full ? 'full' : ''}`}><span>{label}</span>{children}</label>; }
