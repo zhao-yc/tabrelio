@@ -49,3 +49,6 @@
 .transfer-key-review td .batch-key-tools{margin-top:4px}
 .transfer-key-review td .batch-key-tools button{min-height:24px;padding:2px 6px;font-size:11px;white-space:normal}
 .transfer-key-review .batch-key-list table{min-width:640px}
+.transfer-key-review .transfer-source{max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left}
+.transfer-key-review details{max-height:18vh;overflow:auto}
+.transfer-key-review summary{cursor:pointer}

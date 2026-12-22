@@ -2,6 +2,7 @@ import { dataCompareBatchConfigurationSchema, type ComparePair, type DataCompare
 import { comparedTransferDraft, resolveComparedTransferKey, type ComparedWriteMode } from './comparedTableTransfer';
 import type { CompareIndexKey } from './dataCompareFields';
 import { compareKeyPlan } from './dataCompareKeyPlan';
+import { checkedTransferFields, type FieldOverride } from './comparedTransferFields';
 import { keyedTransferZh as text } from './locales/dataCompareBatch.zh-CN';
 
 export interface KeyReviewRow {
@@ -13,6 +14,7 @@ export interface KeyReviewRow {
   original?: CompareIndexKey;
   issue?: string;
   chosen?: CompareIndexKey;
+  fields?: FieldOverride['fields'];
   mode?: ComparedWriteMode;
 }
 export type KeyReadResult = KeyReviewRow | { pair: ComparePair; error: string };
@@ -49,6 +51,11 @@ export function reviewedTransferDraft(input: DataCompareBatchConfiguration, rows
     if (!hasTransferKey(row)) throw Error(text.blocked);
     const key = (row.chosen ?? row.original)!;
     if (!row.keys.includes(key)) throw Error(text.stale);
+    if (row.fields) {
+      if (!row.chosen) throw Error(text.stale);
+      const mapping = checkedTransferFields(row, key, row.fields);
+      return { row, key, pair: { ...row.pair, mapping } };
+    }
     if (!row.chosen) return { row, key, pair: row.pair };
     const plan = transferKeyPlan(row, row.chosen);
     if ('issue' in plan) throw Error(text.stale);
@@ -57,6 +64,6 @@ export function reviewedTransferDraft(input: DataCompareBatchConfiguration, rows
   const batch = dataCompareBatchConfigurationSchema.parse({ family: input.family, source: input.source, target: input.target,
     pairs: entries.map(entry => entry.pair) });
   return comparedTransferDraft(batch, { mode, rows: entries.map(({ row, key }, i) => ({
-    ...resolveComparedTransferKey(batch.pairs[i], row.sourcePrimary, [key]), mode: row.mode,
+    ...resolveComparedTransferKey(batch.pairs[i], row.sourcePrimary, [key]), mode: row.mode, sourceNames: row.sourceNames,
   })) });
 }

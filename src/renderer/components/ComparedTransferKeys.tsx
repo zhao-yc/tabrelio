@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import type { ComparePair, CompareScope, DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { resolveComparedTransferKey, type ComparedTransferDraft, type ComparedWriteMode } from '../comparedTableTransfer';
-import { availableTransferKeys, hasTransferKey, reviewedTransferDraft, transferKeyPlan, type KeyReviewRow } from '../comparedTransferReview';
-import { indexKeySelect, KeyPlanSummary } from './DataCompareKeyPicker';
+import { availableTransferKeys, hasTransferKey, reviewedTransferDraft, type KeyReviewRow } from '../comparedTransferReview';
+import { CopyTransferFields, EditTransferKey } from './ComparedTransferFields';
+import { transferFieldCopies } from '../comparedTransferFields';
 import { readCompareIndexKeys, readDataCompareDirectory, type CompareIndexKey } from '../dataCompareFields';
 import { errorMessage, invoke } from '../lib';
-import { dataCompareBatchZh as batch, keyedTransferZh as text } from '../locales/dataCompareBatch.zh-CN';
+import { dataCompareBatchZh as batch, keyedTransferZh as text, transferFieldsZh as fields } from '../locales/dataCompareBatch.zh-CN';
 import { ErrorBox, Field, Modal } from './ui';
 import { useBatchPairScan } from './useBatchPairScan';
 
@@ -37,55 +38,22 @@ async function readPair({ family, source, target }: DataCompareBatchConfiguratio
   return row;
 }
 
-function EditTransferKey({ row, cancel, apply }: {
-  row: KeyReviewRow; cancel(): void; apply(key: CompareIndexKey): void;
-}) {
-  const [selected, setSelected] = useState(row.chosen);
-  const plan = transferKeyPlan(row, selected);
-  const original = new Set(row.pair.mapping?.map(field => field.target));
-  const used = new Set('mapping' in plan ? plan.mapping.map(field => field.source) : []);
-  const omitted = row.sourceNames.filter(name => !used.has(name));
-  return <Modal title={text.change} wide onClose={cancel}>
-    <div className="modal-content sqlite-data-compare">
-      <section className="batch-subset transfer-key-review">
-        <strong>{row.pair.source} → {row.pair.target}</strong>
-        {indexKeySelect(text.index, row.keys, selected ? String(row.keys.indexOf(selected)) : '',
-          value => setSelected(value ? row.keys[Number(value)] : undefined), true)}
-        <p>{row.pair.mapping ? text.editHint : text.autoHint}</p>
-        <KeyPlanSummary plan={plan} transfer/>
-        {'mapping' in plan && <>
-          <div className="batch-key-list"><table aria-label={text.fields}>
-            <thead><tr><th>{text.sourceField}</th><th>{text.targetField}</th><th>{text.role}</th></tr></thead>
-            <tbody>{plan.mapping.map(field => <tr key={field.target}>
-              <td>{field.source}</td><td>{field.target}</td>
-              <td>{field.key ? text.match : text.data}{row.pair.mapping && !original.has(field.target) && ' · ' + text.added}</td>
-            </tr>)}</tbody>
-          </table></div>
-          {!!omitted.length && <p className="warning-text">{text.omitted}　{omitted.join('、')}</p>}
-        </>}
-      </section>
-    </div>
-    <footer className="modal-footer">
-      <button type="button" onClick={cancel}>{text.cancel}</button>
-      <button type="button" className="primary" disabled={!selected || 'issue' in plan}
-        onClick={() => { if (selected && 'mapping' in plan) apply(selected); }}>{text.apply}</button>
-    </footer>
-  </Modal>;
-}
-
-function TargetKey({ row, disabled, edit, reset }: {
-  row: KeyReviewRow; disabled: boolean; edit(): void; reset(): void;
+function TargetKey({ row, disabled, edit, reset, copy }: {
+  row: KeyReviewRow; disabled: boolean; edit(): void; reset(): void; copy?: () => void;
 }) {
   const key = row.chosen ?? row.original;
   return <>
     <td>{key ? key.columns.map(name =>
-      <div key={name}>{row.pair.mapping?.find(field => field.target === name)?.source ?? name} → {name}</div>)
+      <div key={name}>{(row.fields ?? row.pair.mapping)?.find(field => field.target === name)?.source ?? name} → {name}</div>)
       : <span className="warning-text">{row.issue}</span>}</td>
     <td>
       {key && <div>{key.primary ? text.primary : text.unique(key.name)}</div>}
       {row.chosen && <strong>{text.manual}</strong>}
       <div className="batch-key-tools">
-        {row.keys.some(item => item !== key) && <button type="button" disabled={disabled} onClick={edit}>{text.change}</button>}
+        {!!row.keys.length && <button type="button" disabled={disabled} onClick={edit}>
+          {row.keys.some(item => item !== key) ? text.change : fields.edit}
+        </button>}
+        {copy && key && (row.fields ?? row.pair.mapping) && <button type="button" disabled={disabled} onClick={copy}>{fields.copy}</button>}
         {row.chosen && <button type="button" disabled={disabled} onClick={reset}>{text.reset}</button>}
       </div>
     </td>
@@ -98,6 +66,7 @@ function KeyReview({ input, cancel, open }: {
   const [mode, setMode] = useState<ComparedWriteMode>('merge');
   const [error, setError] = useState('');
   const [editing, setEditing] = useState<KeyReviewRow>();
+  const [copying, setCopying] = useState<KeyReviewRow>();
   const [excluded, setExcluded] = useState<ReadonlySet<ComparePair>>(new Set());
   const { panel, rows, setRows, count, done, stale, currentVersion } = useBatchPairScan(input, input.pairs,
     (pair, current) => readPair(input, pair, current));
@@ -108,7 +77,7 @@ function KeyReview({ input, cancel, open }: {
     if (checked) next.delete(pair); else next.add(pair);
     setExcluded(next); setError('');
   }
-  function change(row: KeyReviewRow, patch: Pick<KeyReviewRow, 'chosen' | 'mode'>) {
+  function change(row: KeyReviewRow, patch: Pick<KeyReviewRow, 'chosen' | 'fields' | 'mode'>) {
     if (!done || !currentVersion()) return;
     setRows(previous => previous.map(item => item === row ? { ...row, ...patch } : item));
     setError(''); setEditing(undefined);
@@ -119,7 +88,13 @@ function KeyReview({ input, cancel, open }: {
     catch (reason) { setError(errorMessage(reason)); }
   }
   if (editing && !stale) return <EditTransferKey row={editing} cancel={() => setEditing(undefined)}
-    apply={chosen => change(editing, { chosen })}/>;
+    apply={patch => change(editing, patch)}/>;
+  if (copying && !stale) return <CopyTransferFields template={copying} rows={selected} cancel={() => setCopying(undefined)}
+    apply={checked => {
+      if (!done || !currentVersion()) return;
+      const next = transferFieldCopies(rows, excluded, copying, checked);
+      setRows(next); setCopying(undefined); setError('');
+    }}/>;
   return <Modal title={text.open} wide onClose={cancel}>
     <div className="modal-content sqlite-data-compare">
       <section ref={panel} className="batch-subset transfer-key-review" tabIndex={-1}>
@@ -150,7 +125,9 @@ function KeyReview({ input, cancel, open }: {
                   aria-label={text.include(pair.source, pair.target)} onChange={event => include(pair, event.target.checked)}/>}
                   {pair.source} → {pair.target}</label></td>
                 {'error' in row ? <td colSpan={2} className="warning-text">{row.error}</td> :
-                  <TargetKey row={row} disabled={!done || !included} edit={() => setEditing(row)} reset={() => change(row, { chosen: undefined })}/>}
+                  <TargetKey row={row} disabled={!done || !included} edit={() => setEditing(row)}
+                    copy={selected.length > 1 ? () => setCopying(row) : undefined}
+                    reset={() => change(row, { chosen: undefined, fields: undefined })}/>}
                 <td>{pair.filter ? text.filtered(pair.filter.column) : text.entire}</td>
                 {count > 1 && <td>{!included ? text.excluded : !('error' in row) && <select aria-label={text.override(pair.source)}
                   disabled={!done} value={row.mode ?? ''} onChange={event => change(row, { mode: event.target.value ? event.target.value as ComparedWriteMode : undefined })}>

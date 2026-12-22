@@ -1,7 +1,7 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Locator } from '@playwright/test';
+import type { Locator, TestInfo } from '@playwright/test';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import { Client } from 'pg';
 import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../src/shared/contracts';
@@ -16,7 +16,7 @@ import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDa
 import { sqliteColumnsMessages } from '../../src/shared/sqliteColumns';
 import { postgresTableTransferZh as postgresTransfer } from '../../src/shared/postgresTableTransfer';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
-import { dataCompareBatchZh as batch, keyedTransferZh as keyed } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareBatchZh as batch, keyedTransferZh as keyed, transferFieldsZh as fields } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { tablePairRulesZh as rules } from '../../src/renderer/locales/tablePairRules.zh-CN';
 import { batchKeysZh as keys, dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { batchUpdateFieldsZh, dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
@@ -40,8 +40,8 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 
 type FixtureConnection = { exec(sql: string): Promise<void>; read(sql: string): Promise<unknown>; close(): Promise<void> };
 
-test('多表同步使用各表筛选，既核对同键行也拒绝不完整范围', async ({}, info) => {
-  test.setTimeout(135000);
+// 两种验收共用同一组回环地址、临时文件与进程所有权检查，分别启动独立的客户端。
+async function comparisonFixture(info: TestInfo) {
   const sqlite = dialect === 'sqlite', postgres = dialect === 'postgresql';
   const mysqlFamily = !sqlite && !postgres;
   const targetDialect = process.env.DBARK_BATCH_FILTER_TARGET_DIALECT ?? dialect;
@@ -81,55 +81,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     return { async exec(sql) { await client.query(sql); }, async read(sql) { return (await client.query<RowDataPacket[]>(sql))[0]; }, async close() { await client.end(); } };
   }
   if (sqlite) await mkdir(directory);
-  const left = await open(0);
-  let right: FixtureConnection | undefined;
-  try {
-    right = await open(1);
-    for (const db of [left, right]) for (const table of ['alpha', 'beta', 'gamma', 'delta']) {
-      const mappedTarget = db === right && table === 'alpha';
-      const constraint = !mysqlFamily && db === right && table === 'beta' ? ", CHECK (note <> '回滚验证值')" : '';
-      await db.exec('CREATE TABLE ' + table + ' (id INTEGER' + (mysqlFamily && mappedTarget ? ' NOT NULL' : ' PRIMARY KEY') +
-        ', ' + (mappedTarget ? 'district' : 'region') + ' INTEGER NOT NULL, note VARCHAR(32)' + constraint + ')' + (mysqlFamily ? ' ENGINE=InnoDB' : ''));
-    }
-    const tableEngine = mysqlFamily ? ' ENGINE=InnoDB' : '';
-    await left.exec("CREATE TABLE handoff_left (id INTEGER PRIMARY KEY, label VARCHAR(32) DEFAULT '缺省')" + tableEngine);
-    await right.exec('CREATE TABLE handoff_right (id INTEGER PRIMARY KEY)' + tableEngine);
-    await left.exec("INSERT INTO handoff_left VALUES (7, '来源')");
-    await right.exec('INSERT INTO handoff_right VALUES (7)');
-    await left.exec('CREATE TABLE draft_source (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
-    await right.exec('CREATE TABLE draft_target (id INTEGER PRIMARY KEY, label VARCHAR(32))' + tableEngine);
-    await left.exec('CREATE TABLE draft_aux (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
-    await right.exec('CREATE TABLE draft_aux_target (id INTEGER NOT NULL UNIQUE, note VARCHAR(32))' + tableEngine);
-    await left.exec("INSERT INTO draft_source VALUES (81,'选中'),(82,'范围外')");
-    await left.exec("INSERT INTO draft_aux VALUES (91,'第二对'),(92,'不得传输')");
-    await left.exec('CREATE TABLE hold_left (id INTEGER PRIMARY KEY)' + tableEngine);
-    await right.exec('CREATE TABLE hold_right (id INTEGER PRIMARY KEY)' + tableEngine);
-    await left.exec('INSERT INTO hold_left VALUES (93)');
-    await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
-    await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
-    await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
-    await right.exec("INSERT INTO beta VALUES(11,73,'右原值二'),(13,73,'右删除二'),(16,41,'另一范围保留')");
-    const fill = async (db: FixtureConnection, table: string, first: number, last: number, region: (id: number) => number, note: string) => {
-      for (let start = first; start <= last; start += 500) {
-        const rows = Array.from({ length: Math.min(500, last + 1 - start) }, (_, index) => {
-          const id = start + index;
-          return '(' + id + ',' + region(id) + ", '" + note + "')";
-        });
-        await db.exec('INSERT INTO ' + table + ' VALUES ' + rows.join(','));
-      }
-    };
-    for (const db of [left, right]) {
-      await fill(db, 'alpha', 1000, 11000, () => 0, '批次外');
-      await fill(db, 'beta', 1000, 1129, () => 73, '相同');
-      await fill(db, 'gamma', 1, 10001, id => (db === left ? id <= 5000 : id > 5000) ? 99 : 0, '预算样本');
-    }
-    await fill(left, 'delta', 1, 10001, () => 0, '未命中');
-    if (mysqlFamily) await right.exec("ALTER TABLE alpha ADD COLUMN local_only VARCHAR(32) NOT NULL DEFAULT '保留'");
-    const data = async (db: FixtureConnection) => Promise.all([
-      db.read('SELECT id,' + (db === right ? 'district AS region' : 'region') + ',note FROM alpha WHERE id<1000 ORDER BY id'),
-      db.read('SELECT id,region,note FROM beta WHERE id<1000 ORDER BY id'),
-    ]);
-    const sourceSnapshot = await data(left), targetSnapshot = await data(right);
+  async function connect() {
     if (sqlite) {
       await application.evaluate(({ dialog }, paths) => {
         const original = dialog.showOpenDialog;
@@ -161,6 +113,65 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       await page.reload();
     }
 
+  }
+  return { sqlite, postgres, mysqlFamily, user, targetDb, text, sync, page, application, command, names, databases, open, connect };
+}
+
+test('多表同步使用各表筛选，既核对同键行也拒绝不完整范围', async ({}, info) => {
+  test.setTimeout(135000);
+  const { sqlite, postgres, mysqlFamily, user, targetDb, text, sync, page, application, command, names, databases, open, connect } =
+    await comparisonFixture(info);
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const db of [left, right]) for (const table of ['alpha', 'beta', 'gamma', 'delta']) {
+      const mappedTarget = db === right && table === 'alpha';
+      const constraint = !mysqlFamily && db === right && table === 'beta' ? ", CHECK (note <> '回滚验证值')" : '';
+      await db.exec('CREATE TABLE ' + table + ' (id INTEGER' + (mysqlFamily && mappedTarget ? ' NOT NULL' : ' PRIMARY KEY') +
+        ', ' + (mappedTarget ? 'district' : 'region') + ' INTEGER NOT NULL, note VARCHAR(32)' + constraint + ')' + (mysqlFamily ? ' ENGINE=InnoDB' : ''));
+    }
+    const tableEngine = mysqlFamily ? ' ENGINE=InnoDB' : '';
+    await left.exec("CREATE TABLE handoff_left (id INTEGER PRIMARY KEY, label VARCHAR(32) DEFAULT '缺省')" + tableEngine);
+    await right.exec('CREATE TABLE handoff_right (id INTEGER PRIMARY KEY)' + tableEngine);
+    await left.exec("INSERT INTO handoff_left VALUES (7, '来源')");
+    await right.exec('INSERT INTO handoff_right VALUES (7)');
+    // 比较只选 id 与 note，额外来源列在追加和按键传输中都必须显式跳过。
+    await left.exec('CREATE TABLE draft_source (id INTEGER PRIMARY KEY, note VARCHAR(32), source_extra VARCHAR(32))' + tableEngine);
+    await right.exec('CREATE TABLE draft_target (id INTEGER PRIMARY KEY, label VARCHAR(32))' + tableEngine);
+    await left.exec('CREATE TABLE draft_aux (id INTEGER PRIMARY KEY, note VARCHAR(32))' + tableEngine);
+    await right.exec('CREATE TABLE draft_aux_target (id INTEGER NOT NULL UNIQUE, note VARCHAR(32))' + tableEngine);
+    await left.exec("INSERT INTO draft_source VALUES (81,'选中','不传输'),(82,'范围外','不传输')");
+    await left.exec("INSERT INTO draft_aux VALUES (91,'第二对'),(92,'不得传输')");
+    await left.exec('CREATE TABLE hold_left (id INTEGER PRIMARY KEY)' + tableEngine);
+    await right.exec('CREATE TABLE hold_right (id INTEGER PRIMARY KEY)' + tableEngine);
+    await left.exec('INSERT INTO hold_left VALUES (93)');
+    await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
+    await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
+    await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
+    await right.exec("INSERT INTO beta VALUES(11,73,'右原值二'),(13,73,'右删除二'),(16,41,'另一范围保留')");
+    const fill = async (db: FixtureConnection, table: string, first: number, last: number, region: (id: number) => number, note: string) => {
+      for (let start = first; start <= last; start += 500) {
+        const rows = Array.from({ length: Math.min(500, last + 1 - start) }, (_, index) => {
+          const id = start + index;
+          return '(' + id + ',' + region(id) + ", '" + note + "')";
+        });
+        await db.exec('INSERT INTO ' + table + ' VALUES ' + rows.join(','));
+      }
+    };
+    for (const db of [left, right]) {
+      await fill(db, 'alpha', 1000, 11000, () => 0, '批次外');
+      await fill(db, 'beta', 1000, 1129, () => 73, '相同');
+      await fill(db, 'gamma', 1, 10001, id => (db === left ? id <= 5000 : id > 5000) ? 99 : 0, '预算样本');
+    }
+    await fill(left, 'delta', 1, 10001, () => 0, '未命中');
+    if (mysqlFamily) await right.exec("ALTER TABLE alpha ADD COLUMN local_only VARCHAR(32) NOT NULL DEFAULT '保留'");
+    const data = async (db: FixtureConnection) => Promise.all([
+      db.read('SELECT id,' + (db === right ? 'district AS region' : 'region') + ',note FROM alpha WHERE id<1000 ORDER BY id'),
+      db.read('SELECT id,region,note FROM beta WHERE id<1000 ORDER BY id'),
+    ]);
+    const sourceSnapshot = await data(left), targetSnapshot = await data(right);
+    await connect();
     await (await command(text.title)).click();
     const single = page.getByRole('dialog', { name: text.title, exact: true });
     async function chooseReportFile(filePath?: string, defaultPath: string = reportText.defaultName) {
@@ -399,7 +410,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     expect(await right.read('SELECT id FROM hold_right')).toEqual([]);
     await batchTransfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
     // 同批按表覆盖写入方式。两张表各有一个已存在键和一个缺失键，能检出任一种方式退化为合并。
-    await left.exec("INSERT INTO draft_source VALUES (83,'选中')");
+    await left.exec("INSERT INTO draft_source VALUES (83,'选中','不传输')");
     await left.exec("INSERT INTO draft_aux VALUES (94,'第二对')");
     await right.exec("UPDATE draft_target SET label='待更新' WHERE id=81");
     await right.exec("UPDATE draft_aux_target SET note='目标保留' WHERE id=91");
@@ -1177,6 +1188,113 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     const singleTask = taskCenter.locator('article').filter({ hasText: '单表同步事务已确认回滚' });
     await singleTask.getByText(receiptText.singleDetail, { exact: true }).click();
     await expect(singleTask.getByRole('table', { name: receiptText.selectedScope })).toContainText('beta');
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
+
+test('异名键与普通列配对可跨表复用，排除缺列项并保留目标本地值', async ({}, info) => {
+  const { sqlite, postgres, mysqlFamily, targetDb, text, page, command, names, databases, open, connect } = await comparisonFixture(info);
+  const table = (name: string) => postgres ? '"public"."' + name + '"' : name;
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    const engine = mysqlFamily ? ' ENGINE=InnoDB' : '';
+    for (const suffix of ['a', 'b', 'c']) {
+      const columns = suffix === 'c' ? '' : ',note VARCHAR(32)';
+      const key = suffix === 'b' ? 'NOT NULL UNIQUE' : 'PRIMARY KEY';
+      await left.exec('CREATE TABLE bind_src_' + suffix + ' (id INTEGER PRIMARY KEY, local_tag VARCHAR(32)' + columns + ')' + engine);
+      await right.exec('CREATE TABLE bind_dst_' + suffix + ' (ref INTEGER ' + key + ", label VARCHAR(32), local_tag VARCHAR(32) DEFAULT '本地默认')" + engine);
+    }
+    await left.exec("INSERT INTO bind_src_a VALUES (101,'不得覆盖','甲'),(102,'不得写入','筛选之外')");
+    await left.exec("INSERT INTO bind_src_b VALUES (201,'不得传输','乙')");
+    await left.exec("INSERT INTO bind_src_c VALUES (301,'不得传输')");
+    await right.exec("INSERT INTO bind_dst_a VALUES (101,'待更新','本地保留')");
+    await connect();
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [index, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(table(index ? 'bind_dst_a' : 'bind_src_a'));
+    }
+    await single.getByLabel(text.filterColumn, { exact: true }).fill('note');
+    await single.getByLabel(text.filterTargetColumn, { exact: true }).fill('label');
+    await single.getByLabel(text.filterValue, { exact: true }).fill('甲');
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    for (const suffix of ['b', 'c']) {
+      await overview.getByLabel(batch.source, { exact: true }).selectOption(table('bind_src_' + suffix));
+      await overview.getByLabel(batch.target, { exact: true }).selectOption(table('bind_dst_' + suffix));
+      await overview.getByRole('button', { name: batch.add, exact: true }).click();
+    }
+    const openCheck = overview.getByRole('button', { name: keyed.open, exact: true });
+    await openCheck.click();
+    const check = page.getByRole('dialog', { name: keyed.open, exact: true });
+    const draft = check.getByRole('button', { name: keyed.create, exact: true });
+    const item = (suffix: string) => check.getByRole('row').filter({ hasText: 'bind_src_' + suffix });
+    await expect(check).toContainText(keyed.progress(3, 3, 0));
+    await item('a').getByRole('button', { name: keyed.change, exact: true }).click();
+    const editor = page.getByRole('dialog', { name: keyed.change, exact: true });
+    const applyFields = editor.getByRole('button', { name: keyed.apply, exact: true });
+    const assign = async (name: string, source: string) => {
+      await editor.getByRole('button', { name: fields.bind(name), exact: true }).click();
+      await editor.getByLabel(fields.sourceFor(name), { exact: true }).selectOption(source);
+    };
+    await editor.getByLabel(keyed.index, { exact: true }).selectOption('0');
+    await expect(editor).toContainText(fields.required(['ref']));
+    await expect(applyFields).toBeDisabled();
+    await assign('ref', 'id');
+    await assign('local_tag', '');
+    await editor.getByLabel(fields.search, { exact: true }).fill('label');
+    await assign('label', 'note');
+    await editor.getByLabel(fields.search, { exact: true }).fill('');
+    await expect(editor).toContainText(fields.count(2, 3));
+    await applyFields.click();
+    await expect(item('a')).toContainText('id → ref');
+    // 第三对已有自己的配对，但缺少范例的普通列。预览要保留现值，不能允许部分覆盖。
+    await item('c').getByRole('button', { name: keyed.change, exact: true }).click();
+    await editor.getByLabel(keyed.index, { exact: true }).selectOption('0');
+    await assign('ref', 'id');
+    await editor.getByRole('button', { name: fields.keysOnly, exact: true }).click();
+    await applyFields.click();
+    await item('a').getByRole('button', { name: fields.copy, exact: true }).click();
+    const copy = page.getByRole('dialog', { name: fields.copyTitle, exact: true });
+    const copyButton = copy.getByRole('button', { name: fields.copyApply, exact: true });
+    await expect(copyButton).toBeDisabled();
+    await expect(copy.getByLabel(fields.copyTo(table('bind_src_c')), { exact: true })).toBeDisabled();
+    await expect(copy.getByRole('row').filter({ hasText: 'bind_src_c' })).toContainText(fields.pairSummary(1));
+    await expect(copy).toContainText(fields.missing(['note'], []));
+    await copy.getByRole('button', { name: fields.copyAll, exact: true }).click();
+    await expect(copy.getByRole('status')).toHaveText(fields.selected(1, 1));
+    await copy.locator('summary').first().click();
+    if (sqlite) await copy.screenshot({ path: info.outputPath('复用传输字段配对.png') });
+    await copyButton.click();
+    await expect(item('b')).toContainText('id → ref');
+    await expect(item('b')).toContainText(keyed.unique(''));
+    await expect(item('c')).toContainText('id → ref');
+    await item('c').getByRole('button', { name: keyed.reset, exact: true }).click();
+    await expect(draft).toBeDisabled();
+    await check.getByRole('button', { name: keyed.excludeUnmatched, exact: true }).click();
+    await expect(check).toContainText(keyed.inclusion(2, 3));
+    await draft.click();
+    const transfer = page.getByRole('dialog', { name: sqlite ? sqliteTransfer.title : postgres ? postgresBatchTransfer.title : mysqlDataTransferTitle, exact: true });
+    await transfer.getByRole('button', { name: sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview, exact: true }).click();
+    await transfer.getByLabel(sqlite ? sqliteTransfer.confirm : postgres ? postgresBatchTransfer.confirm : mysqlTransfer.targetHint, { exact: true }).fill(sqlite ? 'main' : targetDb);
+    if (mysqlFamily) await transfer.getByRole('checkbox', { name: mysqlTransfer.mergeAcknowledge, exact: true }).check();
+    expect(await right.read('SELECT label FROM bind_dst_a')).toEqual([{ label: '待更新' }]);
+    expect(await right.read('SELECT ref FROM bind_dst_b')).toEqual([]);
+    await transfer.getByRole('button', { name: sqlite ? sqliteTransfer.apply : postgres ? postgresBatchTransfer.applyBatchWrite : mysqlTransfer.apply, exact: true }).click();
+    await expect(transfer.getByRole('button', { name: batch.openTransferScope, exact: true })).toBeEnabled();
+    expect(await right.read('SELECT ref,label,local_tag FROM bind_dst_a')).toEqual([{ ref: 101, label: '甲', local_tag: '本地保留' }]);
+    expect(await right.read('SELECT ref,label,local_tag FROM bind_dst_b')).toEqual([{ ref: 201, label: '乙', local_tag: '本地默认' }]);
+    expect(await right.read('SELECT ref FROM bind_dst_c')).toEqual([]);
+    await transfer.getByRole('button', { name: batch.backToDataComparison, exact: true }).click();
+    await openCheck.click();
+    await expect(check).toContainText(keyed.progress(3, 3, 0));
+    await expect(draft).toBeDisabled();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

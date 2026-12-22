@@ -13,6 +13,7 @@ import { errorMessage, invoke, uid } from '../lib';
 import { collectMysqlTransferDependencies } from '../mysqlDataTransferDependencies';
 import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
 import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
+import { mysqlComparedFields } from '../comparedTableTransfer';
 import { transferredTableComparison, transferFieldPairs, type TransferReview, type TransferReviewScope } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
@@ -165,6 +166,18 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         const missingTargets = initialDraft.tables.map(name => initialDraft.tableNames?.find(pair => pair.source === name)?.target ?? name)
           .filter(name => !targets.includes(name));
         if (missingTargets.length) throw Error(text.invalid + ' ' + missingTargets.join('、'));
+        // 直接追加的比较草稿没有经过按键目录核对，补齐显式跳过项后再整体更新。按键草稿保留核对时的目录用于检测漂移。
+        if (initialDraft.content === 'append' && initialDraft.mappings?.length) {
+          const complete: MysqlDataTransferFieldMapping[] = [];
+          for (const mapping of initialDraft.mappings) {
+            const taskId = uid();
+            active.current!.taskId = taskId;
+            const info = await invoke('mysql.dataTransfer.fields', { ...initialDraft.source, table: mapping.table, taskId });
+            if (!current || active.current?.cancelled) return false;
+            complete.push({ ...mapping, fields: mysqlComparedFields(mapping.fields, info.columns.map(column => column.name)) });
+          }
+          setMappings(complete);
+        }
       }, taskId);
     });
     return () => { current = false; };
@@ -426,7 +439,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       const names = new Set(right.columns.map(column => column.name));
       setFieldEditor({ table, source: left.columns, target: right.columns, matchKey: mapping?.matchKey,
         matchKeys: right.transferMatchKeys ?? [], fields: left.columns.map(column => {
-        const targetName = configured.has(column.name) ? configured.get(column.name) : column.name;
+        const targetName = mapping ? configured.get(column.name) : column.name;
         return { source: column.name, target: targetName && names.has(targetName) ? targetName : null };
       }) });
     }, taskId);

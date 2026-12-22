@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { dataCompareBatchConfigurationSchema, type ComparePair, type ComparePairEndpoints, type DataCompareBatchConfiguration } from '../shared/dataCompareBatch';
 import { sqliteCompareCondition } from '../shared/dataComparePairFilter';
-import { mysqlDataTransferConfigurationSchema, type MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
+import { mysqlDataTransferConfigurationSchema, type MysqlDataTransferConfiguration, type MysqlDataTransferFieldMapping } from '../shared/mysqlDataTransfer';
 import { postgresTableTransferBatchConfigurationSchema, postgresTableTransferConfigurationSchema,
   type PostgresTableTransferBatchConfiguration, type PostgresTableTransferConfiguration } from '../shared/postgresTableTransfer';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
@@ -37,10 +37,19 @@ function networkSourceFilter(filter?: ComparePair['filter']) {
   return filter && 'text' in filter ? { mode: 'all' as const, rules: [{ column: filter.column, operator: 'CONTAINS' as const, value: filter.text }] } : undefined;
 }
 
-export type ComparedTransferKey = { pair: ComparePair; key: CompareIndexKey; mode?: ComparedWriteMode };
+export type ComparedTransferKey = { pair: ComparePair; key: CompareIndexKey; mode?: ComparedWriteMode; sourceNames?: string[] };
 export type ComparedWriteMode = 'merge' | 'update-existing' | 'skip-existing';
 type KeyPlan = { mode: ComparedWriteMode; rows: ComparedTransferKey[] };
 const mysqlModes = { merge: 'merge', 'update-existing': 'updateExisting', 'skip-existing': 'insertMissing' } as const;
+
+/** MySQL 传输按完整来源目录核对字段变化。未参与比较投影的列须显式跳过，不能默认恢复其同名配对。 */
+export function mysqlComparedFields(fields: MysqlDataTransferFieldMapping['fields'], sourceNames: string[]) {
+  const configured = new Map(fields.map(field => [field.source, field.target]));
+  const names = new Set(sourceNames);
+  if (names.size !== sourceNames.length || configured.size !== fields.length || fields.some(field => !names.has(field.source)))
+    throw Error(keyedText.missing);
+  return sourceNames.map(source => ({ source, target: configured.get(source) ?? null }));
+}
 
 /** 比较可以按任意字段配对，写入只能领取目标完整键。默认比较要求两侧主键同名，不能自行改选业务键。 */
 export function resolveComparedTransferKey(pair: ComparePair, sourcePrimary: string[], keys: CompareIndexKey[]): ComparedTransferKey {
@@ -79,8 +88,12 @@ export function comparedTransferDraft(input: DataCompareBatchConfiguration, plan
     }) };
   }
   if (family === 'mysql') {
-    const mappings = pairs.flatMap((pair, i) => pair.mapping ? [{ table: pair.source,
-      ...namedKey(i), fields: pair.mapping.map(({ source, target }) => ({ source, target })) }] : []);
+    const mappings = pairs.flatMap((pair, i) => {
+      if (!pair.mapping) return [];
+      const names = plan?.rows[i].sourceNames;
+      const fields = pair.mapping.map(({ source, target }) => ({ source, target }));
+      return [{ table: pair.source, ...namedKey(i), fields: names ? mysqlComparedFields(fields, names) : fields }];
+    });
     const tableContents = pairs.flatMap((pair, i) => {
       const selected = override(i);
       return selected ? [{ table: pair.source, content: mysqlModes[selected] }] : [];
