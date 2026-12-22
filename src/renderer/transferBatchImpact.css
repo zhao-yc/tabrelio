@@ -13,3 +13,8 @@
 .transfer-impact :is(th,td):nth-child(-n+2){text-align:left;white-space:pre-wrap;overflow-wrap:anywhere}
 .transfer-impact :is(th,td):first-child{width:42%}
 .transfer-impact td:first-child div,.transfer-impact small{color:var(--muted)}
+.transfer-impact td input[type=checkbox]{margin:0 7px 0 0;vertical-align:middle}
+.transfer-split-open{margin:6px 0 0 10px}
+.transfer-split-groups{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:12px;margin:8px 0 12px}
+.transfer-split-groups>div{border:1px solid var(--line-soft);border-radius:6px;padding:8px 12px;overflow-wrap:anywhere;white-space:pre-wrap}
+.transfer-split-groups strong{display:block;margin-bottom:4px}

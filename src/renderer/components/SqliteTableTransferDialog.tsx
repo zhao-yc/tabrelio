@@ -21,6 +21,8 @@ import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
 import { TransferBatchImpact } from './TransferBatchImpact';
+import { useTransferSplit } from './TransferBatchSplit';
+import { splitEntries } from '../transferBatchSplit';
 import { sqliteImpact } from '../transferBatchImpact';
 import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
 import type { SqliteForeignKeyDraft } from './SqliteTransferForeignKeys';
@@ -82,7 +84,9 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const availableModes = sameFile ? sqliteTableTransferModes.filter(writesExistingSqliteTables) : sqliteTableTransferModes;
   const [objects, setObjects] = useState<Catalogue>();
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState(''), [selected, setSelected] = useState<string[]>([]);
-  const [tables, setTables] = useState<Pair[]>(() => initialDraft?.copy.tables.map(transferPairDraft) ?? []);
+  const [allTables, setTables] = useState<Pair[]>(() => initialDraft?.copy.tables.map(transferPairDraft) ?? []);
+  const split = useTransferSplit();
+  const tables = split.part ? splitEntries(allTables, split.part.current, pair => pair.source) : allTables;
   const [mode, setMode] = useState<SqliteTableTransferMode>(initialDraft?.copy.mode ?? 'data');
   const [views, setViews] = useState<ViewPair[]>([]), [selectedViews, setSelectedViews] = useState<string[]>([]);
   const [parentTables, setParentTables] = useState<SqliteTableCopyParentPair[]>([]);
@@ -194,7 +198,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     if (previous) void release(previous.plan.previewId);
   }
   function edit(action: () => void) {
-    if (active.current || readingProfile.current || unknown) return;
+    if (active.current || readingProfile.current || unknown || split.part) return;
+    split.edited();
     clearPreview(); setError(''); setReceipt(''); setDependencyNotice(''); action();
   }
   function changeTargetName(table: string, name: string) {
@@ -242,7 +247,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       if (!alive.current) return false;
       if (leftVersion !== version(left) || rightVersion !== version(right)) throw Error(text.changed);
       clearPreview(); setError(''); setReceipt(''); setDependencyNotice('');
-      setSource(left); setTarget(right); setMode(saved.copy.mode); setTables(restored);
+      split.edited(); setSource(left); setTarget(right); setMode(saved.copy.mode); setTables(restored);
       setViews(restoredViews); setSelectedViews([]);
       setParentTables(restoredParents);
       setIncludeTriggers(saved.copy.includeTriggers === true);
@@ -310,7 +315,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
 
   /** 所有文件写入仍通过原建表应用令牌，迟到的只读预览必须释放。 */
   async function run(apply: boolean) {
-    if (active.current || readingProfile.current || !validEndpoints || unknown || !apply && !planReady) return;
+    if (active.current || readingProfile.current || !validEndpoints || unknown || split.locked || !apply && !planReady) return;
     const reviewed = currentPreview, taskId = uid();
     if (apply && (!reviewed || reviewed !== ownedPreview.current || confirmation !== reviewed.plan.confirmation)) return;
     if (apply && Date.parse(reviewed!.plan.expiresAt) <= Date.now()) { clearPreview(); setError(text.changed); return; }
@@ -331,7 +336,9 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         if (!alive.current) return;
         setUnknown(result.outcome === 'unknown');
         setReceipt(result.message);
+        if (result.outcome === 'unknown') split.settle('unknown');
         if (result.outcome === 'committed' && result.fact.commitAcknowledged) {
+          split.settle('committed');
           if (result.definitionVerified) {
             const { copy, targetConnectionId } = reviewed.configuration;
             const pairs = copy.tables.filter(pair => (pair.mode ?? copy.mode) !== 'structure').map(pair => ({
@@ -358,6 +365,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         ownedPreview.current = value; setPreview(value);
       }
     } catch (reason) {
+      if (apply) split.settle('unknown');
       if (alive.current) setError(errorMessage(reason));
     } finally {
       if (apply && reviewed) await release(reviewed.plan.previewId);
@@ -378,6 +386,14 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
 
   const close = () => { if (!active.current && !readingProfile.current) onClose(); };
   const plan = currentPreview?.plan;
+  const impact = currentPreview ? sqliteImpact(currentPreview.plan.transferRows, currentPreview.configuration.copy) : [];
+  const groups = split.controls({
+    source: { connectionId: source, database: 'main' }, target: { connectionId: target, database: 'main' },
+    id: plan?.previewId, rows: impact, pairs: tables.map(pair => ({ source: pair.source, target: pair.name })),
+    available: !hasCopies && !views.length && !!currentPreview, busy: busy || loadingProfile,
+    reset() { clearPreview(); setReceipt(''); setError(''); setDataCheck(undefined); setDependencyNotice(''); },
+    advance(remaining) { setTables(splitEntries(allTables, remaining, pair => pair.source)); setSelected([]); },
+  });
   const confirmationLabel = replacing ? text.confirmReplace : plan?.tables || (plan?.views?.length ?? 0) > 1 ? text.confirm :
     plan?.views ? text.confirmView : text.confirmTable;
   const batchModes = useTransferBatchModes<SqliteTableTransferMode>({
@@ -429,10 +445,11 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   });
   if (checkingData && receipt && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={text.title} wide onClose={close} subdialog={batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={groups.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
     <div className="modal-content">
       {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.copy.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
-      <TransferNamedProfiles kind="sqlite" options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
+      {groups.summary}
+      {!split.part && <><TransferNamedProfiles kind="sqlite" options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
         list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <fieldset disabled={disabled}>
         <div className="form-grid">
@@ -579,11 +596,11 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
             <button type="button" onClick={() => edit(() => setParentTables(items => items.filter(item => item !== pair)))}>{text.remove(pair.source)}</button>
           </div>)}
         </fieldset>}
-      </fieldset>
+      </fieldset></>}
       {plan && <fieldset className="transfer-impact-preview" disabled={disabled}>
         <legend>{text.preview}</legend>
         <p>{connections.find(item => item.id === target)?.name} / main</p>
-        <TransferBatchImpact key={plan.previewId} rows={sqliteImpact(plan.transferRows, currentPreview.configuration.copy)}/>
+        <TransferBatchImpact key={plan.previewId} rows={impact} action={groups.action}/>
         <ol>{[...(plan.tables ?? (plan.views ? [] : [plan.target.table])), ...(plan.views ?? [])].map(name => <li key={name}>{name}</li>)}</ol>
         {plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
@@ -604,7 +621,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       }}/>}
       <button disabled={busy || loadingProfile} onClick={close}>{initialDraft && !fromTree ? compareText.backToDataComparison : text.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
-      <button disabled={disabled || loading || !validEndpoints || !planReady || !targetFiltersReady} onClick={() => void run(false)}>{text.preview}</button>
+      <button disabled={disabled || split.locked || loading || !validEndpoints || !planReady || !targetFiltersReady} onClick={() => void run(false)}>{text.preview}</button>
       <button className="primary" disabled={disabled || !currentPreview || confirmation !== currentPreview.plan.confirmation}
         onClick={() => void run(true)}>{replacing ? mixed ? text.applyMixedReplace : text.applyReplace : text.apply}</button>
     </footer>

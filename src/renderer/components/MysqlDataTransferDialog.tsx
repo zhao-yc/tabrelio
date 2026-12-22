@@ -22,6 +22,8 @@ import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
 import { TransferBatchImpact } from './TransferBatchImpact';
+import { useTransferSplit } from './TransferBatchSplit';
+import { splitEntries } from '../transferBatchSplit';
 import { mysqlImpact } from '../transferBatchImpact';
 import type { ModeEdits } from '../transferBatchModes';
 import { mysqlTransferFields } from '../transferBatchColumns';
@@ -87,7 +89,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
 }) {
   const [source, setSource] = useState<MysqlDataTransferEndpoint>(initialStructure?.source ?? initialDraft?.source ?? blank);
   const [target, setTarget] = useState<MysqlDataTransferEndpoint>(initialStructure?.target ?? initialDraft?.target ?? blank);
-  const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>(initialStructure?.tables ?? initialDraft?.tables ?? []), [tableSearch, setTableSearch] = useState('');
+  const [catalogue, setCatalogue] = useState<string[] | null>(null), [allTables, setTables] = useState<string[]>(initialStructure?.tables ?? initialDraft?.tables ?? []), [tableSearch, setTableSearch] = useState('');
+  const split = useTransferSplit();
+  const tables = split.part ? splitEntries(allTables, split.part.current, name => name) : allTables;
   const [viewCatalogue, setViewCatalogue] = useState<string[] | null>(null), [views, setViews] = useState<string[]>(initialStructure?.views ?? []);
   const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>(initialStructure ? 'schema' : initialDraft?.content ?? 'all');
   const [tableContents, setTableContents] = useState<MysqlDataTransferTableContent[]>(initialDraft?.tableContents ?? []);
@@ -146,7 +150,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     if (previewId) void invoke('mysql.dataTransfer.release', { previewId }).catch(() => undefined);
   }
   useEffect(() => { alive.current = true; return () => { alive.current = false; release(); }; }, []);
-  function invalidate() { release(); setPreview(null); setResult(null); setDataCheck(undefined); setConfirm(''); setAcknowledge(false); setError(''); setDependencyNotice(''); }
+  function invalidate() { release(); split.edited(); setPreview(null); setResult(null); setDataCheck(undefined); setConfirm(''); setAcknowledge(false); setError(''); setDependencyNotice(''); }
   function clearCollationChoices() { setCollationMappings([]); setCollationChoices([]); }
   /** 同步占用窗口，确保重复点击或关闭不能发出第二个请求。 */
   async function run(operation: () => Promise<void | boolean>, taskId?: string): Promise<boolean> {
@@ -477,6 +481,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     invalidate(); setMappings(items => [...items.filter(item => item.table !== fieldEditor.table), mapping.data]); setFieldEditor(null);
   }
   function review() {
+    if (split.locked) return;
     // 从比较进入时固定两端，已有表配对只参与解析所选对象的依赖。
     const { viewTablePairs, viewDependencyPairs, parentTablePairs } = initialStructure ?? {};
     const parsed = mysqlDataTransferPreviewSchema.safeParse({ ...selectedConfiguration, ...(viewTablePairs?.length ? { viewTablePairs } : {}),
@@ -512,7 +517,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     }, parsed.data.taskId);
   }
   function apply() {
-    if (!preview?.tables.length || lease.current !== preview.previewId || !acknowledge || confirm !== target.database || !configuration.success) return;
+    if (split.locked || !preview?.tables.length || lease.current !== preview.previewId || !acknowledge || confirm !== target.database || !configuration.success) return;
     const configuredTransfer = configuration.data;
     const taskId = uid(), approval = preview, previewId = approval.previewId;
     void run(async () => {
@@ -523,6 +528,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         if (alive.current) {
           setResult(response);
           if (response.status === 'completed' && response.dataOutcome === 'committed') {
+            split.settle('committed');
             const configured = new Set(mappings.map(mapping => mapping.table));
             const fieldsByTable = new Map(approval.mappings?.filter(mapping => configured.has(mapping.table)).map(mapping => [mapping.table, mapping]));
             const keysByTarget = new Map(approval.merge?.map(table => [table.name, table.keys]));
@@ -533,9 +539,10 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
                 transferScope: mysqlTransferReviewScope(sourceName, table.content ?? contents.get(sourceName), configuredTransfer) };
             });
             setDataCheck(transferredTableComparison('mysql', source, target, pairs));
-          }
+          } else if (response.dataOutcome !== 'rolled-back') split.settle('unknown');
         }
       } finally {
+        if (!response && alive.current) split.settle('unknown');
         onRefresh(target.connectionId, response);
         await invoke('mysql.dataTransfer.release', { previewId }).catch(() => undefined);
       }
@@ -617,6 +624,23 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const endpointName = (value: MysqlDataTransferEndpoint) =>
     (connections.find(item => item.id === value.connectionId)?.name ?? value.connectionId) + ' · ' + value.database;
   const configuration = mysqlDataTransferConfigurationSchema.safeParse(selectedConfiguration);
+  const impact = preview ? mysqlImpact(preview, content) : [];
+  const groups = split.controls({
+    source, target, rows: impact, id: preview?.previewId, busy,
+    pairs: tables.map(name => ({ source: name, target: targetTableOf(name) })),
+    available: !initialStructure && !creations.length && !views.length && !fieldEditor && configuration.success &&
+      !!preview && lease.current === preview.previewId,
+    reset: invalidate,
+    advance(remaining) {
+      // 已提交表重新加入时必须按新配对编辑，不能复用旧别名、键、筛选及覆盖方式。
+      const next = splitEntries(allTables, remaining, name => name);
+      const keep = ({ table }: { table: string }) => next.includes(table);
+      setTables(next); setTableContents(items => items.filter(keep));
+      setTableNames(items => items.filter(item => next.includes(item.source)));
+      setMappings(items => items.filter(keep)); setSourceFilters(items => items.filter(keep)); setTargetFilters(items => items.filter(keep));
+      setFilterEditors({}); setFieldEditor(null); setMappingTable(''); setExternalParents(null);
+    },
+  });
   const filteredDestinations = new Set(preview?.sourceSelection?.filter(item => item.filtered).map(item => item.name));
   const shownSourceRows = preview?.sourceSelection?.filter(item => overrides ? item.content === 'append' || item.content === 'all' : !preview.replacement && !preview.merge) ?? [];
   const sqlSteps = preview ? [
@@ -699,7 +723,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={title} wide onClose={close} subdialog={batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
+  return <Modal title={title} wide onClose={close} subdialog={groups.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
     {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.content === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -707,7 +731,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure && !dataTables.length ? text.structureConsequences : mixedCreation ? text.mixedCreationConsequences : overrides && existingTableMode ? text.mixedConsequences : append ? text.appendConsequences : primaryMode ? text[`${primaryMode}Consequences`] :
         rangeReplace ? text.replaceRangeConsequences : replace ? text.replaceConsequences : text.consequences}</p>
       {viewsWithWrites && <p>{text.viewWriteConsequences}</p>}</UsageHelp><ErrorBox message={error}/>
-    {initialStructure ? <>
+    {groups.summary}
+    {!split.part && <>{initialStructure ? <>
       <p>{endpointName(source)} → {endpointName(target)}</p>
       {!synchronizeViews && tables.length > 0 && <Field label={text.mode}>
         <select aria-label={text.mode} value={content} disabled={busy} onChange={event => {
@@ -923,10 +948,11 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         {text.tablePair(item.sourceCollation, item.targetCollation)}</li>)}</ul>}
       {!!collationMappings.length && <button type="button" onClick={() => { invalidate(); setCollationMappings([]); }}>{text.clearCollationMappings}</button>}
     </fieldset>}
+    </>}
     {preview && <fieldset className="schema-compare-preview transfer-impact-preview" disabled={busy}>
       <legend>{text.preview}</legend>
       <p>{source.database} ({preview.sourceVersion}) → {target.database} ({preview.targetVersion})</p>
-      {!synchronizeViews && <TransferBatchImpact key={preview.previewId} rows={mysqlImpact(preview, content)}/>}
+      {!synchronizeViews && <TransferBatchImpact key={preview.previewId} rows={impact} action={groups.action}/>}
       {preview.collationSelectionRequired && <p role="status">{text.collationMappingMissing}</p>}
       {!!preview.collationMappings?.length && <>
         <ul>{preview.collationMappings.map(item => <li key={item.charset + '/' + item.sourceCollation}>
@@ -1020,7 +1046,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {result.triggers && <ul>{result.triggers.map(item => <li key={item.name}>{item.table} · {item.name} · {text.triggerReceipt[item.status]}</li>)}</ul>}
     </section>}
   </div><footer className="modal-footer">
-    <button disabled={busy || !objects.length || !target.connectionId || !target.database} onClick={review}>{synchronizeViews ? text.compareViews : text.preview}</button>
+    <button disabled={busy || split.locked || !objects.length || !target.connectionId || !target.database} onClick={review}>{synchronizeViews ? text.compareViews : text.preview}</button>
     <button className="primary" disabled={busy || !preview?.tables.length || !acknowledge || confirm !== target.database} onClick={apply}>{synchronizeViews ? text.applyViews : text.apply}</button>
     <button disabled={!active.current?.taskId} onClick={() => {
       const task = active.current;

@@ -1,0 +1,15 @@
+export const transferSplitZh = {
+  open: '分批传输', intro: '勾选本批要传输的表，未勾选的表暂缓。每批单独预览、确认和提交，后续失败不会撤销已提交的批次。',
+  first: '本批传输', later: '暂缓传输', selected: (name: string) => '本批传输 ' + name,
+  pick: '勾选显示的表', defer: '暂缓显示的表', clear: '取消全部勾选',
+  summary: (first: number, later: number) => `本批 ${first} 张表，暂缓 ${later} 张表`,
+  visible: (count: number) => `筛选隐藏了 ${count} 张表，请显示全部表后核对分组。`,
+  size: '请至少勾选一张表，并至少暂缓一张表。', stale: '连接或预览清单已变化，请返回后重新预览。',
+  overlap: '本批目标中包含暂缓表的来源，请将这些表放在同一批或调整顺序。',
+  confirm: '已核对两批表和删除范围，分批后将重新预览', apply: '应用分批', cancel: '取消',
+  plan: '传输分批清单', restore: '恢复原清单', next: '继续处理暂缓表', done: '已提交',
+  pending: '分批不会自动写入。请重新预览并确认本批。可以恢复原清单再调整配置。',
+  committed: '本批已提交。继续时只带入暂缓表，保留原来的逐表配置。关闭窗口将放弃暂缓清单。',
+  unknown: '未能确认本批写入结果，请先核对目标数据，避免重复写入。',
+  followup: (n: number) => `已移出本次提交的表，剩余 ${n} 张暂缓表。请重新核对配置并预览。`,
+};
