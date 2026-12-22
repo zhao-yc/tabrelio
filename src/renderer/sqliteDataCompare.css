@@ -43,3 +43,9 @@
 .sqlite-data-compare-pager select{width:auto}
 .sqlite-data-sync-preview-rows{max-height:160px;overflow:auto;overflow-wrap:anywhere}
 .sqlite-data-sync-preview-choice{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.transfer-key-review{min-width:0;overflow-wrap:anywhere}
+.transfer-key-review .field,.transfer-key-review select{min-width:0;max-width:100%}
+.transfer-key-review td select{width:100%}
+.transfer-key-review td .batch-key-tools{margin-top:4px}
+.transfer-key-review td .batch-key-tools button{min-height:24px;padding:2px 6px;font-size:11px;white-space:normal}
+.transfer-key-review .batch-key-list table{min-width:640px}

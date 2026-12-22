@@ -37,7 +37,7 @@ function networkSourceFilter(filter?: ComparePair['filter']) {
   return filter && 'text' in filter ? { mode: 'all' as const, rules: [{ column: filter.column, operator: 'CONTAINS' as const, value: filter.text }] } : undefined;
 }
 
-export type ComparedTransferKey = { pair: ComparePair; key: CompareIndexKey };
+export type ComparedTransferKey = { pair: ComparePair; key: CompareIndexKey; mode?: ComparedWriteMode };
 export type ComparedWriteMode = 'merge' | 'update-existing' | 'skip-existing';
 type KeyPlan = { mode: ComparedWriteMode; rows: ComparedTransferKey[] };
 const mysqlModes = { merge: 'merge', 'update-existing': 'updateExisting', 'skip-existing': 'insertMissing' } as const;
@@ -59,17 +59,20 @@ export function resolveComparedTransferKey(pair: ComparePair, sourcePrimary: str
 export function comparedTransferDraft(input: DataCompareBatchConfiguration, plan?: KeyPlan): ComparedTransferDraft {
   const { family, source, target, pairs } = input;
   if (plan && (plan.rows.length !== pairs.length || pairs.some((pair, i) => plan.rows[i]?.pair !== pair))) throw Error(keyedText.stale);
-  const mode = plan?.mode ?? 'append';
-  function matchKey(i: number) {
+  // 单表没有独立的覆盖入口，缩小清单后须把该表最终选定的方式提升为草稿方式。
+  const mode = plan ? (pairs.length === 1 ? plan.rows[0].mode ?? plan.mode : plan.mode) : 'append';
+  // 明确选择和跟随默认值是两种设置，即便当前值相同，更改草稿默认方式后也不能混用。
+  const override = (i: number) => pairs.length > 1 ? plan?.rows[i].mode : undefined;
+  function namedKey(i: number) {
     const key = plan?.rows[i].key;
     // SQLite 行号主键没有索引名。MySQL 显式配对需绑定 PRIMARY，避免误用来源主键。
-    if (!key || key.primary && (family === 'sqlite' || !pairs[i].mapping)) return undefined;
-    return { name: key.name, columns: key.columns };
+    if (!key || key.primary && (family === 'sqlite' || !pairs[i].mapping)) return {};
+    return { matchKey: { name: key.name, columns: key.columns } };
   }
   if (family === 'sqlite') {
     return { family, configuration: sqliteTableTransferConfigurationSchema.parse({ targetConnectionId: target.connectionId,
       copy: { sourceConnectionId: source.connectionId, mode, tables: pairs.map((pair, i) => ({
-        ...(matchKey(i) && { matchKey: matchKey(i) }),
+        ...namedKey(i), ...(override(i) && { mode: override(i) }),
         source: pair.source, name: pair.target, columns: pair.mapping?.map(({ source, target: name }) => ({ source, name })),
         sourceFilter: pair.filter && sqliteCompareCondition({ column: pair.filter.column, value: pair.filter.value }),
       })) },
@@ -77,18 +80,24 @@ export function comparedTransferDraft(input: DataCompareBatchConfiguration, plan
   }
   if (family === 'mysql') {
     const mappings = pairs.flatMap((pair, i) => pair.mapping ? [{ table: pair.source,
-      ...(matchKey(i) && { matchKey: matchKey(i) }), fields: pair.mapping.map(({ source, target }) => ({ source, target })) }] : []);
+      ...namedKey(i), fields: pair.mapping.map(({ source, target }) => ({ source, target })) }] : []);
+    const tableContents = pairs.flatMap((pair, i) => {
+      const selected = override(i);
+      return selected ? [{ table: pair.source, content: mysqlModes[selected] }] : [];
+    });
     const tableNames = pairs.filter(pair => pair.source !== pair.target).map(({ source, target }) => ({ source, target }));
     const sourceFilters = pairs.flatMap(pair => {
       const filter = networkSourceFilter(pair.filter);
       return filter ? [{ table: pair.source, filterMode: filter.mode, filters: filter.rules }] : [];
     });
-    return { family, configuration: mysqlDataTransferConfigurationSchema.parse({ source, target, content: plan ? mysqlModes[plan.mode] : 'append', tables: pairs.map(pair => pair.source),
+    return { family, configuration: mysqlDataTransferConfigurationSchema.parse({ source, target, content: mode === 'append' ? mode : mysqlModes[mode], tables: pairs.map(pair => pair.source),
+      ...(tableContents.length && { tableContents }),
       mappings: mappings.length ? mappings : undefined, tableNames: tableNames.length ? tableNames : undefined,
       sourceFilters: sourceFilters.length ? sourceFilters : undefined,
     }) };
   }
-  const tables = pairs.map(pair => ({ source: postgresName(pair.source), target: postgresName(pair.target),
+  const tables = pairs.map((pair, i) => ({ source: postgresName(pair.source), target: postgresName(pair.target),
+    ...(override(i) && { mode: override(i) }),
     mapping: pair.mapping?.map(field => ({ ...field, key: !!plan && field.key })), sourceFilter: networkSourceFilter(pair.filter),
   }));
   if (tables.length === 1) {

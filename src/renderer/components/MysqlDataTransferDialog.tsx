@@ -81,7 +81,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>(initialStructure?.tables ?? initialDraft?.tables ?? []), [tableSearch, setTableSearch] = useState('');
   const [viewCatalogue, setViewCatalogue] = useState<string[] | null>(null), [views, setViews] = useState<string[]>(initialStructure?.views ?? []);
   const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>(initialStructure ? 'schema' : initialDraft?.content ?? 'all');
-  const [tableContents, setTableContents] = useState<MysqlDataTransferTableContent[]>([]);
+  const [tableContents, setTableContents] = useState<MysqlDataTransferTableContent[]>(initialDraft?.tableContents ?? []);
   const [includeTriggers, setIncludeTriggers] = useState(initialStructure?.includeTriggers === true);
   const [externalTriggers, setExternalTriggers] = useState<MysqlDataTransferTableReference[]>(initialStructure?.triggerReferences ?? []);
   const [triggerMappings, setTriggerMappings] = useState<MysqlDataTransferTriggerMapping[]>(initialStructure?.triggerMappings ?? []);

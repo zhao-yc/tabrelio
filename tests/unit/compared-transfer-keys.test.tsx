@@ -62,6 +62,18 @@ it('按键核对只读取目录。取消、连接失效和部分读取失败均�
     expect(calls.slice(-4)).toEqual(['甲', '乙键', '丙', '丁键']);
     await click(text.create);
     expect(open).not.toHaveBeenCalled();
+    await click(text.excludeUnmatched);
+    expect(host.textContent).toContain(text.inclusion(1, 2));
+    await click(text.all);
+    expect(host.textContent).toContain(text.blocked);
+    await click(text.create);
+    expect(open).not.toHaveBeenCalled();
+    await click(text.excludeUnmatched);
+    await click(text.create);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0][0].configuration.copy.tables).toMatchObject([{ source: '甲', name: '乙' }]);
+    open.mockClear();
+    await click(text.open);
     await click(batch.backToDataComparison);
     missing = false;
     await click(text.open);
