@@ -43,7 +43,10 @@ function fixture(mode: '正常' | '无握手关闭' | 'PID权限错误' | '链�
       const file = bytes.has(path), dir = [root, resources, ...[...bytes.keys()].flatMap(path => { const names: string[] = []; while (dirname(path) !== path) { path = dirname(path); names.push(path); } return names; })].includes(path);
       if (!file && !dir) throw Object.assign(Error('不存在'), { code: 'ENOENT' }); return { isFile: () => file, isDirectory: () => dir && !file, isSymbolicLink: () => false };
     }, readdir: async (path: string) => [...new Set([...bytes.keys()].filter(name => name.startsWith(path + (process.platform === 'win32' ? '\\' : '/'))).map(name => name.slice(path.length + 1).split(/[\\/]/)[0]))], readFile: async (path: string) => { if (!bytes.has(path)) throw Error('RAM未知文件'); return bytes.get(path)!; }, rm: removed,
-    process: { env: environment, pid: platform === 'win32' ? 303 : 101, ppid: 101, platform, execPath: exe, resourcesPath: resources, kill: probe }, setTimeout: (callback: () => void) => callback(), console: { log: (message: string) => applications.at(-1).emit('console', { text: () => message }) },
+    process: { getBuiltinModule(name: string) {
+      expect(name).toBe('node:inspector');
+      return { console: { log: (message: string) => applications.at(-1).emit('console', { text: () => message }) } };
+    }, env: environment, pid: platform === 'win32' ? 303 : 101, ppid: 101, platform, execPath: exe, resourcesPath: resources, kill: probe }, setTimeout: (callback: () => void) => callback(),
   };
   const approval = layout ? { manifestPath: platform === 'darwin' ? '/RAM-layout-approved.json' : manifestPath, approvedHash: wrongHash ? 'b'.repeat(64) : environment.DBARK_EDITOR_INDENT_MANIFEST_SHA256! } : undefined;
   if (layout) {
