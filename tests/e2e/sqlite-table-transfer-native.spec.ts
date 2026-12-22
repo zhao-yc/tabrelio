@@ -257,6 +257,7 @@ test('用方案文件绑定另一 SQLite 目标，载入后重新预览并提交
     const differences = page.getByRole('dialog', { name: browse.title, exact: true });
     await expect(differences).toContainText(browse.transfer);
     await expect(differences).toContainText(browse.summary(1, 1));
+    await expect(differences.getByRole('button', { name: browse.preview, exact: true })).toHaveCount(0);
     await differences.getByRole('button', { name: resultText.selectMatches, exact: true }).click();
     const extractPath = await setDataCompareReportPath(desktop, info, '按传输范围选摘.json', reportText.transferExtractName);
     await differences.getByRole('button', { name: browse.exportSelected, exact: true }).click();

@@ -63,6 +63,7 @@ interface BatchSyncCell<Value> { sourceColumn: string; targetColumn: string; sou
 export interface BatchSyncRow<Value> {
   action: BatchSyncAction; key: Value[]; cells: BatchSyncCell<Value>[]; writeBytes: number; retainedWriteBytes?: number;
   outsideWindow?: true;
+  differenceId?: string;
 }
 interface BatchSyncTable<Value> { table: string; confirmation: string; counts: BatchSyncCounts; rows: BatchSyncRow<Value>[]; }
 interface BatchSyncWindow { total: number; start: number; end: number; oversized: number; nextOffset?: number; }
@@ -78,7 +79,7 @@ export interface BatchSyncPreview<Key> {
 
 export function batchSyncPreviewRow<Value>(action: BatchSyncAction, row: { key: Value[]; cells: { column: number; source?: Value; target?: Value }[] },
   columns: string[], evidence: { before?: readonly unknown[]; after?: readonly unknown[] }, mapping?: DataCompareMapping,
-  layout?: DataSyncFieldLayout): BatchSyncRow<Value> {
+  layout?: DataSyncFieldLayout, differenceId?: string): BatchSyncRow<Value> {
   const writeBytes = jsonBytes(evidence) + 1;
   const writable = action === 'update' ? layout?.writableFields : undefined;
   const { before, after } = evidence;
@@ -87,7 +88,7 @@ export function batchSyncPreviewRow<Value>(action: BatchSyncAction, row: { key: 
   const deltas = writable?.length && before && after && layout && originals ? layout.columns.map((name, index) =>
     jsonBytes(after[index] ?? null) - jsonBytes(before[originals.indexOf(name)] ?? null)) : undefined;
   const retainedWriteBytes = deltas ? writeBytes - deltas.reduce((total, delta) => total + delta, 0) : undefined;
-  return { action, key: row.key, writeBytes, ...(retainedWriteBytes === undefined ? {} : { retainedWriteBytes }),
+  return { action, key: row.key, writeBytes, ...(differenceId ? { differenceId } : {}), ...(retainedWriteBytes === undefined ? {} : { retainedWriteBytes }),
     cells: row.cells.map(({ column, source, target }) => ({
       sourceColumn: columns[column], targetColumn: batchSyncTargetColumn(columns, column, mapping), source, target,
       ...(writable?.includes(column) ? { updateField: column, ...(deltas?.[column] ? { sourceWriteDelta: deltas[column] } : {}) } : {}),

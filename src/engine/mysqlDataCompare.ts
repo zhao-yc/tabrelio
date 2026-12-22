@@ -1,5 +1,7 @@
 import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataCompareMapping';
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
+import { locateBatchDifferences } from './batchDifferenceSelection';
+import { assertDifferencePreview } from '../shared/batchDifferenceSelection';
 import { selectDataSyncRows } from '../shared/dataCompareSyncSelection';
 import { sqliteNetworkLookupRange, sqliteNetworkResultRange, type SqliteNetworkSyncSource } from '../shared/sqliteNetworkCompare';
 import { compareSqliteSourceToNetwork, matchSqliteNetworkRows, mysqlSqliteSyncCodec, type SqliteNetworkMatch } from './sqliteNetworkSync';
@@ -325,7 +327,7 @@ export class MysqlDataCompareTasks {
 
   async previewBatch(raw: unknown, scope: Scope): Promise<BatchSyncPreview<CellValue> | null> {
     const input = mysqlBatchSyncPreviewSchema.parse(raw);
-    const requestStamp = batchSyncRequestStamp(input.source, input.target, input.pairs, input.actions);
+    const requestStamp = batchSyncRequestStamp(input.source, input.target, input.pairs, input.actions, input.differenceIds);
     const prior = this.batch, { previousSelection } = input;
     const previous = previousSelection && prior?.report.previewId === previousSelection.previewId && prior.requestStamp === requestStamp &&
       prior.owner === scope.owner && prior.connectionRevision === scope.connectionRevision && prior.expires > Date.now()
@@ -340,7 +342,7 @@ export class MysqlDataCompareTasks {
       const candidates = createBatchSyncCandidates(input.windowOffset, previous);
       const matches = createBatchPreviewMatcher<CellValue>(input.candidateFilter, value => displayServerCompareValue(value, 'mysql'));
       const candidateTables = new Set<string>();
-      for (const pair of input.pairs) {
+      for (const [pairIndex, pair] of input.pairs.entries()) {
         const allowed = batchSyncActionsForPair(input.actions, pair.syncActions);
         if (!allowed.length) continue;
         const target = { ...input.target, table: pair.target };
@@ -349,6 +351,7 @@ export class MysqlDataCompareTasks {
         }, true);
         const table = qualified(target.database, target.table);
         if (pair.filter) requireBatchSyncFilterScope(table, result.filterScope);
+        const exact = locateBatchDifferences(input.differenceIds?.[pairIndex], pair, result);
         const tableCounts = { insert: 0, update: 0, delete: 0 };
         const rows: MysqlSyncGroup['rows'] = [], details: BatchSyncPreview<CellValue>['tables'][number]['rows'] = [];
         const columns = result.columns.map(column => column.name);
@@ -356,12 +359,12 @@ export class MysqlDataCompareTasks {
         const include = candidates.forTable(table, evidence ? mysqlBatchSyncSelectionStamp(evidence) : '');
         for (const [index, difference] of result.differences.entries()) {
           const action = actions[difference.kind];
-          if (!allowed.includes(action)) continue;
+          if (!allowed.includes(action) || exact && !exact.has(index)) continue;
           const row = evidence?.rows[index];
           if (!row) throw Error('右侧表不能生成同步证据：' + table);
           candidateTables.add(table);
           const inSearch = matches(table, action, difference.key, difference.cells, cell => batchSyncTargetColumn(columns, cell.column, pair.mapping));
-          const detail = include(row, inSearch, () => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
+          const detail = include(row, inSearch, () => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout, exact?.get(index)));
           if (!detail) continue;
           tableCounts[action]++; counts[action]++;
           rows.push(row); details.push(detail);
@@ -372,6 +375,7 @@ export class MysqlDataCompareTasks {
         }
       }
       const window = candidates.range();
+      assertDifferencePreview(input.differenceIds, tables, window);
       if (!groups.length && !window && !input.candidateFilter && !previousSelection) return null;
       const confirmation = batchSyncConfirmation(tables.map(table => table.confirmation));
       const report = { previewId: randomUUID(), confirmation, counts, tables, ...(window ? { window } : {}),

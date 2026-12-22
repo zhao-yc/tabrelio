@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { locateBatchDifferences } from '../engine/batchDifferenceSelection';
+import { assertDifferencePreview } from '../shared/batchDifferenceSelection';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
 import { batchSyncActionsForPair, batchSyncConfirmation, batchSyncPreviewRow, batchSyncTargetColumn, createBatchPreviewMatcher,
@@ -91,7 +93,7 @@ export async function buildSqliteBatchSync(
   const candidateTables: string[] = [];
   const byDifference = { insert: 'source-only', update: 'different', delete: 'target-only' } as const;
   let initialTarget: Pick<SqliteSyncEvidence, 'identity' | 'schemaVersion'> | undefined;
-  for (const pair of input.pairs) {
+  for (const [pairIndex, pair] of input.pairs.entries()) {
     const allowed = batchSyncActionsForPair(input.actions, pair.syncActions);
     if (!allowed.length) continue;
     let evidence: SqliteSyncEvidence | undefined;
@@ -101,6 +103,7 @@ export async function buildSqliteBatchSync(
       taskId: input.taskId, ...sqliteCompareCondition(pair.filter), mapping: pair.mapping,
     }, value => { evidence = value; });
     if (pair.filter) requireBatchSyncFilterScope(pair.target, output.filterScope);
+    const exact = locateBatchDifferences(input.differenceIds?.[pairIndex], pair, output);
     const requested = allowed.reduce((count, action) => count + output.counts[byDifference[action]], 0);
     if (!requested) continue;
     if (!evidence) throw Error('右侧表不能生成完整同步证据：' + pair.target);
@@ -121,9 +124,10 @@ export async function buildSqliteBatchSync(
       found++;
       const difference = output.differences[index];
       if (!difference || difference.kind !== byDifference[action]) throw Error('SQLite 多表同步证据与比较结果不一致');
+      if (exact && !exact.has(index)) continue;
       const inSearch = matches(pair.target, action, difference.key, difference.cells,
         cell => batchSyncTargetColumn(output.columns, cell.column, pair.mapping));
-      const detail = include(row, inSearch, () => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping, fieldLayout));
+      const detail = include(row, inSearch, () => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping, fieldLayout, exact?.get(index)));
       if (!detail) continue;
       selected.push(row); rows.push(detail);
       tableCounts[action]++; counts[action]++;
@@ -134,6 +138,7 @@ export async function buildSqliteBatchSync(
     tables.push({ table: pair.target, confirmation: 'main.' + pair.target, counts: tableCounts, rows });
   }
   const window = candidates.range();
+  assertDifferencePreview(input.differenceIds, tables, window);
   if (!groups.length && !window && !input.candidateFilter && !input.previousSelection) return;
   return { groups, counts, confirmation: batchSyncConfirmation(tables.map(table => table.confirmation)), tables, ...(window ? { window } : {}),
     ...(window || input.candidateFilter ? { candidateTables } : {}),

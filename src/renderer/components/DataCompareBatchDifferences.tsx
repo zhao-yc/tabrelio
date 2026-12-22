@@ -1,5 +1,8 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { dataCompareKeySearchLimit } from '../../shared/dataCompareValues';
+import { batchSyncActions, batchSyncLimits } from '../../shared/dataCompareBatchSync';
+import { sqliteDataSyncZh } from '../../shared/sqliteDataCompare';
+import { differenceSyncPlan, type DifferencePolicy } from '../batchDifferenceSync';
 import { dataCompareDifferenceKinds, type DataCompareDifferenceValue } from '../../shared/dataCompareDifferenceFilter';
 import { transferDataCompareReportVersion, type DataCompareBatchReport, type DataCompareReport } from '../../shared/dataCompareReport';
 import { allDifferences, extractBatchDifferences, indexBatchDifferences, matchBatchDifferences, selectedBatchDifferences,
@@ -33,15 +36,17 @@ function OriginalValues({ item: { report, row }, display }: { item: BatchDiffere
 }
 
 /** 窗口只持有同一次只读读取的结果。翻页和导出都使用原引用，不通过记录键重新查询或触发写入。 */
-export function DataCompareBatchDifferences({ document, display, direction, close, stale }: {
+export function DataCompareBatchDifferences({ document, display, direction, close, stale, sync, initialChecked }: {
   document: DataCompareBatchReport; display: Display; direction: string; close(): void; stale: boolean;
+  initialChecked?: ReadonlySet<number>;
+  sync?: DifferencePolicy & { pending: boolean; error: string; prepare: string; cancel(): void; clearError(): void; preview(checked: ReadonlySet<number>): void };
 }) {
   const index = useMemo(() => indexBatchDifferences(document), [document]);
   const save = useDataCompareReportSave();
   const [filter, setFilter] = useState(allDifferences);
   const [value, setValue] = useState<DataCompareValueDraft & { field: string }>(emptyValue);
-  const [checked, setChecked] = useState<ReadonlySet<number>>(new Set());
-  const [review, setReview] = useState(false);
+  const [checked, setChecked] = useState<ReadonlySet<number>>(() => initialChecked ?? new Set());
+  const [review, setReview] = useState(!!initialChecked?.size);
   const [current, setPage] = useState(0);
   const [detail, setDetail] = useState<number>();
   const [destination, setDestination] = useState('');
@@ -55,6 +60,7 @@ export function DataCompareBatchDifferences({ document, display, direction, clos
     return matchBatchDifferences(index.groups, condition ? { ...filter, value: { ...condition, field: value.field } } : filter, display);
   }, [index, filter, value, display]);
   const selected = useMemo(() => selectedBatchDifferences(index.groups, checked), [index, checked]);
+  const plan = useMemo(() => sync && differenceSyncPlan(selected, sync), [selected, sync]);
   const matched = useMemo(() => matches.flatMap(group => group.rows), [matches]);
   const rows = useMemo(() => review ? selected.flatMap(group => group.rows) : matched, [selected, matched, review]);
   const hidden = useMemo(() => checked.size - matched.reduce((n, item) => n + Number(checked.has(item.ordinal)), 0), [matched, checked]);
@@ -74,7 +80,7 @@ export function DataCompareBatchDifferences({ document, display, direction, clos
     for (const item of items) {
       if (include) next.add(item.ordinal); else next.delete(item.ordinal);
     }
-    setChecked(next); save.clear();
+    setChecked(next); save.clear(); sync?.clearError();
     if (review) {
       setDetail(undefined);
       if (!next.size) { setReview(false); resetPage(); }
@@ -86,13 +92,13 @@ export function DataCompareBatchDifferences({ document, display, direction, clos
     setDestination('');
     setDetail(position);
   }
-  const back = () => { if (!save.active.current) close(); };
-  const disabled = stale || save.pending;
+  const back = () => { if (!save.active.current && !sync?.pending) close(); };
+  const disabled = stale || save.pending || sync?.pending;
   return <Modal wide title={text.title} onClose={back}>
-    <div className="modal-content sqlite-data-compare batch-differences">
+    <div className="modal-content sqlite-data-compare batch-differences" inert={!!sync?.pending}>
       <div className="batch-key-tools"><strong>{direction}</strong>
         <span>{text.summary(index.groups.length, index.total)}</span>
-        <small className="muted">{text.readOnly}</small>
+        <small className="muted">{sync ? text.hint : text.readOnly}</small>
       </div>
       {index.version === transferDataCompareReportVersion && <p>{text.transfer}</p>}
       {!!index.failed.length && <details className="warning-text">
@@ -143,15 +149,31 @@ export function DataCompareBatchDifferences({ document, display, direction, clos
         {review && <button type="button" onClick={() => mark(rows, false)}>{result.clearSelection}</button>}
       </div>
       {!review && hidden > 0 && <p className="warning-text">{result.hidden(hidden)}</p>}
+      {plan && checked.size > 0 && <div className="batch-key-tools">
+        <span>{batchSyncActions.map(action => sqliteDataSyncZh[action] + ' ' + plan.counts[action]).join(' · ')}</span>
+        {!review && hidden > 0 ? <span className="warning-text">{text.hidden}</span> :
+          plan.rejected.size > 0 ? <>
+            <span className="warning-text">{text.rejected(plan.rejected.size)}</span>
+            <button type="button" onClick={() => mark(rows.filter(item => plan.rejected.has(item.ordinal)), false)}>{text.removeRejected}</button>
+          </> : plan.size > batchSyncLimits.candidates && <>
+            <span className="warning-text">{text.limit(batchSyncLimits.candidates)}</span>
+            <button type="button" onClick={() => {
+              // 只从已勾选的快照中按原表序和行序缩小范围，随后展示保留下来的完整选区。
+              mark(selected.flatMap(group => group.rows).slice(batchSyncLimits.candidates), false);
+              setReview(true); resetPage();
+            }}>{text.keepFirst(batchSyncLimits.candidates)}</button>
+          </>}
+      </div>}
       <div className="batch-key-list" ref={list}>
         {!shown.length ? <p>{text.empty}</p> : <table aria-label={text.rows}>
           <thead><tr><th>{text.pair}</th><th>{text.kind}</th><th>{text.key}</th><th>{text.fields}</th><th>{text.details}</th></tr></thead>
           <tbody>{shown.map(({ ordinal, report, row }, i) => {
             const position = page * pageSize + i;
+            const reason = plan?.rejected.get(ordinal);
             return <tr key={ordinal} data-active={position === detail}>
               <td><label><input type="checkbox" aria-label={text.choose(ordinal + 1)} checked={checked.has(ordinal)}
                 onChange={event => mark([shown[i]], event.target.checked)}/>{pairName(report)}</label></td>
-              <td>{kinds[row.kind]}</td>
+              <td>{kinds[row.kind]}{reason && <div className="warning-text">{text.reason[reason]}</div>}</td>
               <td><div className="sqlite-data-compare-key">{row.key.map(display).join(' / ')}</div></td>
               <td><div className="sqlite-data-compare-key">{row.cells.map(cell => columnLabel(report.columns[cell.column])).join('、')}</div></td>
               <td><button type="button" aria-label={text.inspect(ordinal + 1)} aria-expanded={position === detail}
@@ -184,12 +206,17 @@ export function DataCompareBatchDifferences({ document, display, direction, clos
       {save.status && <p role="status">{save.status}</p>}
       <ErrorBox message={save.error}/>
     </div>
+    {sync?.error && <ErrorBox message={sync.error}/>}
     <footer className="modal-footer sqlite-data-sync-preview-choice">
-      <button disabled={disabled} onClick={() => void save.save(document)}>{text.exportAll}</button>
-      {!review && <button disabled={disabled || pendingValue || !matched.length} onClick={() => void save.save(extractBatchDifferences(index, matches))}>{text.exportMatches}</button>}
-      <button className="primary" disabled={disabled || !checked.size || !review && hidden > 0}
-        onClick={() => void save.save(extractBatchDifferences(index, selected))}>{text.exportSelected}</button>
-      <span className="grow"/><button disabled={save.pending} onClick={back}>{text.back}</button>
+      {sync?.pending ? <><span role="status">{sync.prepare}</span><button onClick={sync.cancel}>{batch.cancel}</button></> : <>
+        <button disabled={disabled} onClick={() => void save.save(document)}>{text.exportAll}</button>
+        {!review && <button disabled={disabled || pendingValue || !matched.length} onClick={() => void save.save(extractBatchDifferences(index, matches))}>{text.exportMatches}</button>}
+        <button className={sync ? undefined : 'primary'} disabled={disabled || !checked.size || !review && hidden > 0}
+          onClick={() => void save.save(extractBatchDifferences(index, selected))}>{text.exportSelected}</button>
+        {sync && <button className="primary" disabled={disabled || !plan?.valid || !review && hidden > 0}
+          onClick={() => sync.preview(checked)}>{text.preview}</button>}
+        <span className="grow"/><button disabled={save.pending} onClick={back}>{text.back}</button>
+      </>}
     </footer>
   </Modal>;
 }

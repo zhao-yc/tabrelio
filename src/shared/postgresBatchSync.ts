@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { differenceIdsSchema, differenceSelectionZh, validDifferenceSelection } from './batchDifferenceSelection';
 import type { CellValue } from './contracts';
 import { batchPairLimit, networkDataComparePairSchema, sameCompareScope } from './dataCompareBatch';
 import { batchPreviewFilterSchema, batchSyncActions, batchSyncApplySchema, batchSyncPreviousSelectionSchema, batchSyncWindowOffsetSchema, type BatchSyncApplyInput, type BatchSyncPreview } from './dataCompareBatchSync';
@@ -16,13 +17,14 @@ export const postgresBatchSyncPreviewSchema = z.object({
   windowOffset: batchSyncWindowOffsetSchema,
   candidateFilter: batchPreviewFilterSchema.optional(),
   previousSelection: batchSyncPreviousSelectionSchema.optional(),
+  differenceIds: z.array(differenceIdsSchema).min(1).max(batchPairLimit).optional(),
   taskId: z.uuid(),
 }).strict().refine(({ source, target, pairs, actions }) => {
   const relation = (name: string) => JSON.stringify(postgresRelationName(name));
   const sources = new Set(pairs.map(pair => relation(pair.source))), targets = new Set(pairs.map(pair => relation(pair.target)));
   return sources.size === pairs.length && targets.size === pairs.length && new Set(actions).size === actions.length &&
     (!sameCompareScope(source, target) || pairs.every(pair => !sources.has(relation(pair.target))));
-}, '多表同步不允许重复表、重复操作或同库内的来源与目标重叠');
+}, '多表同步不允许重复表、重复操作或同库内的来源与目标重叠').refine(validDifferenceSelection, differenceSelectionZh.invalid);
 
 export const postgresBatchSyncApplySchema = batchSyncApplySchema;
 export type PostgresBatchSyncPreviewInput = z.infer<typeof postgresBatchSyncPreviewSchema>;

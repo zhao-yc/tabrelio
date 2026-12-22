@@ -6,8 +6,8 @@ import { dataCompareEvidenceDigest } from './dataCompareSelectionEvidence';
 interface GroupProof { stamp: string; rows: readonly object[]; }
 interface RetainedTable { stamp: string; byRow: Map<string, { bytes: number; fields?: number[] } | null>; }
 
-export function batchSyncRequestStamp(source: unknown, target: unknown, pairs: unknown, actions: unknown) {
-  return dataCompareEvidenceDigest([source, target, pairs, actions]);
+export function batchSyncRequestStamp(source: unknown, target: unknown, pairs: unknown, actions: unknown, differenceIds?: string[][]) {
+  return dataCompareEvidenceDigest([source, target, pairs, actions, differenceIds]);
 }
 
 /** 旧预览失效前只提取可提交范围的摘要、更新范围和预算。各表分别按原有可靠键核对。 */

@@ -9,6 +9,7 @@ import { dataSyncReceiptZh as receiptText } from '../../src/shared/dataSyncRecei
 import { dataSyncSqlReviewZh as reviewText } from '../../src/shared/dataSyncSqlReview';
 import { dataCompareBatchReportSchema, dataCompareExtractSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { batchDifferencesZh as browse } from '../../src/renderer/locales/dataCompareBatchDifferences.zh-CN';
+import { differenceSelectionZh as exact } from '../../src/shared/batchDifferenceSelection';
 import { batchFiltersZh as filters } from '../../src/renderer/locales/dataCompareBatchFilters.zh-CN';
 import { batchColumnsZh as columns } from '../../src/renderer/locales/dataCompareBatchColumns.zh-CN';
 import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
@@ -120,6 +121,118 @@ async function comparisonFixture(info: TestInfo) {
   }
   return { sqlite, postgres, mysqlFamily, user, targetDb, text, sync, page, application, command, names, databases, open, connect };
 }
+
+test('从跨表明细同步勾选记录，拒绝原值漂移并分批提交同键的两张表', async ({}, info) => {
+  const { sqlite, postgres, mysqlFamily, text, sync, page, command, names, databases, targetDb, open, connect } = await comparisonFixture(info);
+  const table = (suffix: string) => postgres ? '"public"."picked_' + suffix + '"' : 'picked_' + suffix;
+  const qualified = (suffix: string) => sqlite ? 'main.' + table(suffix) : postgres ? targetDb + '.' + table(suffix) : '`' + targetDb + '`.`' + table(suffix) + '`';
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    for (const suffix of ['a', 'b']) {
+      const sql = 'CREATE TABLE picked_' + suffix + ' (id INTEGER PRIMARY KEY, note VARCHAR(40))' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
+      await left.exec(sql); await right.exec(sql);
+    }
+    await left.exec("INSERT INTO picked_a VALUES (4242,'仅更新这一条'),(42420,'不选的更新')");
+    await right.exec("INSERT INTO picked_a VALUES (4242,'原值'),(42420,'未选原值'),(8888,'不允许删除')");
+    await left.exec("INSERT INTO picked_b VALUES (4242,'另一张表同键'),(42420,'不选的插入')");
+    // 让目标键落在普通预览第一段以外，验证只冻结重读后实际命中的行。
+    for (let start = 1; start <= 2000; start += 500) {
+      await left.exec('INSERT INTO picked_b VALUES ' + Array.from({ length: 500 }, (_, i) => '(' + (start + i) + ",'段内记录')").join(','));
+    }
+    await connect();
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [index, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(table('a'));
+    }
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    const button = (name: string) => overview.getByRole('button', { name, exact: true });
+    const detail = page.getByRole('dialog', { name: browse.title, exact: true });
+    const choose = (name: string) => detail.getByRole('button', { name, exact: true });
+    const search = detail.getByLabel(resultText.key, { exact: true });
+    const rows = detail.getByRole('table', { name: browse.rows, exact: true }).locator('tbody tr');
+    const preview = overview.getByRole('group', { name: sync.previewTitle, exact: true });
+    const confirm = overview.getByLabel(sqliteDataSyncZh.confirm, { exact: true });
+    const apply = async (suffix: string) => {
+      await expect(confirm).toHaveValue('');
+      await expect(button(sync.apply)).toBeDisabled();
+      await confirm.fill(qualified(suffix));
+      await button(sync.apply).click();
+      await expect(overview.getByRole('status').filter({ hasText: sync.confirmed })).toBeVisible();
+    };
+    await button(batch.match).click();
+    await overview.getByLabel(batch.syncActionsForPair(table('a'), table('a')), { exact: true }).selectOption('update,delete');
+    await button(browse.open).click();
+    await expect(detail).toContainText(browse.summary(2, 2005));
+    await choose(resultText.selectMatches).click();
+    await expect(detail).toContainText(browse.rejected(1));
+    await expect(rows.filter({ hasText: '8888' })).toContainText(browse.reason.batchAction);
+    await expect(choose(browse.preview)).toBeDisabled();
+    await choose(browse.removeRejected).click();
+    await expect(detail).toContainText(browse.limit(2000));
+    await expect(choose(browse.preview)).toBeDisabled();
+    await choose(browse.keepFirst(2000)).click();
+    await expect(detail).toContainText(resultText.reviewCount(2000));
+    await expect(choose(browse.preview)).toBeEnabled();
+    await choose(resultText.clearSelection).click();
+    await search.fill('4242');
+    await expect(rows).toHaveCount(4);
+    const chosen = rows.filter({ hasText: /4242(?!0)/ });
+    await expect(chosen).toHaveCount(2);
+    for (const entry of await chosen.all()) await entry.getByRole('checkbox').check();
+    await detail.getByLabel(browse.pair, { exact: true }).selectOption(table('a'));
+    await expect(choose(browse.preview)).toBeDisabled();
+    await choose(resultText.review).click();
+    await expect(rows).toHaveCount(2);
+    if (sqlite) await detail.screenshot({ path: info.outputPath('勾选差异同步.png') });
+    // 变更一条目标原值时，另一张表即使有效也不能进入预览。恢复原值后仍须重新签发。
+    await right.exec("UPDATE picked_a SET note='外部更改' WHERE id=4242");
+    await choose(browse.preview).click();
+    await expect(detail.getByRole('alert')).toContainText(exact.stale);
+    await expect(rows.getByRole('checkbox', { checked: true })).toHaveCount(2);
+    expect(await right.read('SELECT id FROM picked_b')).toEqual([]);
+    await right.exec("UPDATE picked_a SET note='原值' WHERE id=4242");
+    await choose(browse.preview).click();
+    await expect(preview).toContainText(browse.previewScope(2));
+    await expect(preview).toContainText(sync.selectionCount(2, 2));
+    await expect(preview).toContainText('插入 1 · 更新 1 · 删除 0');
+    await expect(preview.getByRole('listitem')).toHaveCount(2);
+    await expect(preview).not.toContainText('42420');
+    await button(browse.backToDetails).click();
+    await expect(rows.getByRole('checkbox', { checked: true })).toHaveCount(2);
+    await choose(browse.preview).click();
+    await preview.getByRole('listitem').filter({ hasText: sqliteDataSyncZh.insert }).getByRole('checkbox').uncheck();
+    await apply('a');
+    expect(await right.read('SELECT id,note FROM picked_a ORDER BY id')).toEqual([
+      { id: 4242, note: '仅更新这一条' }, { id: 8888, note: '不允许删除' }, { id: 42420, note: '未选原值' },
+    ]);
+    expect(await right.read('SELECT id FROM picked_b')).toEqual([]);
+    // 分批继续时只允许原来尚未提交的差异，源值变化不能改走普通全表预览。
+    await left.exec("UPDATE picked_b SET note='源值变化' WHERE id=4242");
+    await button(browse.resume(1)).click();
+    await expect(overview.getByRole('alert')).toContainText(exact.stale);
+    await expect(preview).toHaveCount(0);
+    expect(await right.read('SELECT id FROM picked_b')).toEqual([]);
+    await left.exec("UPDATE picked_b SET note='另一张表同键' WHERE id=4242");
+    await button(browse.resume(1)).click();
+    await expect(preview).toContainText(browse.previewScope(1));
+    await expect(preview).toContainText(sync.selectionCount(1, 1));
+    await expect(preview).toContainText('插入 1 · 更新 0 · 删除 0');
+    await apply('b');
+    await expect(button(browse.resume(1))).toHaveCount(0);
+    expect(await right.read('SELECT id,note FROM picked_b')).toEqual([{ id: 4242, note: '另一张表同键' }]);
+    await expect(overview.getByLabel(batch.syncActionsForPair(table('a'), table('a')), { exact: true })).toHaveValue('update,delete');
+    await expect(overview.getByRole('checkbox', { name: sqliteDataSyncZh.delete, exact: true })).not.toBeChecked();
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});
 
 test('跨表差异明细按同键、原值和表对筛选，分页勾选后导出原快照，重读只刷新指定表', async ({}, info) => {
   const { sqlite, postgres, mysqlFamily, text, page, application, command, names, databases, open, connect } = await comparisonFixture(info);

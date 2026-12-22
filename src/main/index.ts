@@ -1984,7 +1984,7 @@ async function inspectSqliteNetworkCatalogue(input: SqliteNetworkStructureInspec
 }
 
 async function previewSqliteBatchSync(input: SqliteBatchSyncPreviewInput, owner: MainInvocation | undefined): Promise<SqliteBatchSyncPreview | null> {
-  const requestStamp = batchSyncRequestStamp(input.sourceConnectionId, input.targetConnectionId, input.pairs, input.actions);
+  const requestStamp = batchSyncRequestStamp(input.sourceConnectionId, input.targetConnectionId, input.pairs, input.actions, input.differenceIds);
   const prior = sqliteBatchSync, { previousSelection } = input;
   const previous = previousSelection && prior?.id === previousSelection.previewId && prior.requestStamp === requestStamp &&
     prior.revision === store.connectionRevision() && prior.expires > Date.now() && owner &&

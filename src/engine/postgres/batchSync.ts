@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { locateBatchDifferences } from '../batchDifferenceSelection';
+import { assertDifferencePreview } from '../../shared/batchDifferenceSelection';
 import type { PostgresBatchSyncPreview, PostgresBatchSyncPreviewInput } from '../../shared/postgresBatchSync';
 import type { PostgresDataCompareInput, PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
 import { postgresSyncFieldLayout, type PostgresSyncEvidence } from './dataCompare';
@@ -26,7 +28,7 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
   const candidates = createBatchSyncCandidates(input.windowOffset, previous);
   const matches = createBatchPreviewMatcher<CellValue>(input.candidateFilter, value => displayServerCompareValue(value, 'postgres'));
   const candidateTables: string[] = [];
-  for (const pair of input.pairs) {
+  for (const [pairIndex, pair] of input.pairs.entries()) {
     const allowed = batchSyncActionsForPair(input.actions, pair.syncActions);
     if (!allowed.length) continue;
     const { report, evidence } = await compare({
@@ -34,9 +36,10 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
       ...(pair.filter ? { filter: pair.filter } : {}),
     }, true);
     if (pair.filter) requireBatchSyncFilterScope(pair.target, report.filterScope);
+    const exact = locateBatchDifferences(input.differenceIds?.[pairIndex], pair, report);
     const selected = report.differences.flatMap((row, index) => {
       const action = actions[row.kind];
-      return allowed.includes(action) ? [{ action, row, index }] : [];
+      return allowed.includes(action) && (!exact || exact.has(index)) ? [{ action, row, index }] : [];
     });
     if (!selected.length) continue;
     if (!evidence) throw Error('右侧表不能生成同步证据：' + pair.target);
@@ -53,7 +56,7 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
       const row = evidence.rows[index];
       if (!row || !evidence.relation.syncCapabilities[action]) throw Error('右侧表缺少准确行版本或所选写权限：' + pair.target);
       const inSearch = matches(table, action, difference.key, difference.cells, cell => batchSyncTargetColumn(columns, cell.column, pair.mapping));
-      const detail = include(row, inSearch, () => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout));
+      const detail = include(row, inSearch, () => batchSyncPreviewRow(action, difference, columns, row, pair.mapping, fieldLayout, exact?.get(index)));
       if (!detail) continue;
       tableCounts[action]++; counts[action]++;
       group.rows.push(row); details.push(detail);
@@ -64,6 +67,7 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
       rows: details });
   }
   const window = candidates.range();
+  assertDifferencePreview(input.differenceIds, tables, window);
   if (!groups.length && !window && !input.candidateFilter && !input.previousSelection) return null;
   requireDistinctPostgresSyncTargets(allTargets);
   const confirmation = batchSyncConfirmation(tables.map(table => table.confirmation));

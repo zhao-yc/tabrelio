@@ -1,4 +1,17 @@
 export const batchDifferencesZh = {
+  preview: '预览勾选明细同步', backToDetails: '放弃预览并返回明细',
+  hint: '勾选后可导出或重新核对并预览同步。预览不会写入数据。',
+  hidden: '请先核对全部勾选，避免将隐藏的差异带入同步。',
+  rejected: (n: number) => `${n} 条勾选不符合表对范围、当前同步操作或完整筛选要求。`,
+  reason: {
+    excluded: '表对未纳入同步', incomplete: '筛选范围不完整', readOnly: '仅供核对',
+    batchAction: '本批次未开启该操作', pairAction: '此表对未允许该操作',
+  },
+  keepFirst: (n: number) => `仅保留前 ${n} 条勾选`,
+  removeRejected: '取消上述勾选', limit: (n: number) => `一次最多预览 ${n} 条差异，请减少勾选。`,
+  previewScope: (n: number) => `仅预览从明细勾选的 ${n} 条差异，已重新核对两侧原值。`,
+  resume: (n: number) => `重新核对未提交的 ${n} 条勾选明细`,
+  partialFields: '部分字段已提交。若要继续处理同一记录的其它字段，请重新比较。',
   open: '比较并浏览差异', subset: '浏览所选表的差异', title: '跨表差异明细', back: '返回比较清单',
   readOnly: '只读 · 各表分别读取，筛选和导出沿用本次结果。',
   transfer: '本次只核对传输范围内的记录。',

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { differenceIdsSchema, differenceSelectionZh, validDifferenceSelection } from './batchDifferenceSelection';
 import type { SqliteValue } from '../engine/sqlite/protocol';
 import { batchPairLimit, sqliteDataComparePairSchema } from './dataCompareBatch';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
@@ -13,11 +14,12 @@ export const sqliteBatchSyncPreviewSchema = z.object({
   windowOffset: batchSyncWindowOffsetSchema,
   candidateFilter: batchPreviewFilterSchema.optional(),
   previousSelection: batchSyncPreviousSelectionSchema.optional(),
+  differenceIds: z.array(differenceIdsSchema).min(1).max(batchPairLimit).optional(),
   taskId: z.uuid(),
 }).strict().refine(({ pairs, actions, sourceConnectionId, targetConnectionId }) => {
   const sources = new Set(pairs.map(pair => pair.source)), targets = new Set(pairs.map(pair => pair.target));
   return sources.size === pairs.length && targets.size === pairs.length && new Set(actions).size === actions.length &&
     (sourceConnectionId !== targetConnectionId || pairs.every(pair => !sources.has(pair.target)));
-}, '多表同步不允许重复表、重复操作或同文件中的来源与目标重叠');
+}, '多表同步不允许重复表、重复操作或同文件中的来源与目标重叠').refine(validDifferenceSelection, differenceSelectionZh.invalid);
 export type SqliteBatchSyncPreviewInput = z.infer<typeof sqliteBatchSyncPreviewSchema>;
 export type SqliteBatchSyncPreview = BatchSyncPreview<SqliteValue>;

@@ -1147,7 +1147,7 @@ export class PostgresEngine {
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== input.source.connectionId ||
         right.id !== input.target.connectionId || typeof owner !== 'string' || !Number.isSafeInteger(connectionRevision))
       throw Error(postgresDataSyncZh.stale);
-    const requestStamp = batchSyncRequestStamp(input.source, input.target, input.pairs, input.actions);
+    const requestStamp = batchSyncRequestStamp(input.source, input.target, input.pairs, input.actions, input.differenceIds);
     const prior = this.batchSync, { previousSelection } = input;
     const previous = previousSelection && prior?.preview.previewId === previousSelection.previewId && prior.requestStamp === requestStamp &&
       prior.owner === owner && prior.revision === connectionRevision && prior.expires > Date.now()
