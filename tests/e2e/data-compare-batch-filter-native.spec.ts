@@ -18,6 +18,7 @@ import { transferModesZh as transferModes } from '../../src/renderer/locales/tra
 import { transferNamesZh as naming } from '../../src/renderer/locales/transferBatchNames.zh-CN';
 import { transferImpactZh as impact } from '../../src/renderer/locales/transferBatchImpact.zh-CN';
 import { transferSplitZh as split } from '../../src/renderer/locales/transferBatchSplit.zh-CN';
+import { transferStructureZh as transferStructure } from '../../src/renderer/locales/transferStructure.zh-CN';
 import { sqliteTableBrowseZh as sqliteBrowse } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { batchColumnsZh as columns } from '../../src/renderer/locales/dataCompareBatchColumns.zh-CN';
 import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
@@ -318,6 +319,13 @@ async function transferNamedObjects(info: TestInfo, mixed: boolean) {
     expect(await right.read('SELECT id FROM ' + schema + 'copy_items')).toEqual([{ id: 777 }]);
     if (mixed) {
       expect(await right.read('SELECT * FROM past_events')).toEqual([{ id: 2, amount: 91 }]);
+      await button(transferStructure.open).click();
+      const picker = page.getByRole('dialog', { name: transferStructure.open, exact: true });
+      await expect(picker.getByRole('checkbox')).toHaveCount(1);
+      await expect(picker).toContainText(destination);
+      await expect(picker).not.toContainText('copy_orders');
+      await expect(picker).not.toContainText('copy_report');
+      await picker.getByRole('button', { name: transferStructure.cancel, exact: true }).click();
       await button(impact.inspectAll).click();
       const check = page.getByRole('dialog', { name: batch.title, exact: true });
       await expect(check.getByRole('row').filter({ hasText: 'past_events' })).toHaveCount(1);
@@ -326,7 +334,10 @@ async function transferNamedObjects(info: TestInfo, mixed: boolean) {
       await expect(check).toContainText(batch.leftOnly + ' 1');
       await expect(check.getByRole('button', { name: split.byComparison, exact: true })).toHaveCount(0);
       await check.getByRole('button', { name: impact.back, exact: true }).click();
-    } else await expect(button(impact.inspectAll)).toHaveCount(0);
+    } else {
+      await expect(button(impact.inspectAll)).toHaveCount(0);
+      await expect(button(transferStructure.open)).toHaveCount(0);
+    }
     await approve();
     await write.click();
     await expect(button(batch.openTransferScope)).toBeEnabled();
@@ -356,6 +367,8 @@ for (const operation of ['append', 'merge'] as const) {
 
 test('写入前比较自动映射和异主键表时按各自的目标键匹配，返回后按原配置合并', async ({}, info) =>
   transferPairedTables(info, 'merge', 'primary'));
+test('从传输草稿核对异名表结构，补齐缺列后返回重新预览并写入', async ({}, info) =>
+  transferPairedTables(info, 'merge', 'structure'));
 test('按比较结果分批保留部分核对进度，筛选预选的差异表，逐批确认并回读暂缓的目标', async ({}, info) =>
   transferPairedTables(info, 'merge', 'split'));
 test('传输草稿追加表对后仍按原比较的异名字段和来源筛选写入', async ({}, info) => transferPairedTables(info, 'draft'));
@@ -929,6 +942,15 @@ async function exerciseTransferSplit(info: TestInfo, fixture: Awaited<ReturnType
     await profiles.getByRole('button', { name: profile.apply, exact: true }).click();
     await expect(profiles).toContainText(profile.applied);
     if (postgres && !keyed) {
+      await restored.getByRole('button', { name: transferStructure.open, exact: true }).click();
+      const picker = page.getByRole('dialog', { name: transferStructure.open, exact: true });
+      await expect(picker).toContainText(actual('out_a'));
+      await picker.getByRole('button', { name: transferStructure.start, exact: true }).click();
+      const structure = page.getByRole('dialog', { name: postgresStructure.title, exact: true });
+      await structure.getByRole('button', { name: postgresStructure.run, exact: true }).click();
+      await expect(structure.getByText(postgresStructure.finished, { exact: true })).toBeVisible();
+      await structure.getByRole('button', { name: transferStructure.back, exact: true }).click();
+      await expect(restored).toContainText(transferStructure.returned);
       await restored.getByRole('button', { name: postgresTransfer.preview, exact: true }).click();
       await expect(restored).toContainText(postgresTransfer.replacementRows(2, 1));
       const confirm = restored.getByLabel(postgresTransfer.confirm, { exact: true });
@@ -1238,8 +1260,75 @@ async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixt
   await multi.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
 }
 
+/** 修改来源模拟预览后两端结构出现差异。先只同步勾选的列，回读目标确认没有提前传输记录。 */
+async function repairTransferStructure(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
+  dialog: Locator, left: FixtureConnection, right: FixtureConnection, confirm: Locator, write: Locator) {
+  const { sqlite, postgres, mysqlFamily, page, targetDb } = fixture;
+  const network = postgres ? postgresStructure : mysqlStructure;
+  const picker = page.getByRole('dialog', { name: transferStructure.open, exact: true });
+  const choose = (name: string) => picker.getByRole('button', { name, exact: true });
+  const open = dialog.getByRole('button', { name: transferStructure.open, exact: true });
+  await open.click();
+  await expect(picker).toContainText(transferStructure.summary(3, 3));
+  await choose(transferStructure.cancel).click();
+  await expect(confirm).toHaveValue(sqlite ? 'main' : targetDb);
+  await expect(write).toBeEnabled();
+  for (const [i, table] of ['route_a', 'route_b'].entries()) {
+    await left.exec('ALTER TABLE ' + table + ' ADD COLUMN shared_added INTEGER');
+    await left.exec('UPDATE ' + table + ' SET shared_added = ' + (87 + i));
+  }
+  await open.click();
+  await picker.getByLabel(transferStructure.search, { exact: true }).fill('out_');
+  await expect(picker).toContainText(transferStructure.hidden(1));
+  await expect(choose(transferStructure.start)).toBeDisabled();
+  await choose(transferStructure.only).click();
+  await choose(transferStructure.reset).click();
+  await expect(picker).toContainText(transferStructure.summary(2, 3));
+  await picker.screenshot({ path: info.outputPath('从传输核对表结构.png') });
+  await choose(transferStructure.start).click();
+  const structure = page.getByRole('dialog', { name: sqlite ? sqliteStructure.title : network.title, exact: true });
+  const parent = (name: string) => structure.getByRole('button', { name, exact: true });
+  await expect(parent(batch.backToDataComparison)).toHaveCount(0);
+  await parent(sqlite ? sqliteStructure.compare : network.run).click();
+  if (!sqlite) await expect(structure.getByText(network.finished, { exact: true })).toBeVisible();
+  await parent(browser.open).click();
+  const report = page.getByRole('dialog', { name: browser.title, exact: true });
+  const action = (name: string) => report.getByRole('button', { name, exact: true });
+  await report.getByLabel(browser.search, { exact: true }).fill('shared_added');
+  const rows = report.getByRole('table', { name: browser.rows }).locator('tbody tr');
+  await expect(rows).toHaveCount(2);
+  for (const name of ['out_a', 'out_b']) await expect(rows.filter({ hasText: name })).toHaveCount(1);
+  await action(browser.selectAll).click();
+  await action(browser.review).click();
+  await action(browser.addSync).click();
+  await parent(sqlite ? sqliteStructure.previewColumns : network.batchPlan).click();
+  const approval = structure.getByLabel(sqlite ? sqliteStructure.columnConfirmation : network.batchConfirm, { exact: true });
+  await expect(approval).toHaveValue('');
+  const sql = (await structure.locator(mysqlFamily ? '.schema-compare-preview pre' : '.pg-create-sql').allTextContents()).join('\n');
+  expect(sql.match(/shared_added/g)).toHaveLength(2);
+  for (const name of ['out_a', 'out_b']) expect(sql).toContain(name);
+  expect(sql).not.toMatch(/DROP|members|client_card/i);
+  const apply = parent(sqlite ? sqliteStructure.applyColumns : network.batchApply);
+  await expect(apply).toBeDisabled();
+  await approval.fill(sqlite ? 'main' : targetDb);
+  if (mysqlFamily) await structure.getByRole('checkbox', { name: mysqlStructure.batchRisk, exact: true }).check();
+  await apply.click();
+  if (mysqlFamily) await expect(structure.getByRole('region', { name: mysqlStructure.batchReceipt })).toContainText(mysqlStructure.batchDone);
+  else await expect(structure.getByRole('status').filter({ hasText: sqlite ? sqliteColumnsMessages.committed : '已同步并核对 2 项' })).toBeVisible();
+  await parent(transferStructure.back).click();
+  await expect(dialog).toContainText(transferStructure.returned);
+  await expect(confirm).toHaveCount(0);
+  if (postgres) await expect(write).toHaveCount(0);
+  else await expect(write).toBeDisabled();
+  expect(await right.read('SELECT * FROM out_a ORDER BY id')).toEqual([
+    { id: 1, note: 'old', shared_added: null }, { id: 2, note: 'kept', shared_added: null },
+  ]);
+  expect(await right.read('SELECT * FROM out_b')).toEqual([{ id: 2, note: 'kept', shared_added: null }]);
+  expect(await right.read('SELECT * FROM members ORDER BY id')).toEqual([{ id: 1, note: 'old' }, { id: 2, note: 'kept' }]);
+}
+
 /** 每例独享两端目录，保留原记录并逐表回读，核对未勾选项和上一轮确认都不会多写。 */
-async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys' | 'save-split' | 'save-keys', inspection?: 'primary' | 'split') {
+async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys' | 'save-split' | 'save-keys', inspection?: 'primary' | 'split' | 'structure') {
   const differentPrimary = inspection === 'primary';
   const originalNote = (index: number) => inspection === 'split' && index === 0 ? 'source0' : 'old';
   const fixture = await comparisonFixture(info);
@@ -1361,8 +1450,19 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       for (const [source, target] of pairs.slice(0, 2)) await expect(field(rules.choose(actual(source), actual(target)))).toBeChecked();
       await add.click();
     }
-    if (operation === 'draft') await openMappedDraft(fixture, actual);
-    else await openDirect(merging ? 'merge' : 'append');
+    if (operation === 'draft') {
+      await openMappedDraft(fixture, actual);
+      // 预览前进入结构比较，只选异名表。返回后仍按原有 note → label 映射与来源条件写入。
+      await button(transferStructure.open).click();
+      const picker = page.getByRole('dialog', { name: transferStructure.open, exact: true });
+      await picker.getByRole('checkbox', { name: transferStructure.choose(actual('route_b'), actual('out_b')), exact: true }).uncheck();
+      await picker.getByRole('button', { name: transferStructure.start, exact: true }).click();
+      const network = postgres ? postgresStructure : mysqlStructure;
+      const comparison = page.getByRole('dialog', { name: sqlite ? sqliteStructure.title : network.title, exact: true });
+      await expect(comparison.getByRole('button', { name: sqlite ? sqliteStructure.compare : network.run, exact: true })).toBeEnabled();
+      await comparison.getByRole('button', { name: transferStructure.back, exact: true }).click();
+      await expect(dialog).toContainText(transferStructure.returned);
+    } else await openDirect(merging ? 'merge' : 'append');
     if (byBusinessKey) await exerciseTransferKeys(info, fixture, dialog, actual, undefined, modes);
     if (ranges) {
       const t = transferColumns;
@@ -1413,6 +1513,13 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
     await expect(confirm).toHaveValue('');
     await expect(write).toBeDisabled();
     await acknowledge();
+    if (inspection === 'structure') {
+      await repairTransferStructure(info, fixture, dialog, left, right, confirm, write);
+      await review.click();
+      await expect(confirm).toHaveValue('');
+      await expect(write).toBeDisabled();
+      await acknowledge();
+    }
     if (differentPrimary) {
       await button(impact.inspectAll).click();
       const check = page.getByRole('dialog', { name: batch.title, exact: true });
@@ -1494,6 +1601,11 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
         const query = 'SELECT ' + primary(target) + ' AS id, note, audit_tag, label FROM ' + target + ' ORDER BY id';
         expect(await right.read(query)).toEqual(i === 3 ? [untouched] : [changed[i], untouched]);
         continue;
+      }
+      if (inspection === 'structure' && i < 2) {
+        expect(await right.read('SELECT id, shared_added FROM ' + target + ' ORDER BY id')).toEqual([
+          { id: 1, shared_added: 87 + i }, { id: 2, shared_added: null },
+        ]);
       }
       const kept = { id: 1, note: 'scope' }, excluded = { id: 3, note: 'excluded' };
       const expected = operation === 'filtered' ? [[previous, excluded], [kept, previous, excluded], [kept, previous], [previous]][i]

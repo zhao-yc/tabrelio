@@ -25,6 +25,8 @@ import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
 import { useTransferBatchNames } from './TransferBatchNames';
 import { useTransferInspection } from './TransferInspection';
+import type { RenderComparedStructure } from '../structureDataCompare';
+import { useTransferStructure } from './TransferStructure';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
 import { splitEntries } from '../transferBatchSplit';
@@ -93,7 +95,7 @@ async function readCatalogue(source: PostgresTableTransferBatchConfiguration['so
 }
 
 /** 一份预览绑定整个清单和目标库。未取得提交回执时保留现场供核对。 */
-export function PostgresTableTransferBatchDialog({ connections, initial, onDirtyChange, onCreated, onClose, onBack, fromComparison, initialDraft }: {
+export function PostgresTableTransferBatchDialog({ connections, renderStructure, initial, onDirtyChange, onCreated, onClose, onBack, fromComparison, initialDraft }: {
   connections: readonly { id: string; name: string }[];
   initial: Sides;
   onDirtyChange(busy: boolean): void;
@@ -101,6 +103,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   onClose(): void;
   onBack?(): void;
   fromComparison?: ComparisonCreation;
+  renderStructure?: RenderComparedStructure;
   initialDraft?: PostgresTableTransferBatchConfiguration;
 }) {
   const [{ source, target }, setSides] = useState(initial);
@@ -452,16 +455,17 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       filtered: !!activeFilter(entry.filters, entry.filterMode),
       targetFiltered: entry.targetScope ? entry.targetScope === 'filtered' : undefined })),
   });
+  const existingRows = entries.flatMap(entry => {
+    const action = entry.mode ?? mode;
+    if (postgresTableTransferCreatesTable(action)) return [];
+    const columns = entry.mapping.filter(field => field.key).map(field => field.target);
+    return [{ source: entry.table, target: qualifiedName(entry), policy: text.modes[action], keyed: postgresTableTransferUsesKey(action),
+      updateOnly: action === 'update-existing', replacing: action === 'replace', explicitKey: columns.length ? { columns } : undefined,
+      fields: entry.mapping.length ? entry.mapping : undefined }];
+  });
   const batchColumns = useTransferBatchColumns({
     family: 'postgresql', source: scope(source), target: scope(target), disabled: disabled || !directory,
-    rows: entries.flatMap(entry => {
-      const action = entry.mode ?? mode;
-      if (postgresTableTransferCreatesTable(action)) return [];
-      const columns = entry.mapping.filter(field => field.key).map(field => field.target);
-      return [{ source: entry.table, target: qualifiedName(entry), policy: text.modes[action], keyed: postgresTableTransferUsesKey(action),
-        updateOnly: action === 'update-existing', replacing: action === 'replace', explicitKey: columns.length ? { columns } : undefined,
-        fields: entry.mapping.length ? entry.mapping : undefined }];
-    }),
+    rows: existingRows,
     apply: changes => edit(() => setEntries(previous => previous.map(entry => {
       const change = changes.get(entry.table);
       if (!change) return entry;
@@ -497,10 +501,20 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       return { ...entry, targetScope: next ? 'filtered' : 'all', targetFilters: next?.filters ?? [], targetFilterMode: next?.mode ?? 'all' };
     }))),
   });
+  const structure = useTransferStructure({
+    family: 'postgresql', connections, source: scope(source), target: scope(target), rows: existingRows,
+    render: fromComparison ? undefined : renderStructure, disabled: disabled || split.locked,
+    discardPreview() {
+      if (active.current) return false;
+      clearPreview();
+      return true;
+    },
+    returned(notice) { setFormVersion(value => value + 1); setDependencyNotice(notice); },
+  });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   const confirmLabel = single ? postgresTableTransferZh.confirm : text.confirm;
-  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
+  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={structure.dialog || inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
       {initialDraft && <p>{initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
@@ -662,6 +676,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       }}>{text.stageCreation}</button>}
       {onBack && <button disabled={busy} onClick={() => { if (!active.current) onBack(); }}>{text.back}</button>}
       {(running === 'transfer' || running === 'dependencies') && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
+      {structure.action}
       <button className="primary" disabled={disabled || split.locked || !ready} onClick={() => void perform(false)}>{text.preview}</button>
     </footer>
   </Modal>;

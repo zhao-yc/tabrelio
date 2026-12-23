@@ -15,6 +15,8 @@ import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.z
 import { transferImpactZh as impact } from '../locales/transferBatchImpact.zh-CN';
 import { postgresSingleImpact } from '../transferBatchImpact';
 import { useTransferInspection } from './TransferInspection';
+import type { RenderComparedStructure } from '../structureDataCompare';
+import { useTransferStructure } from './TransferStructure';
 import { postgresTransferReviewScope, postgresTransferredTableComparison, transferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
@@ -44,7 +46,7 @@ function mutateProfiles(input: NamedProfileChange<PostgresTableTransferConfigura
 }
 
 /** 预览跟随两端选择。执行过程中保留原任务并等待目标的提交回执。 */
-export function PostgresTableTransferDialog({ connections, onDirtyChange, onCreated, onClose, fromComparison, onUncertain, initialDraft, fromTree }: {
+export function PostgresTableTransferDialog({ connections, renderStructure, onDirtyChange, onCreated, onClose, fromComparison, onUncertain, initialDraft, fromTree }: {
   connections: readonly { id: string; name: string }[];
   onDirtyChange(busy: boolean): void;
   onCreated(connectionId: string, table: string): void;
@@ -53,6 +55,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     targetTable?: string; tablePairs: PostgresStructureTablePair[]; onStage?(pair: PostgresStructureCreationPair): string | undefined };
   onUncertain?(): void;
   fromTree?: boolean;
+  renderStructure?: RenderComparedStructure;
   initialDraft?: PostgresTableTransferConfiguration;
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
@@ -113,10 +116,10 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     ...(!creating && mapping.length ? { mapping } : {}),
     ...(creating && parentPairs.length ? { parentPairs } : {}),
     ...(!structureOnly && enabledRules ? { sourceFilter: { rules, mode: filterMode } } : {}), replacement });
-  const edit = (change: () => void) => {
+  const edit = (change?: () => void) => {
     if (active.current || disabled) return false;
     revision.current++;
-    change(); setPreview(undefined); setConfirmation(''); setError(''); setMessage(''); setDataCheck(undefined);
+    change?.(); setPreview(undefined); setConfirmation(''); setError(''); setMessage(''); setDataCheck(undefined);
     return true;
   };
   /** 目录和方案修订均有效时一次性载入。异步读回不能覆盖后来编辑、预览或重开的窗口。 */
@@ -200,12 +203,18 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   }
   const close = () => { if (!active.current) onClose(); };
   const connectionName = (id: string) => connections.find(item => item.id === id)?.name ?? id;
+  const structure = useTransferStructure({
+    family: 'postgresql', connections, source, target, render: fromComparison || dataCheck ? undefined : renderStructure, disabled,
+    rows: creating || !source.table || !target.table ? [] : [{ source: source.table, target: target.table, policy: modes[mode].title }],
+    discardPreview: () => edit(),
+    returned(notice) { setFormVersion(value => value + 1); setMessage(notice); },
+  });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  if (batch) return <PostgresTableTransferBatchDialog connections={connections} initial={{ source, target }}
+  if (batch) return <PostgresTableTransferBatchDialog connections={connections} renderStructure={renderStructure} initial={{ source, target }}
     onDirtyChange={onDirtyChange} onCreated={(connection, tables) => onCreated(connection, tables[0].target)}
     onClose={onClose} onBack={() => setBatch(false)}/>;
-  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={inspection.dialog}>
+  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={structure.dialog || inspection.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
       {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
@@ -301,6 +310,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
         }) ?? '');
       }}>{text.stageCreation}</button>}
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
+      {structure.action}
       <button disabled={disabled || !source.table || !targetReady || (mode === 'replace' && !targetScope)} onClick={() => void run(false)}>{text.preview}</button>
       <button className="primary" disabled={disabled || inspection.stale || !preview || (!creating && !preview.rows && !preview.replacement?.deleted) || confirmation !== preview.confirmation} onClick={() => void run(true)}>
         {modes[mode].confirm}</button>

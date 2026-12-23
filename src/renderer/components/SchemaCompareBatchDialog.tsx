@@ -37,6 +37,7 @@ import { structureDifferenceSearchZh as searchText } from '../locales/structureD
 import { matchesStructureDifferenceName, structureDifferenceQuery } from '../structureDifferenceSearch';
 import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
 import { dataCompareBatchZh as dataText } from '../locales/dataCompareBatch.zh-CN';
+import { StructureBackLabel } from './TransferStructure';
 import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 
 type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
@@ -1094,7 +1095,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, initi
       </button>
       <span className="grow"/>
       <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current && !writeOwner.current) onSingle({ source, target }); }}>{text.single}</button>
-      <button disabled={busy} onClick={close}>{initialPairs ? dataText.backToDataComparison : singleText.close}</button>
+      <button disabled={busy} onClick={close}>{initialPairs ? <StructureBackLabel/> : singleText.close}</button>
     </footer>
   </Modal>;
 }

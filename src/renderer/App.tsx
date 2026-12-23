@@ -1589,16 +1589,16 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     const refresh = (id: string) => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
     if (draft.family === 'sqlite-outbound' || draft.family === 'sqlite-inbound') return <ComparedSqliteTransfer draft={draft}
       onDirtyChange={setSqliteComparedTransferDirty} onCommitted={() => markStructureTarget(draft.configuration.target, true)} onClose={back}/>;
-    if (draft.family === 'sqlite') return <SqliteTableTransferDialog initialDraft={draft.configuration} fromTree={fromTree}
+    if (draft.family === 'sqlite') return <SqliteTableTransferDialog renderStructure={renderComparedStructure} initialDraft={draft.configuration} fromTree={fromTree}
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={back}/>;
-    if (draft.family === 'mysql') return <MysqlDataTransferDialog initialDraft={draft.configuration} fromTree={fromTree}
+    if (draft.family === 'mysql') return <MysqlDataTransferDialog renderStructure={renderComparedStructure} initialDraft={draft.configuration} fromTree={fromTree}
       connections={networkConnections.filter(profile => !profile.pendingFiles?.length)} onRefresh={refresh} onClose={back}/>;
     const postgres = connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length);
-    if (draft.family === 'postgresql') return <PostgresTableTransferDialog initialDraft={draft.configuration} fromTree={fromTree}
+    if (draft.family === 'postgresql') return <PostgresTableTransferDialog renderStructure={renderComparedStructure} initialDraft={draft.configuration} fromTree={fromTree}
       connections={postgres} onCreated={refresh} onDirtyChange={setPostgresTableTransferBusy} onClose={back}/>;
     const { source, target } = draft.configuration;
-    return <PostgresTableTransferBatchDialog initialDraft={draft.configuration} initial={{ source: { ...source, table: '' }, target: { ...target, table: '' } }}
+    return <PostgresTableTransferBatchDialog renderStructure={renderComparedStructure} initialDraft={draft.configuration} initial={{ source: { ...source, table: '' }, target: { ...target, table: '' } }}
       connections={postgres} onCreated={refresh} onDirtyChange={setPostgresTableTransferBusy} onClose={back}/>;
   };
   // 菜单只提供开始时的表对。后续换向、预览、确认和脏状态仍由对应工作区管理。
@@ -1819,10 +1819,10 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       connections={connections} renderTransfer={renderComparedTransfer} renderNetworkStructure={renderSqliteNetworkStructure}
       onClose={selectedNetwork ? closeTableTool : () => setSqliteNetworkDataCompare(false)}/>}
     {sqliteStructureCompare && renderStructureWorkspace('sqlite', () => setSqliteStructureCompare(false))}
-    {sqliteTableTransfer && <SqliteTableTransferDialog
+    {sqliteTableTransfer && <SqliteTableTransferDialog renderStructure={renderComparedStructure}
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={() => setSqliteTableTransfer(false)}/>}
-    {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
+    {mysqlDataTransfer && <MysqlDataTransferDialog renderStructure={renderComparedStructure} connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
     {crossPurpose && <PostgresMysqlTransferDialog purpose={crossPurpose} initialPair={selectedCross?.pair}
       onContinueToTransfer={() => setCrossEngineWorkspace('transfer')}
@@ -1839,7 +1839,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       onCreate={(target, dialect) => openStagedTable(stagedDraftChoice, target, dialect)}
       onClose={() => setStagedDraftChoice(undefined)}/>}
     {postgresStructureCompare && renderStructureWorkspace('postgresql', () => setPostgresStructureCompare(false))}
-    {postgresTableTransfer && <PostgresTableTransferDialog connections={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
+    {postgresTableTransfer && <PostgresTableTransferDialog renderStructure={renderComparedStructure} connections={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
       onCreated={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))}
       onDirtyChange={setPostgresTableTransferBusy} onClose={() => setPostgresTableTransfer(false)}/>}
     {mysqlDatabaseBackup && <MysqlDatabaseBackupDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}

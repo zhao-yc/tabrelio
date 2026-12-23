@@ -23,6 +23,8 @@ import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
 import { useTransferBatchNames } from './TransferBatchNames';
 import { useTransferInspection } from './TransferInspection';
+import type { RenderComparedStructure } from '../structureDataCompare';
+import { useTransferStructure } from './TransferStructure';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
 import { splitEntries } from '../transferBatchSplit';
@@ -71,12 +73,13 @@ function DependencyMappingFields({ labels, references, drafts, targetDatabase, d
 }
 
 /** 用当前窗口的一次性预览确认目标；切换来源或选择立即废弃旧预览。 */
-export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initialStructure, initialDraft, fromTree, title = mysqlDataTransferTitle,
+export function MysqlDataTransferDialog({ connections, renderStructure, onClose, onRefresh, initialStructure, initialDraft, fromTree, title = mysqlDataTransferTitle,
   closeLabel = initialDraft && !fromTree ? compareText.backToDataComparison : text.close }: {
   connections: readonly { id: string; name: string; database?: string }[];
   onClose(): void; onRefresh(connectionId: string, result?: MysqlDataTransferResult): void;
   initialStructure?: MysqlDataTransferStructureSelection; title?: string; closeLabel?: string;
   fromTree?: boolean;
+  renderStructure?: RenderComparedStructure;
   initialDraft?: MysqlDataTransferConfiguration;
 }) {
   const [source, setSource] = useState<MysqlDataTransferEndpoint>(initialStructure?.source ?? initialDraft?.source ?? blank);
@@ -664,16 +667,17 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       filtered: sourceFilters.some(item => item.table === table && item.filters.length > 0),
       targetFiltered: selectedTargetFilters.some(item => item.table === table) })),
   });
+  const existingRows = dataTables.flatMap(table => {
+    const action = contents.get(table);
+    if (!isMysqlDataTransferExistingTableMode(action)) return [];
+    const mapping = currentMappings.find(item => item.table === table);
+    return [{ source: table, target: targetTableOf(table), policy: modeLabel(action), keyed: isMysqlDataTransferPrimaryMode(action),
+      updateOnly: action === 'updateExisting', replacing: isMysqlDataTransferReplacement(action),
+      editing: fieldEditor?.table === table, explicitKey: mapping?.matchKey, mysqlSources: mapping?.fields.map(field => field.source),
+      fields: mapping?.fields.flatMap(({ source, target }) => target === null ? [] : [{ source, target }]) }];
+  });
   const batchColumns = useTransferBatchColumns({
-    family: 'mysql', source, target, disabled: busy, rows: dataTables.flatMap(table => {
-      const action = contents.get(table);
-      if (!isMysqlDataTransferExistingTableMode(action)) return [];
-      const mapping = currentMappings.find(item => item.table === table);
-      return [{ source: table, target: targetTableOf(table), policy: modeLabel(action), keyed: isMysqlDataTransferPrimaryMode(action),
-        updateOnly: action === 'updateExisting', replacing: isMysqlDataTransferReplacement(action),
-        editing: fieldEditor?.table === table, explicitKey: mapping?.matchKey, mysqlSources: mapping?.fields.map(field => field.source),
-        fields: mapping?.fields.flatMap(({ source, target }) => target === null ? [] : [{ source, target }]) }];
-    }),
+    family: 'mysql', source, target, disabled: busy, rows: existingRows,
     apply: changes => {
       if (active.current) return;
       invalidate();
@@ -728,9 +732,19 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       setFilterEditors(previous => previous.target && changes.has(previous.target.table) ? { ...previous, target: undefined } : previous);
     },
   });
+  const structure = useTransferStructure({
+    family: 'mysql', connections, source, target, rows: existingRows, render: initialStructure || result ? undefined : renderStructure,
+    disabled: busy || split.locked, editing: !!fieldEditor,
+    discardPreview() {
+      if (active.current || fieldEditor) return false;
+      invalidate();
+      return true;
+    },
+    returned(notice) { setFilterEditors({}); setDependencyNotice(notice); },
+  });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={title} wide onClose={close} subdialog={inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
+  return <Modal title={title} wide onClose={close} subdialog={structure.dialog || inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
     {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.content === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -738,6 +752,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure && !dataTables.length ? text.structureConsequences : mixedCreation ? text.mixedCreationConsequences : overrides && existingTableMode ? text.mixedConsequences : append ? text.appendConsequences : primaryMode ? text[`${primaryMode}Consequences`] :
         rangeReplace ? text.replaceRangeConsequences : replace ? text.replaceConsequences : text.consequences}</p>
       {viewsWithWrites && <p>{text.viewWriteConsequences}</p>}</UsageHelp><ErrorBox message={error}/>
+    {dependencyNotice && <p role="status">{dependencyNotice}</p>}
     {groups.summary}
     {!split.part && <>{initialStructure ? <>
       <p>{endpointName(source)} → {endpointName(target)}</p>
@@ -779,7 +794,6 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     <button onClick={loadViews} disabled={busy || !source.connectionId || !source.database}>{text.loadViews}</button>
     <button type="button" onClick={selectDependencies}
       disabled={busy || !target.connectionId || !target.database || !creations.length && !views.length}>{text.selectDependencies}</button>
-    {dependencyNotice && <p role="status">{dependencyNotice}</p>}
     {catalogue?.length === 0 && <p role="status">{text.noTables}</p>}
     {!!catalogue?.length && <fieldset disabled={busy} className="schema-compare-results"><legend>{text.tables}（{tables.length} / {mysqlDataTransferLimits.tables}）</legend><div className="inline-field"><label>{text.tableSearch}<input type="search" aria-label={text.tableSearch} value={tableSearch} onChange={event => setTableSearch(event.target.value)} /></label><button type="button" onClick={selectAllTables} disabled={busy || !catalogue.some(name => name.toLocaleLowerCase().includes(tableSearch.trim().toLocaleLowerCase()))}>{text.selectAll}</button><button type="button" onClick={clearTables} disabled={busy || !tables.length}>{text.clearSelection}</button>{catalogue.length > mysqlDataTransferLimits.tables && <span className="muted small">{text.tooManyTables(mysqlDataTransferLimits.tables)}</span>}</div>
       {!catalogue.some(name => name.toLocaleLowerCase().includes(tableSearch.trim().toLocaleLowerCase())) && <p role="status">{text.noMatchingTables}</p>}
@@ -1055,6 +1069,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {result.triggers && <ul>{result.triggers.map(item => <li key={item.name}>{item.table} · {item.name} · {text.triggerReceipt[item.status]}</li>)}</ul>}
     </section>}
   </div><footer className="modal-footer">
+    {structure.action}
     <button disabled={busy || split.locked || !objects.length || !target.connectionId || !target.database} onClick={review}>{synchronizeViews ? text.compareViews : text.preview}</button>
     <button className="primary" disabled={busy || inspection.stale || !preview?.tables.length || !acknowledge || confirm !== target.database} onClick={apply}>{synchronizeViews ? text.applyViews : text.apply}</button>
     <button disabled={!active.current?.taskId} onClick={() => {

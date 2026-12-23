@@ -30,6 +30,7 @@ import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { compareSqliteTriggers, sameSqliteTriggerCatalogue, type SqliteTriggerDifference } from '../sqliteTriggerCompare';
 import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
 import { dataCompareBatchZh as dataText } from '../locales/dataCompareBatch.zh-CN';
+import { StructureBackLabel } from './TransferStructure';
 import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
@@ -1764,7 +1765,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, ini
       {!initialPairs && currentDataCheck && <button type="button" disabled={locked || !!preview}
         onClick={() => { if (!running.current) setCheckingData(true); }}>{dataText.openFromStructure}</button>}
       <button disabled={locked} onClick={onBack}>{common.compareTables}</button>
-      <button disabled={busy} onClick={close}>{initialPairs ? dataText.backToDataComparison : common.close}</button>
+      <button disabled={busy} onClick={close}>{initialPairs ? <StructureBackLabel/> : common.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{common.stop}</button>}
       <button className="primary" disabled={locked || !plan || !acknowledged || confirmation !== plan.confirmation} onClick={() => void run('apply')}>{reviewText.apply}</button>
     </footer>

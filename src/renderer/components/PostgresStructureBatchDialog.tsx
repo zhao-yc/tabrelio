@@ -39,6 +39,7 @@ import { capturePostgresStructureReport, captureStructureCompareBatch, structure
 import { postgresViewCompareZh } from '../locales/postgresViewCompare.zh-CN';
 import { currentStructureDataComparison, structureDataComparison } from '../structureDataCompare';
 import { dataCompareBatchZh as dataText } from '../locales/dataCompareBatch.zh-CN';
+import { StructureBackLabel } from './TransferStructure';
 import { PairedDataCompareDialog } from './PairedDataCompareDialog';
 import { structureDifferenceSearchZh as searchText } from '../locales/structureDifferenceSearch.zh-CN';
 import { matchesStructureDifferenceName, structureDifferenceQuery } from '../structureDifferenceSearch';
@@ -1108,7 +1109,7 @@ export function PostgresStructureBatchDialog({ connections, initial, initialPair
     <footer className="modal-footer">
       {!initialPairs && currentDataCheck && <button type="button" disabled={busy || !!preview}
         onClick={() => { if (!active.current) setCheckingData(true); }}>{dataText.openFromStructure}</button>}
-      <button disabled={busy} onClick={close}>{initialPairs ? dataText.backToDataComparison : postgresStructureCompareZh.close}</button>
+      <button disabled={busy} onClick={close}>{initialPairs ? <StructureBackLabel/> : postgresStructureCompareZh.close}</button>
       <button disabled={busy} onClick={() => onSingle(sides)}>{text.single}</button>
       {busy && running !== 'catalogue' && running !== 'dependencies' && <button disabled={stopping} onClick={stop}>{running === 'compare' ? text.stop : postgresStructureCompareZh.cancel}</button>}
       <button className="primary" disabled={busy || !canCompare} onClick={() => void compare()}>{text.run}</button>

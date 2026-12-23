@@ -22,6 +22,8 @@ import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
 import { useTransferBatchNames } from './TransferBatchNames';
 import { useTransferInspection } from './TransferInspection';
+import type { RenderComparedStructure } from '../structureDataCompare';
+import { useTransferStructure } from './TransferStructure';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
 import { splitEntries } from '../transferBatchSplit';
@@ -75,10 +77,11 @@ async function readCatalogue(id: string, version: number): Promise<Catalogue> {
     views: objects.filter(item => item.kind === 'view').map(item => item.name) };
 }
 
-export function SqliteTableTransferDialog({ connections, versions, onCommitted, onClose, initialDraft, fromTree }: {
+export function SqliteTableTransferDialog({ connections, renderStructure, versions, onCommitted, onClose, initialDraft, fromTree }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
   onCommitted(result: SqliteTableCreateOutcome, version: number, writtenTables?: readonly string[]): void; onClose(): void;
   fromTree?: boolean;
+  renderStructure?: RenderComparedStructure;
   initialDraft?: SqliteTableTransferConfiguration;
 }) {
   const [source, setSource] = useState(initialDraft?.copy.sourceConnectionId ?? ''), [target, setTarget] = useState(initialDraft?.targetConnectionId ?? '');
@@ -100,6 +103,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const replacing = tables.length > 0 && modes.has('replace'), mixed = modes.size > 1;
   const [targets, setTargets] = useState<Catalogue>();
   const [preview, setPreview] = useState<Preview>();
+  const [structureRevision, setStructureRevision] = useState(0);
   const [confirmation, setConfirmation] = useState('');
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [loadingProfile, setLoadingProfile] = useState(false);
@@ -415,17 +419,18 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     apply: changes => edit(() => setTables(previous => previous.map(pair =>
       changes.has(pair.source) ? { ...pair, mode: changes.get(pair.source) } : pair))),
   });
+  const existingRows = tables.flatMap(pair => {
+    const action = pair.mode ?? mode;
+    if (!writesExistingSqliteTables(action)) return [];
+    const keyed = sqliteTableTransferUsesKey(action);
+    return [{ source: pair.source, target: pair.name, policy: transferModeLabels[action], keyed,
+      updateOnly: action === 'update-existing', replacing: action === 'replace', explicitKey: keyed ? pair.matchKey : undefined,
+      converted: pair.foreignKeyRemaps?.flatMap(link => link.target.pairs.map(part => part.local)),
+      fields: pair.columns?.map(({ source, name }) => ({ source, target: name })) }];
+  });
   const batchColumns = useTransferBatchColumns({
     family: 'sqlite', source: { connectionId: source, database: 'main' }, target: { connectionId: target, database: 'main' },
-    disabled: disabled || loading || !catalogue || !writeTargets, rows: tables.flatMap(pair => {
-      const action = pair.mode ?? mode;
-      if (!writesExistingSqliteTables(action)) return [];
-      const keyed = sqliteTableTransferUsesKey(action);
-      return [{ source: pair.source, target: pair.name, policy: transferModeLabels[action], keyed,
-        updateOnly: action === 'update-existing', replacing: action === 'replace', explicitKey: keyed ? pair.matchKey : undefined,
-        converted: pair.foreignKeyRemaps?.flatMap(link => link.target.pairs.map(part => part.local)),
-        fields: pair.columns?.map(({ source, name }) => ({ source, target: name })) }];
-    }),
+    disabled: disabled || loading || !catalogue || !writeTargets, rows: existingRows,
     apply: changes => edit(() => setTables(previous => previous.map(pair => {
       const change = changes.get(pair.source);
       return change ? { ...pair, columns: change.fields.map(({ source, target }) => ({ source, name: target })),
@@ -454,9 +459,19 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     apply: changes => edit(() => setTables(previous => previous.map(pair => changes.has(pair.source)
       ? { ...pair, targetFilter: changes.get(pair.source) } : pair))),
   });
+  const structure = useTransferStructure({
+    family: 'sqlite', connections, source: { connectionId: source, database: 'main' }, target: { connectionId: target, database: 'main' },
+    rows: existingRows, render: receipt ? undefined : renderStructure, disabled: disabled || split.locked || loading || !validEndpoints,
+    discardPreview() {
+      if (active.current || readingProfile.current) return false;
+      clearPreview(); setError(''); setDependencyNotice(''); setDataCheck(undefined);
+      return true;
+    },
+    returned(notice) { setStructureRevision(value => value + 1); setDependencyNotice(notice); },
+  });
   if (checkingData && receipt && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={text.title} wide onClose={close} subdialog={inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={structure.dialog || inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
     <div className="modal-content">
       {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.copy.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
       {groups.summary}
@@ -526,7 +541,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
           const writesExisting = writesExistingSqliteTables(tableMode);
           const keyed = sqliteTableTransferUsesKey(tableMode);
           const missingTarget = !!writeTargets && !!pair.name && !writeTargets.includes(pair.name);
-          return <div key={pair.source}>
+          return <div key={JSON.stringify([structureRevision, pair.source])}>
             <div className="inline-field">
               <Field label={text.tableMode(pair.source)}><select aria-label={text.tableMode(pair.source)}
                 value={pair.mode ?? ''} onChange={event => edit(() => {
@@ -634,6 +649,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       }}/>}
       <button disabled={busy || loadingProfile} onClick={close}>{initialDraft && !fromTree ? compareText.backToDataComparison : text.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
+      {structure.action}
       <button disabled={disabled || split.locked || loading || !validEndpoints || !planReady || !targetFiltersReady} onClick={() => void run(false)}>{text.preview}</button>
       <button className="primary" disabled={disabled || inspection.stale || !currentPreview || confirmation !== currentPreview.plan.confirmation}
         onClick={() => void run(true)}>{replacing ? mixed ? text.applyMixedReplace : text.applyReplace : text.apply}</button>
