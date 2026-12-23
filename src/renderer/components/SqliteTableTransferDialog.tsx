@@ -155,8 +155,6 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const availableViews = viewNames.filter(name => !views.some(pair => pair.source === name));
   const objectCount = tables.length + views.length;
   const disabled = busy || unknown || loadingProfile;
-  const inspection = useTransferInspection({ connections, id: currentPreview?.plan.previewId, busy: disabled,
-    resetApproval: () => setConfirmation('') });
   const targetNames = sameFile ? catalogue?.names : targets?.id === target && targets.version === (versions[target] ?? 0) ? targets.names : undefined;
   const writeTargets = sameFile ? targetNames?.filter(name => !tables.some(pair => fold(pair.source) === fold(name))) : targetNames;
   const canFindDependencies = views.length > 0 || tables.some(pair => !writesExistingSqliteTables(pair.mode ?? mode));
@@ -390,6 +388,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     reset() { clearPreview(); setReceipt(''); setError(''); setDataCheck(undefined); setDependencyNotice(''); },
     advance(remaining) { setTables(splitEntries(allTables, remaining, pair => pair.source)); setSelected([]); },
   });
+  const inspection = useTransferInspection({ connections, id: currentPreview?.plan.previewId, busy: disabled,
+    renderSplit: groups.fromComparison, resetApproval: () => setConfirmation('') });
   const confirmationLabel = replacing ? text.confirmReplace : plan?.tables || (plan?.views?.length ?? 0) > 1 ? text.confirm :
     plan?.views ? text.confirmView : text.confirmTable;
   const batchNames = useTransferBatchNames({

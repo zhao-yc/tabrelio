@@ -1,4 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { transferSplitZh } from '../locales/transferBatchSplit.zh-CN';
+import { splitComparisons, type RenderComparisonSplit, type SplitComparisons } from '../transferComparisonSplit';
 import type { TransferImpact } from '../transferBatchImpact';
 import { transferImpactZh as impact } from '../locales/transferBatchImpact.zh-CN';
 import { batchSyncActions, batchSyncActionsForPair, batchSyncLimits, batchSyncSelectionIssue, batchSyncTargetNameLimit, hasBatchPreviewFilter, resolveBatchSyncSelection,
@@ -133,12 +135,13 @@ function BatchPairFilterEditor({ family, initial, disabled, apply }: {
 }
 
 export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair, renderStructure, renderTransfer, returnLabel = text.return,
-  initialNotice, transferScopes, previewImpacts, readOnly = false }: {
+  initialNotice, transferScopes, previewImpacts, renderSplit, readOnly = false }: {
   family: DataCompareProfileFamily;
   initial: ComparePairEndpoints | DataCompareBatchDraft;
   connections: readonly { id: string; name: string }[];
   returnLabel?: string;
   initialNotice?: string;
+  renderSplit?: RenderComparisonSplit;
   previewImpacts?: ReadonlyMap<string, TransferImpact>;
   transferScopes?: ReadonlyMap<string, TransferReviewScope>;
   readOnly?: boolean;
@@ -180,6 +183,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [structure, setStructure] = useState<DataCompareBatchConfiguration>();
   const [transferDraft, setTransferDraft] = useState<ComparedTransferDraft>();
   const keyedTransfer = useComparedTransferKeys(setTransferDraft);
+  const [splitReview, setSplitReview] = useState<SplitComparisons>();
   const [results, setResults] = useState<Map<ComparePair, Result>>(() => new Map());
   const [receiptTaskId, setReceiptTaskId] = useState<string>();
   const receipt = useWorkspace(state => state.tasks.find(task => task.id === receiptTaskId)?.dataSyncReceipt);
@@ -828,7 +832,16 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   if (transferDraft && renderTransfer) return renderTransfer(transferDraft, () => void backToComparison(text.returnedFromTransfer));
   if (review) return renderPair(endpoints({ source, target }, review),
     () => { forget(review); setReview(undefined); });
-  return <Modal title={text.title} wide onClose={close}>
+  const splitDialog = readOnly && transferScopes && previewImpacts && seedPairs ? renderSplit : undefined;
+  function openSplit() {
+    if (!splitDialog || !previewImpacts || !seedPairs || locked || hasOperation() || !mounted.current || generation.current !== version ||
+      versions !== connectionVersion(useWorkspace.getState().connectionVersions)) return;
+    const snapshots = splitComparisons(family, pairs, results, previewImpacts, seedPairs);
+    if (snapshots) setSplitReview(snapshots);
+    else setError(transferSplitZh.stale);
+  }
+  return <Modal title={text.title} wide onClose={close}
+    subdialog={splitReview && splitDialog?.(splitReview, () => setSplitReview(undefined), onClose)}>
     <div className="modal-content sqlite-data-compare">
       <p>{initialNotice ?? (seedPairs ? text.fromStructure : text.intro)} {text.scope}</p>
       {!fixedReview && <DataCompareProfiles area="batch" family={family} options={configuration.success ? configuration.data : undefined}
@@ -1141,6 +1154,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       {!syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run('export')}>
         {reportSave.pending ? reportText.saving : text.runAndExport}
       </button>}
+      {splitDialog && <button type="button" disabled={locked || !results.size} onClick={openSplit}>{transferSplitZh.byComparison}</button>}
       {renderStructure && !syncPreview && <button type="button" disabled={locked || !configuration.success}
         onClick={() => openStructure(pairs)}>{text.comparePairedStructures}</button>}
       {renderTransfer && !syncPreview && <ComparedTransferButtons disabled={locked || !configuration.success} allowKeys={!fixedReview}

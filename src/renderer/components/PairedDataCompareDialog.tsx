@@ -3,6 +3,7 @@ import { dataCompareBatchZh as text } from '../locales/dataCompareBatch.zh-CN';
 import { DataCompareBatchDialog } from './DataCompareBatchDialog';
 import { ServerDataCompareDialog } from './ServerDataCompareDialog';
 import { SqliteDataCompareDialog } from './SqliteDataCompareDialog';
+import type { RenderComparisonSplit } from '../transferComparisonSplit';
 import type { TransferImpact } from '../transferBatchImpact';
 import { transferImpactZh as impact } from '../locales/transferBatchImpact.zh-CN';
 import type { TransferReviewScope } from '../transferDataCompare';
@@ -16,18 +17,19 @@ export function TransferReviewActions({ disabled, open }: { disabled: boolean; o
   </>;
 }
 
-export function PairedDataCompareDialog({ configuration, connections, onClose, afterTransfer, transferScopes, readOnly, previewImpacts }: {
+export function PairedDataCompareDialog({ configuration, connections, onClose, afterTransfer, transferScopes, readOnly, previewImpacts, renderSplit }: {
   configuration: DataCompareBatchDraft;
   connections: readonly { id: string; name: string }[];
   onClose(): void;
   afterTransfer?: boolean;
   readOnly?: boolean;
+  renderSplit?: RenderComparisonSplit;
   previewImpacts?: ReadonlyMap<string, TransferImpact>;
   transferScopes?: ReadonlyMap<string, TransferReviewScope>;
 }) {
   const { family } = configuration;
   return <DataCompareBatchDialog family={family} initial={configuration} connections={connections} onClose={onClose}
-    transferScopes={transferScopes} readOnly={readOnly} previewImpacts={previewImpacts}
+    transferScopes={transferScopes} readOnly={readOnly} previewImpacts={previewImpacts} renderSplit={renderSplit}
     returnLabel={previewImpacts ? impact.back : readOnly ? text.returnToReceiptBinding : afterTransfer ? text.returnToTransfer : text.returnToStructure}
     initialNotice={previewImpacts ? impact.inspecting : readOnly ? text.fromTransferReceipt : transferScopes ? text.fromTransferScope : afterTransfer ? text.fromTransfer : undefined}
     renderPair={(pair, back) => {

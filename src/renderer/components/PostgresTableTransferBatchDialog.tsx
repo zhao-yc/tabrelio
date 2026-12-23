@@ -129,8 +129,6 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   const active = useRef<string | undefined>(undefined);
   const dependencyRead = useRef<{ cancelled: boolean } | undefined>(undefined);
   const busy = !!running, disabled = busy || unknown || !!message;
-  const inspection = useTransferInspection({ connections, id: preview?.token, busy: disabled,
-    resetApproval: () => setConfirmation('') });
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
   useEffect(() => () => {
     if (dependencyRead.current && active.current) {
@@ -426,6 +424,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       setSelection([]); setFormVersion(value => value + 1);
     },
   });
+  const inspection = useTransferInspection({ connections, id: preview?.token, busy: disabled,
+    renderSplit: groups.fromComparison, resetApproval: () => setConfirmation('') });
   const batchNames = useTransferBatchNames({
     family: 'postgresql', source: scope(source), target: scope(target), disabled: disabled || !directory, schemas: directory?.schemas,
     rows: [...newEntries.map(({ table, schema, name }) => ({ source: table, schema, name })),

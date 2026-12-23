@@ -324,6 +324,7 @@ async function transferNamedObjects(info: TestInfo, mixed: boolean) {
       await expect(check.getByRole('row').filter({ hasText: 'copy_orders' })).toHaveCount(0);
       await check.getByRole('button', { name: batch.run, exact: true }).click();
       await expect(check).toContainText(batch.leftOnly + ' 1');
+      await expect(check.getByRole('button', { name: split.byComparison, exact: true })).toHaveCount(0);
       await check.getByRole('button', { name: impact.back, exact: true }).click();
     } else await expect(button(impact.inspectAll)).toHaveCount(0);
     await approve();
@@ -354,7 +355,9 @@ for (const operation of ['append', 'merge'] as const) {
 }
 
 test('写入前比较自动映射和异主键表时按各自的目标键匹配，返回后按原配置合并', async ({}, info) =>
-  transferPairedTables(info, 'merge', true));
+  transferPairedTables(info, 'merge', 'primary'));
+test('按比较结果分批保留部分核对进度，筛选预选的差异表，逐批确认并回读暂缓的目标', async ({}, info) =>
+  transferPairedTables(info, 'merge', 'split'));
 test('传输草稿追加表对后仍按原比较的异名字段和来源筛选写入', async ({}, info) => transferPairedTables(info, 'draft'));
 test('批量传输来源筛选复用异名字段，覆盖和清除分别限制在所选表内', async ({}, info) => transferPairedTables(info, 'filtered'));
 test('批量传输字段复用异名映射，保留各表主键和更新时未传输的字段，新增行使用默认值', async ({}, info) =>
@@ -690,10 +693,119 @@ async function inspectBeforeWrite(info: TestInfo, fixture: Awaited<ReturnType<ty
     expect((await cell.innerText()).trim()).toContain(planned + '\n' + batch.equal);
   }
   await overview.screenshot({ path: info.outputPath('写入前比较差异.png') });
+  await button(split.byComparison).click();
+  const grouping = page.getByRole('dialog', { name: split.byComparison, exact: true });
+  await expect(grouping).toContainText(split.summary(2, 1));
+  await expect(grouping.getByRole('row').filter({ hasText: actual('client_card') })).toContainText(split.comparisonFilters.outside);
+  await expect(grouping.getByLabel(split.selected(actual('client_card')), { exact: true })).not.toBeChecked();
+  if (whole) {
+    await grouping.getByLabel(split.filterComparison, { exact: true }).selectOption('adjusted');
+    await expect(grouping.getByRole('row')).toHaveCount(2);
+    await expect(grouping.getByRole('row').filter({ hasText: actual('route_b') })).toContainText(split.comparisonFilters.adjusted);
+    await grouping.screenshot({ path: info.outputPath('筛选已调整比较字段或键的表.png') });
+  }
+  await grouping.getByLabel(split.filterComparison, { exact: true }).selectOption(whole ? 'target-only' : 'changed');
+  await expect(grouping.getByLabel(split.confirm, { exact: true })).toBeDisabled();
+  await expect(grouping.getByRole('row')).toHaveCount(3);
+  await grouping.getByRole('button', { name: split.cancel, exact: true }).click();
+  await expect(second).toContainText(batch.leftOnly + ' 1');
   await button(impact.back).click();
   await expect(region.getByLabel(impact.filter, { exact: true })).toHaveValue(whole ? 'deleted' : 'skipped');
   await expect(confirm).toHaveValue('');
   await expect(write).toBeDisabled();
+}
+
+/** 在原批次中区分相同、仅来源和值变化三张表。取消保留只读结果，分批后逐次确认并独立读回。 */
+async function splitAfterComparison(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
+  dialog: Locator, actual: (name: string) => string, right: FixtureConnection) {
+  const { page, databases, sqlite, postgres, mysqlFamily } = fixture;
+  const action = (name: string) => dialog.getByRole('button', { name, exact: true });
+  const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+  const compare = (name: string) => overview.getByRole('button', { name, exact: true });
+  const row = (name: string) => overview.getByRole('row').filter({ hasText: actual(name) });
+  const picker = page.getByRole('dialog', { name: split.byComparison, exact: true });
+  const field = (name: string) => picker.getByLabel(name, { exact: true });
+  const button = (name: string) => picker.getByRole('button', { name, exact: true });
+  const selected = (name: string) => field(split.selected(actual(name)));
+  const open = compare(split.byComparison);
+  const next = action(split.next);
+  await action(impact.inspectAll).click();
+  await expect(open).toBeDisabled();
+  await compare(subset.open).click();
+  await overview.getByLabel(subset.choose(actual('route_b'), actual('out_b')), { exact: true }).check();
+  await compare(subset.compare).click();
+  await expect(row('route_b')).toContainText(batch.leftOnly + ' 1');
+  await open.click();
+  await expect(picker).toContainText(split.summary(1, 2));
+  await expect(picker.getByRole('cell', { name: split.comparisonFilters.pending, exact: true })).toHaveCount(2);
+  await selected('client_card').check();
+  await expect(picker).toContainText(split.unchecked(1));
+  await button(split.cancel).click();
+  await expect(row('route_b')).toContainText(batch.leftOnly + ' 1');
+  await expect(row('client_card')).toContainText(batch.pending);
+  await compare(batch.run).click();
+  await expect(row('route_a')).toContainText(batch.equal + ' 1');
+  await expect(row('client_card')).toContainText(batch.different + ' 1');
+  await open.click();
+  await expect(picker).toContainText(split.summary(2, 1));
+  await expect(selected('route_a')).not.toBeChecked();
+  await expect(selected('route_b')).toBeChecked();
+  await expect(selected('client_card')).toBeChecked();
+  await expect(picker).toContainText(split.comparisonFilters.same);
+  await expect(picker).toContainText(split.differences(1, 0, 0));
+  await expect(picker).toContainText(split.differences(0, 0, 1));
+  await picker.screenshot({ path: info.outputPath('按比较结果分批.png') });
+  await field(split.confirm).check();
+  await field(split.filterComparison).selectOption('changed');
+  await expect(field(split.confirm)).not.toBeChecked();
+  await expect(field(split.confirm)).toBeDisabled();
+  await expect(button(split.restoreDifferences)).toBeDisabled();
+  await expect(selected('route_b')).toHaveCount(0);
+  await field(impact.filter).selectOption('inserted');
+  await expect(picker).toContainText(impact.none);
+  await field(impact.filter).selectOption('updated');
+  await field(impact.search).fill('MEMBER');
+  await expect(selected('client_card')).toBeChecked();
+  await button(split.defer).click();
+  await button(impact.reset).click();
+  await expect(picker).toContainText(split.summary(1, 2));
+  await button(split.restoreDifferences).click();
+  await expect(picker).toContainText(split.summary(2, 1));
+  await selected('client_card').uncheck();
+  await field(split.confirm).check();
+  await button(split.apply).click();
+  await expect(overview).toHaveCount(0);
+  await expect(dialog.getByRole('region', { name: split.plan, exact: true })).toContainText('members');
+  await expect(dialog.getByRole('region', { name: impact.title, exact: true })).toHaveCount(0);
+  const read = (table: string) => right.read('SELECT id, note FROM ' + table + ' ORDER BY id');
+  const kept = { id: 2, note: 'kept' };
+  expect(await read('out_b')).toEqual([kept]);
+  const execute = async (single: boolean) => {
+    await action(sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview).click();
+    const confirm = dialog.getByLabel(sqlite ? single ? sqliteTransfer.confirmTable : sqliteTransfer.confirm :
+      postgres ? single ? postgresTransfer.confirm : postgresBatchTransfer.confirm : mysqlTransfer.targetHint, { exact: true });
+    const write = action(sqlite ? sqliteTransfer.apply : postgres ? single ? postgresTransfer.applyMerge :
+      postgresBatchTransfer.applyBatchWrite : mysqlTransfer.apply);
+    await expect(confirm).toHaveValue('');
+    await expect(write).toBeDisabled();
+    await expect(dialog.getByRole('region', { name: impact.title, exact: true })).toContainText(impact.total(single ? 1 : 2, {
+      inserted: single ? 1 : 0, updated: single ? 0 : 2, deleted: 0, skipped: 0,
+    }));
+    await confirm.fill(sqlite ? single ? 'main.out_b' : 'main' : databases[1] + (postgres && single ? '.' + actual('out_b') : ''));
+    if (mysqlFamily) {
+      const check = dialog.getByLabel(mysqlTransfer.mergeAcknowledge, { exact: true });
+      await expect(check).not.toBeChecked();
+      await check.check();
+    }
+    await write.click();
+  };
+  await execute(true);
+  await expect(next).toBeEnabled();
+  expect(await read('out_b')).toEqual([{ id: 1, note: 'source1' }, kept]);
+  expect(await read('members')).toEqual([{ id: 1, note: 'old' }, kept]);
+  expect(await read('out_a')).toEqual([{ id: 1, note: 'source0' }, kept]);
+  await next.click();
+  await execute(false);
 }
 
 /** 选择、取消、恢复后旧确认不能跨批生效。每批独立确认并在两次写入之间读回目标。 */
@@ -1127,7 +1239,9 @@ async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixt
 }
 
 /** 每例独享两端目录，保留原记录并逐表回读，核对未勾选项和上一轮确认都不会多写。 */
-async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys' | 'save-split' | 'save-keys', differentPrimary = false) {
+async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys' | 'save-split' | 'save-keys', inspection?: 'primary' | 'split') {
+  const differentPrimary = inspection === 'primary';
+  const originalNote = (index: number) => inspection === 'split' && index === 0 ? 'source0' : 'old';
   const fixture = await comparisonFixture(info);
   const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, command } = fixture;
   const pairs = [['route_a', 'out_a'], ['route_b', 'out_b'], ['client_card', 'members'], ['hold_src', 'hold_dst']];
@@ -1139,7 +1253,7 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
   const separate = (operation === 'split' || operation === 'save-split') && operation;
   const whole = operation === 'whole' || !!separate, ranges = operation === 'ranges' || whole;
   const before = (i: number) => ranges && i < 2 ? [previous, { id: 4, note: 'source1' }]
-    : matches(i) ? [{ id: 1, note: 'old' }, previous] : [previous];
+    : matches(i) ? [{ id: 1, note: originalNote(i) }, previous] : [previous];
   const actual = (name: string) => postgres ? '"public"."' + name + '"' : name;
   const column = (table: string) => (operation === 'draft' && table === 'out_a' || ranges && table === 'out_b') ? 'label'
     : operation === 'filtered' && ['client_card', 'members'].includes(table) ? 'description' : 'note';
@@ -1188,7 +1302,7 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       else if (operation === 'filtered') await left.exec("INSERT INTO " + source + " VALUES (1,'scope'),(3,'excluded')");
       else await left.exec("INSERT INTO " + source + " VALUES (1,'source" + i + "')");
       await right.exec("INSERT INTO " + target + " VALUES (2,'kept')");
-      if (matches(i)) await right.exec("INSERT INTO " + target + " VALUES (1,'old')");
+      if (matches(i)) await right.exec("INSERT INTO " + target + " VALUES (1,'" + originalNote(i) + "')");
     }
     if (operation === 'draft') await left.exec("INSERT INTO route_a VALUES (3,'excluded')");
     await connect();
@@ -1343,7 +1457,8 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
           expect(await right!.read(selectRows(target))).toEqual(expected);
         }
       });
-    } else if (splitKeys) await exerciseTransferSplit(info, fixture, dialog, actual, right, true, operation === 'save-keys');
+    } else if (inspection === 'split') await splitAfterComparison(info, fixture, dialog, actual, right);
+    else if (splitKeys) await exerciseTransferSplit(info, fixture, dialog, actual, right, true, operation === 'save-keys');
     else await write.click();
     const finished = postgres && operation === 'save-split' ? page.getByRole('dialog', { name: postgresTransfer.title, exact: true }) : dialog;
     await expect(finished.getByRole('button', { name: batch.openTransferScope, exact: true })).toBeEnabled();

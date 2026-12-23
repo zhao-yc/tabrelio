@@ -7,6 +7,7 @@ import { transferImpactZh as impact } from '../locales/transferBatchImpact.zh-CN
 import { transferSplitZh as text } from '../locales/transferBatchSplit.zh-CN';
 import { impactTotals, type TransferImpact } from '../transferBatchImpact';
 import { partitionTransfer, type TransferPairName, type TransferSplit } from '../transferBatchSplit';
+import { differenceSources, matchesSplitPreview, type RenderComparisonSplit, type SplitComparisons } from '../transferComparisonSplit';
 import { pendingTransferProfile, type SplitProfile, type SplitSource } from '../transferSplitProfile';
 import { useWorkspace } from '../store';
 import { TransferImpactList } from './TransferBatchImpact';
@@ -19,33 +20,39 @@ type Options = {
 };
 
 /** 用连接版本和预览编号绑定选择。打开期间连接失效时只允许返回原窗口。 */
-function SplitPicker({ options, accept, close }: {
-  options: Options; accept(part: TransferSplit): void; close(): void;
+function SplitPicker({ options, review, accept, close }: {
+  options: Options; review?: SplitComparisons; accept(part: TransferSplit): void; close(): void;
 }) {
   const { source, target, id, rows, pairs } = options;
   const versions = useWorkspace(state => state.connectionVersions);
   const signature = (state: typeof versions) => JSON.stringify([source, target, state[source.connectionId], state[target.connectionId], id, pairs, rows]);
   const [snapshot] = useState(() => signature(versions));
-  const [selected, setSelected] = useState(() => new Set(rows.map(row => row.source)));
+  const [selected, setSelected] = useState(() => review ? differenceSources(review) : new Set(rows.map(row => row.source)));
   const [hidden, setHidden] = useState(false);
   const [approved, setApproved] = useState(false);
   const same = source.connectionId === target.connectionId && source.database.toLowerCase() === target.database.toLowerCase();
   const part = partitionTransfer(pairs, rows, selected, same);
-  const stale = !id || !options.available || snapshot !== signature(versions);
+  const stale = !id || !options.available || snapshot !== signature(versions) || !!review && !matchesSplitPreview(rows, review);
   const ready = !options.busy && !stale && !hidden && typeof part !== 'string';
   const current = rows.filter(row => selected.has(row.source));
-  return <Modal title={text.open} wide onClose={close}>
+  const unchecked = review ? current.filter(row => {
+    const status = review.get(row.source)?.status;
+    return status !== 'same' && status !== 'different';
+  }).length : 0;
+  return <Modal title={review ? text.byComparison : text.open} wide onClose={close}>
     <div className="modal-content">
       {stale ? <p role="alert">{text.stale}</p> : <>
-        <p>{text.intro}</p>
+        <p>{review ? text.comparisonHint : text.intro}</p>
+        {review && <p>{text.comparisonNote}</p>}
         <div className="transfer-impact">
-          <TransferImpactList rows={rows} selection={{ selected,
+          <TransferImpactList rows={rows} selection={{ selected, review,
             change: next => { setSelected(next); setApproved(false); },
             filtered: value => { setHidden(value); setApproved(false); },
           }}/>
         </div>
         <p aria-live="polite"><strong>{text.summary(current.length, rows.length - current.length)}</strong></p>
         <p>{text.first} · {impact.total(current.length, impactTotals(current))}</p>
+        {unchecked > 0 && <p className="warning-text">{text.unchecked(unchecked)}</p>}
         {typeof part === 'string' && <p className="warning-text">{text[part]}</p>}
         <div><label><input type="checkbox" checked={approved} disabled={!ready}
           onChange={event => setApproved(event.target.checked)}/> {text.confirm}</label></div>
@@ -129,15 +136,20 @@ export function useTransferSplit() {
   }
   function controls(options: Options) {
     const { rows, id, busy, reset, advance } = options;
-    const action = !part && options.available && id && rows.length > 1 &&
+    const available = !part && options.available && !!id && rows.length > 1;
+    const action = available &&
       <button type="button" className="transfer-split-open" disabled={busy} onClick={() => setOpen(true)}>{text.open}</button>;
-    const dialog = open ? <SplitPicker options={options} close={() => setOpen(false)} accept={value => {
+    function accept(value: TransferSplit) {
       const draft = options.profile && pendingTransferProfile(options.profile, value.pending);
       const ids = [options.source.connectionId, options.target.connectionId];
       const versions = useWorkspace.getState().connectionVersions;
       setPending(draft && { draft, valid: next => ids.every(key => next[key] === versions[key]) });
       reset(); setPart(value); setOpen(false);
-    }}/> : showSave && pending && part && part.status !== 'unknown' && <SavePending pending={pending} pairs={part.pending} busy={busy}
+    }
+    // 取消时保留比较窗口和逐表结果。明确应用后才释放整批预览，仍需逐批预览、确认。
+    const fromComparison: RenderComparisonSplit | undefined = available ? (review, cancel, applied) =>
+      <SplitPicker options={options} review={review} close={cancel} accept={value => { accept(value); applied(); }}/> : undefined;
+    const dialog = open ? <SplitPicker options={options} close={() => setOpen(false)} accept={accept}/> : showSave && pending && part && part.status !== 'unknown' && <SavePending pending={pending} pairs={part.pending} busy={busy}
       close={saved => { if (saved) setPending({ ...pending, saved }); setShowSave(false); }}/>;
     const summary = part ? <section className="transfer-impact transfer-split" aria-label={text.plan}>
       <p>{text[part.status === 'ready' ? 'pending' : part.status]}</p>
@@ -159,7 +171,7 @@ export function useTransferSplit() {
         {pending?.saved && <p role="status">{text.saved(pending.saved)}{text.load(text.location[pending.draft.kind])}</p>}
       </>}
     </section> : remaining > 0 && <p role="status">{text.followup(remaining)}</p>;
-    return { action, dialog, summary };
+    return { action, dialog, summary, fromComparison };
   }
   return { part, locked, settle, controls, remaining, edited: () => setRemaining(0) };
 }

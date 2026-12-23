@@ -1,4 +1,19 @@
+import { subsetZh } from './dataCompareBatchSubset.zh-CN';
+
 export const transferSplitZh = {
+  byComparison: '按比较结果分批',
+  comparisonHint: '按各表上次比较结果预选有差异的表，未勾选的表暂缓。比较时调整的键和字段不会改动传输配置。',
+  comparisonNote: '差异行可能被跳过，未发现差异的表也可能有更新或删除。每批需单独预览和确认，后续失败不会撤销已提交的批次。',
+  comparison: '上次比较结果', filterComparison: '按比较结果筛选',
+  comparisonFilters: {
+    all: '全部比较结果', different: subsetZh.views.different, 'source-only': '有来源独有行', 'target-only': '有目标独有行',
+    changed: subsetZh.views.changed, same: subsetZh.views.same, failed: subsetZh.views.failed,
+    incomplete: subsetZh.views.incomplete, pending: subsetZh.views.pending, outside: '未纳入本次比较', adjusted: '已调整比较字段或键',
+  },
+  differences: (source: number, target: number, changed: number) =>
+    [source && '仅来源 ' + source, target && '仅目标 ' + target, changed && '值不同 ' + changed].filter(Boolean).join(' · '),
+  restoreDifferences: '重新勾选有差异的表',
+  unchecked: (n: number) => `本批有 ${n} 张表未完整比较，请核对后再分批。`,
   open: '分批传输', intro: '勾选本批要传输的表，未勾选的表暂缓。每批单独预览、确认和提交，后续失败不会撤销已提交的批次。',
   first: '本批传输', later: '暂缓传输', selected: (name: string) => '本批传输 ' + name,
   pick: '勾选显示的表', defer: '暂缓显示的表', clear: '取消全部勾选',

@@ -137,8 +137,6 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [dependencyNotice, setDependencyNotice] = useState('');
   const active = useRef<{ taskId?: string; cancelled?: boolean } | null>(null), lease = useRef<string | null>(null), alive = useRef(true);
-  const inspection = useTransferInspection({ connections, id: preview?.previewId, busy,
-    resetApproval() { setConfirm(''); setAcknowledge(false); } });
   function release() {
     const previewId = lease.current; lease.current = null;
     if (previewId) void invoke('mysql.dataTransfer.release', { previewId }).catch(() => undefined);
@@ -630,6 +628,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       setFilterEditors({}); setFieldEditor(null); setMappingTable(''); setExternalParents(null);
     },
   });
+  const inspection = useTransferInspection({ connections, id: preview?.previewId, busy,
+    renderSplit: groups.fromComparison, resetApproval() { setConfirm(''); setAcknowledge(false); } });
   const filteredDestinations = new Set(preview?.sourceSelection?.filter(item => item.filtered).map(item => item.name));
   const shownSourceRows = preview?.sourceSelection?.filter(item => overrides ? item.content === 'append' || item.content === 'all' : !preview.replacement && !preview.merge) ?? [];
   const sqlSteps = preview ? [
