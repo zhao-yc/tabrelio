@@ -26,6 +26,7 @@ import { useTransferBatchModes } from './TransferBatchModes';
 import { useTransferBatchNames } from './TransferBatchNames';
 import { useTransferInspection } from './TransferInspection';
 import type { RenderComparedStructure } from '../structureDataCompare';
+import { renameTargetFilters, renameTransferMapping } from '../transferStructureRenames';
 import { useTransferStructure } from './TransferStructure';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
@@ -461,7 +462,8 @@ export function PostgresTableTransferBatchDialog({ connections, renderStructure,
     const columns = entry.mapping.filter(field => field.key).map(field => field.target);
     return [{ source: entry.table, target: qualifiedName(entry), policy: text.modes[action], keyed: postgresTableTransferUsesKey(action),
       updateOnly: action === 'update-existing', replacing: action === 'replace', explicitKey: columns.length ? { columns } : undefined,
-      fields: entry.mapping.length ? entry.mapping : undefined }];
+      fields: entry.mapping.length ? entry.mapping : undefined,
+      sourceColumns: entry.filters.map(rule => rule.column), targetColumns: entry.targetFilters.map(rule => rule.column) }];
   });
   const batchColumns = useTransferBatchColumns({
     family: 'postgresql', source: scope(source), target: scope(target), disabled: disabled || !directory,
@@ -509,7 +511,14 @@ export function PostgresTableTransferBatchDialog({ connections, renderStructure,
       clearPreview();
       return true;
     },
-    returned(notice) { setFormVersion(value => value + 1); setDependencyNotice(notice); },
+    returned(notice, changes) {
+      if (changes) setEntries(previous => previous.map(entry => {
+        const change = changes.get(entry.table);
+        return change ? { ...entry, mapping: renameTransferMapping(entry.mapping, change),
+          targetFilters: renameTargetFilters(entry.targetFilters, change) } : entry;
+      }));
+      setFormVersion(value => value + 1); setDependencyNotice(notice);
+    },
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;

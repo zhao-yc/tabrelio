@@ -7,6 +7,8 @@ import type { RenamePair } from './structureBatchRenames';
 type Batch = DataCompareBatchConfiguration;
 export type RenameLink = {
   batch: Batch;
+  origin?: 'transfer';
+  implicitKey?(table: RenamePair): boolean;
   lookup(table: RenamePair): DataCompareMapping | undefined;
   verified(table: RenamePair, renames: readonly RenamePair[]): void;
 };

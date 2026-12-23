@@ -24,6 +24,7 @@ import { useTransferBatchModes } from './TransferBatchModes';
 import { useTransferBatchNames } from './TransferBatchNames';
 import { useTransferInspection } from './TransferInspection';
 import type { RenderComparedStructure } from '../structureDataCompare';
+import { renameTargetFilters, renameTransferMapping, renameTransferKey } from '../transferStructureRenames';
 import { useTransferStructure } from './TransferStructure';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
@@ -733,14 +734,30 @@ export function MysqlDataTransferDialog({ connections, renderStructure, onClose,
     },
   });
   const structure = useTransferStructure({
-    family: 'mysql', connections, source, target, rows: existingRows, render: initialStructure || result ? undefined : renderStructure,
+    family: 'mysql', connections, source, target, render: initialStructure || result ? undefined : renderStructure,
+    rows: existingRows.map(row => ({ ...row, explicitKey: mappings.find(item => item.table === row.source)?.matchKey,
+      sourceColumns: sourceFilters.find(item => item.table === row.source)?.filters.map(rule => rule.column),
+      targetColumns: targetFilters.find(item => item.table === row.source)?.filters.map(rule => rule.column) })),
     disabled: busy || split.locked, editing: !!fieldEditor,
     discardPreview() {
       if (active.current || fieldEditor) return false;
       invalidate();
       return true;
     },
-    returned(notice) { setFilterEditors({}); setDependencyNotice(notice); },
+    returned(notice, changes) {
+      if (changes) {
+        setMappings(previous => previous.map(item => {
+          const change = changes.get(item.table);
+          return change ? { ...item, fields: renameTransferMapping(item.fields, change),
+            matchKey: renameTransferKey(item.matchKey, change) } : item;
+        }));
+        setTargetFilters(previous => previous.map(item => {
+          const change = changes.get(item.table);
+          return change ? { ...item, filters: renameTargetFilters(item.filters, change) } : item;
+        }));
+      }
+      setFilterEditors({}); setDependencyNotice(notice);
+    },
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;

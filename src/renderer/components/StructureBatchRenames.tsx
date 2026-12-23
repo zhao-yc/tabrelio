@@ -3,6 +3,7 @@ import { commonRenameNames, planRenameReuse, renameChoices, renameExamples, rena
   type RenameEdits, type RenameTable } from '../structureBatchRenames';
 import { batchRenamesZh as text } from '../locales/structureBatchRenames.zh-CN';
 import { compareRenamesZh as dataText } from '../locales/compareStructureRenames.zh-CN';
+import { transferRenamesZh } from '../locales/transferStructure.zh-CN';
 import type { RenameLink } from '../compareStructureRenames';
 import { sameStructureScope } from './StructureReportBrowser';
 import { ErrorBox, Field, Modal } from './ui';
@@ -31,7 +32,8 @@ function RenameDialog({ tables, stale, apply, close, comparison }: {
   const initial = useRef<HTMLSelectElement>(null);
   const [sources] = useState(() => renameSources(tables));
   const [source, setSource] = useState(''), [target, setTarget] = useState('');
-  // 从数据比较带入的字段只作候选展示，必须显式填入才会进入本次清单。
+  // 原窗口的异名映射只作候选展示，必须显式填入才会进入本次清单。
+  const linked = comparison?.origin === 'transfer' ? transferRenamesZh : dataText;
   const hasMappings = tables.some(table => comparison?.lookup(table)?.length);
   const [mode, setMode] = useState(hasMappings ? 'comparison' : 'column'), [template, setTemplate] = useState('');
   const [acknowledged, setAcknowledged] = useState(false);
@@ -48,9 +50,9 @@ function RenameDialog({ tables, stale, apply, close, comparison }: {
       return { ...renameChoices(table, reuse ? '' : source, changes), mapped,
         proposal: fields ? planRenameReuse(table, fields, changes) : undefined } as const;
     });
-  // 无论配对来自哪个入口，只要影响原比较键就必须单独核对。改动后原确认失效。
-  const affectsKey = tables.some(table => comparison?.lookup(table)?.some(field => field.key &&
-    changes.get(table.source)?.some(pair => pair.target === field.target)));
+  // 默认主键由传输预览解析。此时尚无预览，涉及这类表的改名也须核对，且每次改动都会清除确认。
+  const affectsKey = tables.some(table => changes.has(table.source) && (comparison?.implicitKey?.(table) ||
+    comparison?.lookup(table)?.some(field => field.key && changes.get(table.source)?.some(pair => pair.target === field.target))));
   const hidden = changes.size - visible.filter(row => row.changes.length).length;
   const targets = commonRenameNames(visible.filter(row => !row.current).map(row => row.targets));
   const matches = visible.filter(row => reuse ? Array.isArray(row.proposal) : !row.current && row.targets.includes(target));
@@ -79,7 +81,7 @@ function RenameDialog({ tables, stale, apply, close, comparison }: {
             onChange={event => { setMode(event.target.value); setTarget(''); setTemplate(''); }}>
             <option value="column">{text.byName}</option>
             <option value="table" disabled={!examples.length}>{text.byTable}</option>
-            {hasMappings && <option value="comparison">{dataText.mode}</option>}
+            {hasMappings && <option value="comparison">{linked.mode}</option>}
           </select></Field>
           {fromData ? null : reuse ? <Field label={text.example}><select aria-label={text.example} value={example ? example.table : ''}
             onChange={event => setTemplate(event.target.value)}>
@@ -101,7 +103,7 @@ function RenameDialog({ tables, stale, apply, close, comparison }: {
             onChange={event => { setSearch(event.target.value); setTarget(''); }}/></Field>
           <button disabled={!search} onClick={() => { setSearch(''); setTarget(''); }}>{text.show}</button>
         </div>
-        <p>{fromData ? dataText.hint : reuse ? text.reuseTip : sources.length ? text.tip : text.none}</p>
+        <p>{fromData ? linked.hint : reuse ? text.reuseTip : sources.length ? text.tip : text.none}</p>
         {example && <div className="rename-template"><strong>{text.template}</strong>
           {example.pairs.map(pair => <span key={pair.source}>{pair.target} → {pair.source}</span>)}</div>}
         <div className="structure-renames-list">
@@ -110,7 +112,7 @@ function RenameDialog({ tables, stale, apply, close, comparison }: {
             <tbody>{visible.map(({ table, problem, targets, current, changes: pairs, proposal, mapped }) =>
               <tr key={table.source}>
                 <td>{table.source}<br/>→ {table.target}</td>
-                <td>{fromData && !mapped ? dataText.missing : reuse ? reusePreview(proposal, table.source === template, mapped) : problem ? text.reasons[problem] :
+                <td>{fromData && !mapped ? linked.missing : reuse ? reusePreview(proposal, table.source === template, mapped) : problem ? text.reasons[problem] :
                   <select aria-label={text.before(table.source)} value={current}
                     onChange={event => update(setRename(changes, table.source, source, event.target.value))}>
                     <option value="">{text.skip}</option>
@@ -127,7 +129,7 @@ function RenameDialog({ tables, stale, apply, close, comparison }: {
         </div>
         <ErrorBox message={hidden ? text.hidden(hidden) : error}/>
         {affectsKey && <label className="inline-field"><input type="checkbox" checked={acknowledged}
-          onChange={event => setAcknowledged(event.target.checked)}/>{dataText.acknowledge}</label>}
+          onChange={event => setAcknowledged(event.target.checked)}/>{linked.acknowledge}</label>}
         <p>{text.review}</p>
       </>}
     </div>

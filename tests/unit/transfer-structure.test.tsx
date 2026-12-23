@@ -8,7 +8,7 @@ import { memoryDocument, MemoryEvent } from '../fixtures/memory-dom';
 
 type Options = Parameters<typeof useTransferStructure>[0];
 const origin = { connectionId: 'from', database: 'db' };
-const row = { source: 'orders', target: '"归档"."明细.旧"', policy: '按键合并' };
+const row = { source: 'orders', target: '"归档"."明细.旧"', policy: '按键合并', keyed: true, updateOnly: false, replacing: false };
 
 async function fixture() {
   const globals = ['window', 'document', 'navigator', 'IS_REACT_ACT_ENVIRONMENT']

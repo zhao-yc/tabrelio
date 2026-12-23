@@ -18,7 +18,7 @@ import { transferModesZh as transferModes } from '../../src/renderer/locales/tra
 import { transferNamesZh as naming } from '../../src/renderer/locales/transferBatchNames.zh-CN';
 import { transferImpactZh as impact } from '../../src/renderer/locales/transferBatchImpact.zh-CN';
 import { transferSplitZh as split } from '../../src/renderer/locales/transferBatchSplit.zh-CN';
-import { transferStructureZh as transferStructure } from '../../src/renderer/locales/transferStructure.zh-CN';
+import { transferRenamesZh as transferRenames, transferStructureZh as transferStructure } from '../../src/renderer/locales/transferStructure.zh-CN';
 import { sqliteTableBrowseZh as sqliteBrowse } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { batchColumnsZh as columns } from '../../src/renderer/locales/dataCompareBatchColumns.zh-CN';
 import { subsetZh as subset } from '../../src/renderer/locales/dataCompareBatchSubset.zh-CN';
@@ -367,6 +367,10 @@ for (const operation of ['append', 'merge'] as const) {
 
 test('写入前比较自动映射和异主键表时按各自的目标键匹配，返回后按原配置合并', async ({}, info) =>
   transferPairedTables(info, 'merge', 'primary'));
+test('传输复用异名字段改名，复核联合唯一键并按原索引顺序合并', async ({}, info) =>
+  transferPairedTables(info, 'keys', 'renames'));
+test('传输复用异名字段改名，保留目标条件值和来源筛选后按新列替换', async ({}, info) =>
+  transferPairedTables(info, 'ranges', 'renames'));
 test('从传输草稿核对异名表结构，补齐缺列后返回重新预览并写入', async ({}, info) =>
   transferPairedTables(info, 'merge', 'structure'));
 test('按比较结果分批保留部分核对进度，筛选预选的差异表，逐批确认并回读暂缓的目标', async ({}, info) =>
@@ -977,7 +981,8 @@ async function exerciseTransferSplit(info: TestInfo, fixture: Awaited<ReturnType
 
 /** 中途改一次目标行，第三张追加表也必须保持未写，直到整批重新预览。 */
 async function exerciseTransferRanges(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>, dialog: Locator,
-  actual: (name: string) => string, right: FixtureConnection, whole: boolean, separate: false | 'split' | 'save-split', verifyRejected: () => Promise<void>) {
+  actual: (name: string) => string, right: FixtureConnection, whole: boolean, separate: false | 'split' | 'save-split', verifyRejected: () => Promise<void>,
+  beforeFinalPreview?: () => Promise<void>) {
   const { page, sqlite, postgres, mysqlFamily, databases } = fixture;
   const t = transferRanges, m = transferModes;
   const button = (name: string) => dialog.getByRole('button', { name, exact: true });
@@ -1062,6 +1067,7 @@ async function exerciseTransferRanges(info: TestInfo, fixture: Awaited<ReturnTyp
   await expect(confirm).toHaveCount(0);
   // 原用例恢复条件，新用例让第一对执行整表替换，第二对仍按目标条件删除。
   if (!whole) await reuse();
+  await beforeFinalPreview?.();
   await preview();
   if (separate) return exerciseTransferSplit(info, fixture, dialog, actual, right, false, separate === 'save-split');
   if (whole) await reviewTransferImpact(dialog, true, sqlite ? info.outputPath('传输写入影响.png') : undefined);
@@ -1260,6 +1266,73 @@ async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixt
   await multi.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
 }
 
+/** 在传输中复用两对异名映射。核对 SQL、回执及返回时的目录变动，执行传输后再独立读取目标值。 */
+async function renameTransferColumns(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
+  dialog: Locator, actual: (name: string) => string, right: FixtureConnection, keyed: boolean) {
+  const { page, sqlite, postgres, mysqlFamily, targetDb } = fixture;
+  const network = postgres ? postgresStructure : mysqlStructure;
+  const oldName = keyed ? 'sku' : 'label', newName = keyed ? 'code' : 'note';
+  const targets = keyed ? ['out_a', 'out_b'] : ['out_b', 'members'];
+  await dialog.getByRole('button', { name: transferStructure.open, exact: true }).click();
+  const pairs = page.getByRole('dialog', { name: transferStructure.open, exact: true });
+  await pairs.getByRole('button', { name: transferStructure.start, exact: true }).click();
+  const structure = page.getByRole('dialog', { name: sqlite ? sqliteStructure.title : network.title, exact: true });
+  const parent = (name: string) => structure.getByRole('button', { name, exact: true });
+  await parent(sqlite ? sqliteStructure.compare : network.run).click();
+  await parent(renames.title).click();
+  const picker = page.getByRole('dialog', { name: renames.title, exact: true });
+  await expect(picker.getByLabel(renames.mode, { exact: true })).toHaveValue('comparison');
+  await expect(picker.getByRole('option', { name: transferRenames.mode, exact: true })).toHaveCount(1);
+  const action = (name: string) => picker.getByRole('button', { name, exact: true });
+  await action(renames.fill(2)).click();
+  await expect(picker).toContainText(renames.summary(2, 2));
+  const apply = action(renames.apply);
+  if (keyed) {
+    await expect(apply).toBeDisabled();
+    await expect(picker).toContainText('sku → code · ' + linked.key);
+    await picker.getByLabel(transferRenames.acknowledge, { exact: true }).check();
+    await picker.screenshot({ path: info.outputPath('复用传输字段映射.png') });
+  }
+  await apply.click();
+  await parent(sqlite ? sqliteStructure.previewColumns : network.batchPlan).click();
+  const confirmation = structure.getByLabel(sqlite ? sqliteStructure.columnConfirmation : network.batchConfirm, { exact: true });
+  await expect(confirmation).toHaveValue('');
+  const sql = (await structure.locator(mysqlFamily ? '.schema-compare-preview pre' : '.pg-create-sql').allTextContents()).join('\n');
+  expect(sql.match(/RENAME COLUMN/gi)).toHaveLength(2);
+  expect(sql).not.toMatch(/DROP |ADD COLUMN|source1/i);
+  for (const name of targets) expect(sql).toContain(name);
+  await confirmation.fill(sqlite ? 'main' : targetDb);
+  if (mysqlFamily) await structure.getByRole('checkbox', { name: mysqlStructure.batchRisk, exact: true }).check();
+  await parent(sqlite ? sqliteStructure.applyColumns : network.batchApply).click();
+  await expect(parent(recheck.run)).toBeEnabled();
+  await parent(transferStructure.back).click();
+  const review = page.getByRole('dialog', { name: transferRenames.title, exact: true });
+  await expect(review).toContainText(linked.summary(2));
+  await expect(review.getByText(oldName + ' → ' + newName + (keyed ? ' · ' + linked.key : ''), { exact: true })).toHaveCount(keyed ? 2 : 3);
+  if (!keyed) {
+    await expect(review.getByRole('row').filter({ hasText: 'out_b' }).getByRole('cell').last()).toContainText('label → note');
+    await expect(review).not.toContainText('source1');
+    await review.screenshot({ path: info.outputPath('更新传输目标条件.png') });
+  }
+  const accept = review.getByRole('button', { name: transferRenames.apply, exact: true });
+  // 只在独占库模拟旧列重现。保持选中一张可用表也不能绕过另一张的核对。
+  if (keyed) {
+    await right.exec('ALTER TABLE out_b ADD COLUMN sku INTEGER');
+    await accept.click();
+    await expect(review).toContainText(transferRenames.changed(actual('out_b')));
+    const second = review.getByLabel(transferRenames.select(actual('route_b')), { exact: true });
+    await second.uncheck();
+    await expect(review).toContainText(linked.summary(1));
+    await right.exec('ALTER TABLE out_b DROP COLUMN sku');
+    await second.check();
+  }
+  await accept.click();
+  await expect(dialog).toContainText(transferRenames.updated(2));
+  await expect(dialog.getByRole('region', { name: impact.title, exact: true })).toHaveCount(0);
+  expect(await right.read('SELECT ' + newName + ' FROM out_b ORDER BY id')).toEqual(keyed
+    ? [{ code: 801 }, { code: 802 }] : [{ note: 'kept' }, { note: 'source1' }]);
+}
+
 /** 修改来源模拟预览后两端结构出现差异。先只同步勾选的列，回读目标确认没有提前传输记录。 */
 async function repairTransferStructure(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
   dialog: Locator, left: FixtureConnection, right: FixtureConnection, confirm: Locator, write: Locator) {
@@ -1328,7 +1401,7 @@ async function repairTransferStructure(info: TestInfo, fixture: Awaited<ReturnTy
 }
 
 /** 每例独享两端目录，保留原记录并逐表回读，核对未勾选项和上一轮确认都不会多写。 */
-async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys' | 'save-split' | 'save-keys', inspection?: 'primary' | 'split' | 'structure') {
+async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys' | 'save-split' | 'save-keys', inspection?: 'primary' | 'split' | 'structure' | 'renames') {
   const differentPrimary = inspection === 'primary';
   const originalNote = (index: number) => inspection === 'split' && index === 0 ? 'source0' : 'old';
   const fixture = await comparisonFixture(info);
@@ -1344,7 +1417,9 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
   const before = (i: number) => ranges && i < 2 ? [previous, { id: 4, note: 'source1' }]
     : matches(i) ? [{ id: 1, note: originalNote(i) }, previous] : [previous];
   const actual = (name: string) => postgres ? '"public"."' + name + '"' : name;
-  const column = (table: string) => (operation === 'draft' && table === 'out_a' || ranges && table === 'out_b') ? 'label'
+  let renamed = false;
+  const column = (table: string) => (operation === 'draft' && table === 'out_a' ||
+    ranges && !renamed && (table === 'out_b' || inspection === 'renames' && table === 'members')) ? 'label'
     : operation === 'filtered' && ['client_card', 'members'].includes(table) ? 'description' : 'note';
   const primary = (table: string) => operation === 'columns' && ['route_b', 'out_b'].includes(table) ? 'route_key' : 'id';
   const selectRows = (table: string) => 'SELECT ' + primary(table) + ' AS id, ' + column(table) + ' AS note FROM ' + table + ' ORDER BY id';
@@ -1464,16 +1539,17 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       await expect(dialog).toContainText(transferStructure.returned);
     } else await openDirect(merging ? 'merge' : 'append');
     if (byBusinessKey) await exerciseTransferKeys(info, fixture, dialog, actual, undefined, modes);
-    if (ranges) {
+    async function pairLabel(source: string) {
       const t = transferColumns;
       await button(t.open).click();
       const picker = page.getByRole('dialog', { name: t.open, exact: true });
       await picker.getByLabel(t.action, { exact: true }).selectOption('pair');
       await picker.getByLabel(t.source, { exact: true }).selectOption('note');
       await picker.getByLabel(t.target, { exact: true }).selectOption('label');
-      await picker.getByLabel(t.pick(actual('route_b')), { exact: true }).check();
+      await picker.getByLabel(t.pick(actual(source)), { exact: true }).check();
       await picker.getByRole('button', { name: t.apply, exact: true }).click();
     }
+    if (ranges) await pairLabel('route_b');
     const review = button(sqlite ? sqliteTransfer.preview : postgres ? postgresBatchTransfer.preview : mysqlTransfer.preview);
     const confirm = dialog.getByRole('textbox', {
       name: sqlite ? sqliteTransfer.confirm : postgres ? postgresBatchTransfer.confirm : mysqlTransfer.targetHint, exact: true,
@@ -1508,6 +1584,7 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
     await add.click();
     // 原预览及确认必须同时失效，新加入的映射不能沿用先前已确认的两表写入。
     await expect(confirm).toHaveCount(0);
+    if (ranges && inspection === 'renames') await pairLabel('client_card');
     for (const [i, [, target]] of pairs.entries()) expect(await right.read(selectRows(target))).toEqual(before(i));
     await review.click();
     await expect(confirm).toHaveValue('');
@@ -1544,7 +1621,13 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
         await acknowledge();
         await exerciseTransferModes(info, fixture, dialog, actual, confirm);
       }
-      else if (operation === 'keys') await exerciseTransferKeys(info, fixture, dialog, actual, confirm);
+      else if (operation === 'keys') {
+        await exerciseTransferKeys(info, fixture, dialog, actual, confirm);
+        if (inspection === 'renames') {
+          await renameTransferColumns(info, fixture, dialog, actual, right, true);
+          renamed = true;
+        }
+      }
       else await exerciseTransferColumns(info, fixture, dialog, actual, confirm);
       await review.click();
       await expect(confirm).toHaveValue('');
@@ -1563,7 +1646,10 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
           const expected = i === 1 ? [previous, { id: 6, note: 'source1' }] : before(i);
           expect(await right!.read(selectRows(target))).toEqual(expected);
         }
-      });
+      }, inspection === 'renames' ? async () => {
+        await renameTransferColumns(info, fixture, dialog, actual, right!, false);
+        renamed = true;
+      } : undefined);
     } else if (inspection === 'split') await splitAfterComparison(info, fixture, dialog, actual, right);
     else if (splitKeys) await exerciseTransferSplit(info, fixture, dialog, actual, right, true, operation === 'save-keys');
     else await write.click();
@@ -1584,7 +1670,7 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
         continue;
       }
       if (operation === 'keys' && i < 2) {
-        expect(await right.read('SELECT id, shop, sku, note FROM ' + target + ' ORDER BY id')).toEqual([
+        expect(await right.read('SELECT id, shop, ' + (renamed ? 'code AS sku' : 'sku') + ', note FROM ' + target + ' ORDER BY id')).toEqual([
           { id: 1, shop: 41, sku: 801, note: 'source' + i },
           { id: 2, shop: 41, sku: 802, note: 'kept' },
           { id: 3, shop: 42, sku: 801, note: 'new' },
@@ -1986,7 +2072,10 @@ test('从结构报告找回配对，排除缺失对象并按选摘重新比较�
   finally { await right?.close(); await left.close(); }
 });
 
-test('单表数据比较复用列配对，提交一张表的改名后带回筛选并复查记录', async ({}, info) => {
+test('单表数据比较复用列配对，提交一张表的改名后带回筛选并复查记录', async ({}, info) => renameSingleField(info, false));
+test('单表传输草稿复用异名映射，更新目标字段后仍只追加原筛选命中的行', async ({}, info) => renameSingleField(info, true));
+
+async function renameSingleField(info: TestInfo, transfer: boolean) {
   const { sqlite, postgres, mysqlFamily, targetDb, text, page, command, names, databases, open, connect } = await comparisonFixture(info);
   const name = postgres ? '"public"."linked_one"' : 'linked_one';
   const left = await open(0);
@@ -1996,7 +2085,8 @@ test('单表数据比较复用列配对，提交一张表的改名后带回筛�
     const tail = ' VARCHAR(32))' + (mysqlFamily ? ' ENGINE=InnoDB' : '');
     for (const side of [left, right]) {
       await side.exec('CREATE TABLE linked_one (id INTEGER PRIMARY KEY, ' + (side === left ? 'note' : 'label') + tail);
-      await side.exec("INSERT INTO linked_one VALUES (1,'sample'),(2,'other')");
+      if (transfer && side === right) await side.exec("INSERT INTO linked_one VALUES (2,'other')");
+      else await side.exec("INSERT INTO linked_one VALUES (1,'sample'),(2,'other')");
     }
     await connect();
     await (await command(text.title)).click();
@@ -2016,7 +2106,13 @@ test('单表数据比较复用列配对，提交一张表的改名后带回筛�
       await single.getByRole('button', { name: mapping.add, exact: true }).click();
     }
     await single.getByLabel(mapping.key + ' id', { exact: true }).check();
-    await single.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
+    const draft = page.getByRole('dialog', { name: sqlite ? sqliteTransfer.title : postgres ? postgresTransfer.title : mysqlDataTransferTitle, exact: true });
+    if (transfer) {
+      await single.getByRole('button', { name: batch.openTransferDraft, exact: true }).click();
+      await draft.getByRole('button', { name: transferStructure.open, exact: true }).click();
+      const pairs = page.getByRole('dialog', { name: transferStructure.open, exact: true });
+      await pairs.getByRole('button', { name: transferStructure.start, exact: true }).click();
+    } else await single.getByRole('button', { name: batch.compareTableStructure, exact: true }).click();
     const network = postgres ? postgresStructure : mysqlStructure;
     const structure = page.getByRole('dialog', { name: sqlite ? sqliteStructure.title : network.title, exact: true });
     const parent = (name: string) => structure.getByRole('button', { name, exact: true });
@@ -2046,22 +2142,38 @@ test('单表数据比较复用列配对，提交一张表的改名后带回筛�
       await button(postgres ? pgPair.apply : mysqlPair.sync).click();
       await button(network.back).click();
     }
-    await parent(batch.backToDataComparison).click();
-    const review = page.getByRole('dialog', { name: linked.title, exact: true });
-    await expect(review.getByText(linked.summary(1))).toBeVisible();
-    await review.getByRole('button', { name: linked.apply, exact: true }).click();
-    await expect(single.getByText(linked.updated(1), { exact: true })).toBeVisible();
-    await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('');
-    await expect(single.getByLabel(text.filterValue, { exact: true })).toHaveValue('sample');
-    await single.getByRole('button', { name: text.run, exact: true }).click();
-    await expect(single.getByRole('status').filter({ hasText: text.equal + ' 1' })).toBeVisible();
+    if (transfer) {
+      await parent(transferStructure.back).click();
+      const review = page.getByRole('dialog', { name: transferRenames.title, exact: true });
+      await expect(review.getByText(linked.summary(1))).toBeVisible();
+      await review.getByRole('button', { name: transferRenames.apply, exact: true }).click();
+      await expect(draft).toContainText(transferRenames.updated(1));
+      const tool = sqlite ? sqliteTransfer : postgres ? postgresTransfer : mysqlTransfer;
+      await draft.getByRole('button', { name: tool.preview, exact: true }).click();
+      const confirm = draft.getByLabel(sqlite ? sqliteTransfer.confirmTable : postgres ? postgresTransfer.confirm : mysqlTransfer.targetHint, { exact: true });
+      await expect(confirm).toHaveValue('');
+      await confirm.fill(sqlite ? 'main.linked_one' : postgres ? targetDb + '.' + name : targetDb);
+      if (mysqlFamily) await draft.getByLabel(mysqlTransfer.appendAcknowledge, { exact: true }).check();
+      await draft.getByRole('button', { name: tool.apply, exact: true }).click();
+      await expect(draft.getByRole('button', { name: batch.openTransferScope, exact: true })).toBeEnabled();
+    } else {
+      await parent(batch.backToDataComparison).click();
+      const review = page.getByRole('dialog', { name: linked.title, exact: true });
+      await expect(review.getByText(linked.summary(1))).toBeVisible();
+      await review.getByRole('button', { name: linked.apply, exact: true }).click();
+      await expect(single.getByText(linked.updated(1), { exact: true })).toBeVisible();
+      await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('');
+      await expect(single.getByLabel(text.filterValue, { exact: true })).toHaveValue('sample');
+      await single.getByRole('button', { name: text.run, exact: true }).click();
+      await expect(single.getByRole('status').filter({ hasText: text.equal + ' 1' })).toBeVisible();
+    }
     expect(await right.read('SELECT * FROM linked_one ORDER BY id')).toEqual([{ id: 1, note: 'sample' }, { id: 2, note: 'other' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
     if (!sqlite) for (const side of [left, right]) await side.exec('DROP TABLE linked_one');
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
   finally { await right?.close(); await left.close(); }
-});
+}
 
 test('从数据比较复用异名配对，核对改名回执后更新键和筛选并重新比较，拒绝已复现的旧列', async ({}, info) => {
   const { sqlite, postgres, mysqlFamily, targetDb, text, page, command, names, databases, open, connect } = await comparisonFixture(info);

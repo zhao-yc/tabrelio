@@ -16,6 +16,7 @@ import { transferImpactZh as impact } from '../locales/transferBatchImpact.zh-CN
 import { postgresSingleImpact } from '../transferBatchImpact';
 import { useTransferInspection } from './TransferInspection';
 import type { RenderComparedStructure } from '../structureDataCompare';
+import { renameTargetFilters, renameTransferMapping } from '../transferStructureRenames';
 import { useTransferStructure } from './TransferStructure';
 import { postgresTransferReviewScope, postgresTransferredTableComparison, transferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
 import { CompareEndpoint } from './ServerDataCompareDialog';
@@ -203,11 +204,22 @@ export function PostgresTableTransferDialog({ connections, renderStructure, onDi
   }
   const close = () => { if (!active.current) onClose(); };
   const connectionName = (id: string) => connections.find(item => item.id === id)?.name ?? id;
+  const keyColumns = mapping.filter(field => field.key).map(field => field.target);
   const structure = useTransferStructure({
     family: 'postgresql', connections, source, target, render: fromComparison || dataCheck ? undefined : renderStructure, disabled,
-    rows: creating || !source.table || !target.table ? [] : [{ source: source.table, target: target.table, policy: modes[mode].title }],
+    rows: creating || !source.table || !target.table ? [] : [{ source: source.table, target: target.table, policy: modes[mode].title,
+      keyed: postgresTableTransferUsesKey(mode), updateOnly: mode === 'update-existing', replacing: mode === 'replace',
+      fields: mapping.length ? mapping : undefined, explicitKey: keyColumns.length ? { columns: keyColumns } : undefined,
+      sourceColumns: rules.map(rule => rule.column), targetColumns: targetRules.map(rule => rule.column) }],
     discardPreview: () => edit(),
-    returned(notice) { setFormVersion(value => value + 1); setMessage(notice); },
+    returned(notice, changes) {
+      const change = changes?.get(source.table);
+      if (change) {
+        setMapping(previous => renameTransferMapping(previous, change));
+        setTargetRules(previous => renameTargetFilters(previous, change));
+      }
+      setFormVersion(value => value + 1); setMessage(notice);
+    },
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;

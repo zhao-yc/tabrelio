@@ -23,6 +23,7 @@ import { useTransferBatchModes } from './TransferBatchModes';
 import { useTransferBatchNames } from './TransferBatchNames';
 import { useTransferInspection } from './TransferInspection';
 import type { RenderComparedStructure } from '../structureDataCompare';
+import { renameTargetFilters, renameTransferKey } from '../transferStructureRenames';
 import { useTransferStructure } from './TransferStructure';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
@@ -461,13 +462,27 @@ export function SqliteTableTransferDialog({ connections, renderStructure, versio
   });
   const structure = useTransferStructure({
     family: 'sqlite', connections, source: { connectionId: source, database: 'main' }, target: { connectionId: target, database: 'main' },
-    rows: existingRows, render: receipt ? undefined : renderStructure, disabled: disabled || split.locked || loading || !validEndpoints,
+    rows: existingRows.map(row => {
+      const pair = tables.find(item => item.source === row.source)!;
+      return { ...row, explicitKey: pair.matchKey, sourceColumns: pair.filter?.filters.map(rule => rule.column),
+        targetColumns: pair.targetFilter?.filters.map(rule => rule.column) };
+    }),
+    render: receipt ? undefined : renderStructure, disabled: disabled || split.locked || loading || !validEndpoints,
     discardPreview() {
       if (active.current || readingProfile.current) return false;
       clearPreview(); setError(''); setDependencyNotice(''); setDataCheck(undefined);
       return true;
     },
-    returned(notice) { setStructureRevision(value => value + 1); setDependencyNotice(notice); },
+    returned(notice, changes) {
+      if (changes) setTables(previous => previous.map(pair => {
+        const change = changes.get(pair.source);
+        return change ? { ...pair, matchKey: renameTransferKey(pair.matchKey, change),
+          columns: pair.columns?.map(field => ({ ...field, name: change.rename(field.name) })),
+          targetFilter: pair.targetFilter && { ...pair.targetFilter, filters: renameTargetFilters(pair.targetFilter.filters, change) },
+        } : pair;
+      }));
+      setStructureRevision(value => value + 1); setDependencyNotice(notice);
+    },
   });
   if (checkingData && receipt && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;

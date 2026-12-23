@@ -1,18 +1,19 @@
 import { createContext, useContext, useState } from 'react';
 import type { CompareScope, DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { dataCompareBatchZh } from '../locales/dataCompareBatch.zh-CN';
-import { transferStructureZh as text } from '../locales/transferStructure.zh-CN';
+import { transferRenamesZh, transferStructureZh as text } from '../locales/transferStructure.zh-CN';
 import { comparisonTableBatch, type RenderComparedStructure } from '../structureDataCompare';
 import { useWorkspace } from '../store';
+import { transferRenameSession, checkTransferRename, type TransferRenames, type TransferStructureRow } from '../transferStructureRenames';
+import { StructureRenameReview } from './ComparedStructure';
 import { Field, Modal } from './ui';
 import '../transferBatchColumns.css';
 
-type Row = { source: string; target: string; policy: string };
 type Options = {
   family: DataCompareBatchConfiguration['family']; connections: readonly { id: string; name: string }[];
-  source: CompareScope; target: CompareScope; rows: Row[];
+  source: CompareScope; target: CompareScope; rows: TransferStructureRow[];
   disabled: boolean; editing?: boolean; render?: RenderComparedStructure;
-  discardPreview(): boolean; returned(notice: string): void;
+  discardPreview(): boolean; returned(notice: string, changes?: TransferRenames): void;
 };
 
 const FromTransfer = createContext(false);
@@ -21,14 +22,16 @@ export function StructureBackLabel() {
   return useContext(FromTransfer) ? text.back : dataCompareBatchZh.backToDataComparison;
 }
 
+// 筛选只保留列名，不把条件值、确认或预览内容传入结构工作区。
+const signatureOf = ({ family, source, target, rows }: Options) => JSON.stringify([family, source, target, rows]);
+
 /** 只按现有表名配对。传输预览可能因缺列失败，因此不依赖写入方案已通过字段、筛选或匹配键校验。 */
 function Picker({ options, start, close }: {
   options: Options; start(batch: DataCompareBatchConfiguration): void; close(): void;
 }) {
   const { family, connections, source, target, rows } = options;
   const versions = useWorkspace(state => state.connectionVersions);
-  const signature = (all: typeof versions) => JSON.stringify([family, source, target,
-    rows.map(({ source, target, policy }) => [source, target, policy]),
+  const signature = (all: typeof versions) => JSON.stringify([signatureOf(options),
     all[source.connectionId] ?? 0, all[target.connectionId] ?? 0]);
   const [snapshot] = useState(() => signature(versions));
   const stale = snapshot !== signature(versions) ||
@@ -95,16 +98,25 @@ function Picker({ options, start, close }: {
 
 /** 选择阶段可无损取消。真正切换工作区时释放旧预览，返回时刷新字段目录，保留用户原有的写入配置。 */
 export function useTransferStructure(options: Options) {
-  const [opened, setOpened] = useState<'choose' | DataCompareBatchConfiguration>();
+  const [opened, setOpened] = useState<'choose' | { session: ReturnType<typeof transferRenameSession>; signature: string }>();
   const { render, disabled, editing, connections, source, target, rows } = options;
   const available = [source, target].every(side => side.database && connections.some(profile => profile.id === side.connectionId));
   const action = render && rows.length > 0 && <button type="button" disabled={disabled || editing || !available}
     title={editing ? text.editing : undefined} onClick={() => setOpened('choose')}>{text.open}</button>;
   const close = () => setOpened(undefined);
   const dialog = opened === 'choose' ? <Picker options={options} close={close} start={batch => {
-    if (render && available && options.discardPreview()) setOpened(batch);
+    if (render && available && options.discardPreview()) {
+      setOpened({ session: transferRenameSession(batch, rows), signature: signatureOf(options) });
+    }
   }}/> : opened && render && <FromTransfer.Provider value>
-    {render(opened, () => { close(); options.returned(text.returned); })}
+    <StructureRenameReview link={opened.session.link} render={render} updates={opened.session.updates}
+      changed={!available || !!editing || disabled || opened.signature !== signatureOf(options)}
+      validate={(item, current) => checkTransferRename(opened.session.link.batch, item, current)}
+      keep={() => { close(); options.returned(text.returned); }}
+      accept={selected => {
+        close();
+        options.returned(transferRenamesZh.updated(selected.length), new Map(selected.map(item => [item.original.source, item])));
+      }}/>
   </FromTransfer.Provider>;
   return { action, dialog };
 }

@@ -1,9 +1,11 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState } from 'react';
 import type { ComparePair, CompareScope, DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
-import { compareRenameSession, mappingUpdateCurrent, matchRenameLink, type MappingUpdate, type RenameLink } from '../compareStructureRenames';
+import { compareRenameSession, mappingUpdateCurrent, matchRenameLink, type RenameLink } from '../compareStructureRenames';
 import { readDataCompareFields } from '../dataCompareFields';
 import { errorMessage } from '../lib';
-import { compareRenamesZh as text } from '../locales/compareStructureRenames.zh-CN';
+import { compareRenamesZh } from '../locales/compareStructureRenames.zh-CN';
+import { transferRenamesZh } from '../locales/transferStructure.zh-CN';
+import type { RenamePair } from '../structureBatchRenames';
 import { useWorkspace } from '../store';
 import type { RenderComparedStructure } from '../structureDataCompare';
 import { ErrorBox, Modal } from './ui';
@@ -21,54 +23,73 @@ type Options = {
 
 /** 仅在从数据比较进入的这次结构窗口中接收核验结果。关闭时让用户选择是否更新原工作区。 */
 export function ComparedStructure({ batch, pairs, render, back }: Options) {
-  const versions = (all: Record<string, number>) => [all[batch.source.connectionId] ?? 0, all[batch.target.connectionId] ?? 0].join('/');
-  const version = useWorkspace(state => versions(state.connectionVersions));
-  const [snapshot] = useState(() => ({ version, pairs, ...compareRenameSession(batch, pairs) }));
-  const [review, setReview] = useState<MappingUpdate[]>();
-  const [checked, setChecked] = useState(new Set<MappingUpdate>());
-  const [busy, setBusy] = useState(false), [error, setError] = useState('');
-  const request = useRef<object | undefined>(undefined);
-  const stale = version !== snapshot.version || batch !== snapshot.link.batch || snapshot.pairs.length !== pairs.length ||
+  const [snapshot] = useState(() => ({ pairs, ...compareRenameSession(batch, pairs) }));
+  const stale = batch !== snapshot.link.batch || snapshot.pairs.length !== pairs.length ||
     pairs.some(({ source, target, mapping, filter, syncActions }, index) => {
       const old = snapshot.pairs[index];
       return source !== old.source || target !== old.target || mapping !== old.mapping || filter !== old.filter || syncActions !== old.syncActions;
     });
+  return <StructureRenameReview link={snapshot.link} render={render} changed={stale} keep={() => back()}
+    updates={() => snapshot.updates().map(change => ({ ...change, filters: change.filter ? [change.filter] : [] }))}
+    validate={async (item, current) => {
+      const left = await readDataCompareFields(batch.family, { ...batch.source, table: item.table.source });
+      if (!current()) return false;
+      const right = await readDataCompareFields(batch.family, { ...batch.target, table: item.table.target });
+      return mappingUpdateCurrent(item, left, right);
+    }}
+    accept={selected => {
+      const changes = new Map(selected.map(item => [item.original, item.next]));
+      back({ pairs: snapshot.pairs.map(pair => changes.get(pair) ?? pair), notice: compareRenamesZh.updated(changes.size) });
+    }}/>;
+}
+
+type ReviewRow = { table: RenamePair; fields: (RenamePair & { key: boolean })[]; filters: RenamePair[] };
+
+/** 结构工作区只接收表对、候选列和回执入口。原窗口分别负责按比较规则或传输规则重新核对。 */
+export function StructureRenameReview<T extends ReviewRow>({ link, render, changed, updates, validate, keep: skip, accept: apply }: {
+  link: RenameLink; render: RenderComparedStructure; changed: boolean; updates(): T[];
+  validate(item: T, current: () => boolean): Promise<boolean>; keep(): void; accept(selected: T[]): void;
+}) {
+  const { batch } = link;
+  const text = link.origin === 'transfer' ? { ...compareRenamesZh, ...transferRenamesZh } : compareRenamesZh;
+  const versions = (all: Record<string, number>) => [all[batch.source.connectionId] ?? 0, all[batch.target.connectionId] ?? 0].join('/');
+  const version = useWorkspace(state => versions(state.connectionVersions));
+  const [initial] = useState(version);
+  const [review, setReview] = useState<T[]>();
+  const [checked, setChecked] = useState(new Set<T>());
+  const [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const request = useRef<object | undefined>(undefined);
+  const stale = changed || version !== initial;
   const invalid = useRef(stale);
   useLayoutEffect(() => { invalid.current = stale; }, [stale]);
   useLayoutEffect(() => () => { request.current = undefined; }, []);
   function closeStructure() {
-    const changes = snapshot.updates();
-    if (!changes.length) return back();
+    const changes = updates();
+    if (!changes.length) return skip();
     setReview(changes); setChecked(new Set(changes));
   }
-  function keep() { request.current = undefined; back(); }
+  function keep() { request.current = undefined; skip(); }
 
-  /** 比较期间目录仍可能变化，全部勾选表核对通过后才一次替换。离开窗口即放弃迟到的结果。 */
+  /** 结构同步后目录仍可能变化，全部勾选表核对通过后才一次替换。离开窗口即放弃迟到的结果。 */
   async function accept() {
     if (!review || invalid.current || request.current || !checked.size) return;
     const owner = request.current = {};
     const current = () => request.current === owner && !invalid.current &&
-      snapshot.version === versions(useWorkspace.getState().connectionVersions);
-    const changes = new Map<ComparePair, ComparePair>();
+      initial === versions(useWorkspace.getState().connectionVersions);
+    const changes = review.filter(item => checked.has(item));
     setBusy(true); setError('');
     try {
-      for (const item of review) {
-        if (!checked.has(item)) continue;
+      for (const item of changes) {
         if (!current()) return;
-        const left = await readDataCompareFields(batch.family, { ...batch.source, table: item.table.source });
+        const valid = await validate(item, current);
         if (!current()) return;
-        const right = await readDataCompareFields(batch.family, { ...batch.target, table: item.table.target });
-        if (!current()) return;
-        if (!mappingUpdateCurrent(item, left, right)) { setError(text.changed(item.table.target)); return; }
-        changes.set(item.original, item.next);
+        if (!valid) { setError(text.changed(item.table.target)); return; }
       }
-      if (current() && changes.size === checked.size) back({
-        pairs: snapshot.pairs.map(pair => changes.get(pair) ?? pair), notice: text.updated(changes.size),
-      });
+      if (current() && changes.length === checked.size) apply(changes);
     } catch (reason) { if (current()) setError(errorMessage(reason)); }
     finally { if (request.current === owner) { request.current = undefined; setBusy(false); } }
   }
-  if (!review) return <Comparison.Provider value={stale ? undefined : snapshot.link}>{render(batch, closeStructure)}</Comparison.Provider>;
+  if (!review) return <Comparison.Provider value={stale ? undefined : link}>{render(batch, closeStructure)}</Comparison.Provider>;
   return <Modal title={text.title} wide onClose={keep}>
     <div className="modal-content structure-renames">
       <p>{text.intro}</p>
@@ -87,7 +108,7 @@ export function ComparedStructure({ batch, pairs, render, back }: Options) {
                 setChecked(next); setError('');
               }}/> {item.table.source} → {item.table.target}</label></td>
             <td>{item.fields.map(field => <div key={field.source}>{field.target} → {field.source}{field.key && ' · ' + text.key}</div>)}</td>
-            <td>{item.filter ? item.filter.target + ' → ' + item.filter.source : '—'}</td>
+            <td>{item.filters.length ? item.filters.map(pair => <div key={pair.target}>{pair.target} → {pair.source}</div>) : '—'}</td>
           </tr>)}</tbody>
         </table>
       </div>
