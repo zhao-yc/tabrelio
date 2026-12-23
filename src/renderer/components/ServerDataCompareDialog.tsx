@@ -252,7 +252,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, all
     renderStructure={renderStructure} renderTransfer={renderTransfer} renderPair={(pair, back) => <ServerDataCompareDialog dialect={dialect} connections={connections} onClose={back} initialPair={pair} renderTransfer={renderTransfer}/>}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
-      <p>{readOnly ? batchText.fromTransferReceipt : text.intro}</p>
+      <p>{readOnly ? transferScope ? batchText.beforeTransfer : batchText.fromTransferReceipt : text.intro}</p>
       <div className="sqlite-data-compare-pair">
         <CompareEndpoint dialect={dialect} label={text.source} connections={connections} disabled={locked || fixedReview} value={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
         <CompareEndpoint dialect={dialect} label={text.target} connections={connections} disabled={locked || fixedReview} value={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>

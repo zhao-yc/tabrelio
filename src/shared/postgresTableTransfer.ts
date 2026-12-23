@@ -142,6 +142,7 @@ export interface PostgresTableTransferBatchPreview {
   token: string;
   confirmation: string;
   tables: { source: string; target: string; rows: number; mode?: PostgresTableTransferMode; merge?: PostgresTableTransferPreview['merge'];
+    defaultFields?: string[];
     replacement?: PostgresTableTransferPreview['replacement'] }[];
   deleteOrder?: string[];
   cycles?: string[][];

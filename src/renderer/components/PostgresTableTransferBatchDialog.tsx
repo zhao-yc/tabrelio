@@ -16,7 +16,7 @@ import { collectPostgresTransferDependencies } from '../postgresTransferDependen
 import { postgresBatchDataTransferProfilesZh as profileText } from '../locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../locales/postgresTableTransferBatch.zh-CN';
 import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
-import { postgresTransferReviewScope, postgresTransferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
+import { postgresPreviewComparison, postgresTransferReviewScope, postgresTransferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
@@ -24,6 +24,7 @@ import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
 import { useTransferBatchNames } from './TransferBatchNames';
+import { useTransferInspection } from './TransferInspection';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
 import { splitEntries } from '../transferBatchSplit';
@@ -128,6 +129,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   const active = useRef<string | undefined>(undefined);
   const dependencyRead = useRef<{ cancelled: boolean } | undefined>(undefined);
   const busy = !!running, disabled = busy || unknown || !!message;
+  const inspection = useTransferInspection({ connections, id: preview?.token, busy: disabled,
+    resetApproval: () => setConfirmation('') });
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
   useEffect(() => () => {
     if (dependencyRead.current && active.current) {
@@ -361,7 +364,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
 
   async function perform(write: boolean) {
     const approval = preview;
-    if (active.current || disabled || split.locked || !ready || !configured || (write && (!approval || approval.confirmation !== confirmation))) return;
+    if (active.current || disabled || split.locked || !ready || !configured || (write && (inspection.stale || !approval || approval.confirmation !== confirmation))) return;
     const taskId = uid(), request = { ...configured, taskId,
       tablePairs: fromComparison?.tablePairs.length ? [...fromComparison.tablePairs] : undefined };
     active.current = taskId; setRunning('transfer'); clearPreview();
@@ -383,10 +386,16 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
           setUnknown(result.outcome === 'unknown'); setError(result.message);
           if (result.outcome === 'unknown') { split.settle('unknown'); fromComparison?.onUncertain(); }
         }
-      } else if (single) {
-        const { token, confirmation, sql, rows, merge, replacement } = await invoke('postgres.tableTransfer.preview', { ...single, taskId });
-        setPreview({ token, confirmation, sql, tables: [{ source: single.source.table, target: single.target.table, rows, mode: single.mode, merge, replacement }] });
-      } else setPreview(await invoke('postgres.tableTransfer.batch.preview', request));
+      } else {
+        let plan: PostgresTableTransferBatchPreview;
+        if (single) {
+          const { token, confirmation, sql, rows, merge, replacement, columns } = await invoke('postgres.tableTransfer.preview', { ...single, taskId });
+          plan = { token, confirmation, sql, tables: [{ source: single.source.table, target: single.target.table, rows, mode: single.mode, merge, replacement,
+            defaultFields: merge && !single.mapping ? columns.map(column => column.source) : undefined }] };
+        } else plan = await invoke('postgres.tableTransfer.batch.preview', request);
+        inspection.remember(plan.token, postgresPreviewComparison(request, plan));
+        setPreview(plan);
+      }
     } catch (reason) {
       if (write) { setUnknown(true); split.settle('unknown'); fromComparison?.onUncertain(); }
       setError((write ? text.unknown + ' ' : '') + errorMessage(reason));
@@ -491,7 +500,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   const confirmLabel = single ? postgresTableTransferZh.confirm : text.confirm;
-  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
+  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
       {initialDraft && <p>{initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
@@ -612,7 +621,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       {preview && <fieldset className="transfer-impact-preview">
         <legend>{text.preview}</legend>
         <p>{connectionName(target.connectionId)} / <strong>{preview.confirmation}</strong></p>
-        <TransferBatchImpact key={preview.token} rows={impact} action={groups.action}/>
+        {inspection.warning}
+        <TransferBatchImpact key={preview.token} rows={impact} action={groups.action} inspect={inspection.inspect}/>
         <ol aria-label={text.plannedTables}>{preview.tables.map(table => <li key={table.source}>{table.source} → {table.target} ·
           {showPreviewModes && ' ' + text.modes[table.mode ?? mode] + ' ·'}
           {' ' + (table.replacement ? text.replacementRows(table.replacement.deleted, table.rows)
@@ -630,7 +640,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
         </div>)}
         <details><summary>{text.sql}</summary><pre className="pg-create-sql">{preview.sql}</pre></details>
         <Field label={confirmLabel}><input aria-label={confirmLabel} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
-        <button className="primary" disabled={disabled || preview.confirmation !== confirmation ||
+        <button className="primary" disabled={disabled || inspection.stale || preview.confirmation !== confirmation ||
           !!single && !preview.tables[0].rows && !preview.tables[0].replacement?.deleted} onClick={() => void perform(true)}>
           {single ? single.mode === 'replace' ? text.applyReplace : single.mode === 'merge' ? text.applyMerge :
             single.mode === 'update-existing' ? text.applyUpdate : single.mode === 'skip-existing' ? text.applyMissing : postgresTableTransferZh.apply

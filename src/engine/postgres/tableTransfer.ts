@@ -641,6 +641,8 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
     }
     tables.push({ source: entry.source, target: plan.target, rows: plan.rows, ...(entry.mode ? { mode: entry.mode } : {}),
       ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}),
+      // 未指定映射时按来源同名字段传输，比较也必须沿用目标键，不能由来源表自行推断。
+      ...(plan.merge && counts && !entry.mapping ? { defaultFields: plan.columns.map(column => column.source) } : {}),
       ...(plan.replacement ? { replacement: { deleted: plan.replacement.deleted } } : {}),
     });
   }

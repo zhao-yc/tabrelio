@@ -1,5 +1,6 @@
 import type { MysqlDataTransferConfiguration, MysqlDataTransferPreview } from '../shared/mysqlDataTransfer';
-import type { PostgresTableTransferBatchConfiguration, PostgresTableTransferBatchPreview } from '../shared/postgresTableTransfer';
+import type { PostgresTableTransferBatchConfiguration, PostgresTableTransferBatchPreview,
+  PostgresTableTransferConfiguration, PostgresTableTransferPreview } from '../shared/postgresTableTransfer';
 import type { SqliteTableCreatePreviewOutput, SqliteTableTransferBatchDraft } from '../shared/sqliteTableCreate';
 import { usesMatchKey, type TableMode } from './transferBatchModes';
 
@@ -30,6 +31,14 @@ export function sqliteImpact(counts: SqliteTableCreatePreviewOutput['transferRow
     return { source, target, mode: impactMode(pair.mode ?? copy.mode, !!pair.targetFilter), filtered: !!pair.sourceFilter,
       inserted, updated, deleted, skipped: rows - inserted - updated };
   });
+}
+
+/** 单表及分批剩余一表沿用同一计数口径。 */
+export function postgresSingleImpact(preview: PostgresTableTransferPreview, config: PostgresTableTransferConfiguration) {
+  const { source, target, mode = 'append', sourceFilter, replacement } = config;
+  const pair = { source: source.table, target: target.table };
+  return postgresImpact({ ...preview, tables: [{ ...pair, rows: preview.rows, merge: preview.merge, replacement: preview.replacement }] },
+    { source, target, mode, tables: [{ ...pair, sourceFilter, replacement }] });
 }
 
 /** 外键依赖可能重排表，不能用配置下标推断目标删除范围。 */

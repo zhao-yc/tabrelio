@@ -5,7 +5,7 @@ import { dataTransferReceiptSchema, dataTransferReceiptZh, settleSqliteTransferR
   type DataTransferObjects, type DataTransferReceipt } from '../shared/dataTransferReceipt';
 import { assertSqliteTableCreateFactTransition, buildSqliteStagedTableCreate, buildSqliteTableCreate, sqliteTableCreateApplySchema, sqliteTableCreateFactSchema, sqliteTableCreateLimits as limits, sqliteTableCreateMessages as text, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, sqliteTableCreateReleaseSchema, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateTarget } from '../shared/sqliteTableCreate';
 import { sqliteDriverLimits } from '../engine/sqlite/protocol';
-import { sqliteTransferRowsSchema } from '../shared/sqliteTableCreate';
+import { sqliteTableTransferUsesKey, sqliteTransferRowsSchema } from '../shared/sqliteTableCreate';
 import { sqliteCreateFactMessage } from '../shared/sqliteTableCreateFact';
 import { sqliteExistingTransferBatchAction, sqliteTableCopyBatchStatements, sqliteTableCopySingleStatements, sqliteTableCopyTriggerLimit, sqliteTableCreateConfirmation, sqliteTableCreateNames } from '../shared/sqliteTableCreate';
 import { bindSqliteDatabase, captureSqliteDatabase, type SqliteDatabaseBinding, type SqliteDatabaseRead, type SqliteDatabaseSpool } from './sqliteDatabaseSource';
@@ -39,6 +39,11 @@ function validTransferRows(input: SqliteTableCreatePreviewInput, value: unknown)
     const pair = copy.tables[index], mode = pair.mode ?? copy.mode;
     if (row.source !== pair.source || row.target !== pair.name || row.inserted + row.updated > row.rows ||
       (mode !== 'replace' && row.deleted)) return false;
+    if (row.compareFields) {
+      if (!sqliteTableTransferUsesKey(mode)) return false;
+      const keys = row.compareFields.filter(field => field.key).map(field => field.target);
+      if (pair.matchKey && (keys.length !== pair.matchKey.columns.length || !pair.matchKey.columns.every(key => keys.includes(key)))) return false;
+    }
     switch (mode) {
       case 'merge': return true;
       case 'update-existing': return row.inserted === 0;

@@ -14,7 +14,7 @@ import { collectMysqlTransferDependencies } from '../mysqlDataTransferDependenci
 import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
 import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
 import { mysqlComparedFields } from '../comparedTableTransfer';
-import { transferredTableComparison, transferFieldPairs, type TransferReview, type TransferReviewScope } from '../transferDataCompare';
+import { mysqlTransferComparison, type TransferReview } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
@@ -22,6 +22,7 @@ import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
 import { useTransferBatchModes } from './TransferBatchModes';
 import { useTransferBatchNames } from './TransferBatchNames';
+import { useTransferInspection } from './TransferInspection';
 import { TransferBatchImpact } from './TransferBatchImpact';
 import { useTransferSplit } from './TransferBatchSplit';
 import { splitEntries } from '../transferBatchSplit';
@@ -46,16 +47,6 @@ function mutateProfiles(change: NamedProfileChange<MysqlDataTransferConfiguratio
   return invoke('mysqlDataTransferProfiles.mutate', { ...change, profile });
 }
 
-/** MySQL 传输按来源表名保存两侧筛选。核对时保留原条件、范围与目标异名配对。 */
-function mysqlTransferReviewScope(table: string, content: string | undefined, configuration: MysqlDataTransferConfiguration): TransferReviewScope | undefined {
-  const filter = (filters?: MysqlDataTransferRowFilter[]) => {
-    const selected = filters?.find(item => item.table === table);
-    return selected && { rules: selected.filters, mode: selected.filterMode };
-  };
-  const targetRange = content === 'replaceRange' ? filter(configuration.targetFilters) : content === 'replace' ? 'all' : 'keys';
-  if (!targetRange) return undefined;
-  return { family: 'network', range: { sourceFilter: filter(configuration.sourceFilters), targetRange } };
-}
 
 function DependencyMappingFields({ labels, references, drafts, targetDatabase, disabled, onChange }: {
   labels: { title: string; hint: string; source: string; database: string; object: string };
@@ -146,6 +137,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [dependencyNotice, setDependencyNotice] = useState('');
   const active = useRef<{ taskId?: string; cancelled?: boolean } | null>(null), lease = useRef<string | null>(null), alive = useRef(true);
+  const inspection = useTransferInspection({ connections, id: preview?.previewId, busy,
+    resetApproval() { setConfirm(''); setAcknowledge(false); } });
   function release() {
     const previewId = lease.current; lease.current = null;
     if (previewId) void invoke('mysql.dataTransfer.release', { previewId }).catch(() => undefined);
@@ -513,12 +506,15 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         setExternalViews(response.viewDependencies.map(item => item.source));
         setViewMappings(items => items.filter(item => found.has(mysqlDataTransferTableKey(item.source))));
       }
-      if (!response.collationSelectionRequired) lease.current = response.previewId;
+      if (!response.collationSelectionRequired) {
+        lease.current = response.previewId;
+        inspection.remember(response.previewId, mysqlTransferComparison(parsed.data, response));
+      }
       setPreview(response);
     }, parsed.data.taskId);
   }
   function apply() {
-    if (split.locked || !preview?.tables.length || lease.current !== preview.previewId || !acknowledge || confirm !== target.database || !configuration.success) return;
+    if (split.locked || inspection.stale || !preview?.tables.length || lease.current !== preview.previewId || !acknowledge || confirm !== target.database || !configuration.success) return;
     const configuredTransfer = configuration.data;
     const taskId = uid(), approval = preview, previewId = approval.previewId;
     void run(async () => {
@@ -530,16 +526,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
           setResult(response);
           if (response.status === 'completed' && response.dataOutcome === 'committed') {
             split.settle('committed');
-            const configured = new Set(mappings.map(mapping => mapping.table));
-            const fieldsByTable = new Map(approval.mappings?.filter(mapping => configured.has(mapping.table)).map(mapping => [mapping.table, mapping]));
-            const keysByTarget = new Map(approval.merge?.map(table => [table.name, table.keys]));
-            const pairs = response.tables.filter(table => table.kind !== 'view' && table.rows !== null).map(table => {
-              const sourceName = table.sourceName ?? table.name;
-              const mapping = fieldsByTable.get(sourceName);
-              return { source: sourceName, target: table.name, mapping: mapping && transferFieldPairs(mapping.fields, keysByTarget.get(table.name)),
-                transferScope: mysqlTransferReviewScope(sourceName, table.content ?? contents.get(sourceName), configuredTransfer) };
-            });
-            setDataCheck(transferredTableComparison('mysql', source, target, pairs));
+            setDataCheck(mysqlTransferComparison(configuredTransfer, approval, response.tables));
           } else if (response.dataOutcome !== 'rolled-back') split.settle('unknown');
         }
       } finally {
@@ -743,7 +730,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={title} wide onClose={close} subdialog={groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
+  return <Modal title={title} wide onClose={close} subdialog={inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
     {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.content === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -973,7 +960,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     {preview && <fieldset className="schema-compare-preview transfer-impact-preview" disabled={busy}>
       <legend>{text.preview}</legend>
       <p>{source.database} ({preview.sourceVersion}) → {target.database} ({preview.targetVersion})</p>
-      {!synchronizeViews && <TransferBatchImpact key={preview.previewId} rows={impact} action={groups.action}/>}
+      {inspection.warning}
+      {!synchronizeViews && <TransferBatchImpact key={preview.previewId} rows={impact} action={groups.action} inspect={inspection.inspect}/>}
       {preview.collationSelectionRequired && <p role="status">{text.collationMappingMissing}</p>}
       {!!preview.collationMappings?.length && <>
         <ul>{preview.collationMappings.map(item => <li key={item.charset + '/' + item.sourceCollation}>
@@ -1068,7 +1056,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     </section>}
   </div><footer className="modal-footer">
     <button disabled={busy || split.locked || !objects.length || !target.connectionId || !target.database} onClick={review}>{synchronizeViews ? text.compareViews : text.preview}</button>
-    <button className="primary" disabled={busy || !preview?.tables.length || !acknowledge || confirm !== target.database} onClick={apply}>{synchronizeViews ? text.applyViews : text.apply}</button>
+    <button className="primary" disabled={busy || inspection.stale || !preview?.tables.length || !acknowledge || confirm !== target.database} onClick={apply}>{synchronizeViews ? text.applyViews : text.apply}</button>
     <button disabled={!active.current?.taskId} onClick={() => {
       const task = active.current;
       if (task?.taskId) {

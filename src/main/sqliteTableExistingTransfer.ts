@@ -27,6 +27,7 @@ interface TransferTable {
   inserted: number;
   deleted: number;
   matchKey?: SqliteTableTransferMatchKey;
+  compareFields?: { source: string; target: string; key: boolean }[];
   filteredTarget?: true;
   foreignKeyRemaps?: number;
   waitsForParents?: true;
@@ -195,6 +196,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     // 同文件预览绑定选定的原值。替换和外键转换已有各自完整的行摘要。
     if (sourceSchema === 'main' && mode !== 'replace' && !links.columns.size)
       fingerprints.push(await fingerprintRows(driver, selected, parameters, rows, control));
+    let compareFields: TransferTable['compareFields'];
     let matched = 0, updated = 0, inserted = rows, deleted = 0;
     if (mode === 'replace') {
       const targetFilter = pair.targetFilter && buildSqliteTransferPredicate(pair.targetFilter, target.columns, 'target');
@@ -234,6 +236,9 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       const keys = pair.matchKey ? await businessKey(driver, pair.name, target, pair.matchKey, mapped, control) :
         await primaryKey(driver, pair.name, target, mapped, control);
       const keyNames = new Set(keys.map(column => column.right));
+      // 唯一键传输可能省略目标自增主键。比较必须沿用实际映射，转换后的父键不能按来源原值比较。
+      if (keys.every(column => column.sourceField)) compareFields = mapped.flatMap(column => column.sourceField
+        ? [{ source: column.sourceField, target: column.right, key: keyNames.has(column.right) }] : []);
       const keep = new Set([...keyNames, ...primaryNames]);
       const byKey = keys.map(column => `d.${quote(column.right)} COLLATE ${quote(column.collation)} = +${column.expression}`).join(' AND ');
       const targetMatch = `EXISTS (SELECT 1 FROM ${into} AS d WHERE ${byKey})`;
@@ -289,6 +294,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     }
     if (tableChecks) steps[firstStep].checks = tableChecks;
     tables.push({ source: pair.source, target: pair.name, mode, rows, matched, updated, inserted, deleted,
+      ...(compareFields ? { compareFields } : {}),
       ...(pair.matchKey ? { matchKey: pair.matchKey } : {}), ...(pair.targetFilter ? { filteredTarget: true } : {}),
       ...(pair.foreignKeyRemaps?.length ? { foreignKeyRemaps: pair.foreignKeyRemaps.length } : {}),
       ...(tableChecks ? { waitsForParents: true } : {}) });

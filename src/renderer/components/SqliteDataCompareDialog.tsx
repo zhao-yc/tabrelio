@@ -317,7 +317,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair, all
         {!mapping.some(field => field.key) && <p className="warning-text">{batchText.creationNeedsKey}</p>}
       </>}
       <p>{networkReview ? [!selectedNetworkTables && !transferReview && batchText.sqliteNetworkReceipt, batchText.sqliteNetworkScope].filter(Boolean).join(' ')
-        : readOnly ? batchText.fromTransferReceipt : text.intro}</p>
+        : readOnly ? transferScope ? batchText.beforeTransfer : batchText.fromTransferReceipt : text.intro}</p>
       {networkReview ? <SqliteNetworkDirections source={describe(source, 'source')} target={describe(target, 'target')}
         disabled={!swapReady || locked} onSwap={canSwap ? swap : undefined}/> : <div className="sqlite-data-compare-pair">
         <SqliteCompareEndpoint label={text.source} connections={connections} disabled={locked || fixedReview} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>

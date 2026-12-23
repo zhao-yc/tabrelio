@@ -341,6 +341,11 @@ const transferCount = z.number().int().safe().nonnegative();
 export const sqliteTransferRowsSchema = z.array(z.object({
   source: objectName, target: objectName, rows: transferCount,
   inserted: transferCount, updated: transferCount, deleted: transferCount,
+  // 只返回实际参与按键写入的直接列名，不携带 SQL、来源值、写入许可或转换表达式。
+  compareFields: z.array(z.object({ source: identifier, target: identifier, key: z.boolean() }).strict())
+    .min(1).max(sqliteTableExistingTransferLimits.columns)
+    .refine(fields => fields.some(field => field.key) &&
+      new Set(fields.map(field => fold(field.target))).size === fields.length).optional(),
 }).strict()).max(sqliteTableCopyBatchLimit);
 export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; tables?: string[]; views?: string[]; triggerCount?: number;
   transferRows?: z.infer<typeof sqliteTransferRowsSchema>;

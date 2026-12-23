@@ -83,7 +83,8 @@ function transferRows(copy: SqliteCreateSnapshot['copy']) {
   if (!copy || !('tables' in copy.draft) || !copy.draft.tables.length) return;
   return copy.draft.tables.map(({ source, name: target }) => {
     const write = copy.existing?.tables.find(table => table.source === source && table.target === target);
-    if (write) return { source, target, rows: write.rows, inserted: write.inserted, updated: write.updated, deleted: write.deleted };
+    if (write) return { source, target, rows: write.rows, inserted: write.inserted, updated: write.updated, deleted: write.deleted,
+      ...(write.compareFields ? { compareFields: write.compareFields } : {}) };
     const created = copy.tables.find(({ draft }) => draft.source === source && draft.name === target);
     const rows = created?.draft.mode === 'structure' ? 0 : Number(created?.scope?.rows);
     if (!Number.isSafeInteger(rows) || rows < 0) throw Error('SQLite 传输表的预览行数无效');

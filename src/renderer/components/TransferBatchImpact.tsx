@@ -2,7 +2,10 @@ import { useState, type ReactNode } from 'react';
 import { transferImpactZh as text } from '../locales/transferBatchImpact.zh-CN';
 import { transferSplitZh as split } from '../locales/transferBatchSplit.zh-CN';
 import { emptyReplacement, impactTotals, visibleImpact, type ImpactFilter, type ImpactOrder, type TransferImpact } from '../transferBatchImpact';
+import { existingImpacts } from '../transferDataCompare';
 import '../transferBatchImpact.css';
+
+export type InspectTransfer = (rows: TransferImpact[]) => void;
 
 const columns = ['inserted', 'updated', 'deleted', 'skipped'] as const;
 
@@ -12,11 +15,12 @@ type Selection = {
 };
 
 /** 明细和分批窗口复用同一套操作口径。只有明确点击分组按钮才改变勾选，搜索和排序均不改变勾选。 */
-export function TransferImpactList({ rows, selection }: { rows: TransferImpact[]; selection?: Selection }) {
+export function TransferImpactList({ rows, selection, inspect }: { rows: TransferImpact[]; selection?: Selection; inspect?: InspectTransfer }) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<ImpactFilter>('any');
   const [order, setOrder] = useState<ImpactOrder>('plan');
   const visible = visibleImpact(rows, search, filter, order);
+  const available = inspect && existingImpacts(visible);
   function show(query: string, mode: ImpactFilter) {
     setSearch(query); setFilter(mode);
     selection?.filtered(visibleImpact(rows, query, mode, order).length !== rows.length);
@@ -39,6 +43,8 @@ export function TransferImpactList({ rows, selection }: { rows: TransferImpact[]
         <select aria-label={text.order} value={order} onChange={event => setOrder(event.target.value as ImpactOrder)}>
           {Object.entries(text.orders).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select>
+        {inspect && available && <button type="button" disabled={!available.length}
+          onClick={() => inspect(available)}>{text.inspectVisible(available.length)}</button>}
         <button type="button" disabled={!search && filter === 'any'} onClick={() => show('', 'any')}>{text.reset}</button>
       </div>
       {selection ? <div className="transfer-impact-tools">
@@ -49,7 +55,8 @@ export function TransferImpactList({ rows, selection }: { rows: TransferImpact[]
       </div> : <div aria-live="polite">{text.showing(visible.length, rows.length)}</div>}
       <div className="transfer-impact-list">
         <table aria-label={text.tables}>
-          <thead><tr><th>{text.pairs}</th><th>{text.action}</th>{columns.map(key => <th key={key}>{text.counts[key]}</th>)}</tr></thead>
+          <thead><tr><th>{text.pairs}</th><th>{text.action}</th>{columns.map(key => <th key={key}>{text.counts[key]}</th>)}
+            {inspect && <th>{text.compare}</th>}</tr></thead>
           <tbody>{visible.map(row => <tr key={row.target}>
             <td>{selection && <input type="checkbox" aria-label={split.selected(row.source)}
               checked={selection.selected.has(row.source)} onChange={event => choose([row], event.target.checked)}/>}
@@ -58,6 +65,8 @@ export function TransferImpactList({ rows, selection }: { rows: TransferImpact[]
               {text.modes[row.mode]}{emptyReplacement(row) && <div>{text.empty}</div>}
             </td>
             {columns.map(key => <td key={key} className={key === 'deleted' && row.deleted ? 'warning-text' : ''}>{row[key]}</td>)}
+            {inspect && <td>{available?.includes(row) && <button type="button" aria-label={text.inspectOne(row.source)}
+              onClick={() => inspect([row])}>{text.compare}</button>}</td>}
           </tr>)}</tbody>
         </table>
         {!visible.length && <p>{text.none}</p>}
@@ -67,16 +76,18 @@ export function TransferImpactList({ rows, selection }: { rows: TransferImpact[]
 }
 
 /** 每个预览独立维护明细的显示条件。合计与替换风险始终按全批计算，折叠明细也能看到。 */
-export function TransferBatchImpact({ rows, action }: { rows: TransferImpact[]; action?: ReactNode }) {
+export function TransferBatchImpact({ rows, action, inspect }: { rows: TransferImpact[]; action?: ReactNode; inspect?: InspectTransfer }) {
   if (!rows.length) return null;
   const caution = text.caution(rows.filter(row => row.mode === 'whole').length, rows.filter(emptyReplacement).length);
   return <section className="transfer-impact" aria-label={text.title}>
     <strong>{text.title}</strong>　<span>{text.total(rows.length, impactTotals(rows))}</span>
     {caution && <div className="warning-text">{caution}</div>}
     {action}
+    {inspect && <><button type="button" className="transfer-split-open" onClick={() => inspect(rows)}>{rows.length > 1 ? text.inspectAll : text.inspect}</button>
+      <div><small>{text.compareHint}</small></div></>}
     <details>
       <summary>{text.tables}</summary>
-      <TransferImpactList rows={rows}/>
+      <TransferImpactList rows={rows} inspect={inspect}/>
     </details>
   </section>;
 }

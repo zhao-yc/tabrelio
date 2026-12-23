@@ -316,7 +316,16 @@ async function transferNamedObjects(info: TestInfo, mixed: boolean) {
     for (const name of ['copy_orders', 'copy_details', 'copy_report']) expect(sql).toContain(name);
     expect(sql).not.toContain('copy_lines');
     expect(await right.read('SELECT id FROM ' + schema + 'copy_items')).toEqual([{ id: 777 }]);
-    if (mixed) expect(await right.read('SELECT * FROM past_events')).toEqual([{ id: 2, amount: 91 }]);
+    if (mixed) {
+      expect(await right.read('SELECT * FROM past_events')).toEqual([{ id: 2, amount: 91 }]);
+      await button(impact.inspectAll).click();
+      const check = page.getByRole('dialog', { name: batch.title, exact: true });
+      await expect(check.getByRole('row').filter({ hasText: 'past_events' })).toHaveCount(1);
+      await expect(check.getByRole('row').filter({ hasText: 'copy_orders' })).toHaveCount(0);
+      await check.getByRole('button', { name: batch.run, exact: true }).click();
+      await expect(check).toContainText(batch.leftOnly + ' 1');
+      await check.getByRole('button', { name: impact.back, exact: true }).click();
+    } else await expect(button(impact.inspectAll)).toHaveCount(0);
     await approve();
     await write.click();
     await expect(button(batch.openTransferScope)).toBeEnabled();
@@ -344,6 +353,8 @@ for (const operation of ['append', 'merge'] as const) {
     async ({}, info) => transferPairedTables(info, operation));
 }
 
+test('写入前比较自动映射和异主键表时按各自的目标键匹配，返回后按原配置合并', async ({}, info) =>
+  transferPairedTables(info, 'merge', true));
 test('传输草稿追加表对后仍按原比较的异名字段和来源筛选写入', async ({}, info) => transferPairedTables(info, 'draft'));
 test('批量传输来源筛选复用异名字段，覆盖和清除分别限制在所选表内', async ({}, info) => transferPairedTables(info, 'filtered'));
 test('批量传输字段复用异名映射，保留各表主键和更新时未传输的字段，新增行使用默认值', async ({}, info) =>
@@ -570,6 +581,121 @@ async function reviewTransferImpact(dialog: Locator, whole: boolean, screenshot?
   await expect(region).toContainText(total);
 }
 
+test('SQLite 写入前比较沿用隐式字段和业务唯一键，保留目标独立主键', async ({}, info) => {
+  test.skip(dialect !== 'sqlite', 'SQLite 传输可只选择唯一键并使用默认字段');
+  const { page, open, names, connect, command } = await comparisonFixture(info);
+  const left = await open(0), right = await open(1);
+  try {
+    const definition = '(id INTEGER PRIMARY KEY, code TEXT NOT NULL, note TEXT)';
+    await left.exec("CREATE TABLE inventory " + definition + "; INSERT INTO inventory VALUES (11,'A','相同'),(12,'B','新值')");
+    await right.exec("CREATE TABLE archive " + definition + "; CREATE UNIQUE INDEX archive_code ON archive(code);" +
+      "INSERT INTO archive VALUES (41,'A','相同'),(42,'B','旧值'),(43,'C','保留')");
+    await connect();
+    const t = sqliteTransfer;
+    await (await command(t.title)).click();
+    const dialog = page.getByRole('dialog', { name: t.title, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const field = (name: string) => dialog.getByLabel(name, { exact: true });
+    await field(t.source).selectOption({ label: names[0] });
+    await field(t.target).selectOption({ label: names[1] });
+    await field(t.scope).selectOption('merge');
+    await field(t.tables).selectOption('inventory');
+    await button(t.add).click();
+    await field(t.name('inventory')).selectOption('archive');
+    await dialog.getByText(t.mapping('inventory'), { exact: true }).click();
+    await field(t.matchKey('inventory')).selectOption('key:archive_code');
+    await expect(field(t.mapColumn('inventory', 'id'))).toHaveValue('');
+    await button(t.preview).click();
+    await field(t.confirmTable).fill('main.archive');
+    await button(impact.inspect).click();
+    const check = page.getByRole('dialog', { name: batch.title, exact: true });
+    await expect(check).toContainText(batch.customFields(2));
+    await check.getByRole('button', { name: batch.run, exact: true }).click();
+    await expect(check).toContainText(batch.equal + ' 1');
+    await expect(check).toContainText(batch.different + ' 1');
+    await expect(check).toContainText(batch.rightOnly + ' 0');
+    await check.getByRole('button', { name: impact.back, exact: true }).click();
+    await expect(field(t.confirmTable)).toHaveValue('');
+    await expect(button(t.apply)).toBeDisabled();
+    expect(await right.read('SELECT note FROM archive WHERE id=42')).toEqual([{ note: '旧值' }]);
+    await field(t.confirmTable).fill('main.archive');
+    await button(t.apply).click();
+    await expect(button(batch.openTransferScope)).toBeEnabled();
+    expect(await right.read('SELECT id, note FROM archive ORDER BY id')).toEqual([
+      { id: 41, note: '相同' }, { id: 42, note: '新值' }, { id: 43, note: '保留' },
+    ]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right.close(); await left.close(); }
+});
+
+/** 从已填好确认的预览查看指定表，再比较筛选命中的表。两次查看都不得改变原配置或写入任何记录。 */
+async function inspectBeforeWrite(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>,
+  dialog: Locator, actual: (name: string) => string, whole: boolean, confirm: Locator, write: Locator) {
+  const { page, text, sync, mysqlFamily } = fixture;
+  const region = dialog.getByRole('region', { name: impact.title, exact: true });
+  const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+  const button = (name: string) => overview.getByRole('button', { name, exact: true });
+  const row = (name: string) => overview.getByRole('row').filter({ hasText: actual(name) });
+  const first = row('route_a'), second = row('route_b');
+  const search = region.getByLabel(impact.search, { exact: true });
+  await expect(write).toBeEnabled();
+  await region.getByRole('button', { name: impact.inspectOne(actual('route_a')), exact: true }).click();
+  await expect(overview).toContainText(impact.inspecting);
+  await expect(first).toContainText(impact.modes[whole ? 'whole' : 'update-existing']);
+  await expect(second).toHaveCount(0);
+  await expect(button(sync.preview)).toHaveCount(0);
+  await expect(button(batch.remove)).toHaveCount(0);
+  await first.getByRole('button', { name: batch.review, exact: true }).click();
+  const single = page.getByRole('dialog', { name: text.title, exact: true });
+  await expect(single).toContainText(batch.beforeTransfer);
+  await expect(single.getByLabel(text.filterColumn, { exact: true })).toHaveCount(0);
+  await single.getByRole('button', { name: text.run, exact: true }).click();
+  await expect(single.getByRole('status').filter({ hasText: text.sourceRows + ' ' + (whole ? 1 : 2) }))
+    .toContainText(text.targetRows + ' ' + (whole ? 2 : 1));
+  await single.getByRole('button', { name: text.close, exact: true }).click();
+  await button(impact.back).click();
+  await expect(confirm).toHaveValue('');
+  await expect(write).toBeDisabled();
+  if (mysqlFamily) await expect(dialog.getByLabel(whole ? mysqlTransfer.mixedReplaceAcknowledge :
+    mysqlTransfer.mixedAcknowledge, { exact: true })).not.toBeChecked();
+  await expect(search).toHaveValue('OUT_A');
+  await search.fill('');
+  await expect(region).toContainText(impact.showing(2, 3));
+  await region.screenshot({ path: info.outputPath('写入前筛选表.png') });
+  await region.getByRole('button', { name: impact.inspectVisible(2), exact: true }).click();
+  await expect(second).toContainText(impact.modes[whole ? 'range' : 'skip-existing']);
+  await expect(row('client_card')).toHaveCount(0);
+  if (whole) {
+    // 替换的异名字段清单没有传输键，仅为这次只读核对补选 id。
+    await expect(second).toContainText(batch.needsKey);
+    await second.getByRole('button', { name: batch.customFields(2), exact: true }).click();
+    await overview.getByLabel(mapping.key + ' id', { exact: true }).check();
+    await second.getByRole('button', { name: batch.finishFields, exact: true }).click();
+  }
+  await button(batch.run).click();
+  for (const item of [first, second]) {
+    await expect(item).toContainText(batch.leftOnly + ' 1');
+    await expect(item).toContainText(batch.different + ' ' + (whole ? 0 : 1));
+  }
+  await expect(first).toContainText(batch.rightOnly + ' ' + (whole ? 2 : 0));
+  await expect(second).toContainText(batch.rightOnly + ' ' + (whole ? 1 : 0));
+  await expect(second).toContainText(impact.planned({ inserted: 1, updated: 0, deleted: whole ? 1 : 0, skipped: whole ? 0 : 1 }));
+  await expect(button(sync.preview)).toHaveCount(0);
+  // 预览行数与实际差异须分行，警示色的行内布局不能连成一串计数。
+  for (const item of [first, second]) {
+    const cell = item.getByRole('cell').nth(2);
+    const planned = (await cell.locator('span').first().innerText()).trim();
+    expect((await cell.innerText()).trim()).toContain(planned + '\n' + batch.equal);
+  }
+  await overview.screenshot({ path: info.outputPath('写入前比较差异.png') });
+  await button(impact.back).click();
+  await expect(region.getByLabel(impact.filter, { exact: true })).toHaveValue(whole ? 'deleted' : 'skipped');
+  await expect(confirm).toHaveValue('');
+  await expect(write).toBeDisabled();
+}
+
 /** 选择、取消、恢复后旧确认不能跨批生效。每批独立确认并在两次写入之间读回目标。 */
 async function exerciseTransferSplit(info: TestInfo, fixture: Awaited<ReturnType<typeof comparisonFixture>>, dialog: Locator,
   actual: (name: string) => string, right: FixtureConnection, keyed: boolean, persist: boolean) {
@@ -698,6 +824,14 @@ async function exerciseTransferSplit(info: TestInfo, fixture: Awaited<ReturnType
       await expect(confirm).toHaveValue('');
       await expect(apply).toBeDisabled();
       await confirm.fill(databases[1] + '.' + actual('out_a'));
+      await restored.getByRole('button', { name: impact.inspect, exact: true }).click();
+      const check = page.getByRole('dialog', { name: batch.title, exact: true });
+      await check.getByRole('button', { name: batch.run, exact: true }).click();
+      await expect(check).toContainText(batch.rightOnly + ' 2');
+      await check.getByRole('button', { name: impact.back, exact: true }).click();
+      await expect(confirm).toHaveValue('');
+      await expect(apply).toBeDisabled();
+      await confirm.fill(databases[1] + '.' + actual('out_a'));
       await apply.click();
       return;
     }
@@ -798,6 +932,13 @@ async function exerciseTransferRanges(info: TestInfo, fixture: Awaited<ReturnTyp
   if (separate) return exerciseTransferSplit(info, fixture, dialog, actual, right, false, separate === 'save-split');
   if (whole) await reviewTransferImpact(dialog, true, sqlite ? info.outputPath('传输写入影响.png') : undefined);
   await expect(confirm).toHaveValue(phrase);
+  if (whole) {
+    await inspectBeforeWrite(info, fixture, dialog, actual, true, confirm, write);
+    expect(await right.read('SELECT id FROM out_a ORDER BY id')).toEqual([{ id: 2 }, { id: 4 }]);
+    await confirm.fill(phrase);
+    if (mysqlFamily) await dialog.getByLabel(mysqlTransfer.mixedReplaceAcknowledge, { exact: true }).check();
+    await expect(write).toBeEnabled();
+  }
   await right.exec('UPDATE out_b SET id=6 WHERE id=4');
   await write.click();
   if (sqlite) await expect(dialog.getByText(/目标原记录或两端定义已变化.*整批已回滚/)).toBeVisible();
@@ -986,7 +1127,7 @@ async function openMappedDraft(fixture: Awaited<ReturnType<typeof comparisonFixt
 }
 
 /** 每例独享两端目录，保留原记录并逐表回读，核对未勾选项和上一轮确认都不会多写。 */
-async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys' | 'save-split' | 'save-keys') {
+async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge' | 'draft' | 'filtered' | 'columns' | 'keys' | 'modes' | 'ranges' | 'whole' | 'split' | 'split-keys' | 'save-split' | 'save-keys', differentPrimary = false) {
   const fixture = await comparisonFixture(info);
   const { sqlite, postgres, mysqlFamily, page, open, names, databases, connect, command } = fixture;
   const pairs = [['route_a', 'out_a'], ['route_b', 'out_b'], ['client_card', 'members'], ['hold_src', 'hold_dst']];
@@ -1036,7 +1177,9 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       }
       const create = (table: string) => 'CREATE TABLE ' + table + ' (id INTEGER PRIMARY KEY, ' + column(table) + ' VARCHAR(32))' +
         (mysqlFamily ? ' ENGINE=InnoDB' : '');
-      await left.exec(create(source));
+      // 异主键表按 note 定位来源、按 id 定位目标。MySQL 系列只让首表异键，其余表同时验证默认配对。
+      await left.exec(differentPrimary && (!mysqlFamily || i === 0) ? 'CREATE TABLE ' + source + ' (id INTEGER NOT NULL, note VARCHAR(32) PRIMARY KEY)' +
+        (mysqlFamily ? ' ENGINE=InnoDB' : '') : create(source));
       await right.exec(create(target));
       if (ranges && i < 2) {
         await left.exec("INSERT INTO " + source + " VALUES (1,'source1')" + (i ? ",(3,'excluded')" : ''));
@@ -1129,6 +1272,16 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       }).check();
       await expect(write).toBeEnabled();
     };
+    if (differentPrimary && mysqlFamily) {
+      // 默认合并须完整配对两端主键。先核对拦截，再明确选择目标主键，其余表保持自动映射。
+      await review.click();
+      await expect(dialog.getByRole('alert')).toContainText('主键须与源主键完整配对');
+      await expect(confirm).toHaveCount(0);
+      await dialog.getByRole('combobox', { name: mysqlTransfer.mappingTable, exact: true }).selectOption('route_a');
+      await button(mysqlTransfer.loadFields).click();
+      await dialog.getByRole('combobox', { name: mysqlTransfer.matchKey, exact: true }).selectOption('key:PRIMARY');
+      await button(mysqlTransfer.saveMapping).click();
+    }
     await review.click();
     await acknowledge();
     await paste.click();
@@ -1146,6 +1299,21 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
     await expect(confirm).toHaveValue('');
     await expect(write).toBeDisabled();
     await acknowledge();
+    if (differentPrimary) {
+      await button(impact.inspectAll).click();
+      const check = page.getByRole('dialog', { name: batch.title, exact: true });
+      const row = (name: string) => check.getByRole('row').filter({ hasText: actual(name) });
+      await expect(row('route_a')).toContainText(batch.customFields(2));
+      await expect(row('client_card')).toContainText(batch.customFields(2));
+      await check.getByRole('button', { name: batch.run, exact: true }).click();
+      await expect(row('route_a')).toContainText(batch.different + ' 1');
+      await expect(row('route_b')).toContainText(batch.leftOnly + ' 1');
+      await expect(row('client_card')).toContainText(batch.different + ' 1');
+      await check.getByRole('button', { name: impact.back, exact: true }).click();
+      await expect(confirm).toHaveValue('');
+      await expect(write).toBeDisabled();
+      await acknowledge();
+    }
     if (operation === 'filtered' || operation === 'columns' || byBusinessKey) {
       if (operation === 'filtered') await exerciseTransferFilters(info, fixture, dialog, actual, confirm);
       else if (modes) {
@@ -1162,6 +1330,11 @@ async function transferPairedTables(info: TestInfo, operation: 'append' | 'merge
       await expect(write).toBeDisabled();
       await acknowledge(modes);
       if (modes) await reviewTransferImpact(dialog, false);
+      if (operation === 'modes') {
+        await inspectBeforeWrite(info, fixture, dialog, actual, false, confirm, write);
+        for (const [i, [, target]] of pairs.entries()) expect(await right.read(selectRows(target))).toEqual(before(i));
+        await acknowledge(true);
+      }
     }
     if (ranges) {
       await exerciseTransferRanges(info, fixture, dialog, actual, right, whole, separate, async () => {

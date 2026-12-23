@@ -12,7 +12,10 @@ import { errorMessage, invoke, uid } from '../lib';
 import { postgresDataTransferProfilesZh as profileText } from '../locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as batchText } from '../locales/postgresTableTransferBatch.zh-CN';
 import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.zh-CN';
-import { postgresTransferReviewScope, postgresTransferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
+import { transferImpactZh as impact } from '../locales/transferBatchImpact.zh-CN';
+import { postgresSingleImpact } from '../transferBatchImpact';
+import { useTransferInspection } from './TransferInspection';
+import { postgresTransferReviewScope, postgresTransferredTableComparison, transferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
 import type { NamedProfileChange } from './NamedProfiles';
@@ -80,6 +83,8 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   const revision = useRef(0);
   const completed = !!fromComparison && !!message;
   const disabled = busy || unknown || completed;
+  const inspection = useTransferInspection({ connections, id: preview?.token, busy: disabled,
+    resetApproval: () => setConfirmation('') });
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
   useEffect(() => () => { revision.current++; }, []);
 
@@ -147,7 +152,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     });
   }
   async function run(write: boolean) {
-    if (active.current || disabled || (write && (!preview || preview.confirmation !== confirmation))) return;
+    if (active.current || disabled || (write && (inspection.stale || !preview || preview.confirmation !== confirmation))) return;
     if (!configuration.success) { setError(configuration.error.issues[0].message); return; }
     const tablePairs = fromComparison?.tablePairs;
     const request = { ...configuration.data, taskId: uid(), ...(tablePairs?.length ? { tablePairs } : {}) };
@@ -155,8 +160,15 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     active.current = request.taskId;
     setBusy(true); setError(''); setMessage(''); setPreview(undefined); setDataCheck(undefined);
     try {
-      if (!write) setPreview(await invoke('postgres.tableTransfer.preview', request));
-      else {
+      if (!write) {
+        const plan = await invoke('postgres.tableTransfer.preview', request);
+        inspection.remember(plan.token, creating ? undefined : transferredTableComparison('postgresql', request.source, request.target, [{
+          source: request.source.table, target: request.target.table, transferScope: postgresTransferReviewScope(request),
+          mapping: request.mapping || plan.merge ? transferFieldPairs(plan.columns.map(({ source, name }) =>
+            ({ source, target: name })), plan.merge?.columns) : undefined,
+        }]));
+        setPreview(plan);
+      } else {
         const result = await invoke('postgres.tableTransfer.apply', { ...request, token: preview!.token, confirmation });
         if (result.outcome === 'committed') {
           setMessage(result.message);
@@ -193,7 +205,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   if (batch) return <PostgresTableTransferBatchDialog connections={connections} initial={{ source, target }}
     onDirtyChange={onDirtyChange} onCreated={(connection, tables) => onCreated(connection, tables[0].target)}
     onClose={onClose} onBack={() => setBatch(false)}/>;
-  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close}>
+  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={inspection.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
       {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
@@ -264,6 +276,11 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
         {!structureOnly && <p>{enabledRules ? text.filteredRows(enabledRules) : text.wholeSource}</p>}
         {preview.replacement && <p>{text.targetScope} · {targetScope === 'all' ? text.allTarget : text.filteredTarget}</p>}
         {preview.merge && <p>{text.matchKey} {preview.merge.key}（{preview.merge.columns.join('，')}）</p>}
+        {inspection.warning}
+        {inspection.inspect && configuration.success && <div>
+          <button type="button" onClick={() => inspection.inspect?.(postgresSingleImpact(preview, configuration.data))}>{impact.inspect}</button>
+          <p>{impact.compareHint}</p>
+        </div>}
         <details><summary>{text.sql}</summary><pre className="pg-create-sql">{preview.sql}</pre>
           <table><thead><tr><th>{text.source}{text.field}</th><th>{text.target}{text.field}</th><th>{text.type}</th></tr></thead>
             <tbody>{preview.columns.map(column => <tr key={column.name}><td>{column.source}</td><td>{column.name}</td><td>{column.type}{column.generated ? ' · ' + text.readback : ''}</td></tr>)}</tbody>
@@ -285,7 +302,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
       }}>{text.stageCreation}</button>}
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !source.table || !targetReady || (mode === 'replace' && !targetScope)} onClick={() => void run(false)}>{text.preview}</button>
-      <button className="primary" disabled={disabled || !preview || (!creating && !preview.rows && !preview.replacement?.deleted) || confirmation !== preview.confirmation} onClick={() => void run(true)}>
+      <button className="primary" disabled={disabled || inspection.stale || !preview || (!creating && !preview.rows && !preview.replacement?.deleted) || confirmation !== preview.confirmation} onClick={() => void run(true)}>
         {modes[mode].confirm}</button>
     </footer>
   </Modal>;

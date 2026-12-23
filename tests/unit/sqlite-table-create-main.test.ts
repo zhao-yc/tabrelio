@@ -68,7 +68,11 @@ it('按传输原配对核准行数，拒绝错表、缺项、额外内容、超�
       ] } });
   }
   await expect(preview([a, b])).resolves.toMatchObject({ transferRows: [a, b] });
-  for (const invalid of [undefined, [a], [b, a], [{ ...a, digest: '内部摘要' }, b], [{ ...a, inserted: 4 }, b],
+  const id = { source: '编号', target: 'id', key: true };
+  await expect(preview([{ ...a, compareFields: [id] }, b])).resolves.toMatchObject({ transferRows: [{ ...a, compareFields: [id] }, b] });
+  for (const invalid of [[{ ...a, compareFields: [{ ...id, expression: '不允许' }] }, b],
+    [{ ...a, compareFields: [id, { ...id, target: 'ID' }] }, b], [{ ...a, compareFields: [{ ...id, key: false }] }, b],
+    [a, { ...b, compareFields: [id] }], undefined, [a], [b, a], [{ ...a, digest: '内部摘要' }, b], [{ ...a, inserted: 4 }, b],
     [{ ...a, updated: -1 }, b], [a, { ...b, deleted: 2 }], [a, { ...b, inserted: 0 }]]) {
     await expect(preview(invalid)).rejects.toThrow();
     expect(f.request).toHaveBeenLastCalledWith('sqlite.tableCreate.release', { previewId: '配对' + next });

@@ -1,4 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { TransferImpact } from '../transferBatchImpact';
+import { transferImpactZh as impact } from '../locales/transferBatchImpact.zh-CN';
 import { batchSyncActions, batchSyncActionsForPair, batchSyncLimits, batchSyncSelectionIssue, batchSyncTargetNameLimit, hasBatchPreviewFilter, resolveBatchSyncSelection,
   type BatchPreviewFilter, type BatchSyncAction, type BatchSyncPreview } from '../../shared/dataCompareBatchSync';
 import { sqliteDataSyncZh as syncText } from '../../shared/sqliteDataCompare';
@@ -131,12 +133,13 @@ function BatchPairFilterEditor({ family, initial, disabled, apply }: {
 }
 
 export function DataCompareBatchDialog({ family, initial, connections, onClose, renderPair, renderStructure, renderTransfer, returnLabel = text.return,
-  initialNotice, transferScopes, readOnly = false }: {
+  initialNotice, transferScopes, previewImpacts, readOnly = false }: {
   family: DataCompareProfileFamily;
   initial: ComparePairEndpoints | DataCompareBatchDraft;
   connections: readonly { id: string; name: string }[];
   returnLabel?: string;
   initialNotice?: string;
+  previewImpacts?: ReadonlyMap<string, TransferImpact>;
   transferScopes?: ReadonlyMap<string, TransferReviewScope>;
   readOnly?: boolean;
   onClose(): void;
@@ -250,7 +253,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         setPairs(fixedReview ? seedPairs : seedPairs.filter(pair => !missing.includes(pair)));
         setExcludedSyncSources(new Set(seedExcluded));
         if (missing.length) {
-          const message = readOnly ? text.missingReceiptPair : text.missing;
+          const message = readOnly && !previewImpacts ? text.missingReceiptPair : text.missing;
           setCatalogueError(missing.map(pair => message(pair.source, pair.target)).join(' '));
         }
         return;
@@ -268,7 +271,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       if (fixedReview && seedPairs) setPairs(seedPairs);
     });
     return () => { current = false; };
-  }, [family, leftId, leftDb, rightId, rightDb, initialSource, initialTarget, initialMapping, initialFilter, seedPairs, seedExcluded, fixedReview, readOnly]);
+  }, [family, leftId, leftDb, rightId, rightDb, initialSource, initialTarget, initialMapping, initialFilter, seedPairs, seedExcluded, fixedReview, readOnly, previewImpacts]);
 
   const configuration = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs,
     ...(excludedSyncSources.size ? { excludedSyncSources: pairs.filter(pair => excludedSyncSources.has(pair.source)).map(pair => pair.source) } : {}) });
@@ -870,10 +873,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       {picker === 'filter' && !fixedReview && <DataCompareBatchFilterPicker family={family} source={source} target={target} pairs={pairs}
         apply={selected => acceptPicker('filter', applyBatchFilters(pairs, selected))} cancel={closePicker}/>}
       {!!pairs.length && <table aria-label={text.result}>
+        {previewImpacts && <colgroup><col style={{ width: '17%' }}/><col style={{ width: '17%' }}/>
+          <col style={{ width: '40%' }}/><col/></colgroup>}
         <thead><tr>{!fixedReview && <th>{batchSyncText.includeTable}</th>}<th>{text.source}</th><th>{text.target}</th><th>{text.result}</th>
           {!fixedReview && <th>{text.syncActions}</th>}<th>{text.review}</th></tr></thead>
         <tbody>{pairs.map(pair => {
           const result = results.get(pair);
+          const planned = previewImpacts?.get(pair.source);
           const editor = editing?.table === pair.source ? editing.kind : undefined;
           const needsKey = pair.mapping && !pair.mapping.some(item => item.key);
           const tooManyFields = (pair.mapping?.length ?? 0) > dataCompareMappingLimit;
@@ -882,7 +888,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             <tr>{!fixedReview && <td><input type="checkbox" aria-label={batchSyncText.includePair(pair.source, pair.target)}
               checked={!excludedSyncSources.has(pair.source)} disabled={locked}
               onChange={event => setSyncIncluded([pair.source], event.target.checked)}/></td>}<td>{pair.source}</td><td>{pair.target}</td>
-              <td>{tooManyFields ? text.tooManyCompareFields(dataCompareMappingLimit) : needsKey ? text.needsKey : !result ? text.pending : 'error' in result ? <>{text.failed} · {result.error}</> :
+              <td>{planned && <div><span className={planned.deleted ? 'warning-text' : undefined}>
+                {impact.modes[planned.mode]} · {impact.planned(planned)}
+              </span></div>}{tooManyFields ? text.tooManyCompareFields(dataCompareMappingLimit) : needsKey ? text.needsKey : !result ? text.pending : 'error' in result ? <>{text.failed} · {result.error}</> :
                 [text.equal + ' ' + result.equal, text.leftOnly + ' ' + result.counts['source-only'],
                   text.rightOnly + ' ' + result.counts['target-only'], text.different + ' ' + result.counts.different].join(' · ')}
                 {result && 'counts' in result && result.filterScope && <p>{result.filterScope === 'either-side' ? dataCompareFilterScopeZh.matchedScope : dataCompareFilterScopeZh.independentScope}</p>}
