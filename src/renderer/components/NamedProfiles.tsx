@@ -19,10 +19,11 @@ export interface NamedProfilesProps<Options, Entry extends Selection> {
   list(): Promise<Entry[]>;
   mutate(input: NamedProfileChange<Options>): Promise<Entry[]>;
   onApply(entry: Entry): boolean | Promise<boolean>;
+  selectionAction?: { label: string; disabled?: boolean; open(entry: Entry, applied: (notice: string) => void): void };
   tools?(context: { selected?: Entry; disabled: boolean; begin(): boolean; finish(): void; onImported(name: string, profiles: Entry[]): void }): ReactNode;
 }
 
-export function NamedProfiles<Options, Entry extends Selection>({ options, disabled, allowApply = true, allowManage = true, limits, text, list, mutate, onApply, tools }: NamedProfilesProps<Options, Entry>) {
+export function NamedProfiles<Options, Entry extends Selection>({ options, disabled, allowApply = true, allowManage = true, limits, text, list, mutate, onApply, selectionAction, tools }: NamedProfilesProps<Options, Entry>) {
   const [profiles, setProfiles] = useState<Entry[]>();
   const [selection, setSelection] = useState('');
   const [name, setName] = useState('');
@@ -100,6 +101,11 @@ export function NamedProfiles<Options, Entry extends Selection>({ options, disab
     </select></Field>
     <div className="inline-field">
       {allowApply && <button disabled={blocked || !selected} onClick={() => void apply()}>{text.apply}</button>}
+      {allowApply && selectionAction && <button type="button" disabled={blocked || !selected || selectionAction.disabled}
+        onClick={() => selected && selectionAction.open(selected, notice => {
+          // 载入局部草稿后解除原方案选择，避免把未载入的表从原方案中覆盖掉。
+          setSelection(''); setName(''); setError(''); setNotice(notice);
+        })}>{selectionAction.label}</button>}
       {allowManage && <button disabled={blocked || !selected} onClick={() => void change('delete')}>{text.delete}</button>}
     </div>
     <Field label={text.name}><input value={name} maxLength={limits.name} disabled={blocked}

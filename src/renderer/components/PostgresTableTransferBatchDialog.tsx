@@ -19,6 +19,7 @@ import { dataCompareBatchZh as compareText } from '../locales/dataCompareBatch.z
 import { postgresPreviewComparison, postgresTransferReviewScope, postgresTransferredTableComparison, transferFieldPairs, type TransferReview } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
+import { useTransferProfileTables, type ProfileTableSelection } from './TransferProfileTables';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
@@ -179,7 +180,7 @@ export function PostgresTableTransferBatchDialog({ connections, renderStructure,
     })),
   };
   const configuration = postgresTableTransferBatchConfigurationSchema.safeParse(draft);
-  // 拆分后只有一张已有表时必须使用单表命令及其完整目标确认名，不改变批量命令或批量方案的校验。
+  // 拆分或按表载入后只有一张已有表时必须使用单表命令及其完整目标确认名，不改变批量命令或批量方案的校验。
   const [only] = draft.tables;
   const single = entries.length === 1 && hasExisting && !viewEntries.length && !fromComparison &&
     (split.part || continuedTable === only.source) ? singlePostgresTransfer(draft) : undefined;
@@ -236,12 +237,14 @@ export function PostgresTableTransferBatchDialog({ connections, renderStructure,
   }
 
   /** 方案与两端目录均有效时恢复整组设置。新目标占名仍由正式预览核对。 */
-  async function applyProfile(selected: DataTransferProfileSummary) {
+  async function applyProfile(selected: DataTransferProfileSummary, selection?: ProfileTableSelection) {
     if (active.current || unknown) return false;
     const taskId = uid(), request = { selected };
     active.current = taskId; setRunning('catalogue');
     try {
-      const saved = await invoke('postgresBatchDataTransferProfiles.read', request);
+      const draft = selection?.draft;
+      if (draft && draft.kind !== 'postgres_batch' || selection && !selection.current()) return false;
+      const saved = draft?.configuration ?? await invoke('postgresBatchDataTransferProfiles.read', request);
       if (active.current !== taskId) return false;
       const [next, sourceViews, targetViews] = await Promise.all([
         readCatalogue(saved.source, saved.target, true),
@@ -269,12 +272,13 @@ export function PostgresTableTransferBatchDialog({ connections, renderStructure,
         if (!left.includes(pair.source) || !right.includes(pair.target)) throw Error(text.dependencyPairUnavailable(pair.source, pair.target));
       }
       await invoke('postgresBatchDataTransferProfiles.read', request);
+      if (selection && !selection.current()) return false;
       if (active.current !== taskId) return false;
       setSides({ source: { ...saved.source, table: '' }, target: { ...saved.target, table: '' } });
       setDirectory(next); setEntries(restored); setViews(restoredViews); setMode(saved.mode); setParentPairs(saved.parentPairs ?? []);
       setViewReferencePairs(saved.viewReferencePairs ?? []);
-      split.edited(); setContinuedTable(undefined);
-      setMessage(''); setQuery(''); setSelection([]); setFormVersion(value => value + 1); clearPreview();
+      split.edited(); setContinuedTable(selection && restored.length === 1 ? restored[0].table : undefined);
+      setMessage(''); setDataCheck(undefined); setQuery(''); setSelection([]); setFormVersion(value => value + 1); clearPreview();
       return true;
     } finally { if (active.current === taskId) { active.current = undefined; setRunning(undefined); } }
   }
@@ -503,6 +507,10 @@ export function PostgresTableTransferBatchDialog({ connections, renderStructure,
       return { ...entry, targetScope: next ? 'filtered' : 'all', targetFilters: next?.filters ?? [], targetFilterMode: next?.mode ?? 'all' };
     }))),
   });
+  const profileTables = useTransferProfileTables({
+    kind: 'postgres_batch', connections, target: scope(target), disabled: !!fromComparison || !!split.part,
+    tables: scope => invoke('postgres.compareData.catalogue', scope), apply: applyProfile,
+  });
   const structure = useTransferStructure({
     family: 'postgresql', connections, source: scope(source), target: scope(target), rows: existingRows,
     render: fromComparison ? undefined : renderStructure, disabled: disabled || split.locked,
@@ -523,14 +531,14 @@ export function PostgresTableTransferBatchDialog({ connections, renderStructure,
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
   const confirmLabel = single ? postgresTableTransferZh.confirm : text.confirm;
-  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={structure.dialog || inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
+  return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close} subdialog={profileTables.dialog || structure.dialog || inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
       {initialDraft && <p>{initialDraft.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
       {fromComparison && <p>{text.inheritParents}</p>}
       {groups.summary}
       {!split.part && <>{!fromComparison && <TransferNamedProfiles kind="postgres_batch" options={ready ? configuration.data : undefined} disabled={busy || unknown}
-        limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>}
+        limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile} selectionAction={profileTables.action}/>}
       {fromComparison ? <div className="form-grid">
         <div><strong>{text.source}</strong><p>{connectionName(source.connectionId)} / {source.database}</p></div>
         <div><strong>{text.target}</strong><p>{connectionName(target.connectionId)} / {target.database}</p></div>

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { createsMysqlDataTransferTable, isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, isMysqlDataTransferReplacement,
   mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferTableModes, mysqlDataTransferFieldMappingSchema,
-  mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableContents, mysqlDataTransferTableKey, mysqlDataTransferTitle,
+  mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableContents, mysqlDataTransferTargetNames, mysqlDataTransferTableKey, mysqlDataTransferTitle,
   type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult,
   type MysqlDataTransferCollationChoices, type MysqlDataTransferCollationMapping,
   type MysqlDataTransferFieldMapping, type MysqlDataTransferMatchKey, type MysqlDataTransferParentMapping, type MysqlDataTransferRowFilter, type MysqlDataTransferStructureSelection,
@@ -17,6 +17,8 @@ import { mysqlComparedFields } from '../comparedTableTransfer';
 import { mysqlTransferComparison, type TransferReview } from '../transferDataCompare';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
+import { useTransferProfileTables, type ProfileTableSelection } from './TransferProfileTables';
+import { transferProfileTablesZh } from '../locales/transferProfileTables.zh-CN';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
@@ -149,11 +151,15 @@ export function MysqlDataTransferDialog({ connections, renderStructure, onClose,
   function invalidate() { release(); split.edited(); setPreview(null); setResult(null); setDataCheck(undefined); setConfirm(''); setAcknowledge(false); setError(''); setDependencyNotice(''); }
   function clearCollationChoices() { setCollationMappings([]); setCollationChoices([]); }
   /** 同步占用窗口，确保重复点击或关闭不能发出第二个请求。 */
-  async function run(operation: () => Promise<void | boolean>, taskId?: string): Promise<boolean> {
+  async function run(operation: () => Promise<void | boolean>, taskId?: string, reportToPicker = false): Promise<boolean> {
     if (active.current) return false;
     active.current = { taskId }; setBusy(true); setError('');
     try { return (await operation()) !== false && alive.current; }
-    catch (reason) { if (alive.current) setError(errorMessage(reason)); return false; }
+    catch (reason) {
+      if (reportToPicker) throw reason;
+      if (alive.current) setError(errorMessage(reason));
+      return false;
+    }
     finally { active.current = null; if (alive.current) setBusy(false); }
   }
   useEffect(() => {
@@ -221,20 +227,28 @@ export function MysqlDataTransferDialog({ connections, renderStructure, onClose,
     }, taskId);
   }
   /** 目录和连接全部复核成功后才更新表单；期间取消或失败时保留当前设置。 */
-  function applyProfile(selected: MysqlDataTransferProfileSummary) {
+  function applyProfile(selected: MysqlDataTransferProfileSummary, selection?: ProfileTableSelection) {
     const taskId = uid();
     return run(async () => {
-      const configuration = await invoke('mysqlDataTransferProfiles.read', { selected });
+      const draft = selection?.draft;
+      if (draft && draft.kind !== 'mysql' || selection && !selection.current()) return false;
+      const configuration = draft?.configuration ?? await invoke('mysqlDataTransferProfiles.read', { selected });
       if (!alive.current || active.current?.cancelled) return false;
       const names = await invoke('mysql.backup.tables', { ...configuration.source, taskId });
       if (!alive.current || active.current?.cancelled) return false;
       const available = new Set(names), missing = configuration.tables.filter(name => !available.has(name));
       if (missing.length) throw Error(profileText.missingTables(missing));
+      const targets = selection ? await invoke('mysql.backup.tables', { ...configuration.target, taskId }) : undefined;
+      if (targets) {
+        const absent = [...mysqlDataTransferTargetNames(configuration).values()].filter(name => !targets.includes(name));
+        if (absent.length) throw Error(transferProfileTablesZh.missing(absent));
+      }
       const availableViews = configuration.views?.length ? await readViews(configuration.source, taskId) : null;
       const missingViews = configuration.views?.filter(name => !availableViews?.includes(name)) ?? [];
       if (missingViews.length) throw Error(profileText.missingViews(missingViews));
       // 目录读取可能等待网络，采纳方案前再次确认同一修订与连接路由。
       await invoke('mysqlDataTransferProfiles.read', { selected });
+      if (selection && !selection.current()) return false;
       if (!alive.current || active.current?.cancelled) return false;
       invalidate();
       setSource(configuration.source); setTarget(configuration.target); setContent(configuration.content);
@@ -245,10 +259,10 @@ export function MysqlDataTransferDialog({ connections, renderStructure, onClose,
       setViewCatalogue(availableViews); setViews(configuration.views ?? []);
       setExternalViews([]); setViewMappings(configuration.viewMappings ?? []);
       setSourceFilters(configuration.sourceFilters ?? []); setTargetFilters(configuration.targetFilters ?? []); setFilterEditors({});
-      setMappings(configuration.mappings ?? []); setTableNames(configuration.tableNames ?? []); setTargetCatalogue(undefined); setFieldEditor(null);
+      setMappings(configuration.mappings ?? []); setTableNames(configuration.tableNames ?? []); setTargetCatalogue(targets); setFieldEditor(null);
       setExternalParents(null); setParentMappings(configuration.parentMappings ?? []);
       setCollationChoices([]); setCollationMappings(configuration.collationMappings ?? []);
-    }, taskId);
+    }, taskId, !!selection);
   }
   const currentTable = objects.includes(mappingTable) ? mappingTable : objects[0] ?? '';
   const currentTableWrites = isMysqlDataTransferExistingTableMode(contents.get(currentTable));
@@ -733,6 +747,10 @@ export function MysqlDataTransferDialog({ connections, renderStructure, onClose,
       setFilterEditors(previous => previous.target && changes.has(previous.target.table) ? { ...previous, target: undefined } : previous);
     },
   });
+  const profileTables = useTransferProfileTables({
+    kind: 'mysql', connections, target, disabled: !!fieldEditor || !!initialStructure || !!split.part,
+    tables: scope => invoke('mysql.backup.tables', { ...scope, taskId: uid() }), apply: applyProfile,
+  });
   const structure = useTransferStructure({
     family: 'mysql', connections, source, target, render: initialStructure || result ? undefined : renderStructure,
     rows: existingRows.map(row => ({ ...row, explicitKey: mappings.find(item => item.table === row.source)?.matchKey,
@@ -761,7 +779,7 @@ export function MysqlDataTransferDialog({ connections, renderStructure, onClose,
   });
   if (checkingData && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={title} wide onClose={close} subdialog={structure.dialog || inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
+  return <Modal title={title} wide onClose={close} subdialog={profileTables.dialog || structure.dialog || inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}><div className="modal-content schema-compare-content">
     {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.content === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure && !dataTables.length ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
@@ -928,7 +946,7 @@ export function MysqlDataTransferDialog({ connections, renderStructure, onClose,
     {filterOption && rowFilterFields('source')}
     {rangeReplace && !!tables.length && rowFilterFields('target')}
     <TransferNamedProfiles kind="mysql" options={configuration.data} disabled={busy} limits={mysqlDataTransferProfileLimits} text={profileText}
-      list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
+      list={listProfiles} mutate={mutateProfiles} onApply={applyProfile} selectionAction={profileTables.action}/>
     </>}
     {!!creations.length && <fieldset disabled={busy} className="schema-compare-results">
       <legend>{text.parentMapping}</legend>

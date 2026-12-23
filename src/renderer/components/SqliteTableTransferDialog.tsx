@@ -16,6 +16,7 @@ import { useWorkspace } from '../store';
 import { ErrorBox, Field, Modal } from './ui';
 import type { NamedProfileChange } from './NamedProfiles';
 import { TransferNamedProfiles } from './TransferNamedProfiles';
+import { useTransferProfileTables, type ProfileTableSelection } from './TransferProfileTables';
 import { TransferTablePairPicker } from './TransferTablePairPicker';
 import { useTransferBatchFilters } from './TransferBatchFilters';
 import { useTransferBatchColumns } from './TransferBatchColumns';
@@ -216,13 +217,15 @@ export function SqliteTableTransferDialog({ connections, renderStructure, versio
   }
 
   /** 两端核对完成后一次恢复表单。等待期间连接或方案修订变化时，保留原表单。 */
-  async function applyProfile(selected: DataTransferProfileSummary) {
+  async function applyProfile(selected: DataTransferProfileSummary, selection?: ProfileTableSelection) {
     if (active.current || readingProfile.current || unknown) return false;
     readingProfile.current = true;
     setLoadingProfile(true);
     try {
       const request = { selected };
-      const saved = await invoke('sqliteDataTransferProfiles.read', request);
+      const draft = selection?.draft;
+      if (draft && draft.kind !== 'sqlite' || selection && !selection.current()) return false;
+      const saved = draft?.configuration ?? await invoke('sqliteDataTransferProfiles.read', request);
       if (!alive.current) return false;
       const left = saved.copy.sourceConnectionId, right = saved.targetConnectionId;
       const version = (id: string) => currentVersions.current[id] ?? 0;
@@ -251,10 +254,13 @@ export function SqliteTableTransferDialog({ connections, renderStructure, versio
           if (missing) throw Error(profileText.targetFilterMissing(name, missing.column));
         })] : []));
       await invoke('sqliteDataTransferProfiles.read', request);
+      if (selection && !selection.current()) return false;
       if (!alive.current) return false;
       if (leftVersion !== version(left) || rightVersion !== version(right)) throw Error(text.changed);
-      clearPreview(); setError(''); setReceipt(''); setDependencyNotice('');
-      split.edited(); setSource(left); setTarget(right); setMode(saved.copy.mode); setTables(restored);
+      clearPreview(); setError(''); setReceipt(''); setDataCheck(undefined); setDependencyNotice('');
+      // 混合方案换到同一文件后只剩带逐表覆盖的已有表，默认方式也要落到同文件可用的选项。
+      const nextMode = left === right && !writesExistingSqliteTables(saved.copy.mode) ? 'append' : saved.copy.mode;
+      split.edited(); setSource(left); setTarget(right); setMode(nextMode); setTables(restored);
       setViews(restoredViews); setSelectedViews([]);
       setParentTables(restoredParents);
       setIncludeTriggers(saved.copy.includeTriggers === true);
@@ -460,6 +466,10 @@ export function SqliteTableTransferDialog({ connections, renderStructure, versio
     apply: changes => edit(() => setTables(previous => previous.map(pair => changes.has(pair.source)
       ? { ...pair, targetFilter: changes.get(pair.source) } : pair))),
   });
+  const profileTables = useTransferProfileTables({
+    kind: 'sqlite', connections, target: { connectionId: target, database: 'main' }, disabled: !!split.part,
+    tables: async ({ connectionId }) => (await readCatalogue(connectionId, versions[connectionId] ?? 0)).names, apply: applyProfile,
+  });
   const structure = useTransferStructure({
     family: 'sqlite', connections, source: { connectionId: source, database: 'main' }, target: { connectionId: target, database: 'main' },
     rows: existingRows.map(row => {
@@ -486,12 +496,12 @@ export function SqliteTableTransferDialog({ connections, renderStructure, versio
   });
   if (checkingData && receipt && dataCheck) return <PairedDataCompareDialog configuration={dataCheck} connections={connections}
     afterTransfer transferScopes={checkingData === 'scope' ? dataCheck.transferScopes : undefined} onClose={() => setCheckingData(undefined)}/>;
-  return <Modal title={text.title} wide onClose={close} subdialog={structure.dialog || inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
+  return <Modal title={text.title} wide onClose={close} subdialog={profileTables.dialog || structure.dialog || inspection.dialog || groups.dialog || batchNames.dialog || batchModes.dialog || batchFilters.dialog || ranges.dialog || batchColumns.dialog}>
     <div className="modal-content">
       {initialDraft && <p>{fromTree ? compareText.transferDraftFromTree : initialDraft.copy.mode === 'append' ? compareText.transferDraftFromComparison : compareText.keyedTransferDraft}</p>}
       {groups.summary}
       {!split.part && <><TransferNamedProfiles kind="sqlite" options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
-        list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
+        list={listProfiles} mutate={mutateProfiles} onApply={applyProfile} selectionAction={profileTables.action}/>
       <fieldset disabled={disabled}>
         <div className="form-grid">
           <Field label={text.source}><select aria-label={text.source} value={source} onChange={event => edit(() => {

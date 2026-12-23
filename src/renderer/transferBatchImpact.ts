@@ -11,7 +11,7 @@ export type TransferImpact = ImpactCounts & {
 export type ImpactFilter = 'any' | 'whole' | 'range' | 'empty' | 'filtered' | keyof ImpactCounts;
 export type ImpactOrder = 'plan' | 'writes' | 'deletes';
 
-function impactMode(mode: TableMode, range = false) {
+export function impactMode(mode: TableMode, range = false) {
   switch (mode) {
     case 'schema': case 'create-structure': return 'structure';
     case 'all': case 'create-data': return 'data';
